@@ -42,8 +42,10 @@ failure recovery requires.
   (versus on call in `play_many`).
 - A match must return rows to count as done. In `play`, caught `ForwardError`s
   still fail the match; in `play_many`, yield `(match, error)` for failed slots
-  or let the error escape to fail held matches. Ordinary game failures need
-  `--retry-failed`; transient infrastructure failures can retry automatically.
+  or let the error escape to fail held matches. An escaped checkpoint load
+  error leaves healthy pending matches available to other processes.
+  Ordinary game failures need `--retry-failed`. An inference retry leaves
+  unfinished matches eligible for automatic retry even when the game catches it.
 - Logs, status and `etude view` show retained evidence, not live remote probes.
   Reads show freshness. Only explicit waits collect remote facts; expiry of a
   wait does not prove remote work was cancelled.

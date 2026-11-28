@@ -2070,6 +2070,118 @@ def test_interruption_after_caught_forward_error_is_retryable(
         db.close()
 
 
+async def catches_inference_retry(match: Match[Config], agents: Sequence[object]) -> Tables:
+    deadline = os.environ.get("ETUDE_DEADLINE")
+    if match.config.get("expire"):
+        os.environ["ETUDE_DEADLINE"] = "2000-01-01T00:00:00+00:00"
+    try:
+        await cast(Forward, agents[0])([1])
+    except RetryRequested:
+        pass
+    else:
+        raise AssertionError("fixture forward should request retry")
+    finally:
+        if deadline is None:
+            os.environ.pop("ETUDE_DEADLINE", None)
+        else:
+            os.environ["ETUDE_DEADLINE"] = deadline
+    return await plain(match, list(agents))
+
+
+async def stream_catching_inference_retry(
+    matches: MatchStream[Config],
+) -> AsyncIterator[tuple[Match, Tables]]:
+    while taken := await matches.take(1):
+        match, agents = taken[0]
+        tables = await catches_inference_retry(match, agents)
+        if match.config.get("yield"):
+            yield match, tables
+
+
+@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
+@pytest.mark.parametrize("mode", ["play", "outcome", "stream_end"])
+@pytest.mark.parametrize(
+    ("loader", "error"),
+    [(echo, "agent response exceeded"), (retry_forward, "fixture transient forward error")],
+)
+def test_caught_inference_retry_prevents_fallback_outcomes(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    mode: str,
+    loader: Callable[[CheckpointRef], ModelForward],
+    error: str,
+) -> None:
+    shared = bool(request.node.callspec.params["shared_agents"])
+    count = (2 if mode == "play" else 3) if shared else 1
+    panel = [
+        Match(
+            players=(checkpoint("one"),),
+            config={"expire": loader is echo, "yield": mode == "outcome"},
+            index=index,
+        )
+        for index in range(count)
+    ]
+    with (
+        pytest.raises(RetryRequested, match=error),
+        evaluating(
+            environment("inference-retry"),
+            experiment="inference-retry",
+            matches=panel,
+            run="caught",
+            directory=tmp_path,
+        ) as active,
+    ):
+        if mode == "play":
+            active.play(catches_inference_retry, agents=Agents(load=loader))
+        else:
+            active.play_many(stream_catching_inference_retry, agents=Agents(load=loader))
+    with statsdb("inference-retry", tmp_path) as db:
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", True)] * count
+        assert "scores" not in {row[0] for row in db.sql("show tables").fetchall()}
+
+
+def disconnect_after_request(
+    address: str,
+    load: Function,
+    checkout: str | None,
+    max_batch: int,
+    memory: int,
+    threads: int,
+    control: Connection,
+    resources: Resources,
+) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(address)
+        listener.listen(1)
+        control.send(None)
+        peer, _ = listener.accept()
+        with peer:
+            recv_frame(peer)
+        # Keep the process alive so the game must report the lost connection.
+        control.recv()
+
+
+def test_caught_agent_disconnect_prevents_fallback_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("etude.eval.agents._run", disconnect_after_request)
+    panel = [Match(players=(checkpoint("one"),), index=index) for index in range(2)]
+    with (
+        pytest.raises(RetryRequested, match="agent process exited before answering"),
+        evaluating(
+            environment("inference-disconnect"),
+            experiment="inference-disconnect",
+            matches=panel,
+            run="caught",
+            directory=tmp_path,
+        ) as active,
+    ):
+        active.play(catches_inference_retry, agents=Agents(load=echo))
+    with statsdb("inference-disconnect", tmp_path) as db:
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", True)] * 2
+        assert "scores" not in {row[0] for row in db.sql("show tables").fetchall()}
+
+
 @pytest.mark.parametrize(
     "loader", [raises_load, raises_forward, wrong_answers, retry_load, retry_forward]
 )
@@ -4630,14 +4742,15 @@ async def catches_stream_load(
         try:
             await forward([1])
         except ForwardError:
+            if mode == "escape":
+                raise
             if mode == "wrapped":
                 yield match, ValueError("author wrapped a load error")
                 continue
         yield match, await plain(match, list(agents))
 
 
-@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
-@pytest.mark.parametrize("mode", ["fallback", "wrapped"])
+@pytest.mark.parametrize("mode", ["fallback", "wrapped", "escape"])
 def test_streaming_load_failure_blocks_fallback_rows_and_future_grants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -4649,7 +4762,7 @@ def test_streaming_load_failure_blocks_fallback_rows_and_future_grants(
         Match(players=(checkpoint("healthy"),), config={"outcome": "healthy"}, index=2),
     ]
     with (
-        pytest.raises(EtudeError, match="fixture broken player"),
+        pytest.raises(EtudeError, match="fixture broken player") as caught,
         evaluating(
             environment("vector"),
             experiment="vector",
@@ -4659,6 +4772,7 @@ def test_streaming_load_failure_blocks_fallback_rows_and_future_grants(
         ) as active,
     ):
         active.play_many(catches_stream_load, agents=Agents(load=selective_load))
+    assert caught.value.code == "match_failed"
     db = statsdb("vector", tmp_path)
     try:
         failures = db.sql("select match, error from matches where state = 'failed'").fetchall()

@@ -49,6 +49,7 @@ from etude.eval.bus import (
     ForwardCall,
     ForwardOutcome,
     Normalized,
+    _BusClosed,
     _FlightBook,
     _numpy,
     arrays,
@@ -688,7 +689,7 @@ class LocalForwardBus:
 
     async def close(self) -> BusReport:
         if self._book.closed_error is None:
-            self._book.closed_error = RetryRequested("forward bus is closed")
+            self._book.closed_error = _BusClosed()
         self._inbox.put(None)
         await asyncio.to_thread(self._thread.join, seconds_left())
         await asyncio.sleep(0)  # Let replies posted just before thread exit settle on the loop.

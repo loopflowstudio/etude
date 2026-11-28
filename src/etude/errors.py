@@ -6,7 +6,7 @@ import subprocess
 import traceback
 from pathlib import Path
 
-__all__ = ("EtudeError", "LauncherError")
+__all__ = ("EtudeError", "LauncherError", "RetryRequested")
 
 
 class EtudeError(Exception):

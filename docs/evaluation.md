@@ -192,13 +192,13 @@ keeps its own cache and gets a share of the checkpoint allowance (half of host
 memory by default). Direct inference threads are sized from the process count.
 
 Pending matches, CPUs and available host memory bound the game process count.
-Each tournament sizes its `play` tasks from its own pending matches and
-available processes. Both inference modes cap a checkpoint tournament's share
-at `max_batch` matches per process.
+An async `play` panel can use multiple game processes even when its pending
+matches fit in one inference batch. In both play modes, a checkpoint tournament
+gives each process its current match share, capped at `max_batch`.
 Shared inference caps the number of game processes at `max_batch` and leaves
 a core for the agent process when possible. The startup line shows the
-inference mode and its reason, process and thread counts, initial `play`
-concurrency, and initial `target_matches` hints for `play_many`.
+inference mode and its reason, process and thread counts, initial matches
+per process for `play`, and initial `target_matches` for `play_many`.
 
 Choose tensor placement in `load` and honor Etude's thread environment there.
 Keep model imports in the loading module so shared game processes stay light.
@@ -306,9 +306,8 @@ the generator yields it.
   finishes so it can backfill without waiting for stragglers.
 - Yield `(match, error)` for an ordinary game error and keep stepping the other
   slots. Uncaught generator errors, yielding an unknown or duplicate match,
-  and returning with held or pending matches fail the
-  stream and its held matches. `RetryRequested` interrupts the group and
-  retains unfinished matches for retry.
+  and returning with held or pending matches fail the stream and its held
+  matches.
 
 ## How a forward travels
 
@@ -413,19 +412,22 @@ Etude reports `eval_startup_failed` for setup errors and `eval_stream_failed`
 for stream errors with no match failure to record. Ungranted matches remain
 available on resume.
 
-A retryable checkpoint load or an escaping `RetryRequested` interrupts the
-group and leaves unfinished matches eligible for retry. An ordinary forward
-failure raises `ForwardError` at the awaiting call, with the checkpoint
-key on `.checkpoint`. On either transport, a serialization error in a
-request or reply raises a non-retryable `ForwardError` at each call batched
-into that request. Other requests in the same message or merged forward
-continue. A lost connection interrupts the group and leaves unfinished matches
-eligible for retry. In `play`, Etude records the match as failed even if the game
-catches the error. In `play_many`, catch it to drop affected slots and yield
-`(match, error)` while unrelated matches complete.
-Ordinary checkpoint load failures apply to unfinished matches seating that checkpoint,
-including any that yield fallback tables. [Limits](limits.md) covers process,
-event-loop and API side effects.
+A lost agent connection, an inference deadline, or a `RetryRequested` from
+`load` or the model forward interrupts the group and leaves unfinished matches
+eligible for retry, even if game code catches the inference retry. A
+`RetryRequested` that escapes game code also interrupts the group.
+
+An ordinary forward failure raises `ForwardError` at the awaiting call, with
+the checkpoint key on `.checkpoint`. On either transport, a serialization
+error in a request or reply raises a non-retryable `ForwardError` at each call
+batched into that request. Other requests in the same message or merged forward
+continue. Etude records a failed match even when `play` catches `ForwardError`.
+In `play_many`, catch it to drop affected slots and yield `(match, error)`
+while unrelated matches complete. An ordinary checkpoint load failure fails
+unfinished matches seating that checkpoint, including matches that yield
+fallback tables. If the load error escapes, it also fails the stream's other
+held matches and healthy pending matches can still play.
+[Limits](limits.md) covers process, event-loop and API side effects.
 
 ## Querying
 

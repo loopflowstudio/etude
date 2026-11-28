@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from etude.errors import RetryRequested
 from etude.records import Record
 
 if TYPE_CHECKING:
@@ -33,6 +34,13 @@ if TYPE_CHECKING:
     from etude.checkpoints import CheckpointRef
 
 _PLAIN = (type(None), bool, int, float, complex, str, bytes, bytearray)
+
+
+class _BusClosed(RetryRequested):
+    """Normal shutdown discarded an outstanding call."""
+
+    def __init__(self) -> None:
+        super().__init__("forward bus is closed")
 
 
 @dataclass(frozen=True)

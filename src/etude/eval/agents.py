@@ -27,6 +27,7 @@ from etude.eval.bus import (
     Flight,
     ForwardCall,
     ForwardOutcome,
+    _BusClosed,
     _FlightBook,
     arrays,
     normalize_inputs,
@@ -341,7 +342,7 @@ class SocketForwardBus:
     async def close(self) -> BusReport:
         with suppress(OSError):
             self._transport.close()
-        self._book.fail_all(RetryRequested("forward bus is closed"))
+        self._book.fail_all(_BusClosed())
         return self._book.report()
 
 

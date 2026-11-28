@@ -166,7 +166,8 @@ with evaluating(
   `play_many` generator submits forwards on the call and requests matches for
   its free slots.
   Both play modes use the same share calculation for targets and grants. The
-  startup line shows the targets given to the initial streams.
+  startup line shows the initial matches per process for `play` and
+  `target_matches` for `play_many`.
   Shares account for held matches and split pending work among empty
   processes, including those still starting. An empty process asking for work
   receives at least one while grants are open and work remains. A process at
@@ -260,10 +261,14 @@ with evaluating(
   `eval_startup_failed` and leave ungranted matches available on resume.
   A loader import error fails tournaments with unfinished checkpoint work and
   recalculates placement for code-only siblings. A stream error with no match
-  failure to record uses `eval_stream_failed`.
-  A game process that exits without reporting, a failed shared-agent connection
-  or an explicit retry interrupts the group and keeps unfinished matches
-  eligible for retry.
+  failure to record uses `eval_stream_failed`. An escaped checkpoint load
+  error fails the stream's held matches and leaves healthy pending matches
+  available to the group.
+  A game process that exits without reporting, an inference retry or an
+  escaping `RetryRequested` interrupts the group and keeps unfinished matches
+  eligible for retry. Game processes report inference retries and checkpoint
+  load failures with the next outcome or at stream exit, including errors
+  caught by the game.
   Completed outcomes remain available for resumption.
 - **Environments are never pooled.** An eval run has one environment;
   resuming with another is refused, and a report shows each drawn value from the

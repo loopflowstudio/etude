@@ -1652,7 +1652,8 @@ def test_unawaited_play_many_future_on_early_exit_emits_no_warning_and_unlocks(
             await bus.close()
             await asyncio.sleep(0)
             assert arr.flags.writeable
-            assert any(f.checkpoint == cp_bad.key for f in forwarder.drain_loading_failures())
+            [failure] = forwarder.drain_failures()
+            assert isinstance(failure, ForwardError) and failure.checkpoint == cp_bad.key
         gc.collect()
         await asyncio.sleep(0)
 

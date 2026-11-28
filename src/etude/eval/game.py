@@ -50,7 +50,7 @@ from etude.eval.agents import (
     SocketForwardBus,
     _ForwardFailure,
 )
-from etude.eval.bus import BusReport, ForwardBus, ForwardCall
+from etude.eval.bus import BusReport, ForwardBus, ForwardCall, _BusClosed
 from etude.eval.composition import build_agents
 from etude.eval.records import Match, _MatchConfig
 from etude.eval.resources import Resources, seconds_left
@@ -102,11 +102,8 @@ class GameReport(Record):
     bus: BusReport = Field(default_factory=BusReport)
 
 
-@dataclass(frozen=True)
-class CheckpointFailure:
-    checkpoint: str
-    error: str
-    retry: bool
+# Checkpoint load errors and inference retries need scheduler action even if caught by play.
+type InferenceFailure = ForwardError | RetryRequested
 
 
 @dataclass(frozen=True)
@@ -144,28 +141,28 @@ class Outcome:
     result: Tables | Result | None
     seconds: float
     error: BaseException | None = None
-    loading_failures: tuple[CheckpointFailure, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
     refused: bool = False
 
 
 @dataclass(frozen=True)
 class StreamEnd:
     error: BaseException | None = None
-    loading_failures: tuple[CheckpointFailure, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
     startup_failed: bool = False
 
 
 @dataclass(frozen=True)
 class Done:
     report: GameReport
-    loading_failures: tuple[CheckpointFailure, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
 
 
 @dataclass(frozen=True)
 class Fatal:
     error: BaseException
     report: GameReport | None = None
-    loading_failures: tuple[CheckpointFailure, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -306,8 +303,9 @@ class _PendingCall:
 class _PendingAnswer:
     """Awaitable returned by `_BoundForward.__call__` without creating an unawaited coroutine."""
 
-    def __init__(self, future: asyncio.Future[list[object]] | None) -> None:
+    def __init__(self, future: asyncio.Future[list[object]] | None, owner: _Forwarder) -> None:
         self._future = future
+        self._owner = owner
 
     async def _resolve(self) -> list[object]:
         if self._future is None:
@@ -315,7 +313,9 @@ class _PendingAnswer:
         try:
             return await asyncio.wait_for(self._future, timeout=seconds_left())
         except TimeoutError as error:
-            raise RetryRequested("agent response exceeded the evaluation deadline") from error
+            failure = RetryRequested("agent response exceeded the evaluation deadline")
+            self._owner.record_retry(failure)
+            raise failure from error
         except ForwardError as error:
             tracker = _match_errors.get()
             if tracker is not None:
@@ -337,12 +337,12 @@ class _BoundForward:
         if not inputs:
             if rows:
                 raise ValueError("rows must be 0 or omitted for empty inputs")
-            return _PendingAnswer(None)
+            return _PendingAnswer(None, self._owner)
         count = len(inputs) if rows is None else rows
         if count < 1:
             raise ValueError("rows must be positive for non-empty inputs")
         future = self._owner.call(self._checkpoint, list(inputs), count)
-        return _PendingAnswer(future)
+        return _PendingAnswer(future, self._owner)
 
 
 class _Forwarder:
@@ -354,8 +354,11 @@ class _Forwarder:
         self.eager = eager
         self._handles: dict[str, _BoundForward] = {}
         self._pending: dict[str, list[_PendingCall]] = {}
-        self._loading_failures: list[CheckpointFailure] = []
+        self._failures: list[InferenceFailure] = []
         self._failed_checkpoints: set[str] = set()
+
+    def record_retry(self, error: RetryRequested) -> None:
+        self._failures.append(RetryRequested(str(error)))
 
     def bind(self, checkpoint: CheckpointRef) -> Forward:
         handle = self._handles.get(checkpoint.key)
@@ -421,8 +424,7 @@ class _Forwarder:
             futures = self._bus.submit(calls)
         except BaseException as error:
             for _, chunk in groups:
-                for call in chunk:
-                    call.fail(error)
+                self._deliver_failure(chunk, error)
             return
         finally:
             # Submit acquires its own references before the barrier releases
@@ -433,29 +435,31 @@ class _Forwarder:
         for (_, chunk), bus_future in zip(groups, futures, strict=True):
             bus_future.add_done_callback(partial(self._on_answer, chunk))
 
+    def _deliver_failure(self, chunk: list[_PendingCall], error: BaseException) -> None:
+        if isinstance(error, _ForwardFailure):
+            if error.outcome.retry:
+                error = RetryRequested(str(error))
+            else:
+                checkpoint = error.checkpoint
+                failure = ForwardError(checkpoint, str(error))
+                if error.outcome.loading and checkpoint not in self._failed_checkpoints:
+                    self._failed_checkpoints.add(checkpoint)
+                    self._failures.append(failure)
+                error = failure
+        if isinstance(error, _BusClosed):
+            error = RetryRequested(str(error))
+        elif isinstance(error, RetryRequested):
+            self.record_retry(error)
+        for call in chunk:
+            call.fail(copy(error) if isinstance(error, (ForwardError, RetryRequested)) else error)
+
     def _on_answer(
         self, chunk: list[_PendingCall], bus_future: asyncio.Future[list[object]]
     ) -> None:
         if bus_future.cancelled():
             return
-        raised = bus_future.exception()
-        if raised is not None:
-            if isinstance(raised, _ForwardFailure):
-                checkpoint = raised.checkpoint
-                if raised.outcome.loading and checkpoint not in self._failed_checkpoints:
-                    self._failed_checkpoints.add(checkpoint)
-                    self._loading_failures.append(
-                        CheckpointFailure(checkpoint, str(raised), raised.outcome.retry)
-                    )
-                raised = (
-                    RetryRequested(str(raised))
-                    if raised.outcome.retry
-                    else ForwardError(checkpoint, str(raised))
-                )
-            for call in chunk:
-                call.fail(
-                    copy(raised) if isinstance(raised, (ForwardError, RetryRequested)) else raised
-                )
+        if (error := bus_future.exception()) is not None:
+            self._deliver_failure(chunk, error)
             return
         outputs = bus_future.result()
         offset = 0
@@ -465,9 +469,9 @@ class _Forwarder:
                 call.future.set_result(outputs[offset : offset + size])
             offset += size
 
-    def drain_loading_failures(self) -> tuple[CheckpointFailure, ...]:
-        fresh = tuple(self._loading_failures)
-        self._loading_failures.clear()
+    def drain_failures(self) -> tuple[InferenceFailure, ...]:
+        fresh = tuple(self._failures)
+        self._failures.clear()
         return fresh
 
 
@@ -640,12 +644,12 @@ async def _serve_streams(
         if bus is not None:
             active, bus = bus, None
             bus_report = await active.close()
-            # Let `fail_all` callbacks run so loading failures drain and unawaited
+            # Let `fail_all` callbacks run so inference failures drain and unawaited
             # futures settle before process exit.
             await asyncio.sleep(0)
 
-    def drain_failures() -> tuple[CheckpointFailure, ...]:
-        return forwarder.drain_loading_failures() if forwarder else ()
+    def drain_failures() -> tuple[InferenceFailure, ...]:
+        return forwarder.drain_failures() if forwarder else ()
 
     def make_report() -> GameReport:
         return GameReport(
@@ -801,7 +805,7 @@ async def _serve_streams(
                                     result=result,
                                     seconds=elapsed,
                                     error=_portable_error(error) if error is not None else None,
-                                    loading_failures=drain_failures(),
+                                    inference_failures=drain_failures(),
                                     refused=refused,
                                 )
                             )
@@ -816,12 +820,12 @@ async def _serve_streams(
             pipe.send(
                 StreamEnd(
                     error=_portable_error(stream_error) if stream_error is not None else None,
-                    loading_failures=drain_failures(),
+                    inference_failures=drain_failures(),
                     startup_failed=setup_failed,
                 )
             )
         await close_bus()
-        pipe.send(Done(report=make_report(), loading_failures=drain_failures()))
+        pipe.send(Done(report=make_report(), inference_failures=drain_failures()))
     except Exception as error:
         with suppress(Exception):
             await close_bus()
@@ -832,7 +836,7 @@ async def _serve_streams(
                 Fatal(
                     error=_portable_error(error),
                     report=make_report(),
-                    loading_failures=drain_failures(),
+                    inference_failures=drain_failures(),
                 )
             )
         except (EOFError, OSError):

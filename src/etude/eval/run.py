@@ -42,11 +42,11 @@ from etude.eval.block import (
 )
 from etude.eval.game import (
     Assign,
-    CheckpointFailure,
     Done,
     Fatal,
     GameReport,
     Grant,
+    InferenceFailure,
     Outcome,
     Play,
     PlayMany,
@@ -595,7 +595,7 @@ class Playing:
         ):
             self.failure = error
 
-    def fail_checkpoint(self, failure: CheckpointFailure) -> None:
+    def fail_checkpoint(self, failure: ForwardError) -> None:
         affected = [
             match
             for match in self.run.matches
@@ -609,9 +609,7 @@ class Playing:
         ]
         if not affected:
             return
-        self._remember_failure(
-            self.run._record_failure(affected, ForwardError(failure.checkpoint, failure.error))
-        )
+        self._remember_failure(self.run._record_failure(affected, failure))
         self.pending = deque(match for match in self.pending if match.key not in self.run._failed)
 
     def fail_matches(
@@ -693,13 +691,13 @@ def play_together(
     started = time.monotonic()
     failed_checkpoints: set[str] = set()
 
-    def fail_checkpoints(failures: Sequence[CheckpointFailure] = ()) -> None:
-        # A caught load retry must interrupt before fallback outcomes are stored.
-        retry = next((failure for failure in failures if failure.retry), None)
+    def apply_inference_failures(failures: Sequence[InferenceFailure]) -> None:
+        # An inference retry interrupts the group before accepting any accompanying outcome.
+        retry = next((failure for failure in failures if isinstance(failure, RetryRequested)), None)
         if retry is not None:
-            raise RetryRequested(retry.error)
+            raise retry
         for failure in failures:
-            if failure.checkpoint in failed_checkpoints:
+            if not isinstance(failure, ForwardError) or failure.checkpoint in failed_checkpoints:
                 continue
             failed_checkpoints.add(failure.checkpoint)
             for each in plays:
@@ -915,7 +913,13 @@ def play_together(
                 stream: _GameStream, error: BaseException, *, startup_failed: bool = False
             ) -> None:
                 each = stream.playing
-                if not each.fail_matches(list(stream.held.values()), error, terminal=True):
+                checkpoint_failed = (
+                    isinstance(error, ForwardError) and error.checkpoint in failed_checkpoints
+                )
+                recorded = each.fail_matches(
+                    list(stream.held.values()), error, terminal=not checkpoint_failed
+                )
+                if not recorded and not checkpoint_failed:
                     if each.failure is not None and stream.held:
                         return  # These matches already carry their checkpoint failure.
                     code = "eval_startup_failed" if startup_failed else "eval_stream_failed"
@@ -932,7 +936,7 @@ def play_together(
                     record_report(child, message.report)
                     if isinstance(message, Fatal) and isinstance(message.error, RetryRequested):
                         raise message.error
-                    fail_checkpoints(message.loading_failures)
+                    apply_inference_failures(message.inference_failures)
                     if isinstance(message, Fatal):
                         if stream is not None:
                             fail_stream(stream, message.error)
@@ -986,11 +990,11 @@ def play_together(
                     # A retry during acceptance still belongs to this grant.
                     if isinstance(message.error, RetryRequested):
                         raise message.error
-                    fail_checkpoints(message.loading_failures)
+                    apply_inference_failures(message.inference_failures)
                     each.accept(held[message.match_key], message, started)
                     del held[message.match_key]
                 elif isinstance(message, StreamEnd):
-                    fail_checkpoints(message.loading_failures)
+                    apply_inference_failures(message.inference_failures)
                     if message.startup_failed and isinstance(message.error, LoaderImportError):
                         fail_loader(message.error)
                     elif message.error is not None:
