@@ -17,7 +17,7 @@ from etude.block_file import parse
 from etude.carriage import EVAL_BLOCK_PACK, checkpoint_file
 from etude.checkpoints import CheckpointRef
 from etude.controller.advance import advance
-from etude.controller.declarations import read_experiment
+from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError
 from etude.eval.match import environment
 from etude.eval.query import _kept_path, compare, statsdb
@@ -398,9 +398,9 @@ def duel(first: Player, second: Player, deal: int = 0) -> Match:
     return Match(players=(first, second), config={"deal": deal}, games=2)
 
 
-def recorded_execution(match: Match, agents: list[object]) -> Result:
+async def recorded_execution(match: Match, agents: list[object]) -> Result:
     return Result(
-        tables=play(match, agents),
+        tables=await play(match, agents),
         execution={
             "device": os.environ["ETUDE_TEST_DEVICE"],
             "compute": os.environ["ETUDE_TEST_COMPUTE"],

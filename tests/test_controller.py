@@ -12,7 +12,7 @@ from etude.call import Function
 from etude.checkpoints import CheckpointRecord, PolicyKey
 from etude.cli import main
 from etude.controller.advance import advance
-from etude.controller.declarations import read_experiment
+from etude.controller.experiment import read_experiment
 from etude.controller.local import _place_inputs
 from etude.errors import EtudeError, LauncherError
 from etude.eval.match import environment
@@ -599,7 +599,7 @@ from etude.eval.records import CheckpointSlot, Benchmark, RoundRobin, Seating, C
 from etude.eval.result import Tables
 
 
-def play(match: Match, agents: list[object]) -> Tables:
+async def play(match: Match, agents: list[object]) -> Tables:
     players = [p for p in match.players if isinstance(p, CheckpointPlayer)]
     assert players
     if {command!r} == "eval":

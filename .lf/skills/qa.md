@@ -92,6 +92,12 @@ uv run etude report experiment.py
 uv run etude smoke experiment.py
 ```
 
+Run `uv run etude check experiment.py` before training and
+`uv run etude check experiment.py --source "$ETUDE_HOME/track"` after each
+step. For broken variants, commit them into the lab and run `check` directly
+so `$?` captures its exit status. The prototype uses the default accelerator
+declaration, so `check` probes its game imports even on a CPU-only host.
+
 Require one finished training run (`experiment/coin@0`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
@@ -280,7 +286,17 @@ keeps the completed prefix; changing config or base seed changes match keys.
   `etude.eval.tournament`: `with evaluating(environment, experiment=...,
   matches=matches) as run: run.play(play, agents=Agents(...))`. Put execution
   under `if __name__ == "__main__":`; play, load and build are importable
-  module-level functions. There is one signature, `play(match, agents)`.
+  module-level functions. Use `async def play(match, agents)` or the streaming
+  form `run.play_many(play_many, agents=...)` with an async generator.
+  For explicit matches, set `index` to vary the computed `match.seed` or use
+  `config={"i": n}` to vary the game configuration. Rerunning the script
+  without `resume=True` opens a new run and plays everything again.
+- Match keys do not include the environment. Two tournaments in one pass whose
+  seatings coincide under different environments: the second reports its
+  matches `running` and plays them on the next pass (`controller/advance.py`).
+  Give each tournament its own `config` when a scenario needs both in one pass.
+- To interrupt eval after N progress lines, read the child's stderr on a
+  thread and count `matches played` lines; send SIGINT from the main thread.
 
 CPU games load forwards directly and keep one model-library thread per game.
 On visible NVIDIA hardware or native arm64 macOS, when `Agents.devices` declares
