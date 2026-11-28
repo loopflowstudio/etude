@@ -92,6 +92,12 @@ uv run etude report experiment.py
 uv run etude smoke experiment.py
 ```
 
+Run `uv run etude check experiment.py` before training and
+`uv run etude check experiment.py --source "$ETUDE_HOME/track"` after each
+step. For broken variants, commit them into the lab and run `check` directly
+so `$?` captures its exit status. The prototype uses the default accelerator
+declaration, so `check` probes its game imports even on a CPU-only host.
+
 Require one finished training run (`experiment/coin@0`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
