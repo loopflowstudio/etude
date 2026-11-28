@@ -47,28 +47,22 @@ class Forward(Protocol):
 class ForwardError(RuntimeError):
     """A checkpoint load or forward call failed."""
 
-    def __init__(
-        self,
-        checkpoint: str,
-        message: str,
-        *,
-        retry: bool = False,
-        loading: bool = False,
-    ) -> None:
+    def __init__(self, checkpoint: str, message: str) -> None:
         super().__init__(message)
         self.checkpoint = checkpoint
-        self.retry = retry
-        self.loading = loading
 
-    def __reduce__(self) -> tuple[type[ForwardError], tuple[str, str], dict[str, bool]]:
-        return (
-            ForwardError,
-            (self.checkpoint, str(self)),
-            {"retry": self.retry, "loading": self.loading},
-        )
+    def __reduce__(self) -> tuple[type[ForwardError], tuple[str, str]]:
+        return ForwardError, (self.checkpoint, str(self))
 
 
-type ForwardResult = list[object] | ForwardError
+@dataclass(frozen=True)
+class ForwardFailure:
+    error: ForwardError
+    loading: bool = False
+    retry: bool = False
+
+
+type ForwardResult = list[object] | ForwardFailure
 
 
 @dataclass(frozen=True)
@@ -112,8 +106,10 @@ def _messages(payload: bytes) -> Iterator[tuple[int, str, memoryview]]:
         yield request_id, str(view[key_start:body_start], "utf-8"), view[body_start:offset]
 
 
-def _wire_error(checkpoint: str, operation: str, error: Exception) -> ForwardError:
-    return ForwardError(checkpoint, f"agent {checkpoint}: could not {operation}: {explain(error)}")
+def _wire_error(checkpoint: str, operation: str, error: Exception) -> ForwardFailure:
+    return ForwardFailure(
+        ForwardError(checkpoint, f"agent {checkpoint}: could not {operation}: {explain(error)}")
+    )
 
 
 def encode_request(request: CheckpointRequest) -> tuple[bytes, memoryview]:

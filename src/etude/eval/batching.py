@@ -24,7 +24,7 @@ from etude.errors import RetryRequested, explain
 from etude.eval.agents import (
     Answer,
     CheckpointRequest,
-    ForwardError,
+    ForwardFailure,
     ForwardResult,
     decode_requests,
     encode_answer,
@@ -63,7 +63,7 @@ def _responses(
     offset = 0
     for item in batch:
         stop = offset + len(item.request.inputs)
-        part = result if isinstance(result, ForwardError) else result[offset:stop]
+        part = result if isinstance(result, ForwardFailure) else result[offset:stop]
         responses.append(encode_answer(Answer(item.request.id, key, part)))
         offset = stop
     return responses

@@ -185,11 +185,12 @@ match duration. Without a rental target, the run waits in the pool's queue
   `Agents`. Ready requests flush immediately.
 - **Remove `workers=`** from `EvalJob(...)` and `evaluating(...)`; it is
   refused. Etude sizes processes from CPU, memory and pending work. For
-  `play`, shared inference divides `max_batch` across game processes, rounding
-  up, and leaves a core for the agent process when possible. Direct checkpoint
-  inference allows up to `max_batch` matches per process. For `play_many`, use
-  `matches.target_matches` to size the game pool and request matches as slots
-  free up.
+  `play`, shared inference divides `max_batch` across game processes using
+  checkpoints and rounds up. It leaves a core for the agent process when
+  possible. Direct checkpoint inference allows up to `max_batch` matches per
+  process. For `play_many`, use `matches.target_matches` to size the game pool,
+  request matches as slots free up, and keep stepping held matches after an
+  empty grant.
 - **Guard Python scripts that play.** `evaluating(...)` without `workers=`
   played in its own process; its games now play in fresh processes, which
   import the script again. Put `run.play` under `if __name__ == "__main__":`.
@@ -214,7 +215,8 @@ match duration. Without a rental target, the run waits in the pool's queue
   outcome types stop new grants for their tournament while held matches
   finish. A checkpoint load failure applies to every undelivered scheduled
   match seating that checkpoint across the group's tournaments, including
-  matches never dispatched. A loader import error leaves matches pending.
+  matches never dispatched. A loader import error leaves checkpoint matches
+  pending while code-only tournaments continue.
   A checkpoint load raising `RetryRequested` marks those matches with `retry=True`.
 - **Some failed matches are replayed without `--retry-failed`.** A match the
   machine failed rather than the game (unfinished at the run's time limit or

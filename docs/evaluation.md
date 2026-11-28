@@ -193,9 +193,10 @@ input per row and return one ordered reply.
 Pending matches, CPUs and available host memory bound the game process count.
 An async `play` panel can start a process per available game core even when
 its pending matches fit into one inference batch.
-With `play`, shared inference divides `max_batch` across game processes,
-rounding up. Direct checkpoint inference gives each process up to `max_batch`
-matches. Shared inference leaves a core for the agent process when possible.
+With `play`, shared inference divides `max_batch` across game processes
+using checkpoints and rounds up. Direct checkpoint inference gives each
+process up to `max_batch` matches. Shared inference leaves a core for the
+agent process when possible.
 The startup line shows the process and thread counts, the inference mode and
 its reason, and the initial `target_matches` for each play mode.
 
@@ -257,14 +258,16 @@ the generator yields it.
 
 - `matches.target_matches` suggests how many matches this process should hold
   at once, from its initial share of the tournament, capped at `max_batch`
-  when a loader is declared. Size an engine with several games per match
-  accordingly.
+  when the tournament uses checkpoints. Size an engine with several games per
+  match accordingly.
   Call `await matches.take(n)` with the number of free slots to get up to `n`
   pending `(match, agents)` pairs. In both play modes, processes take their first
   matches after loading and setting up the game code. Etude shares pending
-  matches among empty processes and accounts for held matches when refilling.
-  An empty grant for `n > 0` means the tournament has no pending matches or
-  the run is stopping.
+  matches among empty processes. Refills count held matches against the
+  process's current share and checkpoint match limit. After an empty grant,
+  keep stepping held matches, yield finished outcomes, and request more
+  matches when slots free up. An empty grant for `n > 0` ends the stream
+  when you hold no matches.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so the agent process never merges calls past
   `max_batch` rows and reports real row counts. A single pre-collated call
@@ -304,12 +307,13 @@ playing. A refused table or an invalid outcome type in either play mode fails
 its match and stops grants for the tournament while held matches finish.
 Errors importing or setting up authored game code fail its tournament while
 sibling tournaments continue. A loader import error fails its tournament in
-direct mode and the group in shared mode. Completed results are retained,
-and matches that were never granted remain pending. Etude reports
-`eval_startup_failed` for setup errors before the match stream starts.
+direct mode and the checkpoint tournaments in shared mode. Completed results
+are retained, and matches that were never granted remain pending. Etude reports
+`eval_startup_failed` when a game process fails before receiving its first match.
 A stream error with no match failure to record reports `eval_stream_failed`.
 Infrastructure failures retry, and ordinary failed matches require
-`--retry-failed`. A forward failure raises
+`--retry-failed`. A forward that raises `RetryRequested` interrupts the run
+for retry. An ordinary forward failure raises
 `ForwardError` (with `.checkpoint` naming the checkpoint key) at the awaiting
 call. In shared inference, a game process sends each checkpoint's calls from
 one event-loop turn as one request, so a serialization error in one input or
@@ -317,6 +321,7 @@ output raises a non-retryable `ForwardError` at every call in that request.
 Other checkpoints, other turns and other processes continue. A lost connection interrupts the
 group and leaves unfinished matches eligible for retry.
 Etude records a failed match even when `play` catches `ForwardError`.
+An explicit retry or cancellation still leaves the match eligible for retry.
 In `play_many`, catch `ForwardError`, drop affected slots and yield `(match,
 error)` while unrelated matches complete. A checkpoint load failure applies
 to unfinished matches seating

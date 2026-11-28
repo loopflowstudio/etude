@@ -20,7 +20,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from multiprocessing.connection import Connection, wait
@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 
 from etude.call import Function
 from etude.errors import EtudeError, RetryRequested, explain, sanitize
-from etude.eval.agents import AgentProcess, ForwardError, running_agents
+from etude.eval.agents import AgentProcess, ForwardError, ForwardFailure, running_agents
 from etude.eval.block import (
     Block,
     Staging,
@@ -42,8 +42,9 @@ from etude.eval.block import (
 )
 from etude.eval.game import (
     Done,
-    Game,
+    GameProcessSpec,
     GameReport,
+    Grant,
     Outcome,
     Play,
     PlayMany,
@@ -233,15 +234,15 @@ class EvalRun(Run):
         raise self._record_failure((scheduled,), error)
 
     def _record_failure(
-        self, scheduled: Sequence[Match], error: BaseException
+        self, scheduled: Sequence[Match], error: BaseException, *, retry: bool = False
     ) -> EtudeError | RetryRequested:
-        if isinstance(error, ForwardError) and error.loading:
+        if isinstance(error, ForwardError):
             detail = str(error)
         elif isinstance(error, subprocess.SubprocessError):
             detail = explain(error)
         else:
             detail = f"{type(error).__name__}: {error}"
-        retry = isinstance(error, RetryRequested) or isinstance(error, ForwardError) and error.retry
+        retry = retry or isinstance(error, RetryRequested)
         for match in scheduled:
             self._stage_failure(match, detail, retry=retry)
         if scheduled:
@@ -544,13 +545,21 @@ class Playing:
         unfed: int,
         held: int,
         total_held: int,
+        checkpoint_processes: int | None = None,
     ) -> int:
         """Size a grant from unfinished work, leaving pending matches for empty peers."""
         pending = len(self.pending)
         share = math.ceil((pending + total_held) / processes)
         if not held:
             share = min(share, math.ceil(pending / unfed))
-        return min(pending, max(1, share - held))
+        if self.uses_checkpoints:
+            limit = self.agent_loader.max_batch
+            if not self.streaming and checkpoint_processes is not None:
+                limit = math.ceil(limit / checkpoint_processes)
+            share = min(share, limit)
+        elif not self.streaming:
+            share = min(share, 1)
+        return min(pending, max(0, share - held))
 
     def grant(
         self,
@@ -560,11 +569,16 @@ class Playing:
         unfed: int = 1,
         held: int = 0,
         total_held: int = 0,
+        checkpoint_processes: int | None = None,
     ) -> tuple[Match, ...]:
         count = min(
             count,
             self.available_share(
-                processes=processes, unfed=unfed, held=held, total_held=total_held
+                processes=processes,
+                unfed=unfed,
+                held=held,
+                total_held=total_held,
+                checkpoint_processes=checkpoint_processes,
             ),
         )
         granted: list[Match] = []
@@ -583,7 +597,8 @@ class Playing:
         ):
             self.failure = error
 
-    def fail_checkpoint(self, error: ForwardError) -> None:
+    def fail_checkpoint(self, failure: ForwardFailure) -> None:
+        error = failure.error
         affected = [
             match
             for match in self.run.matches
@@ -596,7 +611,7 @@ class Playing:
             )
         ]
         if affected:
-            self._remember_failure(self.run._record_failure(affected, error))
+            self._remember_failure(self.run._record_failure(affected, error, retry=failure.retry))
             self.pending = deque(
                 match for match in self.pending if match.key not in self.run._failed
             )
@@ -605,10 +620,6 @@ class Playing:
         self, matches: Sequence[Match], error: BaseException, *, terminal: bool = False
     ) -> bool:
         """Fail unfinished matches and return whether any failure was recorded."""
-        if isinstance(error, RetryRequested):
-            raise error
-        if isinstance(error, ForwardError) and error.retry and not error.loading:
-            raise RetryRequested(str(error)) from error
         affected = [
             match
             for match in matches
@@ -694,9 +705,21 @@ def _play_pending(plays: Sequence[Playing], resources: Resources, checkout: str 
     plan = plan_execution(
         matches, definition, checkpoints=any(each.uses_checkpoints for each in plays)
     )
-    with (
-        running_agents(definition, checkout, resources, plan) if plan.shared else nullcontext()
-    ) as process:
+    with ExitStack() as stack:
+        process = None
+        if plan.shared:
+            try:
+                process = stack.enter_context(running_agents(definition, checkout, resources, plan))
+            except EtudeError as error:
+                for each in plays:
+                    if each.uses_checkpoints:
+                        each._remember_failure(error, terminal=True)
+                plays = [each for each in plays if not each.uses_checkpoints]
+                if not plays:
+                    return
+                plan = plan_execution(
+                    sum(len(each.pending) for each in plays), definition, checkpoints=False
+                )
         _play_matches(
             plays,
             resources=resources,
@@ -723,7 +746,7 @@ def _reserve_games(
     unfed: Counter[int] = Counter()
     held: Counter[int] = Counter()
     for child in live:
-        if not child.done:
+        if not child.done and not child.exhausted:
             key = id(child.playing)
             counts[key] += 1
             unfed[key] += not child.held
@@ -742,24 +765,22 @@ def _reserve_games(
                 break
         if len(reserved) == before:
             break
-    slots: list[_GameSlot] = []
-    for each in reserved:
-        key = id(each)
-        target = each.available_share(
-            processes=counts[key], unfed=unfed[key], held=0, total_held=held[key]
+    checkpoint_processes = (
+        sum(counts[id(each)] for each in plays if each.uses_checkpoints) if plan.shared else None
+    )
+    return [
+        _GameSlot(
+            each,
+            each.available_share(
+                processes=counts[id(each)],
+                unfed=unfed[id(each)],
+                held=0,
+                total_held=held[id(each)],
+                checkpoint_processes=checkpoint_processes,
+            ),
         )
-        if each.streaming:
-            if each.agent_loader.load is not None:
-                target = min(target, each.agent_loader.max_batch)
-        elif not each.uses_checkpoints:
-            target = 1
-        else:
-            cap = each.agent_loader.max_batch
-            if plan.shared:
-                cap = math.ceil(cap / plan.processes)
-            target = min(target, cap)
-        slots.append(_GameSlot(each, target))
-    return slots
+        for each in reserved
+    ]
 
 
 @dataclass
@@ -770,6 +791,7 @@ class _GameProcess:
     held: dict[str, Match] = field(default_factory=dict)
     done: bool = False
     exhausted: bool = False
+    received_matches: bool = False
 
     def finish(self, message: Done, *, stopping: bool) -> None:
         self.done = True
@@ -784,7 +806,7 @@ class _GameProcess:
             else:
                 return
         if not each.fail_matches(list(self.held.values()), error, terminal=True):
-            code = "eval_startup_failed" if message.startup_failed else "eval_stream_failed"
+            code = "eval_stream_failed" if self.received_matches else "eval_startup_failed"
             failure = EtudeError(code, 500, detail=explain(error))
             failure.__cause__ = error
             each._remember_failure(failure, terminal=True)
@@ -805,11 +827,12 @@ def _play_matches(
     warned_imports = False
     failed_checkpoints: set[str] = set()
 
-    def fail_checkpoints(failures: Sequence[ForwardError]) -> None:
+    def fail_checkpoints(failures: Sequence[ForwardFailure]) -> None:
         for failure in failures:
-            if failure.checkpoint in failed_checkpoints:
+            key = failure.error.checkpoint
+            if key in failed_checkpoints:
                 continue
-            failed_checkpoints.add(failure.checkpoint)
+            failed_checkpoints.add(key)
             for each in plays:
                 each.fail_checkpoint(failure)
 
@@ -831,7 +854,7 @@ def _play_matches(
     def spawn_one(slot: _GameSlot) -> _GameProcess:
         parent, child_pipe = context.Pipe()
         each = slot.playing
-        game = Game(
+        game = GameProcessSpec(
             play=each.play,
             tournament=each.tournament,
             streaming=each.streaming,
@@ -864,24 +887,35 @@ def _play_matches(
             if stopping:
                 granted = ()
             else:
-                peers = [other for other in live if other.playing is each and not other.done]
+                available = [other for other in live if not other.done and not other.exhausted]
+                peers = [other for other in available if other.playing is each]
                 granted = each.grant(
                     message.count,
                     processes=len(peers),
                     unfed=sum(not other.held for other in peers),
                     held=len(child.held),
                     total_held=sum(len(other.held) for other in peers),
+                    checkpoint_processes=(
+                        sum(other.playing.uses_checkpoints for other in available)
+                        if plan.shared
+                        else None
+                    ),
                 )
-            child.exhausted = not granted
+            child.received_matches |= bool(granted)
+            child.exhausted = not granted and not child.held
             child.held.update((match.key, match) for match in granted)
-            child.pipe.send(granted)
+            child.pipe.send(Grant(granted, exhausted=child.exhausted))
         elif isinstance(message, Outcome):
             match = child.held.pop(message.match_key)
+            if isinstance(message.result, RetryRequested):
+                raise message.result
             fail_checkpoints(message.loading_failures)
             each.accept(match, message, started)
         elif isinstance(message, Done):
-            fail_checkpoints(message.loading_failures)
             record_report(message.report)
+            if isinstance(message.error, RetryRequested):
+                raise message.error
+            fail_checkpoints(message.loading_failures)
             child.finish(message, stopping=stopping)
         else:
             raise TypeError(f"unexpected game message {type(message).__name__}")

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from etude.errors import RetryRequested, explain
-from etude.eval.agents import ForwardError, ForwardResult, ModelForward
+from etude.eval.agents import ForwardError, ForwardFailure, ForwardResult, ModelForward
 
 if TYPE_CHECKING:
     from etude.checkpoints import CheckpointRef
@@ -39,7 +39,7 @@ class Forwards:
         self.memory = memory
         self.max_batch = max_batch
         self.loaded: OrderedDict[str, tuple[ModelForward, int]] = OrderedDict()
-        self.failed: dict[str, ForwardError] = {}
+        self.failed: dict[str, ForwardFailure] = {}
         self.loads = 0
         self.calls = 0
         self.rows = 0
@@ -67,7 +67,7 @@ class Forwards:
             keep = protected | {checkpoint.key} if stop < rows else protected
             reply = self._forward(checkpoint, chunk, keep, rows=len(chunk))
             batches.extend(reply.batches)
-            if isinstance(reply.result, ForwardError):
+            if isinstance(reply.result, ForwardFailure):
                 if stop < rows:
                     self._evict(0, protected)
                 return ForwardAnswer(reply.result, batches)
@@ -111,9 +111,8 @@ class Forwards:
                     if not callable(forward):
                         raise TypeError("load must return a callable batched forward")
                 except Exception as error:
-                    self.failed[key] = ForwardError(
-                        key,
-                        f"load failed for {key}: {explain(error)}",
+                    self.failed[key] = ForwardFailure(
+                        ForwardError(key, f"load failed for {key}: {explain(error)}"),
                         retry=isinstance(error, RetryRequested),
                         loading=True,
                     )
@@ -134,9 +133,8 @@ class Forwards:
                 raise ValueError("forward must return one output per input")
             return outputs
         except Exception as error:
-            return ForwardError(
-                key,
-                f"agent {key}: {explain(error)}",
+            return ForwardFailure(
+                ForwardError(key, f"agent {key}: {explain(error)}"),
                 retry=isinstance(error, RetryRequested),
             )
         finally:
