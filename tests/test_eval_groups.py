@@ -38,6 +38,7 @@ from etude.eval.agents import (
     CheckpointRequest,
     Forward,
     ForwardError,
+    LoadFailure,
     ModelForward,
     SocketForwardBus,
     decode_answer,
@@ -1202,13 +1203,11 @@ def test_released_queued_evaluation_discards_workers_and_max_delay() -> None:
     assert Evaluation.model_validate(v047) == spec
 
 
-class Echo:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def echo(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return inputs
 
-
-def echo(checkpoint: CheckpointRef) -> ModelForward:
-    return Echo()
+    return forward
 
 
 def test_batch_merges_rows_up_to_max_batch_and_runs_oversized_alone() -> None:
@@ -1245,8 +1244,9 @@ def test_oversized_game_request_uses_bounded_forwards_and_one_ordered_reply() ->
             batches,
             _send_peer(agent),
             [CheckpointRequest(1, player.checkpoint, inputs, len(inputs))],
+            receive_seconds=0.2,
         )
-        observed = batches.flush()
+        observed = batches.flush(queue_wait_seconds=0.3)
         assert decode_answer(recv_frame(game)) == Answer(1, ForwardOutcome("one", inputs))
         assert not wait([game], timeout=0)
         assert [(batch.rows, batch.forward_calls) for batch in observed] == [
@@ -1254,7 +1254,10 @@ def test_oversized_game_request_uses_bounded_forwards_and_one_ordered_reply() ->
             (2, 1),
             (1, 1),
         ]
-        assert [batch.requests for batch in observed] == [1, 0, 0]
+        assert [
+            (batch.requests, batch.receive_seconds, batch.queue_wait_seconds) for batch in observed
+        ] == [(1, 0.2, 0.3), (0, 0.0, 0.0), (0, 0.0, 0.0)]
+        assert all(batch.send_seconds == 0.0 for batch in observed[1:])
         assert batches.loads == 1
 
 
@@ -1288,22 +1291,18 @@ def test_lru_charges_checkpoint_bytes_and_keeps_players_with_waiting_inputs() ->
     assert batches.loads == 4  # b was evicted to make room for c.
 
 
-class WrongAnswers:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def wrong_answers(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return []
 
-
-def wrong_answers(checkpoint: CheckpointRef) -> ModelForward:
-    return WrongAnswers()
-
-
-class UnpicklableAnswers:
-    def __call__(self, inputs: list[object]) -> list[object]:
-        return [lambda: None for _ in inputs]
+    return forward
 
 
 def unpicklable_answers(checkpoint: CheckpointRef) -> ModelForward:
-    return UnpicklableAnswers()
+    def forward(inputs: list[object]) -> list[object]:
+        return [lambda: None for _ in inputs]
+
+    return forward
 
 
 @pytest.mark.parametrize("loader", [wrong_answers, unpicklable_answers])
@@ -1340,8 +1339,8 @@ class UnencodableValue:
         raise RetryRequested("fixture value cannot be encoded")
 
 
-class WireFailures:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def wire_failures(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return [
             UnencodableValue()
             if row == "encode_output"
@@ -1351,9 +1350,7 @@ class WireFailures:
             for row in inputs
         ]
 
-
-def wire_failures(checkpoint: CheckpointRef) -> ModelForward:
-    return WireFailures()
+    return forward
 
 
 async def sends_bad_payload(match: Match[Config], agents: Sequence[Forward]) -> Tables:
@@ -1428,8 +1425,8 @@ def test_bad_output_preserves_the_other_reply_in_a_merged_forward(
         assert (batch.rows, batch.requests, batch.forward_calls) == (2, 2, 1)
         bad = decode_answer(recv_frame(game))
         assert (bad.id, bad.outcome.checkpoint) == (1, ref.key)
-        assert bad.outcome.error is not None and message in bad.outcome.error
-        assert not bad.outcome.retry
+        assert type(bad.outcome.result) is ForwardError
+        assert message in str(bad.outcome.result)
         assert decode_answer(recv_frame(game)) == Answer(2, ForwardOutcome(ref.key, [7]))
 
 
@@ -1649,13 +1646,15 @@ def test_a_failed_load_is_not_attempted_again_in_the_run() -> None:
     batches.add(answers.append, 1, player.checkpoint, [1], 1)
     batches.flush()
     _, first = answers.pop(0)
-    assert first.error and "fixture loading error" in first.error and first.loading
+    assert isinstance(first.result, LoadFailure)
+    assert "fixture loading error" in str(first.result)
     # If loading is attempted a second time this function would now succeed.
     batches.forwards.load = echo
     batches.add(answers.append, 2, player.checkpoint, [2], 1)
     batches.flush()
     _, second = answers.pop(0)
-    assert second.error == first.error and second.loading
+    assert isinstance(second.result, LoadFailure)
+    assert str(second.result) == str(first.result)
     assert batches.loads == 0
 
 
@@ -2496,13 +2495,11 @@ class WireValue:
         return str, (str(self.value),)
 
 
-class WireAgent:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def wire_agent(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return [WireValue(int(str(row))) for row in inputs]
 
-
-def wire_agent(checkpoint: CheckpointRef) -> ModelForward:
-    return WireAgent()
+    return forward
 
 
 def test_protocol_counts_one_serialization_each_way_and_batches_shared_checkpoint() -> None:
@@ -2764,8 +2761,8 @@ class VectorRules(Record):
     error: str = ""
 
 
-class VectorForward:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def load_vector(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return [
             [int(str(row)) + 1 for row in batch]
             if isinstance(batch, tuple)
@@ -2773,9 +2770,7 @@ class VectorForward:
             for batch in inputs
         ]
 
-
-def load_vector(checkpoint: CheckpointRef) -> ModelForward:
-    return VectorForward()
+    return forward
 
 
 async def oversized_rows(match: Match, agents: Sequence[Forward]) -> Tables:
@@ -2841,8 +2836,11 @@ async def vector_slots(
                 )
 
 
-def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path: Path) -> None:
-    matches = [Match(players=(Code(name="one"),), index=index) for index in range(128)]
+@pytest.mark.parametrize(("size", "share"), [(32, 3), (128, 11)])
+def test_play_many_grants_spread_wide_slots_across_12_processes(
+    tmp_path: Path, size: int, share: int
+) -> None:
+    matches = [Match(players=(Code(name="one"),), index=index) for index in range(size)]
     with evaluating(
         environment("vector"), experiment="vector", matches=matches, run="slots", directory=tmp_path
     ) as active:
@@ -2854,10 +2852,10 @@ def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path:
             streaming=True,
         )
         grants: list[tuple[Match, ...]] = []
-        for remaining in range(12, 0, -1):
+        for remaining in range(11, -1, -1):
             peers = tuple(map(len, grants)) + (0,) * remaining
             grants.append(playing.grant(64, peers=peers))
-        assert [len(grant) for grant in grants] == [11] * 8 + [10] * 4
+        assert [len(grant) for grant in grants] == [share] * 8 + [share - 1] * 4
         assert [match for grant in grants for match in grant] == matches
         assert playing.grant(64, peers=(0,)) == ()
 
@@ -2874,11 +2872,11 @@ def test_refill_leaves_matches_for_a_starting_peer(tmp_path: Path) -> None:
             agent_loader=AgentLoader(),
             streaming=True,
         )
-        first = playing.grant(8, peers=(0, 0))
+        first = playing.grant(8, peers=(0,))
         assert first == tuple(matches[:4])
-        refill = playing.grant(4, peers=(len(first), 0), held=len(first))
+        refill = playing.grant(4, peers=(0,), held=len(first))
         assert refill == ()
-        peer = playing.grant(8, peers=(len(first), 0))
+        peer = playing.grant(8, peers=(len(first),))
         assert peer == tuple(matches[4:])
 
 
@@ -2895,16 +2893,16 @@ def test_play_many_refills_four_slots_and_caps_an_empty_peers_tail_grant(tmp_pat
             streaming=True,
         )
         for started in range(12):
-            grant = playing.grant(16, peers=(16,) * started + (0,) * (12 - started))
+            grant = playing.grant(16, peers=(16,) * started + (0,) * (11 - started))
             assert grant == tuple(panel[started * 16 : (started + 1) * 16])
 
         # One process repeatedly finishes four of its sixteen matches while its peers play.
         for next_match in range(192, 268, 4):
-            refill = playing.grant(4, peers=(12,) + (16,) * 11, held=12)
+            refill = playing.grant(4, peers=(16,) * 11, held=12)
             assert refill == tuple(panel[next_match : next_match + 4])
 
         # The same process empties all its slots with 32 pending and eleven peers still playing.
-        grant = playing.grant(64, peers=(0,) + (16,) * 11)
+        grant = playing.grant(64, peers=(16,) * 11)
         assert grant == tuple(panel[268:286])
         assert list(playing.pending) == panel[286:]
 

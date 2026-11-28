@@ -86,8 +86,8 @@ def test_mirror_trajectories_do_not_depend_on_other_inputs_in_the_batch() -> Non
         first = answers.pop(0)
         assert first == (next_id - 1, ForwardOutcome(small.checkpoint.key, [101]))
         _, answer = answers.pop(0)
-        assert answer.error is None
-        return answer.outputs
+        assert isinstance(answer.result, list)
+        return answer.result
 
     async def compare() -> None:
         for choice in ("greedy", "sample"):
@@ -152,5 +152,5 @@ def test_a_checkpoint_larger_than_the_budget_loads_once_per_run() -> None:
     ref = checkpoint("large").checkpoint
     forwards = Forwards(load_adder, memory=1)
     outcomes = [forwards.answer(ref, [index]) for index in range(3)]
-    assert [outcome.error for outcome in outcomes] == [None, None, None]
+    assert [outcome.result for outcome in outcomes] == [[1], [2], [3]]
     assert forwards.loads == 1

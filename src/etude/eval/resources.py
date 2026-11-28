@@ -162,9 +162,9 @@ class TournamentQueue:
             return math.ceil(self.matches / streaming_batch)
         return self.matches
 
-    def available_share(self, max_batch: int, *, starting: int = 0, held: int = 0) -> int:
-        """Free slots in one process's share, including peers about to start."""
-        share = math.ceil((self.matches + sum(self.held)) / (len(self.held) + starting))
+    def available_share(self, max_batch: int, *, starting: int = 1, held: int = 0) -> int:
+        """Free slots for a process given its own holdings and those of its peers."""
+        share = math.ceil((self.matches + held + sum(self.held)) / (len(self.held) + starting))
         if not held:
             # Each empty process can take a share of the remaining queue.
             share = min(share, math.ceil(self.matches / (self.held.count(0) + starting)))

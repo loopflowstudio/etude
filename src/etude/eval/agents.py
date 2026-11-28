@@ -70,13 +70,11 @@ class ForwardError(RuntimeError):
         return ForwardError, (self.checkpoint, str(self))
 
 
-class _ForwardFailure(ForwardError):
-    """Carry inference failure metadata from a bus reply to the game adapter."""
+class LoadFailure(ForwardError):
+    """The scheduler also fails unplayed matches seating this checkpoint."""
 
-    def __init__(self, outcome: ForwardOutcome) -> None:
-        assert outcome.error is not None
-        super().__init__(outcome.checkpoint, outcome.error)
-        self.outcome = outcome
+    def __reduce__(self) -> tuple[type[LoadFailure], tuple[str, str]]:
+        return LoadFailure, (self.checkpoint, str(self))
 
 
 @dataclass(frozen=True)
@@ -156,7 +154,9 @@ def decode_requests(payload: bytes) -> Iterator[CheckpointRequest | Answer]:
         except Exception as error:
             yield Answer(
                 request_id,
-                ForwardOutcome(key, [], error=f"agent request failed to decode: {explain(error)}"),
+                ForwardOutcome(
+                    key, ForwardError(key, f"agent request failed to decode: {explain(error)}")
+                ),
             )
         else:
             yield request
@@ -175,7 +175,9 @@ def decode_answer(payload: bytes) -> Answer:
         if outcome.checkpoint != key:
             raise ValueError("agent reply identity does not match its frame")
     except Exception as error:
-        outcome = ForwardOutcome(key, [], error=f"agent reply failed to decode: {explain(error)}")
+        outcome = ForwardOutcome(
+            key, ForwardError(key, f"agent reply failed to decode: {explain(error)}")
+        )
     return Answer(request_id, outcome)
 
 
@@ -234,7 +236,7 @@ class SocketForwardBus:
 
     def __init__(self, transport: asyncio.Transport) -> None:
         self._transport = transport
-        self._book = _FlightBook(_ForwardFailure)
+        self._book = _FlightBook(ForwardError)
 
     @property
     def flight(self) -> Flight:
@@ -294,7 +296,10 @@ class SocketForwardBus:
         finally:
             self._book.add_handoff(time.monotonic() - started, wire_bytes=len(payload))
         if answer.id == _PEER_ERROR_ID:
-            self._fail_peer(answer.outcome.error or "agent peer failed")
+            result = answer.outcome.result
+            self._fail_peer(
+                str(result) if isinstance(result, ForwardError) else "agent peer failed"
+            )
             return
         self._book.deliver(answer.id, answer.outcome)
 

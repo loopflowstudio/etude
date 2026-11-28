@@ -47,8 +47,8 @@ from etude.eval.agents import (
     Forward,
     ForwardError,
     LoaderImportError,
+    LoadFailure,
     SocketForwardBus,
-    _ForwardFailure,
 )
 from etude.eval.bus import BusReport, ForwardBus, ForwardCall, _BusClosed
 from etude.eval.composition import build_agents
@@ -441,16 +441,13 @@ class _Forwarder:
             bus_future.add_done_callback(partial(self._on_answer, chunk))
 
     def _deliver_failure(self, chunk: list[_PendingCall], error: BaseException) -> None:
-        if isinstance(error, _ForwardFailure):
-            if error.outcome.retry:
-                error = RetryRequested(str(error))
-            else:
-                checkpoint = error.checkpoint
-                failure = ForwardError(checkpoint, str(error))
-                if error.outcome.loading and checkpoint not in self._failed_checkpoints:
-                    self._failed_checkpoints.add(checkpoint)
-                    self._failures.append(failure)
-                error = failure
+        if isinstance(error, LoadFailure):
+            checkpoint = error.checkpoint
+            failure = ForwardError(checkpoint, str(error))
+            if checkpoint not in self._failed_checkpoints:
+                self._failed_checkpoints.add(checkpoint)
+                self._failures.append(failure)
+            error = failure
         if isinstance(error, _BusClosed):
             error = RetryRequested(str(error))
         elif isinstance(error, RetryRequested):

@@ -280,17 +280,20 @@ keeps the completed prefix; changing config or base seed changes match keys.
   `etude.eval.tournament`: `with evaluating(environment, experiment=...,
   matches=matches) as run: run.play(play, agents=Agents(...))`. Put execution
   under `if __name__ == "__main__":`; play, load and build are importable
-  module-level functions. There is one signature, `play(match, agents)`.
-  `Match` has `players`, `config`, `games`, `index` and `base_seed` (no
-  `seed`). Outside a launch each `evaluating` call opens a new run and plays
-  every match again; pass `resume=True, run=NAME` to continue one.
+  module-level functions. Use `async def play(match, agents)` or the streaming
+  form `run.play_many(play_many, agents=...)` with an async generator.
+  Set `index` to vary the computed `match.seed` or use `config={"i": n}`
+  to vary the game configuration. Outside a launch each `evaluating` call
+  opens a new run; pass `resume=True, run=NAME` to continue one.
+- Match keys exclude the environment. Give tournaments distinct configs
+  when their seatings coincide and both need to play in one pass.
 - Interrupting `etude eval` with SIGINT exits 0 with no summary line; the
   next plain `etude eval` plays only the unfinished matches. Drive it with a
   Python driver that reads output on a thread and sends SIGINT after N
   `matches played` lines. A fixed sleep in async `play` finishes every match
   together (all are in flight at once), so the signal lands after the last;
   sleep `Random(match.seed).uniform(1, 25)` so results trickle in.
-  Streaming games use `run.play_many(play_many, agents=...)` the same way. Read results with `statsdb(EXPERIMENT).sql(...)`;
+  Read results with `statsdb(EXPERIMENT).sql(...)`;
   `matches` has `run, match, state, retry, error`, `scores` has
   `seat, score, run, match`.
 - To measure Manabot's real `Prepared`, run `uv run --no-sync python -I`

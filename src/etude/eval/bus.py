@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from numpy import ndarray
 
     from etude.checkpoints import CheckpointRef
+    from etude.eval.agents import ForwardError
 
 _PLAIN = (type(None), bool, int, float, complex, str, bytes, bytearray)
 
@@ -57,10 +58,7 @@ class ForwardOutcome:
     """Transport-neutral result of a checkpoint forward (no wire id)."""
 
     checkpoint: str
-    outputs: list[object]
-    error: str | None = None
-    retry: bool = False
-    loading: bool = False
+    result: list[object] | ForwardError | RetryRequested
 
 
 class BusReport(Record):
@@ -344,7 +342,7 @@ type _Pack[Payload] = Callable[[int, CheckpointRef, Normalized, int], PackedCall
 class _FlightBook:
     """Game-loop owner of checkpoint bindings, input locks, futures and transfer counts."""
 
-    def __init__(self, make_error: Callable[[ForwardOutcome], BaseException]) -> None:
+    def __init__(self, make_error: Callable[[str, str], BaseException]) -> None:
         self._make_error = make_error
         self.flight = Flight()
         self._checkpoints: dict[str, CheckpointRef] = {}
@@ -423,12 +421,12 @@ class _FlightBook:
                     )
                 except Exception as error:
                     self.flight.unlock(staged.pop().locked)
-                    outcome = ForwardOutcome(
-                        call.checkpoint,
-                        [],
-                        error=f"agent {call.checkpoint}: could not encode inputs: {explain(error)}",
+                    future.set_exception(
+                        self._make_error(
+                            call.checkpoint,
+                            f"agent {call.checkpoint}: could not encode inputs: {explain(error)}",
+                        )
                     )
-                    future.set_exception(self._make_error(outcome))
                 else:
                     packets.append(packet)
             for entry in staged:
@@ -468,10 +466,12 @@ class _FlightBook:
         future = entry.future
         if future.done():
             return
-        if outcome.error is not None:
-            future.set_exception(self._make_error(outcome))
+        if isinstance(outcome.result, list):
+            future.set_result(outcome.result)
         else:
-            future.set_result(outcome.outputs)
+            # Awaiting the reply attaches a traceback. Keep it off the inference
+            # owner's cached failure and off replies used by other calls.
+            future.set_exception(copy.copy(outcome.result))
 
     def fail_all(self, error: _FlightError) -> None:
         if self.closed_error is None:

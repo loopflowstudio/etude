@@ -21,6 +21,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
@@ -34,8 +35,8 @@ from etude.eval.agents import (
     _PEER_ERROR_ID,
     Answer,
     CheckpointRequest,
+    ForwardError,
     LoaderImportError,
-    _ForwardFailure,
     _Message,
     decode_requests,
     encode_answer,
@@ -200,11 +201,12 @@ class _Pending[Encoded]:
 
 
 def _failed_outcome(checkpoint: str, error: Exception) -> ForwardOutcome:
+    detail = f"agent {checkpoint}: {explain(error)}"
     return ForwardOutcome(
-        checkpoint=checkpoint,
-        outputs=[],
-        error=f"agent {checkpoint}: {explain(error)}",
-        retry=isinstance(error, RetryRequested),
+        checkpoint,
+        RetryRequested(detail)
+        if isinstance(error, RetryRequested)
+        else ForwardError(checkpoint, detail),
     )
 
 
@@ -224,7 +226,7 @@ class _Batches[Encoded]:
         self.max_batch = max_batch
         self._encode = encode
         self._copy_outputs = copy_outputs
-        self.pending: dict[str, list[_Pending[Encoded]]] = {}
+        self.pending: dict[str, deque[_Pending[Encoded]]] = {}
         self.batches = 0
         self.rows = 0
 
@@ -241,20 +243,20 @@ class _Batches[Encoded]:
         rows: int,
         receive_seconds: float = 0.0,
     ) -> None:
-        self.pending.setdefault(checkpoint.key, []).append(
+        self.pending.setdefault(checkpoint.key, deque()).append(
             _Pending(reply, request_id, checkpoint, inputs, rows, receive_seconds)
         )
 
     def _encode_batch(
         self, outcome: ForwardOutcome, batch: list[_Pending[Encoded]]
     ) -> list[Encoded]:
-        if outcome.error is not None:
+        if not isinstance(outcome.result, list):
             return [self._encode(item.id, outcome) for item in batch]
         replies = []
         offset = 0
         for item in batch:
             end = offset + len(item.inputs)
-            part = ForwardOutcome(outcome.checkpoint, outcome.outputs[offset:end])
+            part = ForwardOutcome(outcome.checkpoint, outcome.result[offset:end])
             try:
                 reply = self._encode(item.id, part)
             except Exception as error:
@@ -262,7 +264,10 @@ class _Batches[Encoded]:
                 reply = self._encode(
                     item.id,
                     ForwardOutcome(
-                        key, [], error=f"agent {key}: could not encode outputs: {explain(error)}"
+                        key,
+                        ForwardError(
+                            key, f"agent {key}: could not encode outputs: {explain(error)}"
+                        ),
                     ),
                 )
             replies.append(reply)
@@ -291,9 +296,9 @@ class _Batches[Encoded]:
             if loads:
                 print(f"etude: agents: loaded {key}", file=sys.stderr, flush=True)
             started = time.monotonic()
-            if outcome.error is None:
+            if isinstance(outcome.result, list):
                 try:
-                    outputs.extend(normalize_outputs(outcome.outputs, copy_arrays=copy_arrays))
+                    outputs.extend(normalize_outputs(outcome.result, copy_arrays=copy_arrays))
                 except Exception as error:
                     outcome = _failed_outcome(key, error)
             observations.append(
@@ -311,23 +316,20 @@ class _Batches[Encoded]:
                     loads=loads,
                 )
             )
-            if outcome.error is not None:
+            if not isinstance(outcome.result, list):
                 return outcome, observations
         return ForwardOutcome(key, outputs), observations
 
     def flush(self, queue_wait_seconds: float = 0.0) -> list[Batch]:
-        """Flush ready requests by checkpoint, batching up to `max_batch` rows."""
+        """Serve one batch of up to `max_batch` rows per ready checkpoint."""
         observations: list[Batch] = []
         remaining_wait = queue_wait_seconds
         for key, items in list(self.pending.items()):
-            batch: list[_Pending[Encoded]] = []
-            rows = 0
-            for item in items:
-                if batch and rows + item.rows > self.max_batch:
-                    break
-                batch.append(item)
-                rows += item.rows
-            del items[: len(batch)]
+            batch = [items.popleft()]
+            rows = batch[0].rows
+            while items and rows + items[0].rows <= self.max_batch:
+                batch.append(items.popleft())
+                rows += batch[-1].rows
             if not items:
                 del self.pending[key]
             outcome, forwarded = self._forward(key, batch, rows)
@@ -366,8 +368,8 @@ type _LocalReply = tuple[int, ForwardOutcome] | _PackedReply
 
 def _encode_local(request_id: int, outcome: ForwardOutcome) -> _LocalReply:
     np = _numpy()
-    outputs = outcome.outputs
-    if outcome.error is not None or all(
+    outputs = outcome.result
+    if not isinstance(outputs, list) or all(
         type(item) in _IMMUTABLE_PLAIN or _is_fast_array(item, np) for item in outputs
     ):
         return (request_id, outcome)
@@ -526,7 +528,7 @@ class LocalForwardBus:
             self._loop.create_future()
         )
         self._inbox: queue.SimpleQueue[list[_LocalCall] | None] = queue.SimpleQueue()
-        self._book = _FlightBook(_ForwardFailure)
+        self._book = _FlightBook(ForwardError)
         report_path = None if artifacts is None else artifacts / f"batches-{os.getpid()}.json"
         self._thread = threading.Thread(
             target=_inference_loop,
@@ -576,9 +578,7 @@ class LocalForwardBus:
         if isinstance(reply, _PackedReply):
             started = time.monotonic()
             try:
-                outcome = ForwardOutcome(
-                    checkpoint=reply.checkpoint, outputs=reply.payload.unpack()
-                )
+                outcome = ForwardOutcome(reply.checkpoint, reply.payload.unpack())
             except Exception as error:
                 outcome = _failed_outcome(reply.checkpoint, error)
             finally:
@@ -684,7 +684,7 @@ def _run_agents(
                                     _send_peer(peer)(
                                         encode_answer(
                                             _PEER_ERROR_ID,
-                                            ForwardOutcome("", [], error=message),
+                                            ForwardOutcome("", ForwardError("", message)),
                                         )
                                     )
                                 selector.unregister(peer)

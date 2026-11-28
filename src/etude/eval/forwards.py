@@ -11,6 +11,7 @@ from collections.abc import Callable, Set
 from typing import TYPE_CHECKING, cast
 
 from etude.errors import RetryRequested, explain
+from etude.eval.agents import ForwardError, LoadFailure
 from etude.eval.bus import ForwardOutcome
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ class Forwards:
         self.load = load
         self.memory = memory
         self.loaded: OrderedDict[str, tuple[ModelForward, int]] = OrderedDict()
-        self.failed: dict[str, ForwardOutcome] = {}
+        self.failed: dict[str, LoadFailure | RetryRequested] = {}
         self.loads = 0
         self.calls = 0
         self.load_seconds = 0.0
@@ -37,7 +38,7 @@ class Forwards:
     ) -> ForwardOutcome:
         key = checkpoint.key
         if key in self.failed:
-            return self.failed[key]
+            return ForwardOutcome(key, self.failed[key])
         try:
             if key not in self.loaded:
                 length = checkpoint.artifact.size_bytes
@@ -50,14 +51,13 @@ class Forwards:
                     if not callable(forward):
                         raise TypeError("load must return a callable batched forward")
                 except Exception as error:
-                    self.failed[key] = ForwardOutcome(
-                        checkpoint=key,
-                        outputs=[],
-                        error=f"load failed for {key}: {explain(error)}",
-                        retry=isinstance(error, RetryRequested),
-                        loading=True,
+                    detail = f"load failed for {key}: {explain(error)}"
+                    self.failed[key] = (
+                        RetryRequested(detail)
+                        if isinstance(error, RetryRequested)
+                        else LoadFailure(key, detail)
                     )
-                    return self.failed[key]
+                    return ForwardOutcome(key, self.failed[key])
                 finally:
                     self.load_seconds += time.monotonic() - started
                 self.loaded[key] = (cast("ModelForward", forward), length)
@@ -71,13 +71,14 @@ class Forwards:
                 self.forward_seconds += time.monotonic() - started
             if len(outputs) != len(inputs):
                 raise ValueError("forward must return one output per input")
-            return ForwardOutcome(checkpoint=key, outputs=outputs)
+            return ForwardOutcome(key, outputs)
         except Exception as error:
+            detail = f"agent {key}: {explain(error)}"
             return ForwardOutcome(
-                checkpoint=key,
-                outputs=[],
-                error=f"agent {key}: {explain(error)}",
-                retry=isinstance(error, RetryRequested),
+                key,
+                RetryRequested(detail)
+                if isinstance(error, RetryRequested)
+                else ForwardError(key, detail),
             )
         finally:
             # The checkpoint that just answered stays loaded even above budget:

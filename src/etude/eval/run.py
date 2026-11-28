@@ -954,7 +954,9 @@ def play_together(
                         peers = tuple(
                             len(active.held)
                             for peer in live
-                            if (active := peer.stream) is not None and active.playing is each
+                            if peer is not child
+                            and (active := peer.stream) is not None
+                            and active.playing is each
                         )
                         granted = each.grant(message.count, peers=peers, held=len(stream.held))
                         stream.held.update((match.key, match) for match in granted)
