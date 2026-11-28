@@ -21,7 +21,8 @@ import numpy as np
 import pytest
 
 from etude.checkpoints import CheckpointRef
-from etude.controller.declarations import asked, read_experiment
+from etude.controller.declarations import asked
+from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError, RetryRequested
 from etude.eval.agents import (
     Forward,
