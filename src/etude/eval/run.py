@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -517,7 +517,7 @@ def _terminable() -> Iterator[None]:
         signal.signal(signal.SIGTERM, before)
 
 
-@dataclass
+@dataclass(eq=False)
 class Playing:
     """A live tournament, its remaining grants and its retained outcomes."""
 
@@ -539,43 +539,21 @@ class Playing:
             player_checkpoints(player) for match in self.pending for player in match.players
         )
 
-    def available_share(
-        self,
-        *,
-        processes: int,
-        unfed: int,
-        held: int,
-        total_held: int,
-    ) -> int:
-        """Size a grant from unfinished work, leaving pending matches for empty peers."""
+    def available_share(self, peers: Sequence[int], *, held: int = 0) -> int:
+        """Additional matches given this process's held count and those of its peers."""
         pending = len(self.pending)
-        share = math.ceil((pending + total_held) / processes)
+        share = math.ceil((pending + held + sum(peers)) / (1 + len(peers)))
         if not held:
-            share = min(share, math.ceil(pending / unfed))
+            # Empty processes split the pending work, even when peers hold large grants.
+            share = min(share, math.ceil(pending / (1 + peers.count(0))))
         if self.uses_checkpoints:
             share = min(share, self.agent_loader.max_batch)
         elif not self.streaming:
-            share = min(share, 1)
+            share = 1
         return min(pending, max(0, share - held))
 
-    def grant(
-        self,
-        count: int,
-        *,
-        processes: int = 1,
-        unfed: int = 1,
-        held: int = 0,
-        total_held: int = 0,
-    ) -> tuple[Match, ...]:
-        count = min(
-            count,
-            self.available_share(
-                processes=processes,
-                unfed=unfed,
-                held=held,
-                total_held=total_held,
-            ),
-        )
+    def grant(self, count: int, peers: Sequence[int], *, held: int = 0) -> tuple[Match, ...]:
+        count = min(count, self.available_share(peers, held=held))
         granted: list[Match] = []
         while self.pending and len(granted) < count:
             match = self.pending.popleft()
@@ -740,45 +718,29 @@ def _reserve_games(
 ) -> list[_GameSlot]:
     """Assign free process slots in tournament order before any matches are granted."""
     capacity = plan.processes - len(live)
-    counts: Counter[int] = Counter()
-    unfed: Counter[int] = Counter()
-    held: Counter[int] = Counter()
+    holdings: dict[Playing, list[int]] = {each: [] for each in plays}
     for child in live:
         if child.sharing:
-            key = id(child.playing)
-            counts[key] += 1
-            unfed[key] += not child.held
-            held[key] += len(child.held)
+            holdings[child.playing].append(len(child.held))
     reserved: list[Playing] = []
     while len(reserved) < capacity:
         before = len(reserved)
         for each in plays:
-            key = id(each)
-            if counts[key] >= len(each.pending):
+            if len(holdings[each]) >= len(each.pending):
                 continue
             if each.uses_checkpoints and checkpoint_slots is not None:
                 if checkpoint_slots == 0:
                     continue
                 checkpoint_slots -= 1
             reserved.append(each)
-            counts[key] += 1
-            unfed[key] += 1
+            holdings[each].append(0)
             if len(reserved) == capacity:
                 break
         if len(reserved) == before:
             break
-    return [
-        _GameSlot(
-            each,
-            each.available_share(
-                processes=counts[id(each)],
-                unfed=unfed[id(each)],
-                held=0,
-                total_held=held[id(each)],
-            ),
-        )
-        for each in reserved
-    ]
+    # The last reservation is empty and has the same initial share as its new peers.
+    targets = {each: each.available_share(holdings[each][:-1]) for each in set(reserved)}
+    return [_GameSlot(each, targets[each]) for each in reserved]
 
 
 @dataclass
@@ -917,14 +879,12 @@ def _play_matches(
             if stopping or grant_error is not None:
                 granted = ()
             else:
-                peers = [other for other in live if other.playing is each and other.sharing]
-                granted = each.grant(
-                    message.count,
-                    processes=len(peers),
-                    unfed=sum(not other.held for other in peers),
-                    held=len(child.held),
-                    total_held=sum(len(other.held) for other in peers),
-                )
+                peers = [
+                    len(peer.held)
+                    for peer in live
+                    if peer is not child and peer.playing is each and peer.sharing
+                ]
+                granted = each.grant(message.count, peers, held=len(child.held))
             child.received_matches |= bool(granted)
             child.exhausted = stopping or grant_error is not None or not each.pending
             child.held.update((match.key, match) for match in granted)

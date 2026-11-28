@@ -56,13 +56,13 @@ class ForwardError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ForwardFailure:
+class LoadFailure:
+    """The scheduler also fails unplayed matches seating this checkpoint."""
+
     error: ForwardError
-    loading: bool = False
-    retry: bool = False
 
 
-type ForwardResult = list[object] | ForwardFailure
+type ForwardResult = list[object] | ForwardError | RetryRequested | LoadFailure
 
 
 @dataclass(frozen=True)
@@ -106,10 +106,8 @@ def _messages(payload: bytes) -> Iterator[tuple[int, str, memoryview]]:
         yield request_id, str(view[key_start:body_start], "utf-8"), view[body_start:offset]
 
 
-def _wire_error(checkpoint: str, operation: str, error: Exception) -> ForwardFailure:
-    return ForwardFailure(
-        ForwardError(checkpoint, f"agent {checkpoint}: could not {operation}: {explain(error)}")
-    )
+def _wire_error(checkpoint: str, operation: str, error: Exception) -> ForwardError:
+    return ForwardError(checkpoint, f"agent {checkpoint}: could not {operation}: {explain(error)}")
 
 
 def encode_request(request: CheckpointRequest) -> tuple[bytes, memoryview]:
@@ -201,7 +199,6 @@ class AgentClient:
         if self._closed_error is not None:
             raise self._closed_error
         loop = asyncio.get_running_loop()
-        now = time.monotonic()
         started = time.monotonic()
         futures: list[asyncio.Future[ForwardResult]] = []
         sent: dict[int, tuple[asyncio.Future[ForwardResult], float]] = {}
@@ -217,7 +214,7 @@ class AgentClient:
                 except Exception as error:
                     future.set_result(_wire_error(checkpoint.key, "encode inputs", error))
                 else:
-                    sent[request.id] = (future, now)
+                    sent[request.id] = (future, started)
             if parts:
                 size = sum(map(len, parts))
                 self._writer.writelines([_HEADER.pack(size), *parts])

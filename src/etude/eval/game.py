@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Generic, cast
 
 from etude.call import Function
 from etude.errors import RetryRequested
-from etude.eval.agents import AgentClient, Forward, ForwardError, ForwardFailure, ForwardResult
+from etude.eval.agents import AgentClient, Forward, ForwardError, ForwardResult, LoadFailure
 from etude.eval.composition import build_agents
 from etude.eval.records import Match, _MatchConfig
 from etude.eval.resources import Resources, seconds_left
@@ -332,13 +332,12 @@ class _Forwarder:
             raise
 
     def _deliver(self, batch: _ForwardBatch, result: ForwardResult | BaseException) -> None:
-        if isinstance(result, ForwardFailure):
-            error = result.error
-            if result.loading and not result.retry and error.checkpoint not in self._failed_loads:
-                self._failed_loads.add(error.checkpoint)
-                self._failures.append(error)
-            result = RetryRequested(str(error)) if result.retry else error
-        if isinstance(result, RetryRequested):
+        if isinstance(result, LoadFailure):
+            result = result.error
+            if result.checkpoint not in self._failed_loads:
+                self._failed_loads.add(result.checkpoint)
+                self._failures.append(result)
+        elif isinstance(result, RetryRequested):
             self._failures.append(result)
         batch.deliver(result)
 

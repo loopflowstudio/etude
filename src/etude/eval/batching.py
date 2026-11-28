@@ -12,6 +12,7 @@ import signal
 import socket
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
@@ -24,7 +25,6 @@ from etude.errors import RetryRequested, explain
 from etude.eval.agents import (
     Answer,
     CheckpointRequest,
-    ForwardFailure,
     ForwardResult,
     decode_requests,
     encode_answer,
@@ -63,7 +63,7 @@ def _responses(
     offset = 0
     for item in batch:
         stop = offset + len(item.request.inputs)
-        part = result if isinstance(result, ForwardFailure) else result[offset:stop]
+        part = result[offset:stop] if isinstance(result, list) else result
         responses.append(encode_answer(Answer(item.request.id, key, part)))
         offset = stop
     return responses
@@ -79,8 +79,7 @@ class _Batches:
         memory: int,
     ) -> None:
         self.forwards = Forwards(load, memory, max_batch)
-        self.max_batch = max_batch
-        self.pending: dict[str, list[_Pending]] = {}
+        self.pending: dict[str, deque[_Pending]] = {}
         self.batches = 0
         self.rows = 0
 
@@ -96,74 +95,61 @@ class _Batches:
     ) -> None:
         for request in requests:
             pending = _Pending(peer, request, receive_seconds / len(requests))
-            self.pending.setdefault(request.checkpoint.key, []).append(pending)
+            self.pending.setdefault(request.checkpoint.key, deque()).append(pending)
 
-    def _forward(
-        self, key: str, batch: list[_Pending], rows: int
-    ) -> tuple[ForwardResult, list[Batch]]:
+    def _serve(self, batch: list[_Pending], rows: int, wait_seconds: float) -> list[Batch]:
         checkpoint = batch[0].request.checkpoint
         inputs = [item for pending in batch for item in pending.request.inputs]
         answer = self.forwards.answer(checkpoint, inputs, self.pending.keys(), rows=rows)
+
+        started = time.monotonic()
+        responses = _responses(checkpoint.key, answer.result, batch)
+        encoded = time.monotonic()
+        for item, response in zip(batch, responses, strict=True):
+            try:
+                send_frame(item.peer, *response)
+            except (OSError, EOFError):
+                pass  # The game may have been cancelled at its deadline.
+        sent = time.monotonic()
+
+        # A split request incurs transport costs only once, on its first forward.
+        receive_seconds = sum(item.receive_seconds for item in batch)
         observations: list[Batch] = []
         for index, forwarded in enumerate(answer.batches):
             if forwarded.loads:
-                print(f"etude: agents: loaded {key}", file=sys.stderr, flush=True)
+                print(f"etude: agents: loaded {checkpoint.key}", file=sys.stderr, flush=True)
             observations.append(
                 Batch(
-                    checkpoint=key,
+                    checkpoint=checkpoint.key,
                     rows=forwarded.rows,
                     requests=len(batch) if index == 0 else 0,
-                    queue_wait_seconds=0.0,
-                    receive_seconds=0.0,
+                    queue_wait_seconds=wait_seconds if index == 0 else 0.0,
+                    receive_seconds=receive_seconds if index == 0 else 0.0,
+                    encode_seconds=encoded - started if index == 0 else 0.0,
+                    send_seconds=sent - encoded if index == 0 else 0.0,
                     load_seconds=forwarded.load_seconds,
                     forward_seconds=forwarded.forward_seconds,
-                    encode_seconds=0.0,
-                    send_seconds=0.0,
                     forward_calls=forwarded.calls,
                     loads=forwarded.loads,
                 )
             )
-        return answer.result, observations
+        return observations
 
     def flush(self, queue_wait_seconds: float = 0.0) -> list[Batch]:
-        """Flush ready requests by checkpoint, batching up to `max_batch` rows."""
+        """Serve one batch per ready checkpoint before revisiting any checkpoint."""
         observations: list[Batch] = []
-        remaining_wait = queue_wait_seconds
         for key, items in list(self.pending.items()):
-            batch: list[_Pending] = []
-            rows = 0
-            for item in items:
-                if batch and rows + item.request.rows > self.max_batch:
-                    break
-                batch.append(item)
-                rows += item.request.rows
-            del items[: len(batch)]
+            batch = [items.popleft()]
+            rows = batch[0].request.rows
+            while items and rows + items[0].request.rows <= self.forwards.max_batch:
+                batch.append(items.popleft())
+                rows += batch[-1].request.rows
             if not items:
                 del self.pending[key]
-            answer, forwarded = self._forward(key, batch, rows)
-            started = time.monotonic()
-            responses = _responses(key, answer, batch)
-            encode_seconds = time.monotonic() - started
-            receive_seconds = sum(p.receive_seconds for p in batch)
-            started = time.monotonic()
-            for item, response in zip(batch, responses, strict=True):
-                try:
-                    send_frame(item.peer, *response)
-                except (OSError, EOFError):
-                    pass  # The game may have been cancelled at its deadline.
-            send_seconds = time.monotonic() - started
-            forwarded[0] = forwarded[0].model_copy(
-                update={
-                    "queue_wait_seconds": remaining_wait,
-                    "receive_seconds": receive_seconds,
-                    "encode_seconds": encode_seconds,
-                    "send_seconds": send_seconds,
-                }
-            )
-            self.rows += sum(batch.rows for batch in forwarded)
-            self.batches += len(forwarded)
-            observations.extend(forwarded)
-            remaining_wait = 0.0
+            observations.extend(self._serve(batch, rows, queue_wait_seconds))
+            queue_wait_seconds = 0.0
+        self.rows += sum(batch.rows for batch in observations)
+        self.batches += len(observations)
         return observations
 
 
