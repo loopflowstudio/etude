@@ -36,6 +36,7 @@ from etude.records import ArtifactRef
 from etude.storage import DirectoryStorage, S3Storage
 from tests.eval.games import (
     play,
+    play_failing_deal_one,
     play_seat_and_player,
     play_teams,
     play_text_hits,
@@ -529,11 +530,13 @@ def test_a_launched_eval_run_that_fails_reports_what_it_played_and_what_failed(
     outputs = tmp_path / "outputs"
     outputs.mkdir()
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))
-    matches = seatings(roster(tmp_path)[:2], configs=[{}], games=1)
-    with pytest.raises(EtudeError):
+    players = tuple(roster(tmp_path)[:2])
+    matches = [Match(players=players, config={"deal": deal}, games=1) for deal in (0, 1)]
+    with pytest.raises(EtudeError) as failed:
         play_matches(
-            experiment="league", environment=environment("duel"), play=play_unkeyed,
+            experiment="league", environment=environment("duel"), play=play_failing_deal_one,
             matches=matches, directory=tmp_path,
         )  # fmt: skip
+    assert failed.value.code == "match_failed"
     tally = read_result(outputs).tally
-    assert tally is not None and (tally.done, tally.failed) == (0, len(matches))
+    assert tally is not None and (tally.done, tally.total, tally.failed) == (1, 2, 1)
