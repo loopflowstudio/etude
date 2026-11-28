@@ -101,12 +101,16 @@ class Grant:
     exhausted: bool
 
 
+# Checkpoint load errors and inference retries need scheduler action even if caught by play.
+type InferenceFailure = ForwardError | RetryRequested
+
+
 @dataclass(frozen=True)
 class Outcome:
     match_key: str
     result: Tables | Result | BaseException
     seconds: float
-    loading_failures: tuple[ForwardFailure, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
     refused: bool = False
 
 
@@ -114,7 +118,7 @@ class Outcome:
 class Done:
     report: GameReport
     error: BaseException | None = None
-    loading_failures: tuple[ForwardFailure, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -286,11 +290,11 @@ class _Forwarder:
         self._handles: dict[str, Forward] = {}
         self._pending: dict[str, list[_ForwardBatch]] = {}
         self._failed_loads: set[str] = set()
-        self._loading_failures: list[ForwardFailure] = []
+        self._failures: list[InferenceFailure] = []
 
-    def drain_loading_failures(self) -> tuple[ForwardFailure, ...]:
-        failures = tuple(self._loading_failures)
-        self._loading_failures.clear()
+    def drain_failures(self) -> tuple[InferenceFailure, ...]:
+        failures = tuple(self._failures)
+        self._failures.clear()
         return failures
 
     def bind(self, checkpoint: CheckpointRef) -> Forward:
@@ -318,23 +322,25 @@ class _Forwarder:
         try:
             return await asyncio.wait_for(future, timeout=seconds_left())
         except TimeoutError as error:
-            raise RetryRequested("agent response exceeded the evaluation deadline") from error
+            failure = RetryRequested("agent response exceeded the evaluation deadline")
+            self._failures.append(failure)
+            raise failure from error
         except ForwardError as error:
             tracker = _match_errors.get()
             if tracker is not None:
                 tracker.append(error)
             raise
 
-    def _deliver(self, batch: _ForwardBatch, result: ForwardResult) -> None:
-        if not isinstance(result, ForwardFailure):
-            batch.deliver(result)
-            return
-        error = result.error
-        if result.loading:
-            if error.checkpoint not in self._failed_loads:
+    def _deliver(self, batch: _ForwardBatch, result: ForwardResult | BaseException) -> None:
+        if isinstance(result, ForwardFailure):
+            error = result.error
+            if result.loading and not result.retry and error.checkpoint not in self._failed_loads:
                 self._failed_loads.add(error.checkpoint)
-                self._loading_failures.append(result)
-        batch.deliver(RetryRequested(str(error)) if result.retry else error)
+                self._failures.append(error)
+            result = RetryRequested(str(error)) if result.retry else error
+        if isinstance(result, RetryRequested):
+            self._failures.append(result)
+        batch.deliver(result)
 
     def _flush(self) -> None:
         pending, self._pending = self._pending, {}
@@ -351,7 +357,7 @@ class _Forwarder:
             futures = self.inference.send_batch([(b.checkpoint, b.inputs, b.rows) for b in batches])
         except Exception as error:
             for batch in batches:
-                batch.deliver(error)
+                self._deliver(batch, error)
             return
         for batch, future in zip(batches, futures, strict=True):
             future.add_done_callback(partial(self._answer, batch))
@@ -360,7 +366,7 @@ class _Forwarder:
         try:
             result = future.result()
         except BaseException as error:
-            batch.deliver(error)
+            self._deliver(batch, error)
         else:
             self._deliver(batch, result)
 
@@ -496,7 +502,7 @@ async def _serve_stream(
                         f"game outcomes must be tables or a Result, got {type(outcome).__name__}"
                     )
                     refused = True
-                failures = forwarder.drain_loading_failures() if forwarder else ()
+                failures = forwarder.drain_failures() if forwarder else ()
                 pipe.send(Outcome(taken.scheduled_key, result, elapsed, failures, refused=refused))
                 outcomes_sent += 1
     except Exception as error:
@@ -522,7 +528,7 @@ async def _serve_stream(
         local_forward_seconds=local.forward_seconds if local else 0.0,
         local_load_seconds=local.load_seconds if local else 0.0,
     )
-    failures = forwarder.drain_loading_failures() if forwarder else ()
+    failures = forwarder.drain_failures() if forwarder else ()
     with suppress(EOFError, OSError):
         pipe.send(Done(report, stream_error, failures))
 

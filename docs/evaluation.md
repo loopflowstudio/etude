@@ -284,10 +284,9 @@ the generator yields it.
   a copy whose key identifies exactly one held match. Yield as each slot
   finishes so it can backfill without waiting for stragglers.
 - Yield `(match, error)` for an ordinary game error and the remaining slots
-  can keep stepping and take pending matches. An uncaught exception, an invalid match in a yield,
-  or returning with held or pending matches fails the generator and its
-  held matches. A transient infrastructure failure such as
-  `RetryRequested` interrupts the group and retains unfinished matches for retry.
+  can keep stepping and take pending matches. An uncaught exception, an
+  invalid match in a yield, or returning with held or pending matches fails
+  the generator and its held matches.
 
 ## Results and retry
 
@@ -313,21 +312,23 @@ are retained, and matches that were never granted remain pending. Etude reports
 `eval_startup_failed` when a game process fails before receiving its first match.
 A stream error with no match failure to record reports `eval_stream_failed`.
 Infrastructure failures retry, and ordinary failed matches require
-`--retry-failed`. A retryable checkpoint load or an escaping `RetryRequested`
-interrupts the group and leaves unfinished matches eligible for retry. An
-ordinary forward failure raises `ForwardError` (with `.checkpoint` naming the
-checkpoint key) at the awaiting call. In shared inference, a game process sends
-each checkpoint's calls from one event-loop turn as one request, so a
-serialization error in one input or output raises a non-retryable `ForwardError`
-at every call in that request. Other checkpoints, turns and processes continue.
-A lost connection interrupts the group and leaves unfinished matches eligible
-for retry.
+`--retry-failed`. A lost agent connection, an inference deadline or a retry
+from `load` or the model forward interrupts the group and leaves unfinished
+matches eligible for retry. This also happens when game code catches the
+inference retry and returns fallback rows, or lets an authored
+`RetryRequested` escape. An ordinary forward failure raises `ForwardError`
+(with `.checkpoint` naming the checkpoint key) at the awaiting call. In shared
+inference, a game process sends each checkpoint's calls from one event-loop
+turn as one request. A serialization error in one input or output raises a
+non-retryable `ForwardError` at every call in that request. Other checkpoints,
+turns and processes continue.
 Etude records a failed match even when `play` catches `ForwardError`.
-An explicit retry or cancellation still leaves the match eligible for retry.
+A cancelled `play` task leaves the match eligible for retry.
 In `play_many`, catch `ForwardError`, drop affected slots and yield `(match,
 error)` while unrelated matches complete. An ordinary checkpoint load failure
-applies to unfinished matches seating
-that checkpoint, including matches that yield fallback tables.
+fails unfinished matches seating that checkpoint, including matches that yield
+fallback tables. If the load error escapes, the stream's other held matches
+also fail and healthy pending matches can still play.
 [Limits](limits.md) covers process, event-loop and API side effects.
 
 ## Querying

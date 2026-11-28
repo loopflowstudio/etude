@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 
 from etude.call import Function
 from etude.errors import EtudeError, RetryRequested, explain, sanitize
-from etude.eval.agents import AgentProcess, ForwardError, ForwardFailure, running_agents
+from etude.eval.agents import AgentProcess, ForwardError, running_agents
 from etude.eval.block import (
     Block,
     Staging,
@@ -45,6 +45,7 @@ from etude.eval.game import (
     GameProcessSpec,
     GameReport,
     Grant,
+    InferenceFailure,
     Outcome,
     Play,
     PlayMany,
@@ -794,7 +795,7 @@ class _GameProcess:
     def sharing(self) -> bool:
         return not self.done and (not self.exhausted or bool(self.held))
 
-    def finish(self, message: Done, *, stopping: bool) -> None:
+    def finish(self, message: Done, *, stopping: bool, failed_checkpoints: set[str]) -> None:
         self.done = True
         self.pipe.close()
         each = self.playing
@@ -806,7 +807,13 @@ class _GameProcess:
                 error = RuntimeError("play_many returned before taking all pending matches")
             else:
                 return
-        if not each.fail_matches(list(self.held.values()), error, terminal=True):
+        checkpoint_failed = (
+            isinstance(error, ForwardError) and error.checkpoint in failed_checkpoints
+        )
+        recorded = each.fail_matches(
+            list(self.held.values()), error, terminal=not checkpoint_failed
+        )
+        if not recorded and not checkpoint_failed:
             code = "eval_stream_failed" if self.received_matches else "eval_startup_failed"
             failure = EtudeError(code, 500, detail=explain(error))
             failure.__cause__ = error
@@ -828,18 +835,17 @@ def _play_matches(
     warned_imports = False
     failed_checkpoints: set[str] = set()
 
-    def fail_checkpoints(failures: Sequence[ForwardFailure]) -> None:
-        # Even a caught load retry interrupts the group before storing fallback rows.
-        retry = next((failure.error for failure in failures if failure.retry), None)
+    def apply_inference_failures(failures: Sequence[InferenceFailure]) -> None:
+        # A retry interrupts the group before accepting any accompanying outcome.
+        retry = next((failure for failure in failures if isinstance(failure, RetryRequested)), None)
         if retry is not None:
-            raise RetryRequested(str(retry))
+            raise retry
         for failure in failures:
-            key = failure.error.checkpoint
-            if key in failed_checkpoints:
+            if not isinstance(failure, ForwardError) or failure.checkpoint in failed_checkpoints:
                 continue
-            failed_checkpoints.add(key)
+            failed_checkpoints.add(failure.checkpoint)
             for each in plays:
-                each.fail_checkpoint(failure.error)
+                each.fail_checkpoint(failure)
 
     def record_report(report: GameReport) -> None:
         nonlocal warned_imports
@@ -932,14 +938,14 @@ def _play_matches(
             match = child.held.pop(message.match_key)
             if isinstance(message.result, RetryRequested):
                 raise message.result
-            fail_checkpoints(message.loading_failures)
+            apply_inference_failures(message.inference_failures)
             each.accept(match, message, started)
         elif isinstance(message, Done):
             record_report(message.report)
             if isinstance(message.error, RetryRequested):
                 raise message.error
-            fail_checkpoints(message.loading_failures)
-            child.finish(message, stopping=stopping)
+            apply_inference_failures(message.inference_failures)
+            child.finish(message, stopping=stopping, failed_checkpoints=failed_checkpoints)
         else:
             raise TypeError(f"unexpected game message {type(message).__name__}")
 

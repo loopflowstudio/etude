@@ -232,9 +232,13 @@ with evaluating(
   and the checkpoint tournaments in shared mode. A process that fails before
   receiving its first match reports `eval_startup_failed`.
   Stream errors with no match failure to record use `eval_stream_failed`.
-  A game process that exits without reporting, a failed shared-agent
-  connection or `RetryRequested` interrupts the group and leaves unfinished
-  matches eligible for retry.
+  An ordinary checkpoint load failure can end a stream while leaving grants
+  open for matches that seat healthy checkpoints.
+  A game process that exits without reporting, an inference retry or an
+  escaping `RetryRequested` interrupts the group and leaves unfinished
+  matches eligible for retry. Game processes report inference retries and
+  checkpoint load failures with the next outcome or at stream exit, including
+  errors caught by the game.
   A run with failed matches ends failed.
 - **Environments are never pooled.** An eval run has one environment;
   resuming with another is refused, and a report shows each drawn value from the
