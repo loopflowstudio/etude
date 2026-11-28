@@ -194,7 +194,7 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         self._build = build
         self._target_matches = target_matches
         self._drained = False
-        # An empty grant while holding matches means this stream is at its
+        # A short grant while holding matches means this stream is at its
         # share; the parent cannot grant more until a held match finishes.
         self._at_share = False
         self._take_lock = asyncio.Lock()
@@ -214,7 +214,12 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
                 return []
             grant = await self._request(count)
             self._drained = grant.drained
-            self._at_share = not grant.matches and bool(self._held)
+            # A short grant means the parent stopped at this stream's share.
+            self._at_share = (
+                not grant.drained
+                and len(grant.matches) < count
+                and bool(grant.matches or self._held)
+            )
         seats: list[tuple[Match[_MatchConfig], Sequence[object]]] = []
         for match in grant.matches:
             if self._kind is Match:
@@ -627,6 +632,7 @@ async def _serve_streams(
     started = time.monotonic()
     loop = asyncio.get_running_loop()
     bus: ForwardBus | None = None
+    inference_started = False
     bus_report = BusReport()
     forwarder: _Forwarder | None = None
     outcomes_sent = 0
@@ -726,7 +732,9 @@ async def _serve_streams(
                     raise
                 except Exception as load_error:
                     stream_error = RuntimeError(explain(load_error))
-            if bus is None:
+            # A direct inference thread's imports, even a failed loader's,
+            # are not the game's; afterwards only the import hook counts.
+            if bus is None and not inference_started:
                 imports.capture_pre_bus()
             if stream_error is None and spec.uses_checkpoints and bus is None:
                 starting = True
@@ -735,6 +743,7 @@ async def _serve_streams(
                         # Only direct-inference games import the local bus.
                         from etude.eval.batching import LocalForwardBus  # noqa: PLC0415
 
+                    inference_started = True
                     local = LocalForwardBus(
                         load,
                         checkout=checkout,

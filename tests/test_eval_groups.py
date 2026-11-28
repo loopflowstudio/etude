@@ -887,6 +887,12 @@ def test_checkpoint_process_cap_leaves_room_for_code_only_streams(
     assert placement.assignments(
         queues, loader.max_batch, available=processes, checkpoint_slots=2
     ) == (0, 1, 0) + (1,) * (processes - 3)
+    assert placement.describe(["ckpt"], play_targets={2}, stream_targets={1}) == (
+        f"etude: agents: shared inference for ckpt ({placement.reason}); "
+        f"{processes} game processes (2 with checkpoints), up to 2 games each, "
+        f"slots requested by play_many (initial target_matches=1); "
+        f"{inference_threads} inference thread{'s' if inference_threads > 1 else ''}"
+    )
 
 
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
@@ -1900,7 +1906,11 @@ def build_loader_fixture(player: object, leaves: Mapping[str, Forward]) -> objec
     indirect=["shared_agents"],
 )
 def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, broken: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    capfd: pytest.CaptureFixture[str],
+    broken: bool,
 ) -> None:
     shared = request.node.callspec.params["shared_agents"]
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 3)
@@ -1922,9 +1932,13 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
         + (
             ""
             if not broken
-            else "if parent_process() is not None:\n    raise RuntimeError('fixture loader import')\n"
+            # The failed loader imports a framework on the inference thread first.
+            else "if parent_process() is not None:\n"
+            "    import tensorflow\n"
+            "    raise RuntimeError('fixture loader import')\n"
         )
     )
+    (tmp_path / "tensorflow.py").write_text("# Controlled framework fixture.\n")
     monkeypatch.syspath_prepend(str(tmp_path))
     code_play = plain if broken else import_module(module).play
     loader = import_module(module).load if broken else load
@@ -1968,6 +1982,7 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
             ("code-only",),
             ("code-only",) if shared else ("models", "code-only"),
         ]
+        assert "imported tensorflow" not in capfd.readouterr().err
 
 
 @pytest.mark.parametrize(

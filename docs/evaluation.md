@@ -246,12 +246,10 @@ async def play_many(
     matches: MatchStream[Rules],
 ) -> AsyncIterator[tuple[Match[Rules], Tables | Exception]]:
     pool = RolloutPool(slots=min(256, matches.target_matches))
-    refill = True
     while True:
-        if refill:
+        if pool.free:
             for match, agents in await matches.take(pool.free):
                 pool.load(match, agents)
-            refill = False
         if not pool.active:
             return
         for forward, batch, rows, slots in pool.ready_batches():
@@ -259,11 +257,9 @@ async def play_many(
                 [outputs] = await forward([batch], rows=rows)
             except ForwardError as error:
                 for match in pool.drop(slots):
-                    refill = True
                     yield match, error
                 continue
             for match, tables in pool.step(slots, outputs):
-                refill = True
                 yield match, tables
 
 
@@ -284,17 +280,16 @@ the generator yields it.
   for matches its peers already hold. The hint is capped at `max_batch` for a
   checkpoint tournament. Account for the number of games per match when sizing the
   engine's pool.
-  Call `await matches.take(n)` once per refill with the total number of free
-  slots to get up to `n` pending `(match, agents)` pairs. In a checkpoint
+  Call `await matches.take(n)` with the total number of free slots to get up to `n` pending `(match, agents)` pairs. In a checkpoint
   tournament, a process can hold up to `max_batch` matches. Accelerator placement budgets one
   process per two pending matches, rounded up, or one per match when
   `max_batch=1`. Both play modes first request matches after loading and
   setting up the game code. Etude shares pending
   matches among empty processes on their first take, including peers still
-  starting up. A request can return empty while you still hold matches. Keep
-  stepping those matches, yield their outcomes, and request more as slots free
-  up; until one of them is yielded, further requests return empty without
-  asking Etude. An empty grant for `n > 0` ends the stream when you hold no matches.
+  starting up. A request can return fewer matches than asked, or none, while you
+  still hold matches. Keep stepping those matches, yield their outcomes, and
+  request more as slots free up; until one of them is yielded, further requests
+  return empty without asking Etude, so asking on every step costs nothing. An empty grant for `n > 0` ends the stream when you hold no matches.
   Further calls return immediately once the stream receives its final grant.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so batching never merges calls past

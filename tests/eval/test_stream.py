@@ -16,7 +16,6 @@ def test_a_stream_at_its_share_asks_again_only_after_a_held_match_finishes() -> 
     second = Match(players=(PLAYER,), config={"deal": 2})
     grants = [
         Grant(matches=(first,), drained=False),
-        Grant(matches=(), drained=False),
         Grant(matches=(second,), drained=True),
     ]
     requests: list[int] = []
@@ -36,4 +35,4 @@ def test_a_stream_at_its_share_asks_again_only_after_a_held_match_finishes() -> 
         return taken
 
     assert asyncio.run(drive()) == [1, 0, 0, 0, 0, 0, 1, 0]
-    assert requests == [2, 1, 2]
+    assert requests == [2, 2]

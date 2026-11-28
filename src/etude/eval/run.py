@@ -1065,7 +1065,7 @@ def play_together(
             try:
                 initial_targets = assign_ready()
                 description = placement.describe(
-                    [each.tournament for each in queues],
+                    [each.tournament for each in queues if each.uses_checkpoints],
                     play_targets={
                         initial_targets[id(each)]
                         for each in queues

@@ -212,7 +212,10 @@ class Placement:
             low, high = min(stream_targets), max(stream_targets)
             hint = str(low) if low == high else f"{low}–{high}"
             capacity.append(f"slots requested by play_many (initial target_matches={hint})")
-        games = ", ".join((f"{self.processes} {process}", *capacity))
+        processes = f"{self.processes} {process}"
+        if self.bus is not None and self.checkpoint_processes < self.processes:
+            processes += f" ({self.checkpoint_processes} with checkpoints)"
+        games = ", ".join((processes, *capacity))
         if self.bus is None:
             return f"etude: {games}"
         mode = "shared" if self.bus == "socket" else "direct"
