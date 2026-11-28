@@ -1262,11 +1262,11 @@ def test_experiment_spending_refreshes_with_the_selected_launcher(
     assert backend.scheduler.read(finished).done
     backend.clock.now = datetime.now(UTC)
     backend.scheduler.set_limit("lab", Decimal(50))
-    backend.scheduler.set_limit("other", Decimal(70))
+    backend.scheduler.set_limit("other.v1", Decimal(70))
     pending = RunRequest(id="learn@1", seed=1, job=spec)
     preparing = backend.scheduler.prepare_launch((pending,), rent="l4")
     observed = LauncherObservation.read(())
-    assert tuple(limit.experiment for limit in observed.limits) == ("lab", "other")
+    assert tuple(limit.experiment for limit in observed.limits) == ("lab", "other.v1")
     assert observed.runs[0].record.id == finished
     cached = LauncherObservation.model_validate_json(observed.model_dump_json(exclude={"limits"}))
     assert cached.limits == () and cached.runs == observed.runs
@@ -1279,6 +1279,10 @@ def test_experiment_spending_refreshes_with_the_selected_launcher(
         full = _get(server, route)
         assert "~$5.10 of $50.00 committed ($5.00 in flight)" in full
         assert "$70.00" not in full
+        # A file discovered between launcher polls picks up its label's observed ceiling.
+        _start_run(source, "other.v1/base", 3)
+        server.refresh_files()
+        assert "$0.00 of $70.00 committed" in _get(server, "/experiments/other.v1/status")
 
         backend.scheduler.submit_launch(preparing.id, preparing.addressed((pending,)), queued=True)
         server.refresh_launcher()

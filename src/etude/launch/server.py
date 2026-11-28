@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn
 
@@ -64,6 +64,16 @@ class Source(Record):
     sha256: str
     body: str
 
+    @classmethod
+    def read(cls, repo: str, commit: str) -> Source:
+        body = source_archive(repo, commit)
+        return cls(
+            repo=repo,
+            commit=commit,
+            sha256=hashlib.sha256(body).hexdigest(),
+            body=base64.b64encode(body).decode(),
+        )
+
     @field_validator("commit")
     @classmethod
     def _valid_commit(cls, value: str) -> str:
@@ -79,6 +89,13 @@ class LaunchInput(Record):
     sources: tuple[Source, ...] = ()
     queued: bool = False
     launch: str | None = None
+
+    def retain_sources(self) -> None:
+        for source in self.sources:
+            body = base64.b64decode(source.body, validate=True)
+            if hashlib.sha256(body).hexdigest() != source.sha256:
+                raise LauncherError("source archive digest mismatch")
+            retain(source.repo, source.commit, body)
 
 
 class FetchRequest(Record):
@@ -351,69 +368,9 @@ def _ssh(address: str, argv: Sequence[str], **options: Any) -> subprocess.Comple
     return done
 
 
-def prepare(address: str, submission: LaunchInput) -> LaunchInput:
-    client = PythonClient(address)
-    launch = Launch.model_validate_json(
-        client._request(SubmissionRequest(operation="prepare_launch", submission=submission))
-    )
-    try:
-        return _with_sources(
-            submission.model_copy(
-                update={
-                    "launch": launch.id,
-                    "runs": tuple(freeze(run) for run in launch.addressed(submission.runs)),
-                }
-            ),
-            client,
-        )
-    except BaseException as error:
-        message = explain(error)
-        try:
-            client._request(FailLaunchRequest(launch=launch.id, message=message))
-        except Exception:
-            message += "; server evidence update unconfirmed"
-        if not isinstance(error, Exception):
-            raise
-        raise LaunchError(launch.id, tuple(r.run for r in launch.requests), message) from error
-
-
-def _with_sources(submission: LaunchInput, client: PythonClient) -> LaunchInput:
-    """Attach transport bytes to already frozen intent, without submitting a new run."""
-    missing = set(
-        TypeAdapter(tuple[str, ...]).validate_json(
-            client._request(SubmissionRequest(operation="missing_sources", submission=submission))
-        )
-    )
-    sources: dict[tuple[str, str], Source] = {}
-    for run in submission.runs:
-        job = run.job
-        if run.id in missing and job.repo is not None:
-            repo = job.repo
-            assert job.revision is not None
-            commit = job.revision
-            key = (repo, commit)
-            if key not in sources:
-                body = source_archive(repo, commit)
-                sources[key] = Source(
-                    repo=repo,
-                    commit=commit,
-                    sha256=hashlib.sha256(body).hexdigest(),
-                    body=base64.b64encode(body).decode(),
-                )
-    return submission.model_copy(update={"sources": tuple(sources.values())})
-
-
 def forward(address: str, argv: Sequence[str]) -> int:
     """Run the same CLI on the selected host, preserving its output and exit status."""
     return _ssh(address, argv).returncode
-
-
-def _retain(sources: Sequence[Source]) -> None:
-    for source in sources:
-        body = base64.b64decode(source.body, validate=True)
-        if hashlib.sha256(body).hexdigest() != source.sha256:
-            raise LauncherError("source archive digest mismatch")
-        retain(source.repo, source.commit, body)
 
 
 def _save_output(raw: EncodedOutput, request: FetchRequest) -> Path:
@@ -452,17 +409,46 @@ class PythonClient:
             raise LauncherError(detail or "server request failed; outcome unknown")
         return done.stdout
 
+    def _prepare_sources(self, launch: Launch, submission: LaunchInput) -> LaunchInput:
+        runs = tuple(freeze(run) for run in launch.addressed(submission.runs))
+        prepared = submission.model_copy(update={"launch": launch.id, "runs": runs})
+        missing = set(
+            TypeAdapter(tuple[str, ...]).validate_json(
+                self._request(SubmissionRequest(operation="missing_sources", submission=prepared))
+            )
+        )
+        sources: dict[tuple[str, str], Source] = {}
+        for run in runs:
+            if run.id in missing and run.job.repo is not None:
+                assert run.job.revision is not None  # frozen above
+                key = (run.job.repo, run.job.revision)
+                if key not in sources:
+                    sources[key] = Source.read(*key)
+        return prepared.model_copy(update={"sources": tuple(sources.values())})
+
     def _submit(self, submission: LaunchInput) -> tuple[str, ...]:
-        submission = prepare(self.address, submission)
+        launch = Launch.model_validate_json(
+            self._request(SubmissionRequest(operation="prepare_launch", submission=submission))
+        )
+        ids = tuple(request.run for request in launch.requests)
+        try:
+            prepared = self._prepare_sources(launch, submission)
+        except BaseException as error:
+            message = explain(error)
+            try:
+                self._request(FailLaunchRequest(launch=launch.id, message=message))
+            except Exception:
+                message += "; server evidence update unconfirmed"
+            if not isinstance(error, Exception):
+                raise
+            raise LaunchError(launch.id, ids, message) from error
         try:
             return TypeAdapter(tuple[str, ...]).validate_json(
-                self._request(SubmissionRequest(operation="launch", submission=submission))
+                self._request(SubmissionRequest(operation="launch", submission=prepared))
             )
         except Exception as error:
-            assert submission.launch is not None
-            raise LaunchError(
-                submission.launch, tuple(str(run.id) for run in submission.runs), explain(error)
-            ) from error
+            # Once submitted, a lost reply can mean the runs were admitted.
+            raise LaunchError(launch.id, ids, explain(error)) from error
 
     def queue(
         self,
@@ -600,7 +586,7 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 identity,
                 runs,
                 queued=submission.queued,
-                retain_source=partial(_retain, submission.sources),
+                retain_source=submission.retain_sources,
             )
         case SubmissionRequest(operation="quote", submission=submission):
             response = scheduler.quote(submission.runs, submission.pool, rent=submission.rent)

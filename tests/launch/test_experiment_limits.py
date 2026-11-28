@@ -189,10 +189,7 @@ def test_quote_and_launch_refuse_before_source_or_provider_calls(tmp_path: Path)
     b = bench(tmp_path)
     b.scheduler.set_limit("ppo", Decimal(0))
     # The nonexistent checkout would fail source preparation if the limit did not refuse first.
-    run = _request("new")
-    broken = run.model_copy(
-        update={"job": run.job.model_copy(update={"repo": str(tmp_path / "missing")})}
-    )
+    broken = _request("new", repo=tmp_path / "missing")
     count = Counting(b.store, b.service)
     with count.record():
         with pytest.raises(LauncherError, match="limited to"):
@@ -203,6 +200,7 @@ def test_quote_and_launch_refuse_before_source_or_provider_calls(tmp_path: Path)
         assert count.snapshot().provider == count.snapshot().git == count.snapshot().bucket == 0
     assert not b.store.sessions() and not b.store.runs()
     b.scheduler.set_limit("ppo", Decimal(1))
+    run = _request("new")
     assert b.scheduler.quote([run], rent="l4").limit_usd == 1
     assert b.scheduler.limits()[0].committed_usd == 0
     b.service.refuse = 1

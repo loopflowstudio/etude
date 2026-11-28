@@ -47,7 +47,7 @@ from etude.identity import SAFE_NAME, run_address
 from etude.jobs import EvalRunSummary, RunState, TrainingRunSummary
 from etude.launch.listing import describe_machine, launcher_facts, machine_warning
 from etude.launch.logs import ConsoleTail
-from etude.launch.records import ExperimentLimit, MachineStatus, Standing, Status
+from etude.launch.records import ExperimentLimit, MachineStatus, Standing, Status, group_standing
 from etude.launch.server import LauncherObservation, PythonClient, selected
 from etude.launch.source import line
 from etude.page import (
@@ -116,12 +116,9 @@ CREATE TABLE IF NOT EXISTS consoles (
     run TEXT PRIMARY KEY, body TEXT NOT NULL, collected TEXT, gaps INTEGER NOT NULL, final_attempt INTEGER
 );
 CREATE TABLE IF NOT EXISTS observation (
-    id INTEGER PRIMARY KEY, at TEXT, file_error TEXT, launcher_at TEXT, server TEXT, machine_rail TEXT, standing TEXT,
+    id INTEGER PRIMARY KEY, at TEXT, file_error TEXT, launcher_at TEXT, server TEXT, machine_rail TEXT, spending TEXT, standing TEXT,
     last_loop TEXT GENERATED ALWAYS AS (json_extract(standing,'$.last_loop')) STORED,
     machines TEXT GENERATED ALWAYS AS (json_extract(standing,'$.machines')) STORED
-);
-CREATE TABLE IF NOT EXISTS experiment_spending (
-    experiment TEXT PRIMARY KEY, description TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS declarations (
     experiment TEXT PRIMARY KEY, file TEXT NOT NULL, accepted TEXT, error TEXT
@@ -315,14 +312,16 @@ class ChartIndex:
         elif previous and previous["launcher_at"] and previous["launcher_at"] >= stamp:
             return  # Another view has already published a newer answer.
 
+        standing = group_standing(launcher.runs)
         db.execute(
-            """INSERT INTO observation(id,server,launcher_at,machine_rail,standing) VALUES(1,?,?,?,?)
+            """INSERT INTO observation(id,server,launcher_at,machine_rail,spending,standing) VALUES(1,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET server=excluded.server,launcher_at=excluded.launcher_at,
-                   machine_rail=excluded.machine_rail,standing=excluded.standing""",
+                   machine_rail=excluded.machine_rail,spending=excluded.spending,standing=excluded.standing""",
             (
                 remote,
                 stamp,
                 _held_machines(launcher.machines) if launcher.machines is not None else None,
+                json.dumps(_experiment_spending(launcher.limits, standing)),
                 launcher.model_dump_json(exclude={"consoles"}, round_trip=True),
             ),
         )
@@ -335,15 +334,13 @@ class ChartIndex:
             ),
         )
         previous_experiments = db.execute(
-            """SELECT experiment FROM runs WHERE launched_as IS NOT NULL
-               UNION SELECT experiment FROM experiment_spending"""
+            "SELECT DISTINCT experiment FROM runs WHERE launched_as IS NOT NULL"
         )
         self._publish_runs(
             db,
-            launcher,
-            {row[0] for row in previous_experiments}
-            | {s.record.experiment for s in launcher.runs}
-            | {limit.experiment for limit in launcher.limits},
+            launcher.machines,
+            standing,
+            {row[0] for row in previous_experiments} | standing.keys(),
         )
 
     def refresh_files(self, files: dict[str, Path], discovery_error: str | None) -> None:
@@ -583,7 +580,7 @@ class ChartIndex:
                 if standing
                 else LauncherObservation()
             )
-            self._publish_runs(db, launcher, changed)
+            self._publish_runs(db, launcher.machines, group_standing(launcher.runs), changed)
 
     def _charts_to_read(self, db: sqlite3.Connection) -> list[tuple[str, list[str]]]:
         local = not isinstance(self.source, S3Storage)
@@ -735,15 +732,15 @@ class ChartIndex:
         )
 
     def _publish_runs(
-        self, db: sqlite3.Connection, launcher: LauncherObservation, experiments: set[str]
+        self,
+        db: sqlite3.Connection,
+        machines: tuple[MachineStatus, ...] | None,
+        standing: dict[str, list[Standing]],
+        experiments: set[str],
     ) -> None:
-        standing: dict[str, list[Standing]] = defaultdict(list)
-        for held in launcher.runs:
-            standing[held.record.experiment].append(held)
-        limits = {limit.experiment: limit for limit in launcher.limits}
         rates = {
             run: machine.cost.rental.usd_per_hour
-            for machine in launcher.machines or ()
+            for machine in machines or ()
             if machine.cost
             for run in machine.runs
         }
@@ -772,27 +769,7 @@ class ChartIndex:
                 for data in metadata
                 if data.file and data.file.kind != "evaluation"
             )
-            retained = tuple(standing[experiment])
-            state = state_of(metadata, experiment, retained=retained)
-            if experiment_limit := limits.get(experiment):
-                spending = experiment_limit.format_committed(show_limit=True)
-            elif retained:
-                committed = ExperimentLimit.format_usd(
-                    state.committed_usd,
-                    estimated=any(item.commitment_estimated for item in retained),
-                )
-                spending = f"{committed} committed"
-            else:
-                spending = None
-            if spending is None:
-                db.execute("DELETE FROM experiment_spending WHERE experiment=?", (experiment,))
-            else:
-                db.execute(
-                    """INSERT INTO experiment_spending(experiment,description) VALUES(?,?)
-                       ON CONFLICT(experiment) DO UPDATE SET description=excluded.description
-                       WHERE description IS NOT excluded.description""",
-                    (experiment, spending),
-                )
+            state = state_of(metadata, experiment, retained=tuple(standing.get(experiment, ())))
             summaries: tuple[TrainingRunSummary | EvalRunSummary, ...] = (
                 *state.runs,
                 *state.eval_runs,
@@ -1260,12 +1237,6 @@ class _ViewSnapshot:
         rows = self._list_runs(experiment)
         if file is None and not rows:
             return None
-        spending = self.db.execute(
-            """SELECT description FROM experiment_spending JOIN observation ON id=1
-               WHERE experiment=? AND server IS ?""",
-            (experiment, self.remote),
-        ).fetchone()
-        commitment = spending[0] if spending is not None else "$0.00 committed"
         now = datetime.now(UTC)
         base = f"/experiments/{quote(experiment)}"
         addresses = {row["address"] for row in rows}
@@ -1340,21 +1311,23 @@ class _ViewSnapshot:
             table = "<p>No runs recorded.</p>"
         else:
             table = "<p>Waiting for the first file observation.</p>"
+        spending, error = self.db.execute(
+            """SELECT (SELECT value FROM observation, json_each(spending)
+                       WHERE observation.id=1 AND server IS :remote AND key=:experiment),
+                      (SELECT error FROM declarations WHERE experiment=:experiment)""",
+            {"experiment": experiment, "remote": self.remote},
+        ).fetchone()
         ages = ""
         if observation:
-            launcher = spending is not None or any(row["status"] for row in rows)
-            ages = " · ".join(_observation_ages(observation, now, launcher=launcher))
-        declaration = self.db.execute(
-            "SELECT error FROM declarations WHERE experiment=?", (experiment,)
-        ).fetchone()
+            ages = " · ".join(_observation_ages(observation, now, launcher=spending is not None))
         return _live_status(
-            f'<p class="experiment-spending">{escape(commitment)}</p>'
+            f'<p class="experiment-spending">{escape(spending or "$0.00 committed")}</p>'
             + _command_bar(file, self.index.source_uri, unfinished)
             + f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{table}</section>{detail}</div>'
             f'<section><p class="context">{escape(ages)}</p>'
             '<p class="lbl">No machine samples recorded.</p></section>',
             stale=stale,
-            error=self._errors(declaration[0] if declaration else None),
+            error=self._errors(error),
         )
 
     def _detail(self, address: str, pick: str, tab: str, curves: str | None, now: datetime) -> str:
@@ -1637,6 +1610,21 @@ def _handoff(experiment: str, edge: Continuation, parent: str | None) -> str:
     recorded = run_address(name, experiment) if SAFE_NAME.fullmatch(name) else name
     link = _run_link(parent) if parent else escape(recorded)
     return f'<div class="context">Continued from {link} at {escape(edge.clock)} {number(edge.value)}</div>'
+
+
+def _experiment_spending(
+    limits: tuple[ExperimentLimit, ...], standing: dict[str, list[Standing]]
+) -> dict[str, str]:
+    # Only a launcher observation changes these amounts, including when a ceiling is removed.
+    spending = {limit.experiment: limit.format_committed(show_limit=True) for limit in limits}
+    for experiment, runs in standing.items():
+        if experiment not in spending:
+            committed = sum((run.committed_usd for run in runs), Decimal(0))
+            amount = ExperimentLimit.format_usd(
+                committed, estimated=any(run.commitment_estimated for run in runs)
+            )
+            spending[experiment] = f"{amount} committed"
+    return spending
 
 
 def _held_machines(machines: tuple[MachineStatus, ...]) -> str:

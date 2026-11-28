@@ -92,6 +92,7 @@ from etude.launch.records import (
     Supply,
     Target,
     affordable_seconds,
+    group_standing,
     refusal,
 )
 from etude.launch.scheduler.costs import (
@@ -395,14 +396,11 @@ class Scheduler:
         with self._store.reading():
             now = self._clock()
             limits = self._store.limits()
-            if standing is None:
+            if standing is None or not limits:
                 return tuple(self._measure_limit(limit, now) for limit in limits)
-            by_experiment: dict[str, list[Standing]] = {limit.experiment: [] for limit in limits}
-            for item in standing:
-                if (runs := by_experiment.get(item.record.experiment)) is not None:
-                    runs.append(item)
+            groups = group_standing(standing)
             return tuple(
-                self._measure_limit(limit, now, standing=by_experiment[limit.experiment])
+                self._measure_limit(limit, now, standing=groups.get(limit.experiment, ()))
                 for limit in limits
             )
 

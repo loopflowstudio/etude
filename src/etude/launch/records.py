@@ -855,3 +855,11 @@ class Standing(Record):
     def placement(self) -> Literal["queued", "running"]:
         """Whether a run that has not ended still waits for a machine."""
         return "queued" if self.status.phase in {"queued", "renting"} else "running"
+
+
+def group_standing(runs: Sequence[Standing]) -> dict[str, list[Standing]]:
+    """Group a launcher snapshot by experiment label, preserving run order."""
+    groups: dict[str, list[Standing]] = {}
+    for run in runs:
+        groups.setdefault(run.record.experiment, []).append(run)
+    return groups
