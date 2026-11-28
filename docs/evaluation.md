@@ -281,13 +281,13 @@ the generator yields it.
   for matches its peers already hold. The hint is capped at `max_batch` when a
   loader is declared. Account for the number of games per match when sizing the
   engine's pool.
-  Call `await matches.take(n)` with the number of free slots to get up to `n`
-  pending `(match, agents)` pairs. With a loader, each grant contains at most
-  `max_batch` matches. Both play modes take their first matches after loading
-  and setting up the game code. Grants account for held matches and share
-  pending work among empty processes. A process that already holds matches
-  can still take at least one if grants are open and work remains.
-  An empty grant for `n > 0` means the
+  Call `await matches.take(n)` once per refill with the total number of free
+  slots to get up to `n` pending `(match, agents)` pairs. With a loader, each
+  grant contains at most `max_batch` matches. Both play modes first request
+  matches after loading and setting up the game code. Etude shares pending
+  matches among empty processes on their first take, including peers still
+  starting up. A process that already holds its share can still take at least
+  one while grants are open and work remains. An empty grant for `n > 0` means the
   tournament queue is drained or the run is stopping. Finish any matches you
   still hold. Further calls return immediately once that stream receives its
   final grant.

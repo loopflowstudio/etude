@@ -1,6 +1,7 @@
 """Advance a small panel of variable-length games in two overlapping halves."""
 
 from collections.abc import AsyncIterator, Awaitable
+from itertools import islice
 from typing import cast
 
 import numpy as np
@@ -27,10 +28,11 @@ async def play_many(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables |
     capacity = min(4, matches.target_matches)
     capacities = ((capacity + 1) // 2, capacity // 2)
     while True:
+        free = capacity - sum(map(len, halves))
+        granted = iter(await matches.take(free)) if free else iter(())
         for half, half_capacity in zip(halves, capacities, strict=True):
-            if len(half) < half_capacity:
-                for match, agents in await matches.take(half_capacity - len(half)):
-                    half.append((match, cast(Forward, agents[0]), 1 + match.seed % 3))
+            for match, agents in islice(granted, half_capacity - len(half)):
+                half.append((match, cast(Forward, agents[0]), 1 + match.seed % 3))
         if not halves[0] and not halves[1]:
             return
         # Submit half A eagerly so inference runs while half B prepares and submits.

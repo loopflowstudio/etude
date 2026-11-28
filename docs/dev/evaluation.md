@@ -163,13 +163,15 @@ with evaluating(
   tournament with unmet demand and the fewest active processes. Each
   `play_many` generator submits forwards on the call and requests matches for
   its free slots.
-  Both play modes use the same share calculation for targets and grants.
+  Both play modes use the same share calculation and `Placement.match_limit`
+  for targets and grants.
   For `play_many`, `max_batch` caps the hint and each grant when a loader is
   declared. The startup line shows the targets given to the initial streams.
   Shares account for held matches and split pending work among empty
-  processes. A positive request receives at
-  least one while grants are open and work remains. Only processes serving
-  that tournament count toward grant shares.
+  processes, including those still starting. A positive request receives at
+  least one while grants are open and work remains, even if the requesting
+  process already holds its share. Only processes serving that tournament count
+  toward grant shares.
   The last grant closes the stream's requests locally, even if it includes matches.
   Both play modes share the agent process for checkpoint inference.
   Per-process diagnostics go to `artifacts/agents/game-{pid}.json`

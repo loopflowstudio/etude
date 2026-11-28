@@ -174,7 +174,11 @@ class Placement:
     def match_limit(
         self, *, streaming: bool, uses_checkpoints: bool, max_batch: int | None
     ) -> int | None:
-        """Cap the matches one stream can take per grant."""
+        """Cap a stream's initial target and each grant.
+
+        Streaming uses the declared loader's batch size as a grant limit.
+        Async play divides that size only when sharing an inference owner.
+        """
         if streaming:
             return max_batch
         if not uses_checkpoints or max_batch is None:

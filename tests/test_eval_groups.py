@@ -2292,20 +2292,22 @@ async def multi_round_play(match: Match[Config], agents: Sequence[Forward]) -> T
 def test_direct_play_batches_eight_rows_per_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
-    wait_for_games(monkeypatch, processes=2)
-    panel = [Match(players=(checkpoint("one"),), config={"rounds": 1}, index=i) for i in range(16)]
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
+    # Bound the fixture to four processes with the injected memory budget.
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 2 * 1024**3)
+    wait_for_games(monkeypatch, processes=4)
+    panel = [Match(players=(checkpoint("one"),), config={"rounds": 1}, index=i) for i in range(32)]
     with evaluating(
         environment("sizing"), experiment="sizing", matches=panel, run="direct", directory=tmp_path
     ) as active:
         agents = Agents(load=load, devices=("cpu",), max_batch=8)
-        assert active.play(multi_round_play, agents=agents).played == 16
+        assert active.play(multi_round_play, agents=agents).played == 32
     artifacts = tmp_path / "sizing/direct/artifacts/agents"
-    assert sorted(report.matches for report in _game_reports(artifacts)) == [8, 8]
+    assert [report.matches for report in _game_reports(artifacts)] == [8] * 4
     assert [
         [batch["rows"] for batch in json.loads(path.read_bytes())]
         for path in artifacts.glob("batches-*.json")
-    ] == [[8], [8]]
+    ] == [[8]] * 4
 
 
 def terminate_on_second_forward(checkpoint: CheckpointRef) -> ModelForward:
@@ -2563,12 +2565,25 @@ def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path:
         assert [match for grant in grants for match in grant] == matches
         assert playing.grant(64) == ()
 
-        playing.pending.extend(matches)
-        first = playing.grant(64, processes=12, unfed=12)
-        refill = playing.grant(64, processes=12, unfed=11, held=len(first), total_held=len(first))
-        assert len(refill) == 1
-        second = playing.grant(64, processes=12, unfed=11, total_held=len(first) + len(refill))
-        assert len(second) == 11
+
+def test_positive_refill_grants_one_while_peer_is_starting(tmp_path: Path) -> None:
+    matches = [Match(players=(Code(name="one"),), index=index) for index in range(8)]
+    with evaluating(
+        environment("vector"), experiment="vector", matches=matches, run="slots", directory=tmp_path
+    ) as active:
+        playing = Playing(
+            run=active,
+            play=Function(module=__name__, name=vector_slots.__name__),
+            tournament="slots",
+            agent_loader=AgentLoader(),
+            streaming=True,
+        )
+        first = playing.grant(8, processes=2, unfed=2)
+        assert first == tuple(matches[:4])
+        refill = playing.grant(4, processes=2, unfed=1, held=len(first), total_held=len(first))
+        assert refill == (matches[4],)
+        peer = playing.grant(8, processes=2, unfed=1, total_held=len(first) + len(refill))
+        assert peer == tuple(matches[5:])
 
 
 def test_play_many_refills_four_slots_and_caps_an_empty_peers_tail_grant(tmp_path: Path) -> None:
@@ -4137,7 +4152,7 @@ def test_direct_async_tournaments_get_their_own_match_targets(
     )
     large, small = hold_group(selected, directory=tmp_path)
     assert (large.played, small.played) == (64, 4)
-    assert "4 game processes, 1–8 games each" in capfd.readouterr().err
+    assert "4 game processes, 1–16 games each" in capfd.readouterr().err
     with statsdb("grouped", tmp_path) as db:
         assert db.sql(
             "select count(distinct score) from scores where run = ?", params=[small.name]

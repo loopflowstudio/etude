@@ -554,7 +554,11 @@ class Playing:
         held: int = 0,
         limit: int | None = None,
     ) -> int:
-        """Split pending work among empty peers and give positive takes at least one."""
+        """Split first grants among empty peers, including those still starting.
+
+        While matches remain, a stream can take at least one even if it
+        already holds its share.
+        """
         pending = len(self.pending)
         share = math.ceil((pending + total_held) / processes)
         if not held:
