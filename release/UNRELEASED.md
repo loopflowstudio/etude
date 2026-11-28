@@ -216,7 +216,8 @@ match duration. Without a rental target, the run waits in the pool's queue
   match seating that checkpoint across the group's tournaments, including
   matches never dispatched. A loader import error leaves checkpoint matches
   pending while code-only tournaments continue.
-  A checkpoint load raising `RetryRequested` marks those matches with `retry=True`.
+  A checkpoint load or forward raising `RetryRequested` interrupts the group
+  and marks its unfinished matches `retry=True`.
 - **Some failed matches are replayed without `--retry-failed`.** A match the
   machine failed rather than the game (unfinished at the run's time limit or
   SIGTERM, a failed delivery, an agent process that exited, or code that
