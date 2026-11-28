@@ -199,8 +199,9 @@ denied (`scripts/test_network.py`).
 Readability matters more now that code is cheap to write: optimise for the
 person reading it.
 
-**Names.** Prefer clarity over cleverness. Use one word per concept and use it
-everywhere. Every word in a path or name should be different from its
+**Names.** Use one name per concept. Before exporting a type, check
+`tests/test_public.py` for the same name used for a different concept.
+Every word in a path or name should be different from its
 neighbours and tell the reader something: `etude.launch.scheduler`, not
 `etude.launch.launcher`. Avoid words that say nothing, such as engine, service,
 contract, api, util or manager. Before choosing a name, an interface or a
@@ -273,7 +274,10 @@ pool imports their defining module and cannot inherit a parent closure.
 Eval vocabulary: `load(checkpoint)` returns a deterministic callable from a list
 of inputs to a list of outputs. `Agents` declares it and an optional game-side
 `build(player, leaves)`, whose return value belongs to the author and is never
-called by Etude. Sampling belongs in game code, seeded from `match.seed`. Player
+called by Etude. Games await `Forward`; pre-collated inputs declare their row
+count. `play` is an async match function. `play_many` is an async generator
+that takes matches for free slots and yields each outcome with its match object.
+Sampling belongs in game code, seeded from `match.seed`. Player
 wrappers are frozen author records; checkpoint leaves share loading and batches.
 The shared agent process or each direct game process holds checkpoint forwards;
 game processes build wrappers and play; say neither "server", "worker" nor "policy"
@@ -286,12 +290,21 @@ their library; each game process keeps one thread.
 `("cuda", "metal")`). Derive shared or direct inference from that declaration
 and detected hardware, without a separate topology switch. Probe without
 importing the loader or its framework. The loader owns placement and GPU memory.
-Shared CUDA fills the declared batch. Shared Metal on native arm64 macOS uses
-`max(1, cpus - 1)` games. Pending matches and remaining host memory bound both.
-Cap each shared forward at `max_batch`. An absent or undeclared accelerator plays
-direct. Skip the probe for CPU-only loaders and plays without a loader or
-checkpoints. For checkpoint inference, `play_together` logs mode, reason and
-sizing in one startup line.
+Shared inference leaves a core for the agent process when possible. Pending
+matches and remaining host memory bound the process count. In either play
+mode, a checkpoint tournament caps each process's fair share at `max_batch`
+matches. Code-only `play` uses one match per process. Size inference threads
+from the processes started and divide direct checkpoint memory among the
+processes that load checkpoints. `play_many` requests work for its free slots.
+Empty processes share pending matches. Refills account for held matches.
+A process holding nothing is granted at least one while grants are open
+and work remains. Once pending work is exhausted or the run stops, the next
+grant closes that stream to further requests while held matches can finish.
+Cap merged shared forwards at `max_batch`. Split oversized requests with one
+input per row and preserve their reply order. Opaque oversized inputs run
+alone. An absent or undeclared accelerator plays direct. Skip the probe for
+CPU-only loaders and plays without a loader or checkpoints. Log the mode,
+reason and sizing in one startup line.
 
 Launcher vocabulary: Machine owns acquisition and provider facts; Rental owns
 only a paid window, keyed by its machine; RunAttempt is the allocation on any
@@ -317,6 +330,7 @@ columns must read sensibly when empty; journal records a previous release's
 worker writes must still decode, so new fields on them take defaults.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
-names. Keep the independent inventory in `tests/test_public.py` and authored
-examples consistent; implementation examples in Markdown carry
+names. When the public API changes, update its independent inventory in
+`tests/test_public.py` and its usage examples, including `release/UNRELEASED.md`.
+Implementation examples in Markdown carry
 `<!-- implementation-reference -->` immediately before their code block.
