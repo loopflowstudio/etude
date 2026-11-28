@@ -2763,7 +2763,7 @@ def test_play_many_targets_its_initial_share_bounded_by_batch_size(
         db.close()
 
 
-def exits_after_take(pipe: Connection, resources: Resources, *, checkpoint_bytes: int) -> None:
+def exits_after_take(pipe: Connection, resources: Resources, **_: object) -> None:
     assert isinstance(pipe.recv(), Assign)
     pipe.send(Take(1))
     first = pipe.recv()
