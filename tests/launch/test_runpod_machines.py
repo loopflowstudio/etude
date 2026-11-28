@@ -199,6 +199,7 @@ class RunPod:
     root: Path
     pods: dict[str, dict[str, Any]] = field(default_factory=dict)
     creates: int = 0
+    boot_on_create: bool = True
     lose_reply: bool = False
     refusal: str | None = None
     available: str = "HIGH"
@@ -220,6 +221,11 @@ class RunPod:
     def _deleted(self, id: str) -> None:
         with self.storage.lock:  # on the same timeline as storage requests and creates
             self.storage.asked.append(("TERMINATE", id))
+
+    def boot(self, id: str, bootstrap_url: str) -> None:
+        run_in_pod(
+            bootstrap_url, lambda: self._delete(id), self.root, send=self.storage, every=0.05
+        )
 
     def _answer(self, method: str, url: str, body: bytes | None) -> HTTPReply:
         path = urlsplit(url).path.removeprefix("/v2/")
@@ -253,13 +259,10 @@ class RunPod:
             assert not any("KEY" in name or "SECRET" in name for name in env)
             assert asked["ports"] == ["22/tcp"] and asked["startSsh"] is True
             self.envs.append(env)
-            thread = threading.Thread(
-                target=run_in_pod,
-                args=(env["ETUDE_BOOTSTRAP_URL"], lambda: self._delete(id)),
-                kwargs={"root": self.root, "send": self.storage, "every": 0.05},
-                daemon=True,
-            )
-            thread.start()
+            if self.boot_on_create:
+                threading.Thread(
+                    target=self.boot, args=(id, env["ETUDE_BOOTSTRAP_URL"]), daemon=True
+                ).start()
             if self.lose_reply:
                 self.lose_reply = False
                 raise OSError("the reply never arrived")
@@ -456,6 +459,19 @@ def test_a_runs_source_is_in_storage_before_any_pod_is_rented_for_it(
 
 def test_inputs_reach_the_job_by_name_once_and_wrong_bytes_are_refused(tmp_path: Path) -> None:
     c = cloud(tmp_path)
+    c.provider.boot_on_create = False
+
+    def settle(run: str) -> Status:
+        (attempt,) = c.scheduler.attempts(run)
+        (pod,) = c.provider.pods
+        # Deliver the inbox and its finish request before booting the simulated pod.
+        c.service.finish(attempt.session)
+        c.provider.boot(pod, c.provider.envs[-1]["ETUDE_BOOTSTRAP_URL"])
+        c.scheduler.tick()
+        status = c.scheduler.read(run)
+        assert status.rental_ended
+        return status
+
     weights = b"weights from an earlier tournament\n"
     c.storage.objects["shared/weights.pt"] = weights
     given = Input(
@@ -473,26 +489,23 @@ def test_inputs_reach_the_job_by_name_once_and_wrong_bytes_are_refused(tmp_path:
         max_attempts=1,
     )
     (run,) = c.scheduler.launch(job, rent="l4")
-    (status,) = c.scheduler.wait(run, every=0.05, timeout=30)
-    assert status.outcome == "succeeded"
+    assert settle(run).outcome == "succeeded"
     verified, said = job_text(c.scheduler.logs(refresh=True, run=run)).split("\n", 1)
     assert verified.startswith(f"inputs: verified weights.pt ({len(weights)} bytes, ")
     assert said == weights.decode()
     reads = [k for m, k in c.storage.asked if m == "GET" and k.startswith("shared/weights.pt")]
     assert len(reads) == 1  # one verified download, by the worker, through a scoped link
-    released(c.scheduler, run)  # a machine told to finish is given no more work
 
     wrong = given.model_copy(update={"sha256": hashlib.sha256(b"other").hexdigest()})
     (refused,) = c.scheduler.launch(
         job.model_copy(update={"inputs": (wrong,), "max_attempts": 3}), rent="l4"
     )
-    (status,) = c.scheduler.wait(refused, every=0.05, timeout=30)
+    status = settle(refused)
     assert (status.outcome, status.cause) == ("lost", "input_undelivered")
     assert len(c.scheduler.attempts(refused)) == 1  # a retry would be given the same bytes
     said = job_text(c.scheduler.logs(refresh=True, run=refused))  # the job's command never started
     assert said.startswith("source preparation failed: Undelivered: input weights.pt was not")
     assert c.scheduler.record(refused).job != c.scheduler.record(run).job  # inputs are identity
-    released(c.scheduler, refused)
     assert c.provider.pods == {}
     with pytest.raises(ValidationError, match="portable relative path"):
         given.model_validate({**given.model_dump(), "name": "../weights.pt"})

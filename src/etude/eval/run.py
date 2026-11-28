@@ -41,6 +41,7 @@ from etude.eval.block import (
     stage,
 )
 from etude.eval.game import (
+    GAME_IMPORT_FIX,
     Assign,
     Done,
     Fatal,
@@ -769,7 +770,7 @@ def play_together(
                         and any(not each.streaming for each in checkpoint_streams)
                     )
                     if warning:
-                        print(warning, file=sys.stderr, flush=True)
+                        print(f"etude: {warning}; {GAME_IMPORT_FIX}", file=sys.stderr, flush=True)
                         warned_imports = True
 
             context = multiprocessing.get_context("spawn")

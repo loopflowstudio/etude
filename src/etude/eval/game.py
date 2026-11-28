@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Generic, cast
 from pydantic import Field
 
 from etude.call import Function
-from etude.errors import RetryRequested, explain
+from etude.errors import LauncherError, RetryRequested, SourceLocation, explain
 from etude.eval.agents import (
     Forward,
     ForwardError,
@@ -66,6 +66,9 @@ if TYPE_CHECKING:
 
 MAX_GAME_IMPORTS = 256
 _HEAVY = frozenset({"torch", "jax", "tensorflow", "mlx"})
+GAME_IMPORT_FIX = (
+    "define your game function in a lightweight module and move the import to load's module"
+)
 
 # Per-match ForwardError tracker for `play` tasks so caught forward errors still fail the match.
 _match_errors: ContextVar[list[ForwardError] | None] = ContextVar("_match_errors", default=None)
@@ -78,6 +81,8 @@ class Imports(Record):
     total: int
     heavy: tuple[str, ...]
     importer: str | None
+    file: Path | None = None
+    line: int | None = None
 
     def warning(self, *, count_limit: bool = True) -> str | None:
         if not self.heavy and (not count_limit or self.count <= MAX_GAME_IMPORTS):
@@ -85,10 +90,7 @@ class Imports(Record):
         reason = (
             f"imported {', '.join(self.heavy)}" if self.heavy else f"loaded {self.count} modules"
         )
-        return (
-            f"etude: game module {self.module}: {reason} via {self.importer or self.module}; "
-            "define your game function in a lightweight module and move the import to load's module"
-        )
+        return f"game module {self.module}: {reason} via {self.importer or self.module}"
 
 
 class GameReport(Record):
@@ -263,31 +265,45 @@ class _PlayFailure:
 @lru_cache(maxsize=128)
 def _match_type(play: Callable[..., object], *, streaming: bool = False) -> type[Match]:
     authored = inspect.unwrap(play)
+    fix = (
+        "async def play_many(matches: MatchStream[Rules]) -> AsyncIterator[tuple[Match, Tables]]:"
+        if streaming
+        else "async def play(match: Match[Rules], agents: Sequence[Forward]) -> Tables:"
+    )
     if streaming:
         if not inspect.isasyncgenfunction(authored):
-            raise TypeError("play_many must be an async def generator that yields outcomes")
+            raise LauncherError(
+                "play_many must be an async def generator that yields outcomes",
+                fix=f"{fix}\n    yield match, tables",
+                at=play,
+            )
     elif not inspect.iscoroutinefunction(authored):
-        raise TypeError("play must be an async def function")
+        raise LauncherError("play must be an async def function", fix=fix, at=play)
     parameters = list(inspect.signature(play).parameters.values())
     if len(parameters) != (1 if streaming else 2) or any(
         p.kind not in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         for p in parameters
     ):
-        if streaming:
-            raise TypeError("play_many must take matches")
-        raise TypeError("play must take match and agents")
+        message = "play_many must take matches" if streaming else "play must take match and agents"
+        raise LauncherError(message, fix=fix, at=play)
     hints = typing.get_type_hints(authored)
     if streaming:
         source = hints.get(parameters[0].name, MatchStream)
         if source is MatchStream:
             return Match
         if typing.get_origin(source) is not MatchStream:
-            raise TypeError("play_many's parameter must be annotated with MatchStream[YourConfig]")
+            raise LauncherError(
+                "play_many's parameter must be annotated with MatchStream[YourConfig]",
+                fix=fix,
+                at=play,
+            )
         (config,) = typing.get_args(source)
         return Match[config]  # type: ignore[valid-type]  # Specialize from the author's annotation.
     kind = hints.get(parameters[0].name, Match)
     if not isinstance(kind, type) or not issubclass(kind, Match):
-        raise TypeError("play's parameter must be annotated with Match[YourConfig]")
+        raise LauncherError(
+            "play's parameter must be annotated with Match[YourConfig]", fix=fix, at=play
+        )
     return kind
 
 
@@ -533,8 +549,8 @@ async def _drive_play(
             await asyncio.gather(*active, return_exceptions=True)
 
 
-class _ImportTracker:
-    """Thread-filtered game import observer spanning module load, wrappers and play."""
+class ImportTracker:
+    """Observe game imports on the calling thread in a game or check process."""
 
     def __init__(self) -> None:
         self._game_thread = threading.current_thread()
@@ -542,11 +558,12 @@ class _ImportTracker:
         self._game_modules: set[str] = set()
         self._game_heavy: set[str] = set()
         self._first_importer: str | None = None
+        self._first_location: SourceLocation | None = None
         self._paused = False
         self._original = builtins.__import__
         self._snapshot: Imports | None = None
 
-    def __enter__(self) -> _ImportTracker:
+    def __enter__(self) -> ImportTracker:
         builtins.__import__ = self._importing
         return self
 
@@ -563,8 +580,8 @@ class _ImportTracker:
         finally:
             self._paused = previous
 
-    def capture_pre_bus(self) -> None:
-        """Record modules loaded on the game thread before starting the bus."""
+    def capture_loaded(self) -> None:
+        """Include loaded modules before starting inference on another thread."""
         self._game_modules.update(set(sys.modules) - self._before)
         self._game_heavy.update(_HEAVY.intersection(sys.modules))
 
@@ -582,11 +599,17 @@ class _ImportTracker:
         set_importer = top in _HEAVY and self._first_importer is None
         if set_importer:
             self._first_importer = str((globals or {}).get("__name__", "__main__"))
+            frame = sys._getframe(1)
+            if not frame.f_code.co_filename.startswith("<"):
+                self._first_location = SourceLocation(
+                    Path(frame.f_code.co_filename).resolve(), frame.f_lineno
+                )
         try:
             module = self._original(name, globals, locals, fromlist, level)
         except BaseException:
             if set_importer:
                 self._first_importer = None
+                self._first_location = None
             raise
         if top in _HEAVY:
             self._game_heavy.add(top)
@@ -600,9 +623,10 @@ class _ImportTracker:
         return module
 
     def finish(self, modules: str) -> Imports:
-        """Restore `builtins.__import__` and build the process-exit `Imports` report."""
+        """Stop observing imports and report what the game loaded."""
         if self._snapshot is None:
             builtins.__import__ = self._original
+            location = self._first_location
             self._snapshot = Imports(
                 pid=os.getpid(),
                 module=modules,
@@ -610,6 +634,8 @@ class _ImportTracker:
                 total=len(sys.modules),
                 heavy=tuple(sorted(self._game_heavy)),
                 importer=self._first_importer,
+                file=location.file if location is not None else None,
+                line=location.line if location is not None else None,
             )
         return self._snapshot
 
@@ -624,7 +650,7 @@ async def _serve_streams(
     checkpoint_bytes: int,
     max_batch: int,
     artifacts: Path | None,
-    imports: _ImportTracker,
+    imports: ImportTracker,
 ) -> None:
     started = time.monotonic()
     loop = asyncio.get_running_loop()
@@ -732,7 +758,7 @@ async def _serve_streams(
             # A direct inference thread's imports, even a failed loader's,
             # are not the game's; afterwards only the import hook counts.
             if bus is None and not inference_started:
-                imports.capture_pre_bus()
+                imports.capture_loaded()
             if stream_error is None and spec.uses_checkpoints and bus is None:
                 starting = True
                 if load is not None:
@@ -868,7 +894,7 @@ def run_game_process(
     """Spawn target for one game process; configures child environment before author imports."""
     resources.configure(threads)
     try:
-        with _ImportTracker() as imports:
+        with ImportTracker() as imports:
             asyncio.run(
                 _serve_streams(
                     pipe,
