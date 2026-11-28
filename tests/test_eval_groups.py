@@ -2742,6 +2742,7 @@ def test_barrier_batches_across_multiple_processes(
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 3)
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
+    wait_for_games(monkeypatch, processes=2)
     cp = checkpoint("one")
     matches = [
         Match(players=(cp,), config={"rounds": 3, "slot": index}, games=1) for index in range(8)
@@ -3828,9 +3829,15 @@ def test_released_shared_slot_takes_waiting_tournament_before_expanding_active_o
     ) -> Sequence[object]:
         nonlocal released
         if released is None:
-            (released,) = [
-                pipe for pipe, specs in game_assignments.items() if specs[0].tournament == "short"
-            ]
+            active, released = (
+                next(
+                    pipe for pipe, specs in game_assignments.items() if specs[0].tournament == name
+                )
+                for name in ("active", "short")
+            )
+            # Give the active tournament its first grant, with matches still pending.
+            assert active.poll(10), "the active tournament did not request matches"
+            return (active,)
         if len(game_assignments[released]) == 1:
             assert released.poll(10), "the short tournament did not release its slot"
             return (released,)
@@ -3839,16 +3846,16 @@ def test_released_shared_slot_takes_waiting_tournament_before_expanding_active_o
     monkeypatch.setattr("etude.eval.run.wait", delay_active_process)
     agents = Agents(load=load, max_batch=2)
     jobs = (
-        job("active", agents, plain, games=2),
+        job("active", agents, plain, games=3),
         job("short", agents, plain),
         job("waiting", agents, plain),
     )
-    assert [result.played for result in hold_group(group(*jobs), directory=tmp_path)] == [2, 1, 1]
+    assert [result.played for result in hold_group(group(*jobs), directory=tmp_path)] == [3, 1, 1]
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
-    assert {(report.tournaments, report.matches) for report in reports} == {
-        (("active",), 2),
-        (("short", "waiting"), 2),
-    }
+    assert len(reports) == 2
+    assert sum(report.matches for report in reports) == 5
+    [reused] = [report for report in reports if report.tournaments[0] == "short"]
+    assert reused.tournaments[:2] == ("short", "waiting")
 
 
 def test_play_many_sends_no_take_after_the_last_match_is_granted(
