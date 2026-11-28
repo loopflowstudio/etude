@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import ValidationError
+from pydantic import ValidationError, field_validator
 
 from etude.call import validation_message
 from etude.errors import EtudeError, LauncherError, SourceLocation, function_location, sanitize
@@ -24,26 +24,33 @@ class Issue(Record):
     message: str
     fix: str | None = None
 
+    @field_validator("message", "fix")
     @classmethod
-    def from_error(cls, error: Exception | SystemExit, file: Path) -> Self:
-        diagnosed = _declaration_error(error, file)
+    def _sanitize(cls, text: str | None) -> str | None:
+        return sanitize(text) if text else text
+
+    @classmethod
+    def from_error(
+        cls, error: Exception | SystemExit, file: Path, *, fallback: SourceLocation | None = None
+    ) -> Self:
+        diagnosed = _declaration_error(error, file, fallback)
         location = diagnosed.location
         assert location is not None
         return cls(
             file=location.file,
             line=location.line,
-            message=sanitize(str(diagnosed)),
-            fix=sanitize(diagnosed.fix) if diagnosed.fix else None,
+            message=str(diagnosed),
+            fix=diagnosed.fix or None,
         )
 
 
 def _declaration_error(
-    error: Exception | SystemExit, path: Path, function: Callable[..., object] | None = None
+    error: Exception | SystemExit, path: Path, at: Callable[..., object] | SourceLocation | None
 ) -> EtudeError | LauncherError:
     """Describe an authored failure while keeping fixes and explicit locations."""
     if isinstance(error, (LauncherError, EtudeError)):
         if error.location is None:
-            error.location = _locate(error, path, function)
+            error.location = _locate(error, path, at)
         return error
     if isinstance(error, ValidationError):
         message = validation_message(error)
@@ -57,11 +64,11 @@ def _declaration_error(
         if isinstance(error, TypeError) and str(error).startswith("BaseModel.__init__()")
         else None
     )
-    return LauncherError(message, fix=fix, at=_locate(error, path, function))
+    return LauncherError(message, fix=fix, at=_locate(error, path, at))
 
 
 def _locate(
-    error: BaseException, path: Path, function: Callable[..., object] | None = None
+    error: BaseException, path: Path, at: Callable[..., object] | SourceLocation | None
 ) -> SourceLocation:
     """Use the explicit location, the deepest authored frame, or the declaration's def."""
     chain = tuple(causes(error))
@@ -85,9 +92,8 @@ def _locate(
                 parts = file.relative_to(directory).parts
                 if all(not part.startswith(".") and part != "site-packages" for part in parts):
                     return SourceLocation(file, frame.lineno)
-    return (function_location(function) if function is not None else None) or SourceLocation(
-        path, 1
-    )
+    fallback = function_location(at) if callable(at) else at
+    return fallback or SourceLocation(path, 1)
 
 
 _PACKAGE = Path(__file__).resolve().parents[1]

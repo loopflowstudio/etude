@@ -780,6 +780,24 @@ def test_check_locates_import_failures_in_the_game_process(
     ]
 
 
+def test_check_points_to_play_when_the_probe_cannot_find_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = "check_missing_play"
+    file, _, _ = _import_experiment(
+        tmp_path, module=module, agents="load=load, build=build", build_import="pass"
+    )
+    game = tmp_path / f"{module}.py"
+    source = game.read_text()
+    play_line = source.splitlines().index("async def play(match, agents):") + 1
+    game.write_text(source + f"\nif os.getpid() != {os.getpid()}: del play\n")
+
+    assert main(["check", str(file), "--format", "json"]) == 1
+    (issue,) = json.loads(capsys.readouterr().out)["issues"]
+    assert (issue["file"], issue["line"]) == (str(game), play_line)
+    assert "has no attribute 'play'" in issue["message"]
+
+
 def _planned_experiment(tmp_path: Path) -> Path:
     (tmp_path / "check_planned_game.py").write_text(
         dedent("""\

@@ -32,7 +32,6 @@ def read_training_jobs(
     path: Path,
     given: Sequence[str] = (),
     *,
-    help: bool = False,
     experiment: str | None = None,
     local: bool = False,
     state: ExperimentState | None = None,
@@ -46,30 +45,16 @@ def read_training_jobs(
 
     if function is None:
         function = read_experiment(path).training
-    if not callable(function):
+    if function is None:
         raise LauncherError(
             f"{path.name}: define training_jobs() returning jobs or run requests",
             fix="def training_jobs():\n    return TrainingJob(...)",
         )
     with declaration(path, function):
         signature = inspect.signature(function)
-        job_app = _training_command(path, function, signature)
-        try:
-            command = get_command(job_app)
-        except RuntimeError as error:
-            raise LauncherError(
-                f"training_jobs() options: {error}",
-                fix="annotate file options with a command-line type such as str, int, float or bool",
-                at=function,
-            ) from error
-    parsed = command(
-        args=["--help"] if help else list(given),
-        prog_name=f"{path.name} parameters",
-        standalone_mode=False,
-    )
-    if help:
-        return []
-    # Outside help, Typer returns the options callback's typed arguments.
+        command = _training_command(path, function, signature)
+    # Usage errors belong to the CLI. The options callback returns its typed kwargs.
+    parsed = command(args=list(given), prog_name=f"{path.name} parameters", standalone_mode=False)
     arguments = cast(dict[str, object], parsed)
     params = {
         name: value
@@ -129,9 +114,18 @@ def read_training_jobs(
         return expand_runs(normalized, params=params)
 
 
+def show_training_options(path: Path, *, include_training: bool = True) -> None:
+    """Read the file for help without running its training declaration."""
+    function = read_experiment(path).training
+    if function is not None and include_training:
+        with declaration(path, function):
+            command = _training_command(path, function, inspect.signature(function))
+        command(args=["--help"], prog_name=f"{path.name} parameters", standalone_mode=False)
+
+
 def _training_command(
     path: Path, function: Callable[..., object], signature: inspect.Signature
-) -> typer.Typer:
+) -> Callable[..., object]:
     """Parse the authored options with Typer. The caller supplies experiment state separately."""
     hints = typing.get_type_hints(function)
     reserved = {
@@ -193,7 +187,14 @@ def _training_command(
         rich_markup_mode=None, pretty_exceptions_enable=False, add_completion=False
     )
     job_app.command()(options)
-    return job_app
+    try:
+        return get_command(job_app)
+    except RuntimeError as error:
+        raise LauncherError(
+            f"training_jobs() options: {error}",
+            fix="annotate file options with a command-line type such as str, int, float or bool",
+            at=function,
+        ) from error
 
 
 def _training_job(value: object, path: Path, function: Callable[..., object]) -> Job:

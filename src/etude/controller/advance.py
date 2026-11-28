@@ -220,8 +220,7 @@ def advance(
     stopped_runs: set[str] = set()
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
     groups: dict[str, list[_PendingEvaluation]] = {}
-    for evaluation in jobs:
-        recorded = evaluation.recorded()
+    for evaluation, recorded in zip(jobs, tournaments, strict=True):
         found = played(
             evaluation.tournament,
             experiment=experiment.name,

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import shlex
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import nullcontext, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
@@ -36,7 +36,7 @@ from etude.errors import (
     SourceLocation,
     function_location,
 )
-from etude.eval.records import RoundRobin
+from etude.eval.records import Match, RoundRobin
 from etude.eval.tournament import StoredRuns, played
 from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import Evaluation, ExperimentState, evaluation_group
@@ -192,18 +192,12 @@ def _plan_evaluations(
         return
     stored = StoredRuns.read(state.experiment, listing) if listing is not None else None
     with declaration(file, evaluate):
-        lines = (
-            state.lines
-            if listing is None
-            else read_tournament_lines(
-                listing, state, (job.recorded() for job in jobs), include_standing=False
-            )
-        )
-        for job in jobs:
-            matches = None
-            if stored is not None:
-                recorded = job.recorded()
-                matches = played(
+        pending: Iterable[Sequence[Match] | None]
+        if listing is not None:
+            tournaments = [job.recorded() for job in jobs]
+            lines = read_tournament_lines(listing, state, tournaments, include_standing=False)
+            pending = (
+                played(
                     recorded.tournament,
                     experiment=state.experiment,
                     checkpoints=recorded.checkpoints,
@@ -211,6 +205,13 @@ def _plan_evaluations(
                     lines=lines,
                     runs=stored,
                 ).new
+                for recorded in tournaments
+            )
+        else:
+            lines = state.lines
+            # None lets lower() schedule every match in a first launch.
+            pending = [None] * len(jobs)
+        for job, matches in zip(jobs, pending, strict=True):
             lowered = job.lower(state, matches, lines)
             require_checkout(lowered, evaluate)
             (spec,) = evaluation_group(lowered).evaluations

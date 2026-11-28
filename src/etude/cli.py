@@ -65,15 +65,13 @@ def check_experiment(
     """Validate an experiment file offline before launching it."""
     file = _experiment_file(ctx, file, help)
     # Entry points load only the command being run.
-    from etude.controller.check import show_check
-    from etude.controller.declarations import read_training_jobs
-    from etude.controller.experiment import read_experiment
-
     if help:
-        definition = read_experiment(file, experiment=experiment)
-        if definition.training is not None:
-            read_training_jobs(file, help=True, function=definition.training)
+        from etude.controller.declarations import show_training_options
+
+        show_training_options(file)
         return
+    from etude.controller.check import show_check
+
     raise typer.Exit(
         show_check(file, ctx.args, experiment=experiment, source=source, format=format)
     )
@@ -173,22 +171,23 @@ def _submit(
     retry_failed: bool = False,
 ) -> None:
     file = _experiment_file(ctx, file, help)
+    # File help only needs the declaration parser.
+    if help:
+        from etude.controller.declarations import show_training_options
+
+        show_training_options(file)
+        return
     import time
     from decimal import Decimal, InvalidOperation
 
     from etude.controller.advance import advance, source_for
-    from etude.controller.declarations import read_training_jobs, require_training_options
+    from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
     from etude.spec import Until
     from etude.storage import storage_from_uri
 
     definition = read_experiment(file, experiment=experiment)
-    if not help:
-        require_training_options(ctx.args, definition)
-    if help:
-        if callable(definition.training):
-            read_training_jobs(file, ctx.args, help=True, function=definition.training)
-        return
+    require_training_options(ctx.args, definition)
     require_jobs(definition)
     if until is not None and not resume:
         raise LauncherError("--until needs --resume")
@@ -377,8 +376,7 @@ def smoke_experiment(
     file = _experiment_file(ctx, file, help)
     from typing import cast
 
-    from etude.controller.declarations import read_training_jobs
-    from etude.controller.experiment import read_experiment
+    from etude.controller.declarations import show_training_options
     from etude.controller.smoke import STEPS, Step, smoke_file
     from etude.storage import storage_from_uri
 
@@ -387,9 +385,7 @@ def smoke_experiment(
     if unknown:
         raise typer.BadParameter(f"--step is train, eval or report, not {', '.join(unknown)}")
     if help:
-        definition = read_experiment(file)
-        if "train" in steps and definition.training is not None:
-            read_training_jobs(file, help=True, function=definition.training)
+        show_training_options(file, include_training="train" in steps)
         return
     smoke_file(
         file,
