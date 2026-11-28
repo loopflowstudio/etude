@@ -290,15 +290,15 @@ their library; each game process keeps one thread.
 and detected hardware, without a separate topology switch. Probe without
 importing the loader or its framework. The loader owns placement and GPU memory.
 Shared inference leaves a core for the agent process when possible. Pending
-matches and remaining host memory bound the process count. With `play`, shared
-inference divides `max_batch` by the count of checkpoint-using game processes.
-Direct checkpoint inference gives each process up to `max_batch` matches, and
-code-only `play` uses one match per process. Budget inference threads and
-checkpoint memory using the number of processes started. `play_many`
-requests work for its free slots.
+matches and remaining host memory bound the process count. In either play
+mode, a checkpoint tournament caps each process's fair share at `max_batch`
+matches. Code-only `play` uses one match per process. Size inference threads
+from the processes started and divide direct checkpoint memory among the
+processes that load checkpoints. `play_many` requests work for its free slots.
 Empty processes share pending matches. Refills account for held matches.
 A process holding nothing is granted at least one while grants are open
-and work remains.
+and work remains. Once pending work is exhausted or the run stops, the next
+grant closes that stream to further requests while held matches can finish.
 Cap merged shared forwards at `max_batch`. Split oversized requests with one
 input per row and preserve their reply order. Opaque oversized inputs run
 alone. An absent or undeclared accelerator plays direct. Skip the probe for

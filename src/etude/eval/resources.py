@@ -148,7 +148,7 @@ def _detect_accelerator() -> Accelerator | _Unavailable:
 
 @dataclass(frozen=True)
 class ExecutionPlan:
-    """Process topology and per-owner checkpoint-byte budget for one eval group.
+    """Process topology and total checkpoint memory for one eval group.
 
     `threads` is each inference owner's thread budget: the shared agent process's
     in shared mode, and each game process's (always one) in direct mode.
@@ -167,10 +167,6 @@ class ExecutionPlan:
     @property
     def threads(self) -> int:
         return max(1, self.cpus - self.processes) if self.shared else 1
-
-    @property
-    def checkpoint_bytes(self) -> int:
-        return self.checkpoint_memory if self.shared else self.checkpoint_memory // self.processes
 
 
 def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:

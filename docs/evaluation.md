@@ -185,18 +185,17 @@ loader, or `("cpu",)` for direct inference without a probe. Etude drops
 With a matching accelerator, game processes send their pending calls in one
 message to a shared agent process, which merges ready requests by checkpoint
 up to `max_batch` rows and writes observations to `artifacts/agents/batches.json`.
-Without a matching accelerator, each game process caches its own checkpoints,
-uses one model-library thread, and gets a share of the checkpoint allowance
-(half of host memory by default). Both modes split oversized requests with one
-input per row and return one ordered reply.
+Without a matching accelerator, each checkpoint-using game process caches its
+own checkpoints, uses one model-library thread, and gets a share of the
+checkpoint allowance (half of host memory by default). Both modes split
+oversized requests with one input per row and return one ordered reply.
 
 Pending matches, CPUs and available host memory bound the game process count.
 An async `play` panel can start a process per available game core even when
 its pending matches fit into one inference batch.
-With `play`, shared inference divides `max_batch` across game processes
-using checkpoints and rounds up. Direct checkpoint inference gives each
-process up to `max_batch` matches. Shared inference leaves a core for the
-agent process when possible.
+In both play modes, a checkpoint tournament gives each process its current
+share of matches, capped at `max_batch` in either inference mode. Shared
+inference leaves a core for the agent process when possible.
 The startup line shows the process and thread counts, the inference mode and
 its reason, and the initial `target_matches` for each play mode.
 
@@ -267,7 +266,8 @@ the generator yields it.
   process's current share and checkpoint match limit. After an empty grant,
   keep stepping held matches, yield finished outcomes, and request more
   matches when slots free up. An empty grant for `n > 0` ends the stream
-  when you hold no matches.
+  when you hold no matches. A grant that exhausts pending work lets subsequent
+  requests return immediately while you finish held matches.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so the agent process never merges calls past
   `max_batch` rows and reports real row counts. A single pre-collated call
@@ -312,19 +312,20 @@ are retained, and matches that were never granted remain pending. Etude reports
 `eval_startup_failed` when a game process fails before receiving its first match.
 A stream error with no match failure to record reports `eval_stream_failed`.
 Infrastructure failures retry, and ordinary failed matches require
-`--retry-failed`. A forward that raises `RetryRequested` interrupts the run
-for retry. An ordinary forward failure raises
-`ForwardError` (with `.checkpoint` naming the checkpoint key) at the awaiting
-call. In shared inference, a game process sends each checkpoint's calls from
-one event-loop turn as one request, so a serialization error in one input or
-output raises a non-retryable `ForwardError` at every call in that request.
-Other checkpoints, other turns and other processes continue. A lost connection interrupts the
-group and leaves unfinished matches eligible for retry.
+`--retry-failed`. A retryable checkpoint load or an escaping `RetryRequested`
+interrupts the group and leaves unfinished matches eligible for retry. An
+ordinary forward failure raises `ForwardError` (with `.checkpoint` naming the
+checkpoint key) at the awaiting call. In shared inference, a game process sends
+each checkpoint's calls from one event-loop turn as one request, so a
+serialization error in one input or output raises a non-retryable `ForwardError`
+at every call in that request. Other checkpoints, turns and processes continue.
+A lost connection interrupts the group and leaves unfinished matches eligible
+for retry.
 Etude records a failed match even when `play` catches `ForwardError`.
 An explicit retry or cancellation still leaves the match eligible for retry.
 In `play_many`, catch `ForwardError`, drop affected slots and yield `(match,
-error)` while unrelated matches complete. A checkpoint load failure applies
-to unfinished matches seating
+error)` while unrelated matches complete. An ordinary checkpoint load failure
+applies to unfinished matches seating
 that checkpoint, including matches that yield fallback tables.
 [Limits](limits.md) covers process, event-loop and API side effects.
 

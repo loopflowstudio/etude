@@ -334,10 +334,7 @@ class _Forwarder:
             if error.checkpoint not in self._failed_loads:
                 self._failed_loads.add(error.checkpoint)
                 self._loading_failures.append(result)
-        elif result.retry:
-            batch.deliver(RetryRequested(str(error)))
-            return
-        batch.deliver(error)
+        batch.deliver(RetryRequested(str(error)) if result.retry else error)
 
     def _flush(self) -> None:
         pending, self._pending = self._pending, {}
@@ -480,7 +477,7 @@ async def _serve_stream(
         stream = (
             cast(Callable[[MatchStream], _Outcomes], play)(source)
             if game.streaming
-            else _drive_play(cast(Play, play), source, source.target_matches)
+            else _drive_play(cast(Play, play), source, game.max_batch if forwarder else 1)
         )
         async with aclosing(stream):
             async for match, outcome in stream:

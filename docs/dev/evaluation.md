@@ -140,20 +140,21 @@ with evaluating(
   functions or rule types binds each game process to one tournament while
   sharing one GPU agent process. Process count is bounded by pending matches,
   CPUs (leaving one core for the shared agent process when present) and memory.
-  For `play`, shared inference divides `max_batch` by the number of game
-  processes using checkpoints and rounds up. Direct checkpoint inference allows
-  up to `max_batch` matches per process. Code-only `play` uses one match at a
-  time per process and bypasses the shared agent.
+  Both play modes cap each process's share at `max_batch` matches in checkpoint
+  tournaments. Code-only `play` uses one match at a time per process and bypasses
+  the shared agent.
   Pending forwards flush on a zero-delay loop barrier.
-  The inference thread and checkpoint budgets use the count of processes
-  started for the panel. The startup line gives the initial `target_matches`
-  for each play mode. `play_many` grants and hints cap held matches at
-  `max_batch` in checkpoint tournaments.
+  Inference threads use the count of processes started for the panel. Direct
+  checkpoint memory is shared by the processes that load checkpoints. A new
+  group of direct caches can divide that memory again after the previous
+  caches exit. The startup line gives the initial `target_matches` for each
+  play mode. `play` refills to its current share as peers finish.
   Both play modes request grants after loading and setting up the callback.
   Grants share unfinished matches across processes, accounting for matches
   already held and pending work for empty processes. An empty process that
   asks for work receives at least one while grants are open and work remains.
-  An empty grant leaves the stream open while the process holds matches.
+  A grant closes the stream to further requests when pending work is exhausted
+  or the run stops. The process can still finish held matches.
   Per-process diagnostics are written to
   `game-{pid}.json`, and shared agent runs record batch row counts and stage
   timings in `batches.json`. The agent closes the batch array on SIGTERM.

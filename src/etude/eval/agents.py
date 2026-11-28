@@ -325,7 +325,7 @@ def running_agents(
             definition.load,
             checkout,
             definition.max_batch,
-            plan.checkpoint_bytes,
+            plan.checkpoint_memory,
             plan.threads,
             child,
             resources,
