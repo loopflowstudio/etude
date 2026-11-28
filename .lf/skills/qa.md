@@ -92,6 +92,13 @@ uv run etude report experiment.py
 uv run etude smoke experiment.py
 ```
 
+Run `uv run etude check experiment.py` before training and
+`uv run etude check experiment.py --source home/track` after each step (the
+runs directory is `$ETUDE_HOME/track`, not `track/runs`). For broken variants,
+commit them into the lab and read exit status with `PIPESTATUS`, not through a
+`| tail` pipe. `check` on a CPU loader skips the import probe; the prototype's
+loader declares no devices, so on this Mac it probes as `metal`.
+
 Require one finished training run (`experiment/coin@0`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
