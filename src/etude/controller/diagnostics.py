@@ -53,7 +53,7 @@ def _declaration_error(
     # Etude's records are Pydantic models; only their constructors refuse positional
     # arguments with this text, so an author's own arity mistake gets no invented fix.
     fix = (
-        "pass fields by name, such as TrainingJob(name='base', ...)"
+        "pass each field by name, as field=value"
         if isinstance(error, TypeError) and str(error).startswith("BaseModel.__init__()")
         else None
     )

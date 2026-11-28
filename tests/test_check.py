@@ -224,6 +224,12 @@ def test_check_distinguishes_unchecked_input_syntax_and_local_recipes(
     assert "local recipe" in capsys.readouterr().out
     assert main(["check", str(file), "--format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["kind"] == "local_recipe"
+    assert main(["launch", str(file), "--help"]) == 0
+    assert "Usage" in capsys.readouterr().out
+    assert main(["eval", str(file)]) == 1
+    assert f"etude: {file}:1: define eval_jobs(state) to play matches here" in (
+        capsys.readouterr().err
+    )
 
 
 def test_check_and_launch_place_a_file_without_declarations_once(
@@ -537,7 +543,7 @@ def test_check_offers_named_fields_only_for_positional_record_arguments(
     for call, fix in (
         (
             'TrainingJob("base")',
-            "  fix: pass fields by name, such as TrainingJob(name='base', ...)",
+            "  fix: pass each field by name, as field=value",
         ),
         ("helper(1, 2)", None),
     ):

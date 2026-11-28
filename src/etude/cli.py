@@ -185,11 +185,11 @@ def _submit(
     definition = read_experiment(file, experiment=experiment)
     if not help:
         require_training_options(ctx.args, definition)
-    require_jobs(definition)
     if help:
         if callable(definition.training):
             read_training_jobs(file, ctx.args, help=True, function=definition.training)
         return
+    require_jobs(definition)
     if until is not None and not resume:
         raise LauncherError("--until needs --resume")
     if resume and quote:
@@ -546,11 +546,11 @@ def eval_experiment(
     import time
 
     from etude.controller.advance import advance
-    from etude.controller.experiment import read_experiment, require_jobs
+    from etude.controller.experiment import read_experiment, require_eval
     from etude.storage import default_root, storage_from_uri
 
     definition = read_experiment(file, experiment=experiment)
-    require_jobs(definition)
+    require_eval(definition)
     storage = storage_from_uri(source or default_root())
     try:
         while True:

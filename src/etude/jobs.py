@@ -284,7 +284,7 @@ class ExperimentState:
         for each in self.runs:
             if each.name == name.removeprefix(self.experiment + "/"):
                 return each
-        raise EtudeError("run_not_found", 404) from ValueError(name)
+        raise EtudeError("run_not_found", 404, detail=name)
 
     def policy(self, key: PolicyKey) -> Policy:
         if key.experiment is not None and key.experiment != self.experiment:

@@ -44,8 +44,6 @@ def read_training_jobs(
     `local` reads declarations for training here, without rental or git requirements.
     """
 
-    if path.suffix != ".py":
-        raise LauncherError("experiment files must be Python (.py), defining training_jobs()")
     if function is None:
         function = read_experiment(path).training
     if not callable(function):

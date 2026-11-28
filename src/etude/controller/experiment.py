@@ -95,3 +95,13 @@ def require_jobs(experiment: Experiment) -> None:
             fix="def training_jobs():\n    return TrainingJob(...)",
             at=SourceLocation(experiment.file, 1),
         )
+
+
+def require_eval(experiment: Experiment) -> None:
+    if experiment.eval is None:
+        assert experiment.file is not None
+        raise LauncherError(
+            "define eval_jobs(state) to play matches here",
+            fix="def eval_jobs(state: ExperimentState):\n    return EvalJob(...)",
+            at=SourceLocation(experiment.file, 1),
+        )
