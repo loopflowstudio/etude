@@ -142,22 +142,22 @@ with evaluating(
     checkpoint reservation. Both accelerators cap the number of game processes
     at `max_batch`.
   - In direct inference (`bus="local"`), each process can serve the tournament
-    queues in turn and keeps its cache across streams. Direct copies share the
-    checkpoint reservation and use `max(1, (cpus - processes) // processes)`
-    inference threads each. Process count is capped so each cache can fit the
+    queues in turn and keeps its cache across streams. Processes that can hold
+    a direct cache share the checkpoint reservation. Direct copies use
+    `max(1, (cpus - processes) // processes)` inference threads each.
+    Process count is capped so each cache can fit the
     largest pending match's known checkpoint bytes, with a one-process floor.
   - Code-only games (`bus=None`) use one thread per game process and skip the
     accelerator probe.
 
   Each game process has one event loop and serves one assigned tournament
   stream at a time. Async `play` flushes forwards on a zero-delay loop
-  barrier. It sizes each stream's concurrency from its
-  tournament's match share. Shared `play` caps the share at
-  `ceil(max_batch / processes)`. Direct checkpoint `play` caps it at
-  `max_batch`, and code-only `play` runs one match per process and bypasses
+  barrier. It refills up to its tournament's current match share. Both play
+  modes cap that share at `max_batch` for checkpoint tournaments.
+  Code-only `play` runs one match per process and bypasses
   the shared agent. Checkpoint `play_many` sizes for one process per
   `max_batch` matches on CPU and one per `min(2, max_batch)` matches on an
-  accelerator, rounded up. Code-only groups size for one process per match.
+  accelerator, rounded up. Code-only tournaments size for one process per match.
   Both play modes request their first matches after loading and setting up
   the callback. Active streams without held matches already cover part of the
   pending demand. A free process goes to the tournament with unmet demand and
@@ -165,16 +165,14 @@ with evaluating(
   Existing processes take new assignments before Etude spawns more. Each
   `play_many` generator submits forwards on the call and requests matches for
   its free slots.
-  Both play modes use the same share calculation and `Placement.match_limit`
-  for targets and grants.
-  For `play_many`, `max_batch` caps the hint and each grant when a loader is
-  declared. The startup line shows the targets given to the initial streams.
+  Both play modes use the same share calculation for targets and grants. The
+  startup line shows the targets given to the initial streams.
   Shares account for held matches and split pending work among empty
-  processes, including those still starting. A positive request receives at
-  least one while grants are open and work remains, even if the requesting
-  process already holds its share. Only processes serving that tournament count
-  toward grant shares.
-  The last grant closes the stream's requests locally, even if it includes matches.
+  processes, including those still starting. An empty process asking for work
+  receives at least one while grants are open and work remains. A process at
+  its share can take again after finishing a held match. Only processes serving
+  that tournament count toward grant shares. The last grant closes the
+  stream's requests locally while held matches finish.
   Both play modes share the agent process for checkpoint inference.
   Per-process diagnostics go to `artifacts/agents/game-{pid}.json`
   (`GameReport` with `tournaments: tuple[str, ...]`), keeping a game-thread-filtered

@@ -35,7 +35,7 @@ from etude.eval.agents import (
     Answer,
     CheckpointRequest,
     ForwardError,
-    _forward_error,
+    _ForwardFailure,
     _Message,
     decode_requests,
     encode_answer,
@@ -552,7 +552,7 @@ class LocalForwardBus:
         self._startup: asyncio.Future[Exception | None] = self._loop.create_future()
         self._inbox: queue.SimpleQueue[_LocalMessage] = queue.SimpleQueue()
         self._bound: set[str] = set()
-        self._book = _FlightBook(_forward_error)
+        self._book = _FlightBook(_ForwardFailure)
         report_path = None if artifacts is None else artifacts / f"batches-{os.getpid()}.json"
         self._thread = threading.Thread(
             target=_inference_loop,

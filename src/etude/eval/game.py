@@ -30,6 +30,7 @@ from collections.abc import (
 )
 from contextlib import aclosing, contextmanager, suppress
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache, partial
 from multiprocessing.connection import Connection
@@ -42,7 +43,7 @@ from pydantic import Field
 
 from etude.call import Function
 from etude.errors import RetryRequested, explain
-from etude.eval.agents import Forward, ForwardError, SocketForwardBus
+from etude.eval.agents import Forward, ForwardError, SocketForwardBus, _ForwardFailure
 from etude.eval.bus import BusReport, ForwardBus, ForwardCall
 from etude.eval.composition import build_agents
 from etude.eval.records import Match, _MatchConfig
@@ -190,19 +191,23 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         self._build = build
         self._target_matches = target_matches
         self._drained = False
+        self._take_lock = asyncio.Lock()
         self._held: dict[int, _TakenMatch] = {}
 
     @property
     def target_matches(self) -> int:
-        """Suggested matches to hold at once in this process, capped at `max_batch` with a loader."""
+        """Suggested matches to hold at once, capped at `max_batch` for checkpoint tournaments."""
         return self._target_matches
 
     async def take(self, count: int) -> list[tuple[Match[_MatchConfig], Sequence[object]]]:
-        """Request up to `count` pending matches and their built seat agents."""
-        if count <= 0 or self._drained:
+        """Request up to `count` matches. An empty grant can leave held matches to play."""
+        if count <= 0:
             return []
-        grant = await self._request(count)
-        self._drained = grant.drained
+        async with self._take_lock:
+            if self._drained:
+                return []
+            grant = await self._request(count)
+            self._drained = grant.drained
         seats: list[tuple[Match[_MatchConfig], Sequence[object]]] = []
         for match in grant.matches:
             if self._kind is Match:
@@ -424,17 +429,22 @@ class _Forwarder:
             return
         raised = bus_future.exception()
         if raised is not None:
-            if (
-                isinstance(raised, ForwardError)
-                and raised.loading
-                and raised.checkpoint not in self._failed_checkpoints
-            ):
-                self._failed_checkpoints.add(raised.checkpoint)
-                self._loading_failures.append(
-                    CheckpointFailure(raised.checkpoint, str(raised), raised.retry)
+            if isinstance(raised, _ForwardFailure):
+                checkpoint = raised.checkpoint
+                if raised.outcome.loading and checkpoint not in self._failed_checkpoints:
+                    self._failed_checkpoints.add(checkpoint)
+                    self._loading_failures.append(
+                        CheckpointFailure(checkpoint, str(raised), raised.outcome.retry)
+                    )
+                raised = (
+                    RetryRequested(str(raised))
+                    if raised.outcome.retry
+                    else ForwardError(checkpoint, str(raised))
                 )
             for call in chunk:
-                call.fail(raised)
+                call.fail(
+                    copy(raised) if isinstance(raised, (ForwardError, RetryRequested)) else raised
+                )
             return
         outputs = bus_future.result()
         offset = 0
@@ -461,9 +471,9 @@ def _portable_error(error: BaseException) -> BaseException:
 async def _drive_play(
     play: Callable[[Match, Sequence[object]], Awaitable[Tables | Result]],
     matches: MatchStream,
+    concurrency: int,
 ) -> _Outcomes:
     """Run async `play` tasks up to the stream's slot count and backfill each slot."""
-    concurrency = matches.target_matches
     active: dict[asyncio.Task[Tables | Result], Match] = {}
 
     async def run_one(match: Match, agents: Sequence[object]) -> Tables | Result:
@@ -471,9 +481,11 @@ async def _drive_play(
         token = _match_errors.set(errors)
         try:
             result = await play(match, agents)
-        except BaseException:
+        except RetryRequested:
+            raise
+        except Exception:
             if errors:
-                raise errors[0]
+                raise errors[0] from None
             raise
         finally:
             _match_errors.reset(token)
@@ -491,7 +503,11 @@ async def _drive_play(
             done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
             for task in [t for t in active if t in done]:
                 match = active.pop(task)
-                error = task.exception()
+                error = (
+                    RetryRequested("game task was cancelled")
+                    if task.cancelled()
+                    else task.exception()
+                )
                 yield match, task.result() if error is None else _PlayFailure(error)
     finally:
         for task in active:
@@ -599,7 +615,6 @@ async def _serve_streams(
     bus_report = BusReport()
     forwarder: _Forwarder | None = None
     outcomes_sent = 0
-    take_lock = asyncio.Lock()
     drained = Grant(matches=(), drained=True)
     tournaments: list[str] = []
     modules: dict[str, None] = {}
@@ -618,15 +633,8 @@ async def _serve_streams(
             # futures settle before process exit.
             await asyncio.sleep(0)
 
-    def drain_failures(error: BaseException | None = None) -> tuple[CheckpointFailure, ...]:
-        drained = forwarder.drain_loading_failures() if forwarder else ()
-        if (
-            isinstance(error, ForwardError)
-            and error.loading
-            and not any(failure.checkpoint == error.checkpoint for failure in drained)
-        ):
-            return (*drained, CheckpointFailure(error.checkpoint, str(error), error.retry))
-        return drained
+    def drain_failures() -> tuple[CheckpointFailure, ...]:
+        return forwarder.drain_loading_failures() if forwarder else ()
 
     def make_report() -> GameReport:
         return GameReport(
@@ -656,18 +664,17 @@ async def _serve_streams(
 
     async def request_grant(count: int) -> Grant:
         nonlocal pending_grant
-        async with take_lock:
-            if parent_closed:
-                return drained
-            future: asyncio.Future[Grant] = loop.create_future()
-            pending_grant = future
-            try:
-                pipe.send(Take(count))
-                return await future
-            except (EOFError, OSError):
-                return drained
-            finally:
-                pending_grant = None
+        if parent_closed:
+            return drained
+        future: asyncio.Future[Grant] = loop.create_future()
+        pending_grant = future
+        try:
+            pipe.send(Take(count))
+            return await future
+        except (EOFError, OSError):
+            return drained
+        finally:
+            pending_grant = None
 
     starting = True
     loop.add_reader(pipe.fileno(), on_pipe_readable)
@@ -752,7 +759,9 @@ async def _serve_streams(
                             play,
                         )(source)
                         if spec.streaming
-                        else _drive_play(cast(Play, play), source)
+                        else _drive_play(
+                            cast(Play, play), source, max_batch if spec.uses_checkpoints else 1
+                        )
                     )
                     setup_failed = False
                     async with aclosing(stream):
@@ -780,7 +789,7 @@ async def _serve_streams(
                                     result=result,
                                     seconds=elapsed,
                                     error=_portable_error(error) if error is not None else None,
-                                    loading_failures=drain_failures(error),
+                                    loading_failures=drain_failures(),
                                     refused=refused,
                                 )
                             )

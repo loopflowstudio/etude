@@ -1702,7 +1702,7 @@ def test_undecodable_reply_fails_only_its_call(transport: _Transport) -> None:
             )
             with pytest.raises(ForwardError, match="fixture decode error") as info:
                 await asyncio.wait_for(broken, timeout=5)
-            assert info.value.checkpoint == cp.key and not info.value.retry
+            assert info.value.checkpoint == cp.key
             assert "topsecret" not in str(info.value)
             assert arr.flags.writeable
             assert await asyncio.wait_for(healthy, timeout=5) == [7]
@@ -1719,7 +1719,9 @@ def test_undecodable_request_fails_only_its_call(
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
     monkeypatch.setattr("etude.eval.resources._detect_accelerator", lambda: "cuda")
     definition = Agents(load=_identity_load).plain(None)
-    placement = place((TournamentQueue(2, streaming=True),), loader=definition, checkpoints=True)
+    placement = place(
+        (TournamentQueue(2, streaming=True, uses_checkpoints=True),), loader=definition
+    )
     cp = checkpoint("bad_request").checkpoint
     other = checkpoint("other_request").checkpoint
 
@@ -1740,7 +1742,7 @@ def test_undecodable_request_fails_only_its_call(
                 ForwardError, match="agent request failed to decode: .*fixture decode error"
             ) as info:
                 await asyncio.wait_for(bad, timeout=5)
-            assert info.value.checkpoint == cp.key and not info.value.retry
+            assert info.value.checkpoint == cp.key
             assert "topsecret" not in str(info.value)
             [output] = await asyncio.wait_for(pending, timeout=5)
             np.testing.assert_array_equal(output, arr)

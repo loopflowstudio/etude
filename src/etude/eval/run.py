@@ -244,13 +244,13 @@ class EvalRun(Run):
     def _record_failure(
         self, scheduled: Sequence[Match], error: BaseException
     ) -> EtudeError | RetryRequested:
-        if isinstance(error, ForwardError) and error.loading:
+        if isinstance(error, ForwardError):
             detail = str(error)
         elif isinstance(error, subprocess.SubprocessError):
             detail = explain(error)
         else:
             detail = f"{type(error).__name__}: {error}"
-        retry = isinstance(error, RetryRequested) or isinstance(error, ForwardError) and error.retry
+        retry = isinstance(error, RetryRequested)
         for match in scheduled:
             self._stage_failure(match, detail, retry=retry)
         if scheduled:
@@ -553,20 +553,17 @@ class Playing:
         unfed: int,
         total_held: int,
         held: int = 0,
-        limit: int | None = None,
     ) -> int:
-        """Split first grants among empty peers, including those still starting.
-
-        While matches remain, a stream can take at least one even if it
-        already holds its share.
-        """
+        """Size a grant from unfinished work, leaving pending matches for empty peers."""
         pending = len(self.pending)
         share = math.ceil((pending + total_held) / processes)
         if not held:
             share = min(share, math.ceil(pending / unfed))
-        if limit is not None:
-            pending = min(pending, limit)
-        return min(pending, max(1, share - held))
+        if self.uses_checkpoints:
+            share = min(share, self.agent_loader.max_batch)
+        elif not self.streaming:
+            share = min(share, 1)
+        return min(pending, max(0, share - held))
 
     def grant(
         self,
@@ -576,11 +573,10 @@ class Playing:
         unfed: int = 1,
         held: int = 0,
         total_held: int = 0,
-        limit: int | None = None,
     ) -> tuple[Match, ...]:
         """Grant up to the stream's share of unfinished matches."""
         share = self.available_share(
-            processes=processes, unfed=unfed, held=held, total_held=total_held, limit=limit
+            processes=processes, unfed=unfed, held=held, total_held=total_held
         )
         count = min(count, share)
         granted: list[Match] = []
@@ -614,13 +610,8 @@ class Playing:
         if not affected:
             return
         self._remember_failure(
-            RetryRequested(failure.error)
-            if failure.retry
-            else EtudeError("match_failed", 500, detail=failure.error)
+            self.run._record_failure(affected, ForwardError(failure.checkpoint, failure.error))
         )
-        for match in affected:
-            self.run._stage_failure(match, failure.error, retry=failure.retry)
-        self.run._seal()
         self.pending = deque(match for match in self.pending if match.key not in self.run._failed)
 
     def fail_matches(
@@ -629,8 +620,6 @@ class Playing:
         """Fail unfinished matches and return whether any failure was recorded."""
         if isinstance(error, RetryRequested):
             raise error
-        if isinstance(error, ForwardError) and error.retry and not error.loading:
-            raise RetryRequested(str(error)) from error
         affected = [
             match
             for match in matches
@@ -673,6 +662,7 @@ class Playing:
 class _GameStream:
     playing: Playing
     held: dict[str, Match] = field(default_factory=dict)
+    received_matches: bool = False
 
     def restore(self) -> None:
         self.playing.pending.extendleft(reversed(self.held.values()))
@@ -704,6 +694,10 @@ def play_together(
     failed_checkpoints: set[str] = set()
 
     def fail_checkpoints(failures: Sequence[CheckpointFailure] = ()) -> None:
+        # A caught load retry must interrupt before fallback outcomes are stored.
+        retry = next((failure for failure in failures if failure.retry), None)
+        if retry is not None:
+            raise RetryRequested(retry.error)
         for failure in failures:
             if failure.checkpoint in failed_checkpoints:
                 continue
@@ -729,9 +723,15 @@ def play_together(
                             sizes[key] = max(sizes.get(key, 0), size)
                     match_bytes = max(match_bytes, sum(sizes.values()))
         placement = place(
-            [TournamentQueue(len(each.pending), streaming=each.streaming) for each in pending],
+            [
+                TournamentQueue(
+                    len(each.pending),
+                    streaming=each.streaming,
+                    uses_checkpoints=each.uses_checkpoints,
+                )
+                for each in pending
+            ],
             loader=agents,
-            checkpoints=any(each.uses_checkpoints for each in pending),
             match_bytes=match_bytes,
         )
         queues = pending
@@ -757,17 +757,8 @@ def play_together(
                             for each in queues
                         ],
                         loader=agents,
-                        checkpoints=False,
                     )
             agent_address = agent_process.address if agent_process is not None else None
-            limits = {
-                id(each): placement.match_limit(
-                    streaming=each.streaming,
-                    uses_checkpoints=each.uses_checkpoints,
-                    max_batch=agents.max_batch if agents.load is not None else None,
-                )
-                for each in queues
-            }
 
             def record_report(child: _GameProcess, report: GameReport | None) -> None:
                 nonlocal warned_imports
@@ -793,6 +784,7 @@ def play_together(
 
             context = multiprocessing.get_context("spawn")
             live: list[_GameProcess] = []
+            grant_error: tuple[_GameProcess, OSError] | None = None
 
             def spawn_one() -> _GameProcess:
                 parent, child_pipe = context.Pipe()
@@ -824,7 +816,7 @@ def play_together(
                     (child.stream.playing,) if child.stream is not None else tuple(child.served)
                 )
 
-            def send(child: _GameProcess, message: Assign | Stop | Grant) -> None:
+            def send(child: _GameProcess, message: Assign | Stop) -> None:
                 try:
                     child.pipe.send(message)
                 except (OSError, EOFError) as error:
@@ -866,6 +858,7 @@ def play_together(
                         TournamentQueue(
                             len(each.pending),
                             streaming=each.streaming,
+                            uses_checkpoints=each.uses_checkpoints,
                             serving=serving[id(each)],
                             unfed=unfed[id(each)],
                         )
@@ -886,7 +879,6 @@ def play_together(
                         processes=serving[key] + count,
                         unfed=unfed[key] + count,
                         total_held=total_held[key],
-                        limit=limits[key],
                     )
                     specs[index] = Assign(
                         tournament=each.tournament,
@@ -921,14 +913,14 @@ def play_together(
                     each._remember_failure(failure, terminal=True)
 
             def handle_message(child: _GameProcess, message: object) -> None:
-                nonlocal stopping
+                nonlocal stopping, grant_error
                 stream = child.stream
                 if isinstance(message, (Done, Fatal)):
-                    fail_checkpoints(message.loading_failures)
                     record_report(child, message.report)
+                    if isinstance(message, Fatal) and isinstance(message.error, RetryRequested):
+                        raise message.error
+                    fail_checkpoints(message.loading_failures)
                     if isinstance(message, Fatal):
-                        if isinstance(message.error, RetryRequested):
-                            raise message.error
                         if stream is not None:
                             fail_stream(stream, message.error)
                             child.served.append(stream.playing)
@@ -950,7 +942,7 @@ def play_together(
                     if not stopping and each.pending and each.run.should_stop:
                         stopping = True
                     granted: tuple[Match, ...] = ()
-                    if not stopping and message.count > 0 and each.pending:
+                    if not stopping and grant_error is None and message.count > 0 and each.pending:
                         peers = [
                             active
                             for peer in live
@@ -962,20 +954,36 @@ def play_together(
                             unfed=sum(not peer.held for peer in peers),
                             held=len(stream.held),
                             total_held=sum(len(peer.held) for peer in peers),
-                            limit=limits[id(each)],
                         )
                         stream.held.update((match.key, match) for match in granted)
-                    send(child, Grant(matches=granted, drained=stopping or not each.pending))
+                        stream.received_matches |= bool(granted)
+                    try:
+                        child.pipe.send(
+                            Grant(
+                                matches=granted,
+                                drained=stopping or grant_error is not None or not each.pending,
+                            )
+                        )
+                    except OSError as error:
+                        if grant_error is None:
+                            grant_error = (child, error)
+                        child.pipe.close()
                 elif isinstance(message, Outcome):
                     held = stream.held
                     # A retry during acceptance still belongs to this grant.
+                    if isinstance(message.error, RetryRequested):
+                        raise message.error
                     fail_checkpoints(message.loading_failures)
                     each.accept(held[message.match_key], message, started)
                     del held[message.match_key]
                 elif isinstance(message, StreamEnd):
                     fail_checkpoints(message.loading_failures)
                     if message.error is not None:
-                        fail_stream(stream, message.error, startup_failed=message.startup_failed)
+                        fail_stream(
+                            stream,
+                            message.error,
+                            startup_failed=message.startup_failed or not stream.received_matches,
+                        )
                     elif stream.held:
                         fail_stream(
                             stream,
@@ -991,7 +999,7 @@ def play_together(
                 else:
                     raise TypeError(f"unexpected game message {type(message).__name__}")
 
-            def receive(child: _GameProcess) -> None:
+            def receive(child: _GameProcess) -> object:
                 try:
                     message = child.pipe.recv()
                 except (EOFError, OSError):
@@ -1002,6 +1010,8 @@ def play_together(
                     except RetryRequested:
                         attribute_failure(child)
                         raise
+                    return message
+                return None
 
             try:
                 initial_targets = assign_ready()
@@ -1043,12 +1053,20 @@ def play_together(
                         raise RetryRequested("evaluation deadline reached before a match completed")
                     for child in live:
                         if not child.pipe.closed and child.pipe in ready:
-                            receive(child)
+                            while not child.pipe.closed and child.pipe.poll():
+                                if isinstance(receive(child), Take):
+                                    break
                     exited = [child for child in live if child.process.sentinel in ready]
                     # Retain buffered outcomes before reporting a game process crash.
                     for child in exited:
                         while not child.pipe.closed and child.pipe.poll():
                             receive(child)
+                    if grant_error is not None:
+                        child, cause = grant_error
+                        attribute_failure(child)
+                        raise RetryRequested(
+                            "game process exited before receiving its match grant"
+                        ) from cause
                     for child in exited:
                         child.process.join()
                         if not child.done or child.process.exitcode != 0:

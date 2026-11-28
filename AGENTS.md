@@ -291,18 +291,19 @@ Shared inference game processes keep one thread each.
 detected hardware and the number of game processes. Probe without
 importing the loader or its framework. The loader owns placement and GPU memory.
 Shared inference leaves a core for the agent process when possible. Pending
-matches and remaining host memory bound the process count. Shared inference
-spreads `play` across processes before dividing `max_batch` among them.
-Direct checkpoint `play` allows up to `max_batch` matches per process.
+matches and remaining host memory bound the process count. Both play modes
+cap each checkpoint process's share at `max_batch` matches.
 Code-only `play` runs one match per process. On CPU, checkpoint `play_many`
 sizes for one process per `max_batch` matches, rounded up. On an accelerator
 it sizes for one process per `min(2, max_batch)` matches, rounded up. Both play
 modes size their targets and grants from their tournament's share of pending
-and held matches across processes, rounded up and reduced by what they hold. Grants
-start after game setup. Empty processes share pending matches. Positive
-requests receive at least one match while grants are open and pending work
-remains. With a loader, `max_batch` caps each `play_many` grant. Mixed groups
-use one placement and share their inference budget.
+and held matches across processes, rounded up and reduced by what they hold.
+Grants start after game setup. Empty processes share pending matches and
+receive at least one for a positive request while work remains and grants are
+open. A stream at its share can receive an empty grant and ask again after
+finishing a held match. A final grant closes requests while held matches
+finish. Mixed groups use one placement, and direct checkpoint memory is sized
+from the processes that can load checkpoints.
 Cap merged forwards at `max_batch`. Split oversized requests with one
 input per row and preserve their reply order. Opaque oversized inputs run
 alone. An absent or undeclared accelerator plays direct. Skip the probe for

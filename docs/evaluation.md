@@ -187,16 +187,14 @@ With a matching accelerator and multiple game processes, the games send
 pending calls to a shared agent process, which merges ready requests by checkpoint
 up to `max_batch` rows and writes observations to `artifacts/agents/batches.json`.
 Both modes split oversized requests with one input per row and return one
-ordered reply. With direct inference, each game process keeps its own
-checkpoint cache and gets a share of the available model-library threads and
-checkpoint allowance (half of host memory by default).
+ordered reply. With direct inference, each game process that uses checkpoints
+keeps its own cache and gets a share of the checkpoint allowance (half of host
+memory by default). Direct inference threads are sized from the process count.
 
 Pending matches, CPUs and available host memory bound the game process count.
-Etude spreads `play` matches across game processes first. Shared inference
-then divides `max_batch` across those processes, rounding up. Direct
-checkpoint inference allows up to `max_batch` matches per process.
 Each tournament sizes its `play` tasks from its own pending matches and
-available processes.
+available processes. Both inference modes cap a checkpoint tournament's share
+at `max_batch` matches per process.
 Shared inference caps the number of game processes at `max_batch` and leaves
 a core for the agent process when possible. The startup line shows the
 inference mode and its reason, process and thread counts, initial `play`
@@ -278,21 +276,20 @@ the generator yields it.
 
 - `matches.target_matches` suggests how many matches this process should hold
   at once. Etude estimates the first grant when it assigns the stream, accounting
-  for matches its peers already hold. The hint is capped at `max_batch` when a
-  loader is declared. Account for the number of games per match when sizing the
+  for matches its peers already hold. The hint is capped at `max_batch` for a
+  checkpoint tournament. Account for the number of games per match when sizing the
   engine's pool.
   Call `await matches.take(n)` once per refill with the total number of free
-  slots to get up to `n` pending `(match, agents)` pairs. With a loader, each
-  grant contains at most `max_batch` matches. Accelerator placement budgets one
+  slots to get up to `n` pending `(match, agents)` pairs. In a checkpoint
+  tournament, a process can hold up to `max_batch` matches. Accelerator placement budgets one
   process per two pending matches, rounded up, or one per match when
   `max_batch=1`. Both play modes first request matches after loading and
   setting up the game code. Etude shares pending
   matches among empty processes on their first take, including peers still
-  starting up. A process that already holds its share can still take at least
-  one while grants are open and work remains. An empty grant for `n > 0` means the
-  tournament queue is drained or the run is stopping. Finish any matches you
-  still hold. Further calls return immediately once that stream receives its
-  final grant.
+  starting up. A request can return empty while you still hold matches. Keep
+  stepping those matches, yield their outcomes, and request more as slots free
+  up. An empty grant for `n > 0` ends the stream when you hold no matches.
+  Further calls return immediately once the stream receives its final grant.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so batching never merges calls past
   `max_batch` rows and reports real row counts. An oversized pre-collated call
@@ -411,7 +408,9 @@ Etude reports `eval_startup_failed` for setup errors and `eval_stream_failed`
 for stream errors with no match failure to record. Ungranted matches remain
 available on resume.
 
-A failed forward raises `ForwardError` at the awaiting call, with the checkpoint
+A retryable checkpoint load or an escaping `RetryRequested` interrupts the
+group and leaves unfinished matches eligible for retry. An ordinary forward
+failure raises `ForwardError` at the awaiting call, with the checkpoint
 key on `.checkpoint`. On either transport, a serialization error in a
 request or reply raises a non-retryable `ForwardError` at each call batched
 into that request. Other requests in the same message or merged forward
@@ -419,7 +418,7 @@ continue. A lost connection interrupts the group and leaves unfinished matches
 eligible for retry. In `play`, Etude records the match as failed even if the game
 catches the error. In `play_many`, catch it to drop affected slots and yield
 `(match, error)` while unrelated matches complete.
-Checkpoint load failures apply to unfinished matches seating that checkpoint,
+Ordinary checkpoint load failures apply to unfinished matches seating that checkpoint,
 including any that yield fallback tables. [Limits](limits.md) covers process,
 event-loop and API side effects.
 

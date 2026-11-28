@@ -53,42 +53,24 @@ class Forward(Protocol):
     ) -> Awaitable[list[object]]: ...
 
 
-def _unpickle_forward_error(
-    checkpoint: str, message: str, retry: bool, loading: bool
-) -> ForwardError:
-    return ForwardError(checkpoint, message, retry=retry, loading=loading)
-
-
 class ForwardError(RuntimeError):
     """A checkpoint load or forward call failed."""
 
-    def __init__(
-        self,
-        checkpoint: str,
-        message: str,
-        *,
-        retry: bool = False,
-        loading: bool = False,
-    ) -> None:
+    def __init__(self, checkpoint: str, message: str) -> None:
         super().__init__(message)
         self.checkpoint = checkpoint
-        self.retry = retry
-        self.loading = loading
 
-    def __reduce__(
-        self,
-    ) -> tuple[Callable[[str, str, bool, bool], ForwardError], tuple[str, str, bool, bool]]:
-        return _unpickle_forward_error, (self.checkpoint, str(self), self.retry, self.loading)
+    def __reduce__(self) -> tuple[type[ForwardError], tuple[str, str]]:
+        return ForwardError, (self.checkpoint, str(self))
 
 
-def _forward_error(outcome: ForwardOutcome) -> ForwardError:
-    assert outcome.error is not None
-    return ForwardError(
-        outcome.checkpoint,
-        outcome.error,
-        retry=outcome.retry,
-        loading=outcome.loading,
-    )
+class _ForwardFailure(ForwardError):
+    """Carry inference failure metadata from a bus reply to the game adapter."""
+
+    def __init__(self, outcome: ForwardOutcome) -> None:
+        assert outcome.error is not None
+        super().__init__(outcome.checkpoint, outcome.error)
+        self.outcome = outcome
 
 
 @dataclass(frozen=True)
@@ -229,7 +211,7 @@ class SocketForwardBus:
     def __init__(self, transport: asyncio.Transport) -> None:
         self._transport = transport
         self._checkpoints: dict[str, CheckpointRef] = {}
-        self._book = _FlightBook(_forward_error)
+        self._book = _FlightBook(_ForwardFailure)
 
     @property
     def flight(self) -> Flight:

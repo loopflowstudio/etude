@@ -154,11 +154,14 @@ class TournamentQueue:
 
     matches: int
     streaming: bool = False
+    uses_checkpoints: bool = False
     serving: int = 0
     unfed: int = 0  # Active processes that hold no matches.
 
     def process_demand(self, streaming_batch: int) -> int:
-        return math.ceil(self.matches / streaming_batch) if self.streaming else self.matches
+        if self.streaming and self.uses_checkpoints:
+            return math.ceil(self.matches / streaming_batch)
+        return self.matches
 
 
 @dataclass(frozen=True)
@@ -170,20 +173,6 @@ class Placement:
     inference_threads: int
     checkpoint_bytes: int
     reason: Inference | Literal["no pending matches"]
-
-    def match_limit(
-        self, *, streaming: bool, uses_checkpoints: bool, max_batch: int | None
-    ) -> int | None:
-        """Cap a stream's initial target and each grant.
-
-        Streaming uses the declared loader's batch size as a grant limit.
-        Async play divides that size only when sharing an inference owner.
-        """
-        if streaming:
-            return max_batch
-        if not uses_checkpoints or max_batch is None:
-            return 1
-        return math.ceil(max_batch / self.processes) if self.bus == "socket" else max_batch
 
     def assignments(
         self, queues: Sequence[TournamentQueue], max_batch: int, *, available: int
@@ -274,7 +263,6 @@ def place(
     queues: Sequence[TournamentQueue],
     *,
     loader: "AgentLoader",
-    checkpoints: bool,
     match_bytes: int = 0,
 ) -> Placement:
     """Allocate one host to the pending async and streaming match queues.
@@ -291,7 +279,8 @@ def place(
             checkpoint_bytes=0,
             reason="no pending matches",
         )
-    inference = _select_inference(loader, checkpoints)
+    checkpoint_matches = sum(queue.matches for queue in queues if queue.uses_checkpoints)
+    inference = _select_inference(loader, checkpoint_matches > 0)
     cpus = available_cpus()
     host_bytes = memory_bytes()
     if inference in ("no loader", "no checkpoints"):
@@ -318,11 +307,14 @@ def place(
     streaming_batch = _streaming_batch(inference, loader.max_batch)
     processes = min(cap, sum(queue.process_demand(streaming_batch) for queue in queues))
     shared = accelerator and processes > 1
+    # A warm direct cache can outlive its checkpoint stream. Every cache that
+    # holds a model has taken at least one distinct checkpoint match.
+    owners = 1 if shared else min(processes, checkpoint_matches)
     return Placement(
         bus="socket" if shared else "local",
         processes=processes,
         inference_threads=max(1, (cpus - processes) // (1 if shared else processes)),
-        checkpoint_bytes=held if shared else held // processes,
+        checkpoint_bytes=held // owners,
         reason=inference,
     )
 

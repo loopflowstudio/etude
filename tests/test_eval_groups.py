@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from decimal import Decimal
@@ -48,7 +49,7 @@ from etude.eval.agents import (
 )
 from etude.eval.batching import Batch, _add_socket_batch, _Batches, _send_peer
 from etude.eval.bus import ForwardCall, ForwardOutcome
-from etude.eval.game import Assign, GameReport, MatchStream, StreamEnd, Take
+from etude.eval.game import Assign, GameReport, Grant, MatchStream, Outcome, StreamEnd, Take
 from etude.eval.loader import AgentLoader
 from etude.eval.match import environment
 from etude.eval.query import _kept_path, statsdb
@@ -58,6 +59,7 @@ from etude.eval.resources import (
     Device,
     Inference,
     Placement,
+    Resources,
     TournamentQueue,
     _detect_accelerator,
     available_cpus,
@@ -695,9 +697,8 @@ def test_place_respects_cpu_pending_and_memory(
         "etude.eval.resources.memory_bytes", lambda: 16 * 1024**3 if cpus >= 16 else 2 * 1024**3
     )
     chosen = place(
-        [TournamentQueue(count) for count in pending],
+        [TournamentQueue(count, uses_checkpoints=agents) for count in pending],
         loader=Agents(load=load, max_batch=max_batch, memory_gb=memory_gb).plain(None),
-        checkpoints=agents,
     )
     assert (
         chosen.bus,
@@ -717,9 +718,8 @@ def test_place_sizes_direct_caches_for_a_match(
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
     placement = place(
-        (TournamentQueue(64),),
+        (TournamentQueue(64, uses_checkpoints=True),),
         loader=Agents(load=load, memory_gb=2).plain(None),
-        checkpoints=True,
         match_bytes=match_mib * 1024**2,
     )
     assert placement.bus == "local"
@@ -780,9 +780,8 @@ def test_cuda_placement_routes_both_play_functions(
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: cpus)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
     chosen = place(
-        [TournamentQueue(count, streaming=streaming) for count in pending],
+        [TournamentQueue(count, streaming=streaming, uses_checkpoints=agents) for count in pending],
         loader=Agents(load=load, max_batch=max_batch, memory_gb=memory_gb).plain(None),
-        checkpoints=agents,
     )
     assert (
         chosen.bus,
@@ -801,8 +800,11 @@ def test_place_allocates_the_remaining_accelerator_processes_to_streaming(
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
-    queues = (TournamentQueue(10), TournamentQueue(128, streaming=True))
-    plan = place(queues, loader=Agents(load=load, max_batch=32).plain(None), checkpoints=True)
+    queues = (
+        TournamentQueue(10, uses_checkpoints=True),
+        TournamentQueue(128, streaming=True, uses_checkpoints=True),
+    )
+    plan = place(queues, loader=Agents(load=load, max_batch=32).plain(None))
     assert plan.bus == "socket"
     assert plan.processes == 15
     assert plan.assignments(queues, 32, available=plan.processes) == (0, 1) * 7 + (0,)
@@ -817,7 +819,7 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
     monkeypatch.setattr(eval_resources, "_detect_accelerator", fail_probe)
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
-    assert place((TournamentQueue(6),), loader=AgentLoader(), checkpoints=False) == Placement(
+    assert place((TournamentQueue(6),), loader=AgentLoader()) == Placement(
         bus=None,
         processes=4,
         inference_threads=0,
@@ -827,7 +829,6 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
     assert place(
         (TournamentQueue(2, streaming=True), TournamentQueue(3, streaming=True)),
         loader=AgentLoader(),
-        checkpoints=False,
     ) == Placement(
         bus=None,
         processes=4,
@@ -836,9 +837,11 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
         reason="no loader",
     )
     assert place(
-        (TournamentQueue(2, streaming=True), TournamentQueue(3, streaming=True)),
+        (
+            TournamentQueue(2, streaming=True, uses_checkpoints=True),
+            TournamentQueue(3, streaming=True, uses_checkpoints=True),
+        ),
         loader=Agents(load=load, devices=("cpu",)).plain(None),
-        checkpoints=True,
         match_bytes=16 * 1024**3,
     ) == Placement(
         bus="local",
@@ -847,6 +850,20 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
         checkpoint_bytes=8 * 1024**3,
         reason="cpu-only loader",
     )
+
+
+def test_direct_checkpoint_budget_excludes_code_only_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 4)
+    queues = (
+        TournamentQueue(1, uses_checkpoints=True),
+        TournamentQueue(3, streaming=True),
+    )
+    loader = Agents(load=load, devices=("cpu",)).plain(None)
+    placement = place(queues, loader=loader)
+    assert placement.processes == 4
+    assert placement.checkpoint_bytes == 1024**3
 
 
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
@@ -859,9 +876,8 @@ def test_place_reserves_checkpoint_memory_once(
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: next(samples))
     shared = bool(request.node.callspec.params["shared_agents"])
     placement = place(
-        (TournamentQueue(6),),
+        (TournamentQueue(6, uses_checkpoints=True),),
         loader=Agents(load=load, max_batch=2, memory_gb=memory_gb).plain(None),
-        checkpoints=True,
         match_bytes=2 * 1024**3 if shared else 1,
     )
     assert placement.bus == ("socket" if shared else "local")
@@ -883,7 +899,9 @@ def test_a_failing_nvidia_driver_plays_direct(
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
-    plan = place((TournamentQueue(64),), loader=Agents(load=load).plain(None), checkpoints=True)
+    plan = place(
+        (TournamentQueue(64, uses_checkpoints=True),), loader=Agents(load=load).plain(None)
+    )
     assert (plan.reason, plan.processes) == ("nvidia-smi failed", 4)
 
 
@@ -917,7 +935,7 @@ def test_apple_silicon_placement_bounds_games_by_cores_and_memory(
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: cpus)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
     loader = Agents(load=load, memory_gb=memory_gb, max_batch=batch_inputs).plain(None)
-    plan = place((TournamentQueue(64),), loader=loader, checkpoints=True)
+    plan = place((TournamentQueue(64, uses_checkpoints=True),), loader=loader)
     shared = accelerator is not None and processes > 1
     assert (plan.processes, plan.inference_threads, plan.reason) == (
         processes,
@@ -948,7 +966,7 @@ def test_agent_devices_share_only_on_declared_accelerators(
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: detected)
     loader = Agents(load=load, devices=devices).plain(None)
-    assert place((TournamentQueue(1),), loader=loader, checkpoints=True).reason == inference
+    assert place((TournamentQueue(1, uses_checkpoints=True),), loader=loader).reason == inference
 
 
 def test_probe_skipped_without_checkpoint_loading_or_accelerator(
@@ -964,14 +982,14 @@ def test_probe_skipped_without_checkpoint_loading_or_accelerator(
         (AgentLoader(), True, "no loader"),
         (Agents(load=load).plain(None), False, "no checkpoints"),
     ):
-        plan = place((TournamentQueue(8),), loader=loader, checkpoints=checkpoints)
+        plan = place((TournamentQueue(8, uses_checkpoints=checkpoints),), loader=loader)
         assert (plan.reason, plan.processes, plan.checkpoint_bytes) == (
             reason,
             8,
             0,
         )
     loader = Agents(load=load, devices=("cpu",), max_batch=16).plain(None)
-    cpu = place((TournamentQueue(8),), loader=loader, checkpoints=True)
+    cpu = place((TournamentQueue(8, uses_checkpoints=True),), loader=loader)
     assert (cpu.reason, cpu.processes, cpu.inference_threads) == (
         "cpu-only loader",
         8,
@@ -1321,7 +1339,6 @@ async def sends_bad_payload(match: Match[Config], agents: Sequence[Forward]) -> 
     assert await agents[0]([8]) == [8]
     assert isinstance(bad, ForwardError)
     assert bad.checkpoint == match.players[0].name
-    assert not bad.retry and not bad.loading
     raise bad
 
 
@@ -1488,6 +1505,7 @@ import multiprocessing
 import socket
 import sys
 import threading
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from etude.call import Function
@@ -1985,43 +2003,89 @@ async def catches_agent_error(match: Match, agents: Sequence[Forward]) -> Tables
 
 
 class RaisingForward:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
     def __call__(self, inputs: list[object]) -> list[object]:
-        raise ValueError("fixture acting error")
+        raise self.error
 
 
 def raises_forward(checkpoint: CheckpointRef) -> ModelForward:
-    return RaisingForward()
+    return RaisingForward(ValueError("fixture acting error"))
 
 
 def retry_load(checkpoint: CheckpointRef) -> ModelForward:
     raise RetryRequested("fixture transient loading error")
 
 
-@pytest.mark.parametrize("loader", [raises_load, raises_forward, wrong_answers, retry_load])
+def retry_forward(checkpoint: CheckpointRef) -> ModelForward:
+    return RaisingForward(RetryRequested("fixture transient forward error"))
+
+
+async def interrupted_after_forward_error(
+    match: Match[Config], agents: Sequence[Forward]
+) -> Tables:
+    try:
+        await agents[0]([1])
+    except ForwardError:
+        if match.config["lane"] == "cancel":
+            raise asyncio.CancelledError from None
+        # Expire only this child's deadline, before its next await.
+        os.environ["ETUDE_DEADLINE"] = "2000-01-01T00:00:00+00:00"
+    else:
+        raise AssertionError("fixture forward should fail")
+    return await play(match, agents)
+
+
+@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
+@pytest.mark.parametrize(
+    ("lane", "error"),
+    [
+        ("deadline", "agent response exceeded the evaluation deadline"),
+        ("cancel", "game task was cancelled"),
+    ],
+)
+def test_interruption_after_caught_forward_error_is_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, error: str
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    selected = job(lane, Agents(load=raises_forward)).model_copy(
+        update={"play": interrupted_after_forward_error}
+    )
+    with pytest.raises(RetryRequested, match=error):
+        hold_group(group(selected), directory=tmp_path)
+    db = statsdb("grouped", tmp_path)
+    try:
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", True)]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "loader", [raises_load, raises_forward, wrong_answers, retry_load, retry_forward]
+)
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
 def test_caught_agent_errors_fail_matches_without_publishing_returned_rows(
     tmp_path: Path, loader: Callable[[CheckpointRef], ModelForward]
 ) -> None:
+    retry = loader in (retry_load, retry_forward)
     agents = Agents(load=loader)
     jobs = [
         job(name, agents).model_copy(update={"play": catches_agent_error})
         for name in ("one", "two")
     ]
-    with pytest.raises(RetryRequested if loader is retry_load else EtudeError):
+    with pytest.raises(RetryRequested if retry else EtudeError):
         hold_group(group(*jobs), directory=tmp_path)
     for active in jobs:
         found = played(
             active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
         )
         assert len(found.failed) == 1 and not found.delivered
-        assert len(found.retry) == int(loader is retry_load)
+        assert len(found.retry) == int(retry)
     db = statsdb("grouped", tmp_path)
     try:
         assert db.sql("select state from runs").fetchall() == [("failed",)] * 2
-        assert (
-            db.sql("select state, retry from matches").fetchall()
-            == [("failed", loader is retry_load)] * 2
-        )
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", retry)] * 2
         assert "scores" not in {row[0] for row in db.sql("show tables").fetchall()}
     finally:
         db.close()
@@ -2030,12 +2094,6 @@ def test_caught_agent_errors_fail_matches_without_publishing_returned_rows(
 def selective_load(checkpoint: CheckpointRef) -> ModelForward:
     if str(checkpoint.key) == "broken":
         raise ValueError("fixture broken player")
-    return load(checkpoint)
-
-
-def selective_retry_load(checkpoint: CheckpointRef) -> ModelForward:
-    if str(checkpoint.key) == "broken":
-        raise RetryRequested("fixture player unavailable")
     return load(checkpoint)
 
 
@@ -2049,17 +2107,14 @@ async def asks_or_returns(match: Match[dict[str, str]], agents: Sequence[Forward
         return await plain(match, list(agents))
 
 
-@pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize("in_flight", [False, True])
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
 def test_loader_failure_reaches_undispatched_matches_across_tournaments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool, in_flight: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_flight: bool
 ) -> None:
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4 if in_flight else 1)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
-    agents = Agents(
-        load=selective_retry_load if retry else selective_load, max_batch=4 if in_flight else 1
-    )
+    agents = Agents(load=selective_load, max_batch=4 if in_flight else 1)
     jobs = [
         job(name, agents).model_copy(
             update={
@@ -2091,7 +2146,7 @@ def test_loader_failure_reaches_undispatched_matches_across_tournaments(
             )
         }
     )
-    with pytest.raises(RetryRequested if retry else EtudeError):
+    with pytest.raises(EtudeError):
         hold_group(selected, directory=tmp_path)
     for active in jobs:
         found = played(
@@ -2099,13 +2154,13 @@ def test_loader_failure_reaches_undispatched_matches_across_tournaments(
         )
         assert len(found.failed) == 2
         assert len(found.delivered) == 1
-        assert len(found.retry) == len(found.new) == (2 if retry else 0)
+        assert len(found.retry) == len(found.new) == 0
         assert all(any(p.name == "broken" for p in m.players) for m in found.failed)
     db = statsdb("grouped", tmp_path)
     try:
         assert db.sql("select state from runs").fetchall() == [("failed",)] * 2
         assert (
-            db.sql("select retry from matches where state = 'failed'").fetchall() == [(retry,)] * 4
+            db.sql("select retry from matches where state = 'failed'").fetchall() == [(False,)] * 4
         )
         assert all(
             "fixture" in row[0]
@@ -2595,7 +2650,7 @@ def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path:
         assert playing.grant(64) == ()
 
 
-def test_positive_refill_grants_one_while_peer_is_starting(tmp_path: Path) -> None:
+def test_refill_leaves_matches_for_a_starting_peer(tmp_path: Path) -> None:
     matches = [Match(players=(Code(name="one"),), index=index) for index in range(8)]
     with evaluating(
         environment("vector"), experiment="vector", matches=matches, run="slots", directory=tmp_path
@@ -2610,9 +2665,9 @@ def test_positive_refill_grants_one_while_peer_is_starting(tmp_path: Path) -> No
         first = playing.grant(8, processes=2, unfed=2)
         assert first == tuple(matches[:4])
         refill = playing.grant(4, processes=2, unfed=1, held=len(first), total_held=len(first))
-        assert refill == (matches[4],)
+        assert refill == ()
         peer = playing.grant(8, processes=2, unfed=1, total_held=len(first) + len(refill))
-        assert peer == tuple(matches[5:])
+        assert peer == tuple(matches[4:])
 
 
 def test_play_many_refills_four_slots_and_caps_an_empty_peers_tail_grant(tmp_path: Path) -> None:
@@ -2648,6 +2703,38 @@ async def records_target_matches(matches: MatchStream) -> AsyncIterator[tuple[Ma
             yield match, {"scores": [{"seat": 0, "score": matches.target_matches}]}
 
 
+async def wide_slots(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables]]:
+    held: deque[Match] = deque()
+    while True:
+        held.extend(match for match, _ in await matches.take(64 - len(held)))
+        if not held:
+            return
+        held.extend(match for match, _ in await matches.take(64 - len(held)))
+        yield held.popleft(), {"scores": [{"seat": 0, "score": len(held) + 1}]}
+
+
+def test_play_many_keeps_taking_after_empty_refills_at_the_checkpoint_match_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    panel = [Match(players=(checkpoint("one"),), index=i) for i in range(5)]
+    with evaluating(
+        environment("vector"), experiment="vector", matches=panel, run="slots", directory=tmp_path
+    ) as active:
+        agents = Agents(load=load_vector, devices=("cpu",), max_batch=2)
+        assert active.play_many(wide_slots, agents=agents).played == 5
+    db = statsdb("vector", tmp_path)
+    try:
+        assert db.sql(
+            "select score, count(*) from scores group by score order by score"
+        ).fetchall() == [
+            (1, 1),
+            (2, 4),
+        ]
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize(("cpus", "max_batch"), [(3, None), (1, 2)], ids=["share", "batch-cap"])
 def test_play_many_targets_its_initial_share_bounded_by_batch_size(
     tmp_path: Path,
@@ -2672,6 +2759,94 @@ def test_play_many_targets_its_initial_share_bounded_by_batch_size(
     db = statsdb("vector", tmp_path)
     try:
         assert db.sql("select score, count(*) from scores group by score").fetchall() == [(2, 5)]
+    finally:
+        db.close()
+
+
+def exits_after_take(pipe: Connection, resources: Resources, *, checkpoint_bytes: int) -> None:
+    assert isinstance(pipe.recv(), Assign)
+    pipe.send(Take(1))
+    first = pipe.recv()
+    assert isinstance(first, Grant)
+    [completed] = first.matches
+    pipe.send(Outcome(completed.key, {"scores": [{"seat": 0, "score": 1}]}, 0.0))
+    # Close the read half before sending Take so the reply fails even if the
+    # parent handles the queued message before the child has exited.
+    with socket.socket(fileno=os.dup(pipe.fileno())) as endpoint:
+        endpoint.shutdown(socket.SHUT_RD)
+    pipe.send(Take(1))
+    pipe.close()
+    os._exit(1)
+
+
+def test_game_exiting_after_take_retries_unfinished_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.run.run_game_process", exits_after_take)
+    panel = [Match(players=(Code(name="one"),), index=i) for i in range(3)]
+    with (
+        pytest.raises(RetryRequested, match="before receiving its match grant"),
+        evaluating(
+            environment("crash"), experiment="crash", matches=panel, run="crash", directory=tmp_path
+        ) as active,
+    ):
+        active.play(plain)
+    db = statsdb("crash", tmp_path)
+    try:
+        assert db.sql("select match from scores").fetchall() == [(panel[0].key,)]
+        assert set(
+            db.sql("select match, retry from matches where state = 'failed'").fetchall()
+        ) == {(match.key, True) for match in panel[1:]}
+    finally:
+        db.close()
+
+
+def retry_one_checkpoint(checkpoint: CheckpointRef) -> ModelForward:
+    if checkpoint.key == "transient":
+        return retry_load(checkpoint)
+    return echo(checkpoint)
+
+
+async def retry_while_holding_two_checkpoints(
+    matches: MatchStream,
+) -> AsyncIterator[tuple[Match, Tables]]:
+    taken = await matches.take(2)
+    assert [match.players[0].name for match, _ in taken] == ["transient", "healthy"]
+    for match, agents in taken:
+        try:
+            await cast(Forward, agents[0])([1])
+        except RetryRequested as error:
+            raise RetryRequested(f"stream received load retry: {error}") from error
+        yield match, {"scores": [{"seat": 0, "score": 1}]}
+
+
+def test_retryable_load_retries_held_matches_for_other_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    panel = [
+        Match(players=(checkpoint(name),), index=i)
+        for i, name in enumerate(("transient", "healthy", "healthy"))
+    ]
+    with (
+        pytest.raises(RetryRequested, match="stream received load retry: .*transient loading"),
+        evaluating(
+            environment("load-retry"),
+            experiment="load-retry",
+            matches=panel,
+            run="load-retry",
+            directory=tmp_path,
+        ) as active,
+    ):
+        active.play_many(
+            retry_while_holding_two_checkpoints, agents=Agents(load=retry_one_checkpoint)
+        )
+    db = statsdb("load-retry", tmp_path)
+    try:
+        assert set(db.sql("select match, state, retry from matches").fetchall()) == {
+            (match.key, "failed", True) for match in panel
+        }
     finally:
         db.close()
 
