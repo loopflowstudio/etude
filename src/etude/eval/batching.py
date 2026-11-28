@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from pathlib import Path
 from types import FrameType, ModuleType
-from typing import TYPE_CHECKING, NoReturn, TextIO, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 from etude.call import Function
 from etude.errors import RetryRequested, explain
@@ -34,7 +34,6 @@ from etude.eval.agents import (
     _PEER_ERROR_ID,
     Answer,
     CheckpointRequest,
-    ForwardError,
     LoaderImportError,
     _ForwardFailure,
     _Message,
@@ -49,12 +48,12 @@ from etude.eval.bus import (
     ForwardCall,
     ForwardOutcome,
     Normalized,
+    PackedCall,
     _BusClosed,
     _FlightBook,
     _numpy,
     arrays,
     freeze,
-    normalize_inputs,
     normalize_outputs,
 )
 from etude.eval.forwards import Forwards
@@ -76,17 +75,16 @@ class PickledPayload:
     data: bytes
     buffers: list[pickle.PickleBuffer]
 
+    def unpack(self) -> list[object]:
+        return cast(list[object], pickle.loads(self.data, buffers=self.buffers))
+
 
 @dataclass(frozen=True)
-class PackResult:
-    """Encoded local-bus inputs with transfer accounting for `BusReport`."""
-
+class _LocalCall:
+    id: int
+    checkpoint: CheckpointRef
     payload: list[object] | PickledPayload
-    arrays: int
-    arrays_copied: int
-    copied_bytes: int
-    pickled: int
-    pickled_bytes: int
+    rows: int
 
 
 def _is_plain_array(value: object, np: ModuleType) -> bool:
@@ -120,7 +118,9 @@ def _pickle_with_buffers(
     return PickledPayload(data=data, buffers=buffers)
 
 
-def pack_local_inputs(normalized: Normalized) -> PackResult:
+def _pack_local_call(
+    request_id: int, checkpoint: CheckpointRef, normalized: Normalized, rows: int
+) -> PackedCall[_LocalCall]:
     """Encode normalized game inputs for the local inference thread.
 
     Top-level non-object ndarrays skip pickle: C-contiguous ones pass a read-only
@@ -132,83 +132,47 @@ def pack_local_inputs(normalized: Normalized) -> PackResult:
     """
     np = _numpy()
     values = normalized.values
+    pointer_arrays = 0
+    copied_arrays = len(normalized.owned_ids)
+    copied_bytes = normalized.copied_bytes
+    pickled_bytes = None
     if np is not None and values and all(_is_plain_array(item, np) for item in values):
         views: list[object] = []
-        pointer_arrays = 0
-        copied_arrays = 0
-        copied_bytes = 0
-        for item in values:
-            array = cast("ndarray", item)
+        for array in cast("list[ndarray]", values):
             if array.flags.c_contiguous:
                 view = array.view()
-                view.flags.writeable = False
-                views.append(view)
                 if id(array) not in normalized.owned_ids:
                     pointer_arrays += 1
             else:
-                contiguous = np.ascontiguousarray(array)
-                contiguous.flags.writeable = False
-                views.append(contiguous)
+                view = np.ascontiguousarray(array)
                 copied_arrays += 1
-                copied_bytes += int(contiguous.nbytes)
-        return PackResult(
-            payload=views,
-            arrays=pointer_arrays,
-            arrays_copied=len(normalized.owned_ids) + copied_arrays,
-            copied_bytes=normalized.copied_bytes + copied_bytes,
-            pickled=0,
-            pickled_bytes=0,
-        )
-
-    # Mark freshly materialized non-NumPy arrays read-only so pickle emits them
-    # out-of-band alongside locked game arrays, while mutable bytearrays copy in-band.
-    pointer_ids: set[int] = set()
-    pointer_arrays = 0
-    copied_arrays = 0
-    copied_bytes = 0
-    for array in arrays(values):
-        owned = id(array) in normalized.owned_ids
-        if owned:
-            array.flags.writeable = False
-        if _is_fast_array(array, np):
-            pointer_ids.add(id(array))
-            if not owned:
-                pointer_arrays += 1
-        elif not owned:
-            copied_arrays += 1
-            copied_bytes += int(array.nbytes)
-
-    payload = _pickle_with_buffers(values, pointer_ids, require_readonly=True)
-    return PackResult(
-        payload=payload,
+                copied_bytes += int(view.nbytes)
+            view.flags.writeable = False
+            views.append(view)
+        payload: list[object] | PickledPayload = views
+    else:
+        pointer_ids: set[int] = set()
+        for array in arrays(values):
+            owned = id(array) in normalized.owned_ids
+            if owned:
+                # Let pickle send newly materialized inputs out of band too.
+                array.flags.writeable = False
+            if _is_fast_array(array, np):
+                pointer_ids.add(id(array))
+                if not owned:
+                    pointer_arrays += 1
+            elif not owned:
+                copied_arrays += 1
+                copied_bytes += int(array.nbytes)
+        payload = _pickle_with_buffers(values, pointer_ids, require_readonly=True)
+        pickled_bytes = len(payload.data)
+    return PackedCall(
+        payload=_LocalCall(request_id, checkpoint, payload, rows),
         arrays=pointer_arrays,
-        arrays_copied=len(normalized.owned_ids) + copied_arrays,
-        copied_bytes=normalized.copied_bytes + copied_bytes,
-        pickled=1,
-        pickled_bytes=len(payload.data),
+        arrays_copied=copied_arrays,
+        copied_bytes=copied_bytes,
+        pickled_bytes=pickled_bytes,
     )
-
-
-def pack_local_outputs(outputs: list[object]) -> list[object] | PickledPayload:
-    """Encode normalized, owned model outputs for return to the game loop.
-
-    Top-level immutable scalars and owned C-contiguous ndarrays pass directly by
-    pointer. Everything else round-trips through pickle protocol 5 with
-    out-of-band buffers only for owned C-contiguous ndarray leaves, copying
-    containers, mutable bytearrays and opaque objects in-band.
-    """
-    np = _numpy()
-    if all(type(item) in _IMMUTABLE_PLAIN or _is_fast_array(item, np) for item in outputs):
-        return outputs
-    owned_ids = {id(array) for array in arrays(outputs) if _is_fast_array(array, np)}
-    return _pickle_with_buffers(outputs, owned_ids, require_readonly=False)
-
-
-def unpack_local(payload: list[object] | PickledPayload) -> list[object]:
-    """Reconstruct a local-bus payload on the receiving thread."""
-    if isinstance(payload, PickledPayload):
-        return cast(list[object], pickle.loads(payload.data, buffers=payload.buffers))
-    return payload
 
 
 class Batch(Record):
@@ -391,18 +355,6 @@ class _Batches[Encoded]:
 
 
 @dataclass(frozen=True)
-class _LocalCall:
-    id: int
-    checkpoint: str
-    payload: list[object] | PickledPayload
-    rows: int
-
-
-# None is the stop sentinel; CheckpointRef binds a checkpoint; a tuple submits calls.
-type _LocalMessage = CheckpointRef | tuple[_LocalCall, ...] | None
-
-
-@dataclass(frozen=True)
 class _PackedReply:
     id: int
     checkpoint: str
@@ -413,29 +365,43 @@ type _LocalReply = tuple[int, ForwardOutcome] | _PackedReply
 
 
 def _encode_local(request_id: int, outcome: ForwardOutcome) -> _LocalReply:
-    if outcome.error is not None:
+    np = _numpy()
+    outputs = outcome.outputs
+    if outcome.error is not None or all(
+        type(item) in _IMMUTABLE_PLAIN or _is_fast_array(item, np) for item in outputs
+    ):
         return (request_id, outcome)
-    packed = pack_local_outputs(outcome.outputs)
-    if isinstance(packed, PickledPayload):
-        return _PackedReply(request_id, outcome.checkpoint, packed)
-    return (request_id, outcome)
+    # Containers cross by value; their already-owned array buffers travel by pointer.
+    owned_ids = {id(array) for array in arrays(outputs) if _is_fast_array(array, np)}
+    payload = _pickle_with_buffers(outputs, owned_ids, require_readonly=False)
+    return _PackedReply(request_id, outcome.checkpoint, payload)
 
 
-def _write_batches(report: TextIO | None, flushed: Sequence[Batch]) -> None:
-    if report is None or not flushed:
-        return
-    report.write(
-        ("," if report.tell() > 1 else "") + ",".join(batch.model_dump_json() for batch in flushed)
-    )
-    report.flush()
+class _BatchReport:
+    """A JSON array that can be closed after an interrupted append."""
 
+    def __init__(self, path: Path) -> None:
+        self.file = path.open("w")
+        self._end = 0
+        try:
+            self.file.write("[")
+            self._end = self.file.tell()
+        except BaseException:
+            self.close()
+            raise
 
-def _close_batch_report(report: TextIO, end: int) -> None:
-    # Close the array at its last complete append, even after a partial write.
-    with report:
-        report.seek(end)
-        report.write("]" if end else "[]")
-        report.truncate()
+    def append(self, batches: Sequence[Batch]) -> None:
+        prefix = "," if self._end > 1 else ""
+        self.file.write(prefix + ",".join(batch.model_dump_json() for batch in batches))
+        self.file.flush()
+        self._end = self.file.tell()
+
+    def close(self) -> None:
+        # A partial batch must never become part of the retained JSON array.
+        with self.file:
+            self.file.seek(self._end)
+            self.file.write("]" if self._end else "[]")
+            self.file.truncate()
 
 
 def _resolve_loader(
@@ -451,7 +417,7 @@ def _resolve_loader(
 
 
 def _inference_loop(
-    inbox: queue.SimpleQueue[_LocalMessage],
+    inbox: queue.SimpleQueue[list[_LocalCall] | None],
     load: Function | Callable[..., object],
     checkout: str | None,
     max_batch: int,
@@ -462,9 +428,7 @@ def _inference_loop(
     status: Callable[[LoaderImportError | RetryRequested | None], None],
 ) -> None:
     """Dedicated inference thread body; owns `Forwards`, loader and all loaded models."""
-    bound: dict[str, CheckpointRef] = {}
-    report: TextIO | None = None
-    report_end = 0
+    report: _BatchReport | None = None
     wait_seconds = 0.0
 
     def post(reply: _LocalReply) -> None:
@@ -473,23 +437,22 @@ def _inference_loop(
         except RuntimeError:
             pass  # Event loop closed during shutdown.
 
-    def handle(message: CheckpointRef | tuple[_LocalCall, ...]) -> None:
-        if not isinstance(message, tuple):
-            bound[message.key] = message
-            return
-        for item in message:
-            # bind and submit share a FIFO; the game has already checked the key.
-            checkpoint = bound[item.checkpoint]
+    def handle(calls: list[_LocalCall]) -> None:
+        for item in calls:
             started = time.monotonic()
             try:
-                inputs = unpack_local(item.payload)
+                inputs = (
+                    item.payload.unpack()
+                    if isinstance(item.payload, PickledPayload)
+                    else item.payload
+                )
             except Exception as error:
-                post((item.id, _failed_outcome(item.checkpoint, error)))
+                post((item.id, _failed_outcome(item.checkpoint.key, error)))
                 continue
             batches.add(
                 post,
                 item.id,
-                checkpoint,
+                item.checkpoint,
                 inputs,
                 item.rows,
                 receive_seconds=time.monotonic() - started,
@@ -507,9 +470,7 @@ def _inference_loop(
         )
         if report_path is not None:
             report_path.parent.mkdir(parents=True, exist_ok=True)
-            report = report_path.open("w")
-            report.write("[")
-            report_end = report.tell()
+            report = _BatchReport(report_path)
         loop.call_soon_threadsafe(status, None)
         while True:
             if not batches.pending:
@@ -530,9 +491,8 @@ def _inference_loop(
             flushed = batches.flush(wait_seconds)
             if flushed:
                 wait_seconds = 0.0
-                _write_batches(report, flushed)
                 if report is not None:
-                    report_end = report.tell()
+                    report.append(flushed)
     except BaseException as error:
         cause = explain(error)
         failure = RetryRequested(f"inference thread exited unexpectedly: {cause}")
@@ -544,7 +504,7 @@ def _inference_loop(
     finally:
         if report is not None:
             try:
-                _close_batch_report(report, report_end)
+                report.close()
             except OSError:
                 pass  # A full disk must not keep callers from failing fast.
 
@@ -565,8 +525,7 @@ class LocalForwardBus:
         self._startup: asyncio.Future[LoaderImportError | RetryRequested | None] = (
             self._loop.create_future()
         )
-        self._inbox: queue.SimpleQueue[_LocalMessage] = queue.SimpleQueue()
-        self._bound: set[str] = set()
+        self._inbox: queue.SimpleQueue[list[_LocalCall] | None] = queue.SimpleQueue()
         self._book = _FlightBook(_ForwardFailure)
         report_path = None if artifacts is None else artifacts / f"batches-{os.getpid()}.json"
         self._thread = threading.Thread(
@@ -608,75 +567,17 @@ class LocalForwardBus:
         return self._book.flight
 
     def bind(self, checkpoint: CheckpointRef) -> None:
-        if checkpoint.key in self._bound:
-            return
-        self._bound.add(checkpoint.key)
-        self._inbox.put(checkpoint)
+        self._book.bind(checkpoint)
 
     def submit(self, calls: Sequence[ForwardCall]) -> list[asyncio.Future[list[object]]]:
-        if not calls:
-            return []
-        if self._book.closed_error is not None:
-            return [self._book.rejected(self._loop, call.checkpoint) for call in calls]
-
-        for call in calls:
-            if call.checkpoint not in self._bound:
-                raise KeyError(f"checkpoint {call.checkpoint} is not bound")
-
-        started = time.monotonic()
-        stage = self._book.stage(self._loop, started)
-        queued: list[_LocalCall] = []
-        futures: list[asyncio.Future[list[object]]] = []
-        arrays_count = 0
-        arrays_copied = 0
-        copied_bytes = 0
-        pickled = 0
-        pickled_bytes = 0
-        try:
-            for call in calls:
-                request_id, future = stage.add(call)
-                try:
-                    packed = pack_local_inputs(normalize_inputs(call.inputs))
-                except Exception as error:
-                    stage.rollback_last()
-                    futures.append(
-                        self._book.failed(
-                            self._loop,
-                            ForwardError(
-                                call.checkpoint, f"agent {call.checkpoint}: {explain(error)}"
-                            ),
-                        )
-                    )
-                    continue
-                queued.append(_LocalCall(request_id, call.checkpoint, packed.payload, call.rows))
-                futures.append(future)
-                arrays_count += packed.arrays
-                arrays_copied += packed.arrays_copied
-                copied_bytes += packed.copied_bytes
-                pickled += packed.pickled
-                pickled_bytes += packed.pickled_bytes
-            if queued:
-                stage.commit(
-                    arrays=arrays_count,
-                    arrays_copied=arrays_copied,
-                    copied_bytes=copied_bytes,
-                    pickled=pickled,
-                    pickled_bytes=pickled_bytes,
-                )
-                self._inbox.put(tuple(queued))
-        except BaseException:
-            stage.rollback()
-            raise
-        finally:
-            self._book.add_handoff(time.monotonic() - started)
-        return futures
+        return self._book.submit(calls, _pack_local_call, self._inbox.put)
 
     def _receive(self, reply: _LocalReply) -> None:
         if isinstance(reply, _PackedReply):
             started = time.monotonic()
             try:
                 outcome = ForwardOutcome(
-                    checkpoint=reply.checkpoint, outputs=unpack_local(reply.payload)
+                    checkpoint=reply.checkpoint, outputs=reply.payload.unpack()
                 )
             except Exception as error:
                 outcome = _failed_outcome(reply.checkpoint, error)
@@ -743,9 +644,7 @@ def _run_agents(
         return
     batches = _Batches(loader, max_batch, memory, encode=encode_answer)
     peers: list[socket.socket] = []
-    report = Path(artifacts, "batches.json").open("w")
-    report.write("[")
-    report_end = report.tell()
+    report = _BatchReport(Path(artifacts, "batches.json"))
     wait_seconds = 0.0
     # Only the process main thread can own SIGTERM handling.
     owns_signals = threading.current_thread() is threading.main_thread()
@@ -800,12 +699,11 @@ def _run_agents(
                 flushed = batches.flush(wait_seconds)
                 if flushed:
                     wait_seconds = 0.0
-                    _write_batches(report, flushed)
-                    report_end = report.tell()
+                    report.append(flushed)
     finally:
         if owns_signals:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        _close_batch_report(report, report_end)
+        report.close()
         for peer in peers:
             peer.close()
         print(

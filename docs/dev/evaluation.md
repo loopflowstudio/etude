@@ -342,8 +342,10 @@ checkpoint and row budget. Both paths resolve each caller's future with its
 slice of the reply. The forwarder records loading failures even when a match
 abandons its awaitable.
 
-Both transports use `_FlightBook` to allocate request IDs, own the input locks
-and count transfers. The barrier holds a reference in the same lock ledger
+Both transports use `_FlightBook` to bind checkpoint keys, lock inputs and
+resolve each submitted call. Each transport packs the normalized inputs and
+reports the bytes it moved. The ledger sends the batch of successfully packed
+calls and returns encoding errors to their callers. The barrier holds a reference in the same lock ledger
 until submission acquires its own. A writable NumPy input stays locked
 through the last reply using it, including after cancellation. Batching uses
 `_Batches` to merge ready requests up to `max_batch` and `Forwards` to load

@@ -275,22 +275,16 @@ job = EvalJob(
 Etude schedules the matches, caches checkpoints and stores each outcome as
 the generator yields it.
 
-- `matches.target_matches` suggests how many matches this process should hold
-  at once. Etude estimates the first grant when it assigns the stream, accounting
-  for matches its peers already hold. The hint is capped at `max_batch` for a
-  checkpoint tournament. Account for the number of games per match when sizing the
-  engine's pool.
-  Call `await matches.take(n)` with the total number of free slots to get up to `n` pending `(match, agents)` pairs. In a checkpoint
-  tournament, a process can hold up to `max_batch` matches. Accelerator placement budgets one
-  process per two pending matches, rounded up, or one per match when
-  `max_batch=1`. Both play modes first request matches after loading and
-  setting up the game code. Etude shares pending
-  matches among empty processes on their first take, including peers still
-  starting up. A request can return fewer matches than asked, or none, while you
-  still hold matches. Keep stepping those matches, yield their outcomes, and
-  request more as slots free up; until one of them is yielded, further requests
-  return empty without asking Etude, so asking on every step costs nothing. An empty grant for `n > 0` ends the stream when you hold no matches.
-  Further calls return immediately once the stream receives its final grant.
+- Size the engine's pool using `matches.target_matches` and the number of games
+  per match. The hint is this process's estimated first grant, capped at
+  `max_batch` for checkpoint tournaments.
+- Call `await matches.take(n)` for your `n` free slots. It returns up to `n`
+  pending `(match, agents)` pairs after game setup. Empty processes share pending
+  matches, including peers still starting. After a short grant, keep stepping
+  the matches you hold. Further takes return locally until you yield one of
+  those matches. An empty grant for a positive request ends the stream when
+  you hold no matches. Once the final grant arrives, all further takes return
+  immediately.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so batching never merges calls past
   `max_batch` rows and reports real row counts. An oversized pre-collated call

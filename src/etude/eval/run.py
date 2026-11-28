@@ -8,7 +8,6 @@ what play completed. Tournament scheduling lives in eval.tournament.
 from __future__ import annotations
 
 import inspect
-import math
 import multiprocessing
 import os
 import secrets
@@ -22,6 +21,7 @@ from collections import Counter, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from hashlib import sha256
 from multiprocessing.connection import Connection, wait
 from pathlib import Path
@@ -524,7 +524,7 @@ def _terminable() -> Iterator[None]:
         signal.signal(signal.SIGTERM, before)
 
 
-@dataclass
+@dataclass(eq=False)
 class Playing:
     """A live tournament, its remaining grants and its retained outcomes."""
 
@@ -535,50 +535,46 @@ class Playing:
     streaming: bool = False
     pending: deque[Match] = field(init=False)
     skipped: int = field(init=False)
-    uses_checkpoints: bool = field(init=False)
     played: int = 0
     failure: EtudeError | RetryRequested | None = None
 
     def __post_init__(self) -> None:
         self.pending = deque(m for m in self.run.matches if m.key not in self.run.done)
         self.skipped = len(self.run.matches) - len(self.pending)
-        self.uses_checkpoints = self.agent_loader.load is not None and any(
-            player_checkpoints(player) for match in self.pending for player in match.players
+
+    @cached_property
+    def match_bytes(self) -> int | None:
+        """Largest pending match's checkpoint footprint at placement, or None for code-only play."""
+        if self.agent_loader.load is None:
+            return None
+        largest = None
+        for match in self.pending:
+            sizes: dict[str, int] = {}
+            for player in match.players:
+                for checkpoint in player_checkpoints(player):
+                    key = checkpoint.key
+                    sizes[key] = max(sizes.get(key, 0), checkpoint.artifact.size_bytes or 0)
+            if sizes:
+                largest = max(largest or 0, sum(sizes.values()))
+        return largest
+
+    @property
+    def uses_checkpoints(self) -> bool:
+        return self.match_bytes is not None
+
+    def queue(self, held: tuple[int, ...] = ()) -> TournamentQueue:
+        return TournamentQueue(
+            len(self.pending),
+            streaming=self.streaming,
+            uses_checkpoints=self.uses_checkpoints,
+            held=held,
         )
 
-    def available_share(
-        self,
-        *,
-        processes: int,
-        unfed: int,
-        total_held: int,
-        held: int = 0,
-    ) -> int:
-        """Size a grant from unfinished work, leaving pending matches for empty peers."""
-        pending = len(self.pending)
-        share = math.ceil((pending + total_held) / processes)
-        if not held:
-            share = min(share, math.ceil(pending / unfed))
-        if self.uses_checkpoints:
-            share = min(share, self.agent_loader.max_batch)
-        elif not self.streaming:
-            share = min(share, 1)
-        return min(pending, max(0, share - held))
-
-    def grant(
-        self,
-        count: int,
-        *,
-        processes: int = 1,
-        unfed: int = 1,
-        held: int = 0,
-        total_held: int = 0,
-    ) -> tuple[Match, ...]:
+    def grant(self, count: int, *, peers: tuple[int, ...], held: int = 0) -> tuple[Match, ...]:
         """Grant up to the stream's share of unfinished matches."""
-        share = self.available_share(
-            processes=processes, unfed=unfed, held=held, total_held=total_held
+        count = min(
+            count, self.queue(peers).available_share(self.agent_loader.max_batch, held=held)
         )
-        count = min(count, share)
         granted: list[Match] = []
         while self.pending and len(granted) < count:
             match = self.pending.popleft()
@@ -710,28 +706,10 @@ def play_together(
             raise Terminated("evaluation stopped before its execution deadline")
         stopping = False
         warned_imports = False
-        match_bytes = 0
-        for each in pending:
-            if each.uses_checkpoints:
-                for match in each.pending:
-                    sizes: dict[str, int] = {}
-                    for player in match.players:
-                        for checkpoint in player_checkpoints(player):
-                            key = checkpoint.key
-                            size = checkpoint.artifact.size_bytes or 0
-                            sizes[key] = max(sizes.get(key, 0), size)
-                    match_bytes = max(match_bytes, sum(sizes.values()))
         placement = place(
-            [
-                TournamentQueue(
-                    len(each.pending),
-                    streaming=each.streaming,
-                    uses_checkpoints=each.uses_checkpoints,
-                )
-                for each in pending
-            ],
+            [each.queue() for each in pending],
             loader=agents,
-            match_bytes=match_bytes,
+            match_bytes=max(each.match_bytes or 0 for each in pending),
         )
         queues = pending
         live: list[_GameProcess] = []
@@ -742,18 +720,18 @@ def play_together(
                 return  # A peer already reported the loader failure.
             refusal = EtudeError("eval_startup_failed", 500, detail=str(error))
             refusal.__cause__ = error
-            held: Counter[int] = Counter()
+            held: Counter[Playing] = Counter()
             for child in live:
                 if child.stream is not None:
-                    held[id(child.stream.playing)] += len(child.stream.held)
+                    held[child.stream.playing] += len(child.stream.held)
             for each in queues:
-                if each.uses_checkpoints and (each.pending or held[id(each)]):
+                if each.uses_checkpoints and (each.pending or held[each]):
                     each._remember_failure(refusal)
                     each.pending.clear()
             queues = tuple(each for each in queues if not each.uses_checkpoints)
             placement = place(
                 [
-                    TournamentQueue(len(each.pending) + held[id(each)], streaming=each.streaming)
+                    TournamentQueue(len(each.pending) + held[each], streaming=each.streaming)
                     for each in queues
                 ],
                 loader=agents,
@@ -847,9 +825,8 @@ def play_together(
                     send(child, Stop())
                     child.stopping = True
 
-            def assign_ready() -> dict[int, int]:
+            def assign_ready() -> list[Assign]:
                 nonlocal stopping
-                started_targets: dict[int, int] = {}
                 idle = [
                     child
                     for child in live
@@ -859,10 +836,10 @@ def play_together(
                 spawnable = max(0, placement.processes - len(live))
                 available = spawnable + len(idle)
                 if not available:
-                    return started_targets
+                    return []
                 if stopping or not any(each.pending for each in queues):
                     stop_idle(idle)
-                    return started_targets
+                    return []
                 idle_checkpoint = deque(child for child in idle if child.can_use_checkpoints)
                 idle_code = deque(child for child in idle if not child.can_use_checkpoints)
                 checkpoint_spawns = min(
@@ -873,26 +850,15 @@ def play_together(
                         - sum(child.can_use_checkpoints for child in live),
                     ),
                 )
-                serving: Counter[int] = Counter()
-                unfed: Counter[int] = Counter()
-                total_held: Counter[int] = Counter()
+                held_by_queue: dict[Playing, list[int]] = {}
                 for child in live:
-                    if (active := child.stream) is not None:
-                        key = id(active.playing)
-                        serving[key] += 1
-                        unfed[key] += not active.held
-                        total_held[key] += len(active.held)
-                assignments = placement.assignments(
-                    [
-                        TournamentQueue(
-                            len(each.pending),
-                            streaming=each.streaming,
-                            uses_checkpoints=each.uses_checkpoints,
-                            serving=serving[id(each)],
-                            unfed=unfed[id(each)],
+                    if child.stream is not None:
+                        held_by_queue.setdefault(child.stream.playing, []).append(
+                            len(child.stream.held)
                         )
-                        for each in queues
-                    ],
+                demand = [each.queue(tuple(held_by_queue.get(each, ()))) for each in queues]
+                assignments = placement.assignments(
+                    demand,
                     agents.max_batch,
                     available=available,
                     checkpoint_slots=len(idle_checkpoint) + checkpoint_spawns,
@@ -903,21 +869,16 @@ def play_together(
                     if each.run.should_stop:
                         stopping = True
                         stop_idle(idle)
-                        return {}
-                    key = id(each)
-                    target = each.available_share(
-                        processes=serving[key] + count,
-                        unfed=unfed[key] + count,
-                        total_held=total_held[key],
-                    )
+                        return []
                     specs[index] = Assign(
                         tournament=each.tournament,
                         function=each.play,
                         streaming=each.streaming,
-                        target_matches=target,
+                        target_matches=demand[index].available_share(
+                            agents.max_batch, starting=count
+                        ),
                         uses_checkpoints=each.uses_checkpoints,
                     )
-                    started_targets[key] = target
                 # Reserve compatible idle children before code-only streams reuse them.
                 for index in sorted(
                     assignments, key=lambda index: not specs[index].uses_checkpoints
@@ -937,7 +898,7 @@ def play_together(
                         live.append(child)
                     send(child, specs[index])
                     child.stream = _GameStream(playing=queues[index])
-                return started_targets
+                return list(specs.values())
 
             def fail_stream(
                 stream: _GameStream, error: BaseException, *, startup_failed: bool = False
@@ -990,18 +951,12 @@ def play_together(
                         stopping = True
                     granted: tuple[Match, ...] = ()
                     if not stopping and grant_error is None and message.count > 0 and each.pending:
-                        peers = [
-                            active
+                        peers = tuple(
+                            len(active.held)
                             for peer in live
                             if (active := peer.stream) is not None and active.playing is each
-                        ]
-                        granted = each.grant(
-                            message.count,
-                            processes=len(peers),
-                            unfed=sum(not peer.held for peer in peers),
-                            held=len(stream.held),
-                            total_held=sum(len(peer.held) for peer in peers),
                         )
+                        granted = each.grant(message.count, peers=peers, held=len(stream.held))
                         stream.held.update((match.key, match) for match in granted)
                         stream.received_matches |= bool(granted)
                     try:
@@ -1063,19 +1018,11 @@ def play_together(
                 return None
 
             try:
-                initial_targets = assign_ready()
+                initial = assign_ready()
                 description = placement.describe(
                     [each.tournament for each in queues if each.uses_checkpoints],
-                    play_targets={
-                        initial_targets[id(each)]
-                        for each in queues
-                        if not each.streaming and id(each) in initial_targets
-                    },
-                    stream_targets={
-                        initial_targets[id(each)]
-                        for each in queues
-                        if each.streaming and id(each) in initial_targets
-                    },
+                    play_targets={spec.target_matches for spec in initial if not spec.streaming},
+                    stream_targets={spec.target_matches for spec in initial if spec.streaming},
                 )
                 if description is not None:
                     print(description, file=sys.stderr, flush=True)

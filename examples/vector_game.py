@@ -29,14 +29,14 @@ async def play_many(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables |
     capacities = ((capacity + 1) // 2, capacity // 2)
     while True:
         free = capacity - sum(map(len, halves))
-        granted = iter(await matches.take(free)) if free else iter(())
+        granted = iter(await matches.take(free))
         for half, half_capacity in zip(halves, capacities, strict=True):
             for match, agents in islice(granted, half_capacity - len(half)):
                 half.append((match, cast(Forward, agents[0]), 1 + match.seed % 3))
-        if not halves[0] and not halves[1]:
+        if not any(halves):
             return
         # Submit half A eagerly so inference runs while half B prepares and submits.
-        pending = [_submit_half(halves[0]), _submit_half(halves[1])]
+        pending = [_submit_half(half) for half in halves]
         for index, awaitable in enumerate(pending):
             if awaitable is None:
                 continue

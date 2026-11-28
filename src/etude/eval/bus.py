@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from etude.errors import RetryRequested
+from etude.errors import RetryRequested, explain
 from etude.records import Record
 
 if TYPE_CHECKING:
@@ -287,15 +287,20 @@ class Flight:
 
     def lock(self, values: list[object]) -> list[ndarray]:
         locked: list[ndarray] = []
-        for array in arrays(values):
-            key = id(array)
-            count = self._held.get(key, 0)
-            if count == 0:
-                if not array.flags.writeable:
-                    continue
-                array.flags.writeable = False
-            self._held[key] = count + 1
-            locked.append(array)
+        try:
+            for array in arrays(values):
+                key = id(array)
+                count = self._held.get(key, 0)
+                if count == 0:
+                    if not array.flags.writeable:
+                        continue
+                    array.flags.writeable = False
+                self._held[key] = count + 1
+                locked.append(array)
+        except BaseException:
+            # An author's dataclass field can raise after earlier leaves were locked.
+            self.unlock(locked)
+            raise
         return locked
 
     def unlock(self, locked: list[ndarray]) -> None:
@@ -321,67 +326,28 @@ class _Flight:
 type _FlightError = BaseException | Callable[[str], BaseException]
 
 
-class _FlightStage:
-    """Transactional staging handle for one `ForwardBus.submit` call."""
+@dataclass(frozen=True)
+class PackedCall[Payload]:
+    """One transport request and the input transfers needed to encode it."""
 
-    def __init__(self, book: _FlightBook, loop: asyncio.AbstractEventLoop, sent_at: float) -> None:
-        self._book = book
-        self._loop = loop
-        self._sent_at = sent_at
-        self._entries: list[_Flight] = []
+    payload: Payload
+    arrays: int = 0
+    arrays_copied: int = 0
+    copied_bytes: int = 0
+    pickled_bytes: int | None = None
+    wire_bytes: int = 0
 
-    def add(self, call: ForwardCall) -> tuple[int, asyncio.Future[list[object]]]:
-        """Lock `inputs`, reserve a request id and future, and record for commit/rollback."""
-        locked = self._book.flight.lock(call.inputs)
-        request_id = self._book._reserve_id()
-        future: asyncio.Future[list[object]] = self._loop.create_future()
-        self._entries.append(_Flight(request_id, call.checkpoint, future, locked, self._sent_at))
-        return request_id, future
 
-    def rollback_last(self) -> None:
-        """Undo the most recently staged call (e.g. when its input packing failed)."""
-        entry = self._entries.pop()
-        self._book.flight.unlock(entry.locked)
-
-    def rollback(self) -> None:
-        """Unlock every uncommitted staged call."""
-        while self._entries:
-            self.rollback_last()
-
-    def commit(
-        self,
-        *,
-        arrays: int = 0,
-        arrays_copied: int = 0,
-        copied_bytes: int = 0,
-        pickled: int = 0,
-        pickled_bytes: int = 0,
-        wire_bytes: int = 0,
-    ) -> None:
-        """Register all staged calls in flight and record their transfer counts."""
-        for entry in self._entries:
-            self._book._in_flight[entry.id] = entry
-        self._book._calls += len(self._entries)
-        self._book._arrays += arrays
-        self._book._arrays_copied += arrays_copied
-        self._book._copied_bytes += copied_bytes
-        self._book._pickled += pickled
-        self._book._pickled_bytes += pickled_bytes
-        self._book._wire_bytes += wire_bytes
-        self._entries.clear()
+type _Pack[Payload] = Callable[[int, CheckpointRef, Normalized, int], PackedCall[Payload]]
 
 
 class _FlightBook:
-    """Shared in-flight request table, lock owner and `BusReport` accumulator.
-
-    Every `ForwardBus` transport composes one `_FlightBook` so request ids,
-    transactional lock staging, `handoff_seconds`, per-call `pickled` counts and
-    `fail_all` shutdown semantics stay identical across transports.
-    """
+    """Game-loop owner of checkpoint bindings, input locks, futures and transfer counts."""
 
     def __init__(self, make_error: Callable[[ForwardOutcome], BaseException]) -> None:
         self._make_error = make_error
         self.flight = Flight()
+        self._checkpoints: dict[str, CheckpointRef] = {}
         self._next_id = 0
         self._in_flight: dict[int, _Flight] = {}
         self.closed_error: _FlightError | None = None
@@ -396,26 +362,97 @@ class _FlightBook:
         self._handoff_seconds = 0.0
         self._round_trip_seconds = 0.0
 
-    def _reserve_id(self) -> int:
-        self._next_id += 1
-        return self._next_id
+    def bind(self, checkpoint: CheckpointRef) -> None:
+        self._checkpoints.setdefault(checkpoint.key, checkpoint)
 
-    def stage(self, loop: asyncio.AbstractEventLoop, sent_at: float) -> _FlightStage:
-        return _FlightStage(self, loop, sent_at)
+    def submit[Payload](
+        self,
+        calls: Sequence[ForwardCall],
+        pack: _Pack[Payload],
+        send: Callable[[list[Payload]], None],
+    ) -> list[asyncio.Future[list[object]]]:
+        if not calls:
+            return []
+        loop = asyncio.get_running_loop()
+        futures: list[asyncio.Future[list[object]]] = [loop.create_future() for _ in calls]
+        if self.closed_error is not None:
+            for call, future in zip(calls, futures, strict=True):
+                error = self.closed_error
+                future.set_exception(
+                    error if isinstance(error, BaseException) else error(call.checkpoint)
+                )
+            return futures
 
-    def failed(
-        self, loop: asyncio.AbstractEventLoop, error: BaseException
-    ) -> asyncio.Future[list[object]]:
-        future: asyncio.Future[list[object]] = loop.create_future()
-        future.set_exception(error)
-        return future
+        # Reject an unbound batch before taking any locks or invoking author codecs.
+        for call in calls:
+            if call.checkpoint not in self._checkpoints:
+                raise KeyError(f"checkpoint {call.checkpoint} is not bound")
 
-    def rejected(
-        self, loop: asyncio.AbstractEventLoop, checkpoint: str
-    ) -> asyncio.Future[list[object]]:
-        error = self.closed_error
-        assert error is not None
-        return self.failed(loop, error if isinstance(error, BaseException) else error(checkpoint))
+        started = time.monotonic()
+        try:
+            payloads = self._prepare(calls, futures, pack, started)
+            # Once sending starts a recipient may own these inputs, even on interruption.
+            if payloads:
+                send(payloads)
+            return futures
+        finally:
+            self.add_handoff(time.monotonic() - started)
+
+    def _prepare[Payload](
+        self,
+        calls: Sequence[ForwardCall],
+        futures: list[asyncio.Future[list[object]]],
+        pack: _Pack[Payload],
+        started: float,
+    ) -> list[Payload]:
+        staged: list[_Flight] = []
+        packets: list[PackedCall[Payload]] = []
+        try:
+            for call, future in zip(calls, futures, strict=True):
+                self._next_id += 1
+                entry = _Flight(
+                    self._next_id, call.checkpoint, future, self.flight.lock(call.inputs), started
+                )
+                staged.append(entry)
+                try:
+                    packet = pack(
+                        entry.id,
+                        self._checkpoints[call.checkpoint],
+                        normalize_inputs(call.inputs),
+                        call.rows,
+                    )
+                except Exception as error:
+                    self.flight.unlock(staged.pop().locked)
+                    outcome = ForwardOutcome(
+                        call.checkpoint,
+                        [],
+                        error=f"agent {call.checkpoint}: could not encode inputs: {explain(error)}",
+                    )
+                    future.set_exception(self._make_error(outcome))
+                else:
+                    packets.append(packet)
+            for entry in staged:
+                self._in_flight[entry.id] = entry
+            payloads = [packet.payload for packet in packets]
+        except BaseException:
+            for entry in staged:
+                self._in_flight.pop(entry.id, None)
+                self.flight.unlock(entry.locked)
+            # Submission raised before returning any futures to their callers.
+            for future in futures:
+                if future.done() and not future.cancelled():
+                    future.exception()
+            raise
+        self._calls += len(packets)
+        for packet in packets:
+            self._arrays += packet.arrays
+            self._arrays_copied += packet.arrays_copied
+            self._copied_bytes += packet.copied_bytes
+            if packet.pickled_bytes is not None:
+                self._pickled += 1
+                self._pickled_bytes += packet.pickled_bytes
+            self._wire_bytes += packet.wire_bytes
+        return payloads
 
     def add_handoff(self, seconds: float, *, wire_bytes: int = 0) -> None:
         self._handoff_seconds += seconds

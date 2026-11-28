@@ -155,13 +155,24 @@ class TournamentQueue:
     matches: int
     streaming: bool = False
     uses_checkpoints: bool = False
-    serving: int = 0
-    unfed: int = 0  # Active processes that hold no matches.
+    held: tuple[int, ...] = ()  # Granted matches per process serving this tournament.
 
     def process_demand(self, streaming_batch: int) -> int:
         if self.streaming and self.uses_checkpoints:
             return math.ceil(self.matches / streaming_batch)
         return self.matches
+
+    def available_share(self, max_batch: int, *, starting: int = 0, held: int = 0) -> int:
+        """Free slots in one process's share, including peers about to start."""
+        share = math.ceil((self.matches + sum(self.held)) / (len(self.held) + starting))
+        if not held:
+            # Each empty process can take a share of the remaining queue.
+            share = min(share, math.ceil(self.matches / (self.held.count(0) + starting)))
+        if self.uses_checkpoints:
+            share = min(share, max_batch)
+        elif not self.streaming:
+            share = min(share, 1)
+        return min(self.matches, max(0, share - held))
 
 
 @dataclass(frozen=True)
@@ -185,12 +196,24 @@ class Placement:
         checkpoint_slots: int,
     ) -> tuple[int, ...]:
         """Queue indices in allocation order, limited by compatible free slots."""
-        return _allocate_processes(
-            queues,
-            available,
-            checkpoint_slots=checkpoint_slots,
-            streaming_batch=_streaming_batch(self.reason, max_batch),
-        )
+        streaming_batch = _streaming_batch(self.reason, max_batch)
+        demand = [
+            max(0, queue.process_demand(streaming_batch) - queue.held.count(0)) for queue in queues
+        ]
+        assigned: list[int] = []
+        eligible = [(len(queue.held), index) for index, queue in enumerate(queues) if demand[index]]
+        heapify(eligible)
+        while eligible and len(assigned) < available:
+            serving, index = heappop(eligible)
+            if queues[index].uses_checkpoints:
+                if not checkpoint_slots:
+                    continue
+                checkpoint_slots -= 1
+            assigned.append(index)
+            demand[index] -= 1
+            if demand[index]:
+                heappush(eligible, (serving + 1, index))
+        return tuple(assigned)
 
     def describe(
         self, tournaments: Sequence[str], *, play_targets: set[int], stream_targets: set[int]
@@ -251,31 +274,6 @@ def _streaming_batch(inference: Inference | Literal["no pending matches"], max_b
         # Give vectorized games room to step a second slot during a forward.
         return min(2, max_batch)
     return max_batch
-
-
-def _allocate_processes(
-    queues: Sequence[TournamentQueue],
-    processes: int,
-    *,
-    checkpoint_slots: int,
-    streaming_batch: int,
-) -> tuple[int, ...]:
-    """Give each free process to the least served queue with outstanding demand."""
-    demand = [max(0, queue.process_demand(streaming_batch) - queue.unfed) for queue in queues]
-    assigned: list[int] = []
-    eligible = [(queue.serving, index) for index, queue in enumerate(queues) if demand[index]]
-    heapify(eligible)
-    while eligible and len(assigned) < processes:
-        serving, index = heappop(eligible)
-        if queues[index].uses_checkpoints:
-            if not checkpoint_slots:
-                continue
-            checkpoint_slots -= 1
-        assigned.append(index)
-        demand[index] -= 1
-        if demand[index]:
-            heappush(eligible, (serving + 1, index))
-    return tuple(assigned)
 
 
 def place(

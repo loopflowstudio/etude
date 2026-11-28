@@ -290,24 +290,20 @@ keeps the completed prefix; changing config or base seed changes match keys.
   `matches played` lines. Read results with `statsdb(EXPERIMENT).sql(...)`;
   `matches` has `run, match, state, retry, error`, `scores` has
   `seat, score, run, match`.
-- To check what the bus moves for Manabot's real `Prepared`, run a probe from
-  Manabot's checkout with its own `.venv/bin/python -I`, putting this
-  branch's `src` first on `sys.path`: build observations with
-  `managym.Env`, `encode_observation` and `prepare(...)`, call
-  `Flight().lock([prepared])` (packing only sends locked, read-only arrays
-  out of band), then `pack_local_inputs(normalize_inputs([prepared]))` and
-  read `arrays`, `arrays_copied` and `pickled_bytes`. Never edit Manabot's
-  checkout or environment for this.
+- To measure Manabot's real `Prepared`, run `uv run --no-sync python -I`
+  from its checkout with this branch's `src` first on `sys.path`. Build
+  observations with `managym.Env`, `encode_observation` and `prepare(...)`.
+  Bind a checkpoint on a `LocalForwardBus` whose forward returns one scalar
+  per input. Submit the prepared batch with its row count, await the
+  reply and read `arrays`, `arrays_copied` and `pickled_bytes` from
+  `await bus.close()`. Keep Manabot's checkout and environment intact.
 
-Direct inference loads forwards on a dedicated thread in each game process.
-For `play`, a declared and detected NVIDIA or Apple Silicon accelerator selects
-one shared agent process. For `play_many`, one game process runs a direct
-inference thread on every host. Native arm64 macOS exercises the Metal path:
-the example labs print `shared inference … (metal)` and write
-`home/track/<experiment>/artifacts/agents/batches.json`. For the direct path on
-the same Mac, declare `devices=("cpu",)` for `play`, or use `play_many`.
-Code-only builds start
-no loading process and perform no hardware probe. Check controlled CPU/memory
+Both play modes share one agent on a declared, detected accelerator when
+multiple game processes use checkpoints. On native arm64 macOS, exercise
+Metal with a panel large enough to start those processes and check the
+`shared inference … (metal)` line and `artifacts/agents/batches.json`.
+Declare `devices=("cpu",)` to exercise direct inference on the same Mac.
+Code-only builds skip the hardware probe. Check controlled CPU/memory
 capacity, cross-tournament batching, multiple leaves, eviction and partial-batch
 drain with bounded fixtures; never create resource pressure. Keep complete
 results and protocol counts separate from timing observations. Hardware capacity

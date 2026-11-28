@@ -27,10 +27,11 @@ from etude.eval.bus import (
     Flight,
     ForwardCall,
     ForwardOutcome,
+    Normalized,
+    PackedCall,
     _BusClosed,
     _FlightBook,
     arrays,
-    normalize_inputs,
 )
 from etude.eval.resources import Placement, Resources, seconds_left
 
@@ -126,6 +127,24 @@ def encode_request(request: CheckpointRequest) -> _Message:
     return _encode_message(request.id, request.checkpoint.key, request)
 
 
+def _pack_request(
+    request_id: int, checkpoint: CheckpointRef, inputs: Normalized, rows: int
+) -> PackedCall[_Message]:
+    header, body = encode_request(CheckpointRequest(request_id, checkpoint, inputs.values, rows))
+    copies = 0
+    copied_bytes = 0
+    for array in arrays(inputs.values):
+        copies += 1
+        copied_bytes += int(array.nbytes)
+    return PackedCall(
+        payload=(header, body),
+        arrays_copied=copies,
+        copied_bytes=copied_bytes,
+        pickled_bytes=len(body),
+        wire_bytes=len(header) + len(body),
+    )
+
+
 def decode_requests(payload: bytes) -> Iterator[CheckpointRequest | Answer]:
     for request_id, key, body in _messages(payload):
         try:
@@ -215,7 +234,6 @@ class SocketForwardBus:
 
     def __init__(self, transport: asyncio.Transport) -> None:
         self._transport = transport
-        self._checkpoints: dict[str, CheckpointRef] = {}
         self._book = _FlightBook(_ForwardFailure)
 
     @property
@@ -248,71 +266,17 @@ class SocketForwardBus:
         return bus
 
     def bind(self, checkpoint: CheckpointRef) -> None:
-        self._checkpoints.setdefault(checkpoint.key, checkpoint)
+        self._book.bind(checkpoint)
 
     def submit(self, calls: Sequence[ForwardCall]) -> list[asyncio.Future[list[object]]]:
-        loop = asyncio.get_running_loop()
-        if not calls:
-            return []
-        if self._book.closed_error is not None:
-            return [self._book.rejected(loop, call.checkpoint) for call in calls]
+        return self._book.submit(calls, _pack_request, self._send)
 
-        for call in calls:
-            if call.checkpoint not in self._checkpoints:
-                raise KeyError(f"checkpoint {call.checkpoint} is not bound")
-
-        started = time.monotonic()
-        stage = self._book.stage(loop, started)
-        parts: list[bytes | memoryview] = []
-        futures: list[asyncio.Future[list[object]]] = []
-        arrays_copied = 0
-        copied_bytes = 0
+    def _send(self, messages: list[_Message]) -> None:
+        parts = [part for message in messages for part in message]
         try:
-            for call in calls:
-                checkpoint = self._checkpoints[call.checkpoint]
-                request_id, future = stage.add(call)
-                try:
-                    normalized = normalize_inputs(call.inputs)
-                    parts.extend(
-                        encode_request(
-                            CheckpointRequest(request_id, checkpoint, normalized.values, call.rows)
-                        )
-                    )
-                except Exception as error:
-                    stage.rollback_last()
-                    futures.append(
-                        self._book.failed(
-                            loop,
-                            ForwardError(
-                                call.checkpoint,
-                                f"agent {call.checkpoint}: could not encode inputs: {explain(error)}",
-                            ),
-                        )
-                    )
-                    continue
-                for array in arrays(normalized.values):
-                    arrays_copied += 1
-                    copied_bytes += int(array.nbytes)
-                futures.append(future)
-            if parts:
-                size = sum(map(len, parts))
-                stage.commit(
-                    arrays_copied=arrays_copied,
-                    copied_bytes=copied_bytes,
-                    pickled=len(parts) // 2,
-                    pickled_bytes=sum(map(len, parts[1::2])),
-                    wire_bytes=size,
-                )
-                try:
-                    self._transport.writelines([_HEADER.pack(size), *parts])
-                except OSError:
-                    self._book.fail_all(RetryRequested("agent process exited before answering"))
-        except BaseException:
-            stage.rollback()
-            raise
-        finally:
-            self._book.add_handoff(time.monotonic() - started)
-        return futures
+            self._transport.writelines([_HEADER.pack(sum(map(len, parts))), *parts])
+        except OSError:
+            self._book.fail_all(RetryRequested("agent process exited before answering"))
 
     def _receive(self, payload: bytes) -> None:
         if self._book.closed_error is not None:

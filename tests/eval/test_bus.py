@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from multiprocessing import Pipe
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, TextIO, cast
+from typing import Literal, cast
 
 import numpy as np
 import pytest
@@ -30,8 +30,8 @@ from etude.eval.agents import (
     SocketForwardBus,
     running_agents,
 )
-from etude.eval.batching import Batch, LocalForwardBus, _run_agents, _write_batches
-from etude.eval.bus import BusReport, ForwardBus, ForwardCall, arrays, normalize_inputs
+from etude.eval.batching import Batch, LocalForwardBus, _BatchReport, _run_agents
+from etude.eval.bus import BusReport, Flight, ForwardBus, ForwardCall, arrays, normalize_inputs
 from etude.eval.composition import build_agents
 from etude.eval.game import GameReport, MatchStream, _Forwarder
 from etude.eval.match import environment
@@ -47,6 +47,11 @@ from tests.eval.playing import wait_for_games
 from tests.test_eval_groups import group, job
 
 type _Transport = Literal["local", "socket"]
+
+
+@pytest.fixture(params=("local", "socket"))
+def transport(request: pytest.FixtureRequest) -> _Transport:
+    return cast(_Transport, request.param)
 
 
 @asynccontextmanager
@@ -194,7 +199,6 @@ def _has_no_external_owner(array: np.ndarray) -> bool:
     return True
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_splits_merged_batch_back_to_each_caller(transport: _Transport) -> None:
     cp = checkpoint("merge").checkpoint
     seen_sizes: list[int] = []
@@ -219,7 +223,6 @@ def test_splits_merged_batch_back_to_each_caller(transport: _Transport) -> None:
     assert seen_sizes == [3]
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_flight_lock_blocks_writes_until_answer_and_preserves_readonly(
     transport: _Transport,
 ) -> None:
@@ -276,7 +279,6 @@ def test_flight_lock_blocks_writes_until_answer_and_preserves_readonly(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_model_inplace_write_fails_with_forward_error_and_leaves_game_array_intact(
     transport: _Transport,
 ) -> None:
@@ -304,7 +306,6 @@ def test_model_inplace_write_fails_with_forward_error_and_leaves_game_array_inta
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_outputs_never_share_memory_with_inputs(transport: _Transport) -> None:
     cp = checkpoint("alias").checkpoint
 
@@ -344,7 +345,6 @@ def test_outputs_never_share_memory_with_inputs(transport: _Transport) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_containers_are_not_shared_with_model(transport: _Transport) -> None:
     cp = checkpoint("containers").checkpoint
     observed: list[object] = []
@@ -372,7 +372,6 @@ def test_containers_are_not_shared_with_model(transport: _Transport) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_non_numpy_leaves_normalize_on_producing_thread_at_any_depth(
     transport: _Transport,
 ) -> None:
@@ -458,7 +457,6 @@ def test_non_numpy_leaves_normalize_on_producing_thread_at_any_depth(
     assert "mlx" not in sys.modules
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_model_reused_output_buffer_does_not_alias_game_answers(transport: _Transport) -> None:
     cp_top = checkpoint("reused_top").checkpoint
     cp_nested = checkpoint("reused_nested").checkpoint
@@ -505,7 +503,6 @@ def test_model_reused_output_buffer_does_not_alias_game_answers(transport: _Tran
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_cpu_dlpack_outputs_arrive_writable_and_owned(transport: _Transport) -> None:
     cp_top = checkpoint("dlpack_top").checkpoint
     cp_nested = checkpoint("dlpack_nested").checkpoint
@@ -545,7 +542,6 @@ def test_cpu_dlpack_outputs_arrive_writable_and_owned(transport: _Transport) -> 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 @pytest.mark.parametrize("bad_factory", [_NonCpuDlpack, _CudaArrayOnly])
 def test_non_cpu_tensor_outputs_and_inputs_fail_with_forward_error(
     transport: _Transport, bad_factory: Callable[[], object]
@@ -578,7 +574,6 @@ def test_non_cpu_tensor_outputs_and_inputs_fail_with_forward_error(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_bytearray_outputs_are_copied_not_shared(transport: _Transport) -> None:
     cp = checkpoint("bytes").checkpoint
     backing = bytearray(b"abcd")
@@ -605,7 +600,6 @@ def test_bytearray_outputs_are_copied_not_shared(transport: _Transport) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_unpicklable_input_fails_only_that_call_and_unlocks_arrays(
     transport: _Transport,
 ) -> None:
@@ -633,7 +627,6 @@ def test_unpicklable_input_fails_only_that_call_and_unlocks_arrays(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_atomic_submit_rollback_when_later_call_is_unbound(transport: _Transport) -> None:
     cp = checkpoint("bound").checkpoint
 
@@ -661,7 +654,22 @@ def test_atomic_submit_rollback_when_later_call_is_unbound(transport: _Transport
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
+def test_incomplete_dataclass_releases_only_locks_acquired_by_that_call() -> None:
+    @dataclass
+    class Incomplete:
+        missing: np.ndarray = field(init=False)
+
+    flight = Flight()
+    in_flight = np.arange(3)
+    current = np.arange(2)
+    previous = flight.lock([in_flight])
+    with pytest.raises(AttributeError, match="missing"):
+        flight.lock([Incomplete(), current, in_flight])
+    assert current.flags.writeable and not in_flight.flags.writeable
+    flight.unlock(previous)
+    assert in_flight.flags.writeable
+
+
 @pytest.mark.parametrize("eager_second", [False, True])
 def test_play_locks_inputs_immediately_on_call_before_barrier_flush(
     transport: _Transport, eager_second: bool
@@ -733,7 +741,6 @@ def test_play_locks_inputs_immediately_on_call_before_barrier_flush(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_play_barrier_unlocks_inputs_when_submit_raises(transport: _Transport) -> None:
     cp = checkpoint("play_submit_failure").checkpoint
 
@@ -805,7 +812,6 @@ def test_play_barrier_keeps_in_flight_inputs_locked_if_close_cannot_join(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_cancelled_await_keeps_arrays_locked_until_completion(transport: _Transport) -> None:
     cp = checkpoint("cancel").checkpoint
     entered = threading.Event()
@@ -842,7 +848,6 @@ def test_cancelled_await_keeps_arrays_locked_until_completion(transport: _Transp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_gc_referents_from_seat_agents_never_reach_loaded_model(transport: _Transport) -> None:
     player = checkpoint("isolated")
     loaded_ids: list[int] = []
@@ -895,7 +900,6 @@ async def _catches_forward_error(match: Match, agents: Sequence[Forward]) -> Tab
     return {"scores": [{"seat": 0, "score": 1}]}
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_raising_forward_fails_play_match_even_when_caught(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: _Transport
 ) -> None:
@@ -936,7 +940,6 @@ async def _catches_unpicklable_input(match: Match, agents: Sequence[Forward]) ->
     return {"scores": [{"seat": 0, "score": 1}]}
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_unpicklable_input_in_play_fails_match_even_when_caught(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: _Transport
 ) -> None:
@@ -993,7 +996,6 @@ async def _cancels_load_await(match: Match, agents: Sequence[Forward]) -> Tables
     return {"scores": [{"seat": 0, "score": 1}]}
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_cancelled_load_failure_fails_unstarted_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: _Transport
 ) -> None:
@@ -1161,7 +1163,6 @@ def test_local_bus_passes_dataclass_arrays_by_pointer_and_locks_them_in_flight()
     assert report.wire_bytes == 0
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_dataclass_inputs_are_read_only_to_the_model_and_outputs_are_owned(
     transport: _Transport,
 ) -> None:
@@ -1224,7 +1225,6 @@ def test_dataclass_buffer_leaves_normalize_into_a_copy_and_cycles_terminate() ->
     assert len(list(arrays(normalized.values))) == 2
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_split_forward_snapshots_cyclic_outputs_before_reusing_buffers(
     transport: _Transport,
 ) -> None:
@@ -1292,11 +1292,8 @@ def test_local_bus_counts_fortran_contiguous_consistently_at_top_level_and_neste
 def test_socket_bus_counts_pickled_per_call() -> None:
     cp = checkpoint("sock_count").checkpoint
 
-    def load(ref: CheckpointRef) -> ModelForward:
-        return lambda inputs: [x for x in inputs]
-
     async def run() -> BusReport:
-        async with _open_bus("socket", load, max_batch=8) as bus:
+        async with _open_bus("socket", _identity_load, max_batch=8) as bus:
             bus.bind(cp)
             f1, f2 = bus.submit([ForwardCall(cp.key, [1], 1), ForwardCall(cp.key, [2], 1)])
             assert await f1 == [1]
@@ -1341,11 +1338,8 @@ def test_local_bus_unwritable_report_fails_calls_and_says_why(
     cp = checkpoint("unwritable").checkpoint
     (tmp_path / f"batches-{os.getpid()}.json").mkdir()
 
-    def load(ref: CheckpointRef) -> ModelForward:
-        return lambda inputs: inputs
-
     async def run() -> None:
-        bus = LocalForwardBus(load, max_batch=8, memory=1024 * 1024, artifacts=tmp_path)
+        bus = LocalForwardBus(_identity_load, max_batch=8, memory=1024 * 1024, artifacts=tmp_path)
         try:
             bus.bind(cp)
             arr = np.arange(4, dtype=np.float32)
@@ -1365,21 +1359,19 @@ def test_local_batch_report_keeps_complete_rows_after_a_partial_append(
 ) -> None:
     cp = checkpoint("report").checkpoint
 
-    def write_partial(report: TextIO | None, flushed: Sequence[Batch]) -> None:
-        assert report is not None
-        if report.tell() > 1:
-            report.write(",{")
-            report.flush()
+    append = _BatchReport.append
+
+    def write_partial(report: _BatchReport, flushed: Sequence[Batch]) -> None:
+        if report.file.tell() > 1:
+            report.file.write(",{")
+            report.file.flush()
             raise OSError("fixture append interrupted")
-        _write_batches(report, flushed)
+        append(report, flushed)
 
-    monkeypatch.setattr("etude.eval.batching._write_batches", write_partial)
-
-    def load(ref: CheckpointRef) -> ModelForward:
-        return lambda inputs: inputs
+    monkeypatch.setattr(_BatchReport, "append", write_partial)
 
     async def run() -> None:
-        async with _open_bus("local", load, artifacts=tmp_path) as bus:
+        async with _open_bus("local", _identity_load, artifacts=tmp_path) as bus:
             bus.bind(cp)
             for inputs in ([1], [2, 3]):
                 [call] = bus.submit([ForwardCall(cp.key, list(inputs), len(inputs))])
@@ -1484,7 +1476,6 @@ def test_local_and_socket_store_identical_rows(
     assert len(example_results["local"]) == 12
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_play_many_submits_eagerly_and_merges_queued_calls_without_a_clock(
     transport: _Transport,
 ) -> None:
@@ -1535,7 +1526,6 @@ def test_play_many_submits_eagerly_and_merges_queued_calls_without_a_clock(
     assert batch_rows == [2, 4]
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_play_barrier_runs_other_match_and_accepts_second_call_while_first_is_held(
     transport: _Transport,
 ) -> None:
@@ -1610,7 +1600,6 @@ def test_vectorized_example_uses_two_half_numpy_arrays_zero_copy(
         assert report.bus.pickled == report.bus.wire_bytes == 0
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_unawaited_play_many_future_on_early_exit_emits_no_warning_and_unlocks(
     transport: _Transport,
 ) -> None:
@@ -1701,7 +1690,6 @@ class _ExplodingUnpickle:
         raise RuntimeError("fixture decode error https://user:topsecret@example.com")
 
 
-@pytest.mark.parametrize("transport", ["local", "socket"])
 def test_undecodable_reply_fails_only_its_call(transport: _Transport) -> None:
     cp = checkpoint("bad_reply").checkpoint
     other = checkpoint("healthy_reply").checkpoint

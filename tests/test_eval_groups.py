@@ -2854,12 +2854,12 @@ def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path:
             streaming=True,
         )
         grants: list[tuple[Match, ...]] = []
-        for unfed in range(12, 0, -1):
-            total_held = sum(map(len, grants))
-            grants.append(playing.grant(64, processes=12, unfed=unfed, total_held=total_held))
+        for remaining in range(12, 0, -1):
+            peers = tuple(map(len, grants)) + (0,) * remaining
+            grants.append(playing.grant(64, peers=peers))
         assert [len(grant) for grant in grants] == [11] * 8 + [10] * 4
         assert [match for grant in grants for match in grant] == matches
-        assert playing.grant(64) == ()
+        assert playing.grant(64, peers=(0,)) == ()
 
 
 def test_refill_leaves_matches_for_a_starting_peer(tmp_path: Path) -> None:
@@ -2874,11 +2874,11 @@ def test_refill_leaves_matches_for_a_starting_peer(tmp_path: Path) -> None:
             agent_loader=AgentLoader(),
             streaming=True,
         )
-        first = playing.grant(8, processes=2, unfed=2)
+        first = playing.grant(8, peers=(0, 0))
         assert first == tuple(matches[:4])
-        refill = playing.grant(4, processes=2, unfed=1, held=len(first), total_held=len(first))
+        refill = playing.grant(4, peers=(len(first), 0), held=len(first))
         assert refill == ()
-        peer = playing.grant(8, processes=2, unfed=1, total_held=len(first) + len(refill))
+        peer = playing.grant(8, peers=(len(first), 0))
         assert peer == tuple(matches[4:])
 
 
@@ -2895,16 +2895,16 @@ def test_play_many_refills_four_slots_and_caps_an_empty_peers_tail_grant(tmp_pat
             streaming=True,
         )
         for started in range(12):
-            grant = playing.grant(16, processes=12, unfed=12 - started, total_held=16 * started)
+            grant = playing.grant(16, peers=(16,) * started + (0,) * (12 - started))
             assert grant == tuple(panel[started * 16 : (started + 1) * 16])
 
         # One process repeatedly finishes four of its sixteen matches while its peers play.
         for next_match in range(192, 268, 4):
-            refill = playing.grant(4, processes=12, unfed=0, held=12, total_held=188)
+            refill = playing.grant(4, peers=(12,) + (16,) * 11, held=12)
             assert refill == tuple(panel[next_match : next_match + 4])
 
         # The same process empties all its slots with 32 pending and eleven peers still playing.
-        grant = playing.grant(64, processes=12, unfed=1, total_held=176)
+        grant = playing.grant(64, peers=(0,) + (16,) * 11)
         assert grant == tuple(panel[268:286])
         assert list(playing.pending) == panel[286:]
 
