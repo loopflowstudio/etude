@@ -48,7 +48,7 @@ from etude.eval.agents import (
 )
 from etude.eval.batching import Batch, _add_socket_batch, _Batches, _send_peer
 from etude.eval.bus import ForwardCall, ForwardOutcome
-from etude.eval.game import GameReport, MatchStream, StreamEnd, Take
+from etude.eval.game import Assign, GameReport, MatchStream, StreamEnd, Take
 from etude.eval.loader import AgentLoader
 from etude.eval.match import environment
 from etude.eval.query import _kept_path, statsdb
@@ -116,6 +116,20 @@ def shared_agents(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
     )
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 4)
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 2 * 1024**3)
+
+
+@pytest.fixture
+def game_assignments(monkeypatch: pytest.MonkeyPatch) -> dict[Connection, list[Assign]]:
+    assignments: dict[Connection, list[Assign]] = {}
+    send = Connection.send
+
+    def record(pipe: Connection, message: object) -> None:
+        send(pipe, message)
+        if isinstance(message, Assign):
+            assignments.setdefault(pipe, []).append(message)
+
+    monkeypatch.setattr(Connection, "send", record)
+    return assignments
 
 
 async def plain(match: Match, agents: list[object]) -> Tables:
@@ -651,8 +665,8 @@ def test_play_arity_and_removed_workers_are_refused(tmp_path: Path) -> None:
         (16, (5,), True, 32, None, ("local", 5, 2)),
         (16, (30,), True, 256, None, ("local", 16, 1)),
         (16, (16,), True, 32, None, ("local", 16, 1)),
-        # Direct processes share queues, so the largest determines their count.
-        (8, (4, 3, 2), True, 8, None, ("local", 4, 1)),
+        # Direct processes use demand across all queues.
+        (16, (4, 3, 2), True, 8, None, ("local", 9, 1)),
         (3, (20,), True, 32, None, ("local", 3, 1)),
         (2, (20,), True, 32, None, ("local", 2, 1)),
         (8, (20,), False, 32, None, (None, 8, 0)),
@@ -740,7 +754,7 @@ def test_place_sizes_direct_caches_for_a_match(
         (4, (64,), False, 32, None, False, "0", (None, 4, 0)),
         (4, (2, 3), True, 32, None, False, "0", (None, 4, 0)),
         (4, (64,), False, 32, None, True, "", ("local", 4, 1)),
-        (4, (2, 3), True, 32, None, True, "", ("local", 1, 3)),
+        (4, (2, 3), True, 32, None, True, "", ("local", 2, 1)),
     ],
 )
 def test_cuda_placement_routes_both_play_functions(
@@ -791,7 +805,7 @@ def test_place_allocates_the_remaining_accelerator_processes_to_streaming(
     plan = place(queues, loader=Agents(load=load, max_batch=32).plain(None), checkpoints=True)
     assert plan.bus == "socket"
     assert plan.processes == 15
-    assert plan.process_shares(queues, 32, available=plan.processes) == (8, 7)
+    assert plan.assignments(queues, 32, available=plan.processes) == (0, 1) * 7 + (0,)
 
 
 def test_code_only_and_cpu_streaming_do_not_probe_gpu(
@@ -1114,7 +1128,7 @@ def test_agent_devices_control_grouping_and_execution(
     ] == [1, 1]
     assert (
         "etude: agents: direct inference for tuned, tuned_peer (cpu-only loader); "
-        "1 game process, 1 game each; 1 inference thread" in capfd.readouterr().err
+        "2 game processes, 1 game each; 1 inference thread each" in capfd.readouterr().err
     )
     assert not (direct_dir / "grouped/artifacts/agents/batches.json").exists()
 
@@ -1479,7 +1493,7 @@ from tempfile import TemporaryDirectory
 from etude.call import Function
 from etude.eval.agents import CheckpointRequest, decode_requests, encode_answer, recv_frame, send_frame
 from etude.eval.bus import ForwardOutcome
-from etude.eval.game import Done, Grant, Outcome, Stream, StreamEnd, Take, run_game_process
+from etude.eval.game import Assign, Done, Grant, Outcome, Stop, StreamEnd, Take, run_game_process
 from etude.eval.records import Match
 from etude.eval.resources import Resources
 from tests.eval.arithmetic import checkpoint
@@ -1504,6 +1518,7 @@ with TemporaryDirectory(dir="/tmp", prefix="etude-test-") as scratch, socket.soc
     parent, child = multiprocessing.Pipe()
     match = Match(players=(checkpoint("one"),))
     def drive() -> None:
+        parent.send(Assign("light", Function(module="light_agent_game", name="play", path=sys.argv[1]), False, 1, True))
         req = parent.recv()
         assert isinstance(req, Take)
         parent.send(Grant(matches=(match,), drained=True))
@@ -1511,6 +1526,7 @@ with TemporaryDirectory(dir="/tmp", prefix="etude-test-") as scratch, socket.soc
         assert isinstance(outcome, Outcome) and outcome.error is None
         end = parent.recv()
         assert isinstance(end, StreamEnd) and end.error is None
+        parent.send(Stop())
         done = parent.recv()
         assert isinstance(done, Done)
         assert done.report.bus.calls == done.report.bus.answers == 1
@@ -1521,7 +1537,6 @@ with TemporaryDirectory(dir="/tmp", prefix="etude-test-") as scratch, socket.soc
     run_game_process(
         child,
         Resources(scratch=Path(scratch), artifacts=Path(scratch)),
-        (Stream("light", Function(module="light_agent_game", name="play", path=sys.argv[1]), False, 1, True),),
         checkpoint_bytes=0,
         agents=address,
     )
@@ -1838,13 +1853,17 @@ def build_loader_fixture(player: object, leaves: Mapping[str, Forward]) -> objec
     return player if isinstance(player, Code) else next(iter(leaves.values()))
 
 
-@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
+@pytest.mark.parametrize(
+    ("shared_agents", "broken"),
+    [(False, True), (True, True), (True, False)],
+    indirect=["shared_agents"],
+)
 def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, broken: bool
 ) -> None:
     shared = request.node.callspec.params["shared_agents"]
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 3)
-    module = f"code_only_mixed_fixture_{shared}"
+    module = f"code_only_mixed_fixture_{shared}_{broken}"
     (tmp_path / f"{module}.py").write_text(
         "from multiprocessing import parent_process\n"
         "from typing import NoReturn\n"
@@ -1861,13 +1880,13 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
         "    raise AssertionError('loader should fail at import')\n"
         + (
             ""
-            if shared
+            if not broken
             else "if parent_process() is not None:\n    raise RuntimeError('fixture loader import')\n"
         )
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    code_play = import_module(module).play if shared else plain
-    loader = load if shared else import_module(module).load
+    code_play = plain if broken else import_module(module).play
+    loader = import_module(module).load if broken else load
     agents = Agents(load=loader, build=build_loader_fixture)
     code_only = EvalJob(
         tournament=tournament("code-only", games=3),
@@ -1877,10 +1896,10 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
         repo=None,
         max_hours=0.1,
     )
-    model = job("models", agents)
+    model = job("models", agents, games=2)
     selected = group(code_only, model)
-    if shared:
-        assert [result.played for result in hold_group(selected, directory=tmp_path)] == [3, 1]
+    if not broken:
+        assert [result.played for result in hold_group(selected, directory=tmp_path)] == [3, 2]
     else:
         with pytest.raises(EtudeError, match="eval_startup_failed: .*fixture loader import"):
             hold_group(selected, directory=tmp_path)
@@ -1888,6 +1907,16 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
             code_only.tournament, experiment="grouped", enter=code_only.enter, directory=tmp_path
         )
         assert len(kept.delivered) == 3 and not kept.failed
+        missing = played(
+            model.tournament, experiment="grouped", enter=model.enter, directory=tmp_path
+        )
+        assert len(missing.new) == 2 and not missing.failed and not missing.retry
+        if shared:
+            reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+            assert sum(report.matches for report in reports) == 3
+            assert all(
+                report.tournaments == ("code-only",) and not report.bus.calls for report in reports
+            )
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["play", "play_many"])
@@ -2740,9 +2769,11 @@ def test_mixed_play_functions_share_checkpoint_inference(
     mode = "shared" if shared else "direct"
     processes = "3 game processes" if shared else "1 game process"
     threads = "1 inference thread" if shared else "3 inference threads"
+    play_target = ", 1 game each" if shared else ""
     assert startup == [
         f"etude: agents: {mode} inference for first, second, ordinary ({accelerator}); "
-        f"{processes}, 1 game each, slots requested by play_many (initial target_matches=2); {threads}",
+        f"{processes}{play_target}, slots requested by play_many (initial target_matches=2); "
+        f"{threads}",
     ]
     artifacts = tmp_path / "grouped/artifacts/agents"
     reports = _game_reports(artifacts)
@@ -2917,7 +2948,7 @@ async def code_only_vector_slots(
 
 @pytest.mark.parametrize(
     ("interruption", "share_streams"),
-    [("exit", False), ("stop", False), ("teardown", False), ("exit", True), ("fatal", True)],
+    [("exit", False), ("stop", False), ("exit", True), ("fatal", True)],
 )
 def test_interrupted_tournament_keeps_completed_tournament_finished(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str, share_streams: bool
@@ -2942,23 +2973,11 @@ def test_interrupted_tournament_keeps_completed_tournament_finished(
         )
 
     stop = interruption == "stop"
-    stream = streaming_job("stream", "" if interruption == "teardown" else interruption, 3)
+    stream = streaming_job("stream", interruption, 3)
     members = [ordinary, stream]
     if stop:
         # An earlier match failure must not mask the group's stop.
         members.insert(1, streaming_job("earlier-error", "ordinary-error", 1))
-    if interruption == "teardown":
-        # Every stream match is stored before the final report fails to write.
-        put = DirectoryStorage.put
-
-        def fail_stream_report(storage: DirectoryStorage, key: str, data: bytes) -> None:
-            if key.startswith("game-") and GameReport.model_validate_json(data).tournaments == (
-                "stream",
-            ):
-                raise OSError("fixture could not write the final report")
-            put(storage, key, data)
-
-        monkeypatch.setattr(DirectoryStorage, "put", fail_stream_report)
     selected = group(*members)
     address = "grouped/mixed"
     monkeypatch.setenv("ETUDE_RUN_ADDRESS", address)
@@ -2966,7 +2985,6 @@ def test_interrupted_tournament_keeps_completed_tournament_finished(
         "exit": (RetryRequested, "game process exited"),
         "fatal": (RetryRequested, "fixture stream interrupted"),
         "stop": (Terminated, "received SIGTERM"),
-        "teardown": (RetryRequested, "game report .* could not be retained"),
     }[interruption]
     with pytest.raises(error, match=detail):
         hold_group(selected, directory=tmp_path)
@@ -2987,10 +3005,57 @@ def test_interrupted_tournament_keeps_completed_tournament_finished(
     interrupted = played(
         stream.tournament, experiment="grouped", enter=stream.enter, directory=tmp_path
     )
-    if interruption == "teardown":
-        assert len(interrupted.delivered) == 3 and not interrupted.failed
-    else:
-        assert len(interrupted.new) == len(interrupted.failed) == len(interrupted.retry) == 3
+    assert len(interrupted.new) == len(interrupted.failed) == len(interrupted.retry) == 3
+
+
+async def exit_game(match: Match, agents: list[object]) -> NoReturn:
+    os._exit(3)
+
+
+def test_direct_crash_leaves_a_siblings_completed_tournament_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
+    monkeypatch.setenv("ETUDE_RUN_ADDRESS", "grouped/crash-test")
+    crash_handles: tuple[Connection | int, ...] = ()
+    complete_pipe: Connection | None = None
+    completed = False
+    recv = Connection.recv
+
+    def receive(pipe: Connection) -> object:
+        nonlocal completed
+        message: object = recv(pipe)
+        if pipe is complete_pipe and isinstance(message, StreamEnd):
+            completed = True
+        return message
+
+    def finish_sibling_first(
+        handles: Sequence[Connection | int], timeout: float | None = None
+    ) -> Sequence[object]:
+        nonlocal crash_handles, complete_pipe
+        if not crash_handles:
+            crash_handles = tuple(handles[:2])
+            complete_pipe = cast(Connection, handles[2])
+        if not completed:
+            ready = wait([handle for handle in handles if handle not in crash_handles], timeout=10)
+            assert ready, "the sibling tournament did not finish"
+            return ready
+        return wait(handles, timeout=timeout)
+
+    monkeypatch.setattr(Connection, "recv", receive)
+    monkeypatch.setattr("etude.eval.run.wait", finish_sibling_first)
+    agents = Agents(load=load, devices=("cpu",))
+    broken, finished = job("crash", agents, exit_game), job("sibling", agents, plain, games=2)
+    selected = group(broken, finished)
+    with pytest.raises(RetryRequested, match="game process exited"):
+        hold_group(selected, directory=tmp_path)
+
+    outcome = tmp_path / "grouped/crash-test" / selected.evaluations[1].address / "outcome.json"
+    assert RunOutcome.model_validate_json(outcome.read_bytes()).state == "finished"
+    kept = played(
+        finished.tournament, experiment="grouped", enter=finished.enter, directory=tmp_path
+    )
+    assert len(kept.delivered) == 2 and not kept.failed
 
 
 async def hold_stream_match(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables]]:
@@ -3018,7 +3083,7 @@ def test_report_failure_fails_its_owner_while_a_sibling_is_running(
     ordinary = job("ordinary", None)
     sibling = EvalJob(
         tournament=RoundRobin(
-            name="sibling", environment=environment("grouped"), games=3, base_seed=2
+            name="sibling", environment=environment("grouped"), games=1, base_seed=2
         ),
         enter=ordinary.enter,
         play_many=hold_stream_match,
@@ -3038,7 +3103,7 @@ def test_report_failure_fails_its_owner_while_a_sibling_is_running(
     interrupted = played(
         sibling.tournament, experiment="grouped", enter=sibling.enter, directory=tmp_path
     )
-    assert len(interrupted.failed) == len(interrupted.retry) == 3
+    assert len(interrupted.failed) == len(interrupted.retry) == 1
 
 
 async def fail_first_stream_match(
@@ -3098,6 +3163,7 @@ def test_interruption_leaves_abandoned_matches_unplayed(
 
         def fail_later_report(storage: DirectoryStorage, key: str, data: bytes) -> None:
             if key.startswith("game-") and GameReport.model_validate_json(data).tournaments == (
+                "broken",
                 "later",
             ):
                 raise OSError("fixture could not write the final report")
@@ -3200,12 +3266,12 @@ async def large_slot_request(
 
 
 @pytest.mark.parametrize(
-    ("accelerator", "cpus", "mode", "processes"),
+    ("accelerator", "cpus", "games", "max_batch", "mode", "processes"),
     [
-        ("no accelerator detected", 1, "direct", 1),
-        ("no accelerator detected", 3, "direct", 2),
-        ("cuda", 3, "shared", 2),
-        ("metal", 3, "shared", 2),
+        ("no accelerator detected", 1, 6, 4, "direct", 1),
+        ("no accelerator detected", 3, 6, 4, "direct", 2),
+        ("cuda", 16, 8, 8, "shared", 4),
+        ("metal", 16, 8, 8, "shared", 4),
     ],
 )
 def test_play_many_caps_large_grants_across_game_processes(
@@ -3214,23 +3280,27 @@ def test_play_many_caps_large_grants_across_game_processes(
     capfd: pytest.CaptureFixture[str],
     accelerator: Inference,
     cpus: int,
+    games: int,
+    max_batch: int,
     mode: str,
     processes: int,
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: cpus)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
+    wait_for_games(monkeypatch, processes=processes)
     slots = EvalJob(
         tournament=RoundRobin(
-            name="slots", environment=environment("grouped"), config=VectorRules(), games=6
+            name="slots", environment=environment("grouped"), config=VectorRules(), games=games
         ),
         enter=(checkpoint("left"), checkpoint("right")),
         play_many=large_slot_request,
-        agents=Agents(load=load_vector, max_batch=4),
+        agents=Agents(load=load_vector, max_batch=max_batch),
         repo=None,
         max_hours=0.1,
     )
     (result,) = hold_group(group(slots), directory=tmp_path)
-    assert result.played == 6
+    assert result.played == games
     stderr = capfd.readouterr().err
     process = "process" if processes == 1 else "processes"
     assert (
@@ -3239,14 +3309,14 @@ def test_play_many_caps_large_grants_across_game_processes(
     )
     artifacts = tmp_path / "grouped/artifacts/agents"
     reports = _game_reports(artifacts)
-    assert len(reports) == processes and sum(report.matches for report in reports) == 6
+    assert len(reports) == processes and sum(report.matches for report in reports) == games
     assert all(
         (report.bus.wire_bytes > 0) == (mode == "shared") for report in reports if report.matches
     )
     with statsdb("grouped", tmp_path) as db:
         assert db.sql("select count(*), max(size) from grants").fetchone() == (
-            6,
-            min(4, math.ceil(6 / processes)),
+            games,
+            min(max_batch, math.ceil(games / processes)),
         )
 
 
@@ -3294,36 +3364,6 @@ def test_fast_direct_stream_takes_pending_matches_while_its_peer_waits(
         ) == ({(match.key, False) for match in matches[:5]} if broken else set())
 
 
-def test_fast_direct_process_can_play_all_matches_in_its_second_stream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
-    artifacts = tmp_path / "grouped/artifacts/agents"
-    first: Connection | None = None
-    finished_first: GameReport | None = None
-
-    def serve_first_process(
-        handles: Sequence[Connection | int], timeout: float | None = None
-    ) -> Sequence[object]:
-        nonlocal first, finished_first
-        if first is None:
-            first, second = [handle for handle in handles if isinstance(handle, Connection)]
-            assert first.poll(10) and second.poll(10), "the game processes did not request matches"
-            return (first, second)
-        if not first.closed:
-            assert first.poll(10), "the first game process stopped responding"
-            return (first,)
-        if finished_first is None:
-            [finished_first] = _game_reports(artifacts)
-        return wait(handles, timeout=timeout)
-
-    monkeypatch.setattr("etude.eval.run.wait", serve_first_process)
-    agents = Agents(load=load, devices=("cpu",), max_batch=2)
-    selected = group(job("first", agents, plain, games=2), job("later", agents, plain, games=3))
-    assert [result.played for result in hold_group(selected, directory=tmp_path)] == [2, 3]
-    assert finished_first is not None and finished_first.matches == 4
-
-
 def test_stop_during_first_direct_stream_leaves_later_matches_unstarted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3337,36 +3377,31 @@ def test_stop_during_first_direct_stream_leaves_later_matches_unstarted(
 
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
     [report] = reports
-    assert report.tournaments == ("first", "later") and report.matches == 1
+    assert report.tournaments == ("first",) and report.matches == 1
     retained = played(later.tournament, experiment="grouped", enter=later.enter, directory=tmp_path)
     assert len(retained.new) == len(retained.retry) == 1
     assert not retained.delivered
 
 
-def test_released_shared_slot_starts_waiting_tournament_before_expanding_active_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_released_shared_slot_takes_waiting_tournament_before_expanding_active_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    game_assignments: dict[Connection, list[Assign]],
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 3)
-    artifacts = tmp_path / "grouped/artifacts/agents"
-    active_process: tuple[Connection | int, ...] = ()
-    first_reports: set[tuple[str, ...]] = set()
+    released: Connection | None = None
 
     def delay_active_process(
         handles: Sequence[Connection | int], timeout: float | None = None
     ) -> Sequence[object]:
-        nonlocal active_process, first_reports
-        if not active_process:
-            active_process = tuple(handles[:2])
-        if not first_reports:
-            reports = _game_reports(artifacts)
-            if len(reports) == 2:
-                first_reports = {report.tournaments for report in reports}
-            else:
-                ready = wait(
-                    [handle for handle in handles if handle not in active_process], timeout=10
-                )
-                assert ready, "the second game slot stopped responding"
-                return ready
+        nonlocal released
+        if released is None:
+            (released,) = [
+                pipe for pipe, specs in game_assignments.items() if specs[0].tournament == "short"
+            ]
+        if len(game_assignments[released]) == 1:
+            assert released.poll(10), "the short tournament did not release its slot"
+            return (released,)
         return wait(handles, timeout=timeout)
 
     monkeypatch.setattr("etude.eval.run.wait", delay_active_process)
@@ -3377,7 +3412,11 @@ def test_released_shared_slot_starts_waiting_tournament_before_expanding_active_
         job("waiting", agents, plain),
     )
     assert [result.played for result in hold_group(group(*jobs), directory=tmp_path)] == [2, 1, 1]
-    assert first_reports == {("short",), ("waiting",)}
+    reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+    assert {(report.tournaments, report.matches) for report in reports} == {
+        (("active",), 2),
+        (("short", "waiting"), 2),
+    }
 
 
 def test_play_many_sends_no_take_after_the_last_match_is_granted(
@@ -3405,55 +3444,45 @@ def test_play_many_sends_no_take_after_the_last_match_is_granted(
 
 @pytest.mark.parametrize("direct", [True, False], ids=["direct", "shared"])
 def test_booting_streams_cover_pending_demand_as_siblings_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    game_assignments: dict[Connection, list[Assign]],
+    direct: bool,
 ) -> None:
-    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 4 if direct else 5)
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 4)
+    ordinary_processes = 3 if direct else 2
+    finished_ordinary = 0
     recv = Connection.recv
-    first: Connection | None = None
-    draining: set[Connection | int] = set()
-    serving_stream = not direct
-    initialized = False
 
     def receive(pipe: Connection) -> object:
-        nonlocal serving_stream
+        nonlocal finished_ordinary
         message: object = recv(pipe)
-        if pipe is first and isinstance(message, StreamEnd):
-            serving_stream = True
+        if isinstance(message, StreamEnd) and game_assignments[pipe][-1].tournament == "ordinary":
+            finished_ordinary += 1
         return message
 
     def finish_siblings(
         handles: Sequence[Connection | int], timeout: float | None = None
     ) -> Sequence[object]:
-        nonlocal first, initialized
-        if not initialized:
-            assert len(handles) == (8 if direct else 9)
-            if direct:
-                pipe = handles[0]
-                assert isinstance(pipe, Connection)
-                first = pipe
-                draining.update(handles[2:])
-            else:
-                # Ordinary and streaming starts alternate while both queues need slots.
-                draining.update((*handles[:2], *handles[4:6]))
-            initialized = True
-        if first is not None and not serving_stream:
-            assert first.poll(10), "the first direct process did not finish its async stream"
-            return (first,)
-        if remaining := draining.intersection(handles):
-            ready = wait(remaining, timeout=10)
-            assert ready, "an async sibling did not exit"
-            draining.difference_update(handle for handle in ready if isinstance(handle, int))
+        if finished_ordinary < ordinary_processes:
+            ordinary = [
+                pipe
+                for pipe, specs in game_assignments.items()
+                if pipe in handles and specs[-1].tournament == "ordinary"
+            ]
+            ready = wait(ordinary, timeout=10)
+            assert ready, "an async sibling did not finish"
             return ready
         return wait(handles, timeout=timeout)
 
     monkeypatch.setattr(Connection, "recv", receive)
     monkeypatch.setattr("etude.eval.run.wait", finish_siblings)
     agents = Agents(load=load, devices=("cpu",) if direct else ("cuda",), max_batch=4)
-    ordinary = job("ordinary", agents, plain, games=4 if direct else 2)
-    stream_count = 4 if direct else 2
+    ordinary_count = 4 if direct else 2
+    ordinary = job("ordinary", agents, plain, games=ordinary_count)
     stream = EvalJob(
         tournament=RoundRobin(
-            name="stream", environment=environment("grouped"), config={}, games=stream_count
+            name="stream", environment=environment("grouped"), config={}, games=2
         ),
         enter=ordinary.enter,
         play_many=records_target_matches,
@@ -3463,13 +3492,10 @@ def test_booting_streams_cover_pending_demand_as_siblings_exit(
     )
     assert [
         result.played for result in hold_group(group(ordinary, stream), directory=tmp_path)
-    ] == [
-        4 if direct else 2,
-        stream_count,
-    ]
+    ] == [ordinary_count, 2]
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
-    assert len(reports) == 4
-    assert sum("stream" in report.tournaments for report in reports) == (1 if direct else 2)
+    assert len(reports) == ordinary_processes + 1
+    assert sum("stream" in report.tournaments for report in reports) == 1
 
 
 async def records_initial_grant(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables]]:
@@ -3493,54 +3519,49 @@ async def records_initial_grant(matches: MatchStream) -> AsyncIterator[tuple[Mat
 
 
 def test_expanded_stream_targets_its_first_grant_while_peers_hold_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    game_assignments: dict[Connection, list[Assign]],
 ) -> None:
-    initial: tuple[Connection | int, ...] = ()
-    first_granted = short_exited = expanded_granted = False
+    first_granted = expanded_granted = False
+    short: Connection | None = None
 
     def prioritize_expansion(
         handles: Sequence[Connection | int], timeout: float | None = None
     ) -> Sequence[object]:
-        nonlocal initial, first_granted, short_exited, expanded_granted
-        if not initial:
-            assert len(handles) == 7
-            initial = tuple(handles)
+        nonlocal first_granted, expanded_granted, short
+        if short is None:
+            (short,) = [
+                pipe for pipe, specs in game_assignments.items() if specs[0].tournament == "short"
+            ]
         if not first_granted:
-            ready = wait(initial[:1], timeout=10)
+            first = next(pipe for pipe in game_assignments if pipe is not short)
+            ready = wait([first], timeout=10)
             assert ready, "the first stream did not request matches"
             first_granted = True
             return ready
-        if not short_exited:
-            ready = wait([handle for handle in initial[2:4] if handle in handles], timeout=10)
-            assert ready, "the short tournament did not release its slot"
-            short_exited = initial[3] in ready
-            return ready
         if not expanded_granted:
-            (expanded,) = [
-                handle
-                for handle in handles
-                if isinstance(handle, Connection) and handle not in initial
-            ]
-            ready = wait([expanded], timeout=10)
-            assert ready, "the expanded stream did not request matches"
-            expanded_granted = True
-            return ready
+            assert short.poll(10), "the short tournament did not finish and take more work"
+            expanded_granted = len(game_assignments[short]) > 1
+            return (short,)
         return wait(handles, timeout=timeout)
 
     monkeypatch.setattr("etude.eval.run.wait", prioritize_expansion)
     agents = Agents(load=load, max_batch=16)
-    short = job("short", agents, plain)
+    short_job = job("short", agents, plain)
     stream = EvalJob(
         tournament=RoundRobin(
             name="stream", environment=environment("grouped"), config={}, games=12
         ),
-        enter=short.enter,
+        enter=short_job.enter,
         play_many=records_initial_grant,
         agents=agents,
         repo=None,
         max_hours=0.1,
     )
-    assert [result.played for result in hold_group(group(stream, short), directory=tmp_path)] == [
+    assert [
+        result.played for result in hold_group(group(stream, short_job), directory=tmp_path)
+    ] == [
         12,
         1,
     ]
@@ -3551,40 +3572,31 @@ def test_expanded_stream_targets_its_first_grant_while_peers_hold_matches(
 
 
 def test_drained_async_queue_releases_process_while_peer_still_holds_games(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    game_assignments: dict[Connection, list[Assign]],
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 5)
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 4 * 1024**3)
-    first: tuple[Connection, int] | None = None
-    exited = False
+    first: Connection | None = None
     replaced = False
 
     def wait_for_first(
         handles: Sequence[Connection | int], timeout: float | None = None
     ) -> Sequence[object]:
-        nonlocal first, exited, replaced
+        nonlocal first, replaced
         if first is None:
-            pipe, sentinel = handles[0], handles[1]
-            assert isinstance(pipe, Connection) and isinstance(sentinel, int)
-            first = (pipe, sentinel)
-            second = handles[4]
-            assert isinstance(second, Connection)
-            assert pipe.poll(10) and second.poll(10), "the async processes did not request matches"
-            return (pipe, second)
-        pipe, sentinel = first
-        if not pipe.closed:
-            assert pipe.poll(10), "the first async process stopped sending results"
-            return (pipe,)
-        if not exited:
-            ready = wait([sentinel], timeout=10)
-            assert ready, "the first async process did not exit"
-            exited = True
-            return ready
+            first, second = [
+                pipe
+                for pipe, specs in game_assignments.items()
+                if specs[0].tournament == "ordinary"
+            ]
+            assert first.poll(10) and second.poll(10), "the async processes did not request matches"
+            return (first, second)
+        replaced = len(game_assignments[first]) > 1
         if not replaced:
-            # The other async process still holds its startup matches. A new
-            # stream must be scheduled before we let any other child report.
-            assert sum(isinstance(handle, Connection) for handle in handles) == 4
-            replaced = True
+            assert first.poll(10), "the first async process stopped sending results"
+            return (first,)
         return wait(handles, timeout=timeout)
 
     monkeypatch.setattr("etude.eval.run.wait", wait_for_first)
@@ -3616,11 +3628,12 @@ def test_drained_async_queue_releases_process_while_peer_still_holds_games(
 
 
 def test_streaming_tournament_uses_processes_released_by_its_siblings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    game_assignments: dict[Connection, list[Assign]],
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
-    small_pipes: set[Connection] = set()
     expanded = False
 
     def wait_for_small_queues(
@@ -3629,19 +3642,17 @@ def test_streaming_tournament_uses_processes_released_by_its_siblings(
         nonlocal expanded
         if expanded:
             return wait(handles, timeout=timeout)
-        pipes = [handle for handle in handles if isinstance(handle, Connection)]
+        small_pipes = [
+            pipe
+            for pipe, specs in game_assignments.items()
+            if pipe in handles and specs[-1].tournament != "large"
+        ]
         if not small_pipes:
-            assert len(pipes) == 15
-            # Initial slots rotate through three small queues and the large one.
-            small_pipes.update(pipe for index, pipe in enumerate(pipes) if index not in (3, 7, 11))
-        if len(pipes) == 15 and all(pipe.closed for pipe in small_pipes):
+            assert len(game_assignments) == 15
             expanded = True
             return wait(handles, timeout=timeout)
-        # Leave large-queue requests waiting for grants until its siblings exit.
-        ready = wait(
-            [handle for handle in handles if isinstance(handle, int) or handle in small_pipes],
-            timeout=10 if timeout is None else min(timeout, 10),
-        )
+        # Let every small-queue process move onto the large queue before its first grant.
+        ready = wait(small_pipes, timeout=10)
         assert ready, "released slots did not go to the remaining tournament"
         return ready
 
@@ -3673,7 +3684,7 @@ def test_streaming_tournament_uses_processes_released_by_its_siblings(
     ]
     assert expanded
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
-    assert sum(report.tournaments == ("large",) and report.matches > 0 for report in reports) == 15
+    assert sum("large" in report.tournaments and report.matches > 0 for report in reports) == 15
 
 
 def test_code_only_play_many_group_runs_without_bus(
@@ -4089,7 +4100,7 @@ etude.eval.resources.available_cpus = lambda: 3 if gpu else 1
 etude.eval.resources.memory_bytes = lambda: 2 * 1024**3
 root = Path(sys.argv[1]) / "run"
 job = EvalJob(
-    tournament=RoundRobin(name="many", environment=environment("many"), config={}, games=2),
+    tournament=RoundRobin(name="many", environment=environment("many"), config={}, games=4 if gpu and streaming else 2),
     enter=(checkpoint("one"), checkpoint("two")),
     play=play if not streaming else None,
     play_many=play_many if streaming else None,
@@ -4123,40 +4134,21 @@ async def record_game_process(match: Match, agents: list[object]) -> Tables:
     return {"scores": [{"seat": 0, "score": os.getpid()}]}
 
 
-def test_direct_async_tournaments_get_their_own_match_targets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+def test_four_single_match_direct_tournaments_start_four_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    taking_small: set[Connection] = set()
-    recv = Connection.recv
-
-    def receive(pipe: Connection) -> object:
-        message: object = recv(pipe)
-        if isinstance(message, Take) and message.stream == 1:
-            taking_small.add(pipe)
-        return message
-
-    def wait_for_small_takes(
-        handles: Sequence[Connection | int], timeout: float | None = None
-    ) -> Sequence[object]:
-        # Let each process take from the small queue before any can refill it.
-        if 0 < len(taking_small) < 4:
-            handles = [handle for handle in handles if handle not in taking_small]
-            timeout = 10 if timeout is None else min(timeout, 10)
-        return wait(handles, timeout=timeout)
-
-    monkeypatch.setattr(Connection, "recv", receive)
-    monkeypatch.setattr("etude.eval.run.wait", wait_for_small_takes)
-    agents = Agents(load=load, devices=("cpu",), max_batch=32)
-    selected = group(
-        job("large", agents, plain, games=64), job("small", agents, record_game_process, games=4)
-    )
-    large, small = hold_group(selected, directory=tmp_path)
-    assert (large.played, small.played) == (64, 4)
-    assert "4 game processes, 1–16 games each" in capfd.readouterr().err
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
+    agents = Agents(load=load, devices=("cpu",))
+    names = ("one", "two", "three", "four")
+    selected = group(*(job(name, agents, record_game_process) for name in names))
+    assert [result.played for result in hold_group(selected, directory=tmp_path)] == [1] * 4
+    reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+    assert {(report.tournaments, report.matches) for report in reports} == {
+        ((name,), 1) for name in names
+    }
     with statsdb("grouped", tmp_path) as db:
-        assert db.sql(
-            "select count(distinct score) from scores where run = ?", params=[small.name]
-        ).fetchone() == (4,)
+        assert db.sql("select count(distinct score) from scores").fetchone() == (4,)
 
 
 def test_async_startup_grants_keep_every_shared_game_process_busy(

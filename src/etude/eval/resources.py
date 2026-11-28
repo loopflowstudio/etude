@@ -185,13 +185,12 @@ class Placement:
             return 1
         return math.ceil(max_batch / self.processes) if self.bus == "socket" else max_batch
 
-    def process_shares(
+    def assignments(
         self, queues: Sequence[TournamentQueue], max_batch: int, *, available: int
     ) -> tuple[int, ...]:
-        """Allocate free process slots according to pending match demand."""
-        direct = self.bus == "local"
+        """Queue indices for free process slots in order of assignment."""
         return _allocate_processes(
-            queues, available, streaming_batch=max_batch if direct else 1, direct=direct
+            queues, available, streaming_batch=_streaming_batch(self.reason, max_batch)
         )
 
     def describe(
@@ -243,24 +242,32 @@ def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:
             return unavailable
 
 
+def _streaming_batch(inference: Inference | Literal["no pending matches"], max_batch: int) -> int:
+    if inference in ("no loader", "no checkpoints", "no pending matches"):
+        return 1
+    if inference in ("cuda", "metal"):
+        # Give vectorized games room to step a second slot during a forward.
+        return min(2, max_batch)
+    return max_batch
+
+
 def _allocate_processes(
-    queues: Sequence[TournamentQueue], processes: int, *, streaming_batch: int, direct: bool
+    queues: Sequence[TournamentQueue], processes: int, *, streaming_batch: int
 ) -> tuple[int, ...]:
-    """Share direct processes or give each new dedicated process to the least served queue."""
+    """Give each free process to the least served queue with outstanding demand."""
     demand = [max(0, queue.process_demand(streaming_batch) - queue.unfed) for queue in queues]
-    if direct:
-        return tuple(min(count, processes) for count in demand)
-    allocated = [0] * len(demand)
+    assigned: list[int] = []
     eligible = [(queue.serving, index) for index, queue in enumerate(queues) if demand[index]]
     heapify(eligible)
     for _ in range(processes):
         if not eligible:
             break
         serving, index = heappop(eligible)
-        allocated[index] += 1
-        if allocated[index] < demand[index]:
+        assigned.append(index)
+        demand[index] -= 1
+        if demand[index]:
             heappush(eligible, (serving + 1, index))
-    return tuple(allocated)
+    return tuple(assigned)
 
 
 def place(
@@ -308,10 +315,8 @@ def place(
         # Each direct process needs room for a match in its own checkpoint cache.
         cap = min(cap, max(1, held // match_bytes))
 
-    streaming_batch = 1 if accelerator else loader.max_batch
-    demand = (queue.process_demand(streaming_batch) for queue in queues)
-    # A direct process can serve multiple queues in turn.
-    processes = min(cap, sum(demand) if accelerator else max(demand))
+    streaming_batch = _streaming_batch(inference, loader.max_batch)
+    processes = min(cap, sum(queue.process_demand(streaming_batch) for queue in queues))
     shared = accelerator and processes > 1
     return Placement(
         bus="socket" if shared else "local",

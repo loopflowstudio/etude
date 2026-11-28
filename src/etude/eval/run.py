@@ -41,6 +41,7 @@ from etude.eval.block import (
     stage,
 )
 from etude.eval.game import (
+    Assign,
     CheckpointFailure,
     Done,
     Fatal,
@@ -49,7 +50,7 @@ from etude.eval.game import (
     Outcome,
     Play,
     PlayMany,
-    Stream,
+    Stop,
     StreamEnd,
     Take,
     _match_type,
@@ -671,8 +672,7 @@ class Playing:
 @dataclass
 class _GameStream:
     playing: Playing
-    held: dict[str, Match]
-    ended: bool = False
+    held: dict[str, Match] = field(default_factory=dict)
 
     def restore(self) -> None:
         self.playing.pending.extendleft(reversed(self.held.values()))
@@ -682,17 +682,10 @@ class _GameStream:
 class _GameProcess:
     process: multiprocessing.context.SpawnProcess
     pipe: Connection
-    streams: tuple[_GameStream, ...]
+    stream: _GameStream | None = None
+    served: list[Playing] = field(default_factory=list)
+    stopping: bool = False
     done: bool = False
-
-    @property
-    def active_stream(self) -> _GameStream | None:
-        return next((stream for stream in self.streams if not stream.ended), None)
-
-    @property
-    def failure_streams(self) -> tuple[_GameStream, ...]:
-        """Attribute a failure to unfinished streams, or to all after teardown."""
-        return tuple(stream for stream in self.streams if not stream.ended) or self.streams
 
 
 def play_together(
@@ -741,15 +734,7 @@ def play_together(
             checkpoints=any(each.uses_checkpoints for each in pending),
             match_bytes=match_bytes,
         )
-        load = agents.load if placement.bus == "local" else None
-        limits = {
-            id(each): placement.match_limit(
-                streaming=each.streaming,
-                uses_checkpoints=each.uses_checkpoints,
-                max_batch=agents.max_batch if agents.load is not None else None,
-            )
-            for each in pending
-        }
+        queues = pending
 
         with ExitStack() as agent_lifetime:
             agent_process: AgentProcess | None = None
@@ -760,9 +745,29 @@ def play_together(
                     )
                 except EtudeError as error:
                     for each in pending:
-                        each._remember_failure(error, terminal=True)
-                    return
+                        if each.uses_checkpoints:
+                            each._remember_failure(error, terminal=True)
+                            each.pending.clear()
+                    queues = tuple(each for each in pending if each.pending)
+                    if not queues:
+                        return
+                    placement = place(
+                        [
+                            TournamentQueue(len(each.pending), streaming=each.streaming)
+                            for each in queues
+                        ],
+                        loader=agents,
+                        checkpoints=False,
+                    )
             agent_address = agent_process.address if agent_process is not None else None
+            limits = {
+                id(each): placement.match_limit(
+                    streaming=each.streaming,
+                    uses_checkpoints=each.uses_checkpoints,
+                    max_batch=agents.max_batch if agents.load is not None else None,
+                )
+                for each in queues
+            }
 
             def record_report(child: _GameProcess, report: GameReport | None) -> None:
                 nonlocal warned_imports
@@ -773,12 +778,14 @@ def play_together(
                     DirectoryStorage(owned.artifacts).put(name, report.model_dump_json().encode())
                 except OSError as error:
                     raise RetryRequested(f"game report {name} could not be retained") from error
-                if not warned_imports and any(
-                    stream.playing.uses_checkpoints for stream in child.streams
-                ):
+                related = (
+                    child.served if child.stream is None else [*child.served, child.stream.playing]
+                )
+                checkpoint_streams = [each for each in related if each.uses_checkpoints]
+                if not warned_imports and checkpoint_streams:
                     warning = report.imports.warning(
                         count_limit=placement.bus == "socket"
-                        and not child.streams[0].playing.streaming
+                        and any(not each.streaming for each in checkpoint_streams)
                     )
                     if warning:
                         print(warning, file=sys.stderr, flush=True)
@@ -786,32 +793,18 @@ def play_together(
 
             context = multiprocessing.get_context("spawn")
             live: list[_GameProcess] = []
-            stream_groups = [pending] if placement.bus == "local" else [(each,) for each in pending]
 
-            def spawn_one(
-                targets: tuple[Playing, ...], match_targets: dict[int, int]
-            ) -> _GameProcess:
+            def spawn_one() -> _GameProcess:
                 parent, child_pipe = context.Pipe()
-                specs = tuple(
-                    Stream(
-                        tournament=each.tournament,
-                        function=each.play,
-                        streaming=each.streaming,
-                        target_matches=match_targets[id(each)],
-                        uses_checkpoints=each.uses_checkpoints,
-                    )
-                    for each in targets
-                )
-                streams = tuple(_GameStream(playing=each, held={}) for each in targets)
                 process = context.Process(
                     target=run_game_process,
-                    args=(child_pipe, owned, specs),
+                    args=(child_pipe, owned),
                     kwargs={
                         "threads": placement.inference_threads if placement.bus == "local" else 1,
                         "agents": agent_address,
                         "checkout": checkout,
                         "build": agents.build,
-                        "load": load,
+                        "load": agents.load if placement.bus == "local" else None,
                         "checkpoint_bytes": placement.checkpoint_bytes,
                         "max_batch": agents.max_batch,
                     },
@@ -823,71 +816,94 @@ def play_together(
                     raise
                 finally:
                     child_pipe.close()
-                return _GameProcess(process=process, pipe=parent, streams=streams)
+                return _GameProcess(process=process, pipe=parent)
 
-            def spawn_ready() -> dict[int, int]:
+            def attribute_failure(child: _GameProcess) -> None:
+                nonlocal failed_owner
+                failed_owner = (
+                    (child.stream.playing,) if child.stream is not None else tuple(child.served)
+                )
+
+            def send(child: _GameProcess, message: Assign | Stop | Grant) -> None:
+                try:
+                    child.pipe.send(message)
+                except (OSError, EOFError) as error:
+                    attribute_failure(child)
+                    raise RetryRequested(
+                        "game process exited before returning its match"
+                    ) from error
+
+            def stop_idle(children: Iterable[_GameProcess]) -> None:
+                for child in children:
+                    send(child, Stop())
+                    child.stopping = True
+
+            def assign_ready() -> dict[int, int]:
                 nonlocal stopping
                 started_targets: dict[int, int] = {}
-                available = placement.processes - len(live)
-                if not available or stopping:
+                idle = deque(
+                    child
+                    for child in live
+                    if child.stream is None and not child.stopping and not child.pipe.closed
+                )
+                available = placement.processes - len(live) + len(idle)
+                if not available:
+                    return started_targets
+                if stopping or not any(each.pending for each in queues):
+                    stop_idle(idle)
                     return started_targets
                 serving: Counter[int] = Counter()
                 unfed: Counter[int] = Counter()
                 total_held: Counter[int] = Counter()
                 for child in live:
-                    if (active := child.active_stream) is not None:
+                    if (active := child.stream) is not None:
                         key = id(active.playing)
                         serving[key] += 1
                         unfed[key] += not active.held
                         total_held[key] += len(active.held)
-                starts = dict(
-                    zip(
-                        map(id, pending),
-                        placement.process_shares(
-                            [
-                                TournamentQueue(
-                                    len(each.pending),
-                                    streaming=each.streaming,
-                                    serving=serving[id(each)],
-                                    unfed=unfed[id(each)],
-                                )
-                                for each in pending
-                            ],
-                            agents.max_batch,
-                            available=available,
-                        ),
-                        strict=True,
-                    )
-                )
-                match_targets: dict[int, int] = {}
-                for each in pending:
-                    key = id(each)
-                    if starts[key]:
-                        match_targets[key] = each.available_share(
-                            processes=serving[key] + starts[key],
-                            unfed=unfed[key] + starts[key],
-                            total_held=total_held[key],
-                            limit=limits[key],
+                assignments = placement.assignments(
+                    [
+                        TournamentQueue(
+                            len(each.pending),
+                            streaming=each.streaming,
+                            serving=serving[id(each)],
+                            unfed=unfed[id(each)],
                         )
-                while len(live) < placement.processes:
-                    spawned = False
-                    for group in stream_groups:
-                        if len(live) >= placement.processes:
-                            break
-                        targets = tuple(each for each in group if each.pending and starts[id(each)])
-                        if not targets:
-                            continue
-                        if any(each.run.should_stop for each in targets):
-                            stopping = True
-                            return started_targets
-                        live.append(spawn_one(targets, match_targets))
-                        for each in targets:
-                            key = id(each)
-                            started_targets[key] = match_targets[key]
-                            starts[key] -= 1
-                        spawned = True
-                    if not spawned:
-                        break
+                        for each in queues
+                    ],
+                    agents.max_batch,
+                    available=available,
+                )
+                specs: dict[int, Assign] = {}
+                for index, count in Counter(assignments).items():
+                    each = queues[index]
+                    if each.run.should_stop:
+                        stopping = True
+                        stop_idle(idle)
+                        return {}
+                    key = id(each)
+                    target = each.available_share(
+                        processes=serving[key] + count,
+                        unfed=unfed[key] + count,
+                        total_held=total_held[key],
+                        limit=limits[key],
+                    )
+                    specs[index] = Assign(
+                        tournament=each.tournament,
+                        function=each.play,
+                        streaming=each.streaming,
+                        target_matches=target,
+                        uses_checkpoints=each.uses_checkpoints,
+                    )
+                    started_targets[key] = target
+                for index in assignments:
+                    if idle:
+                        child = idle.popleft()
+                    else:
+                        child = spawn_one()
+                        live.append(child)
+                    send(child, specs[index])
+                    child.stream = _GameStream(playing=queues[index])
                 return started_targets
 
             def fail_stream(
@@ -904,15 +920,33 @@ def play_together(
                     failure.__cause__ = error
                     each._remember_failure(failure, terminal=True)
 
-            def end_stream(stream: _GameStream) -> None:
-                stream.held.clear()
-                stream.ended = True
-
             def handle_message(child: _GameProcess, message: object) -> None:
-                nonlocal stopping, failed_owner
+                nonlocal stopping
+                stream = child.stream
+                if isinstance(message, (Done, Fatal)):
+                    fail_checkpoints(message.loading_failures)
+                    record_report(child, message.report)
+                    if isinstance(message, Fatal):
+                        if isinstance(message.error, RetryRequested):
+                            raise message.error
+                        if stream is not None:
+                            fail_stream(stream, message.error)
+                            child.served.append(stream.playing)
+                            child.stream = None
+                        else:
+                            for each in child.served:
+                                each._remember_failure(
+                                    EtudeError(
+                                        "eval_stream_failed", 500, detail=explain(message.error)
+                                    )
+                                )
+                    child.done = True
+                    child.pipe.close()
+                    return
+                if stream is None:
+                    raise TypeError(f"unexpected {type(message).__name__} without a stream")
+                each = stream.playing
                 if isinstance(message, Take):
-                    stream = child.streams[message.stream]
-                    each = stream.playing
                     if not stopping and each.pending and each.run.should_stop:
                         stopping = True
                     granted: tuple[Match, ...] = ()
@@ -920,7 +954,7 @@ def play_together(
                         peers = [
                             active
                             for peer in live
-                            if (active := peer.active_stream) is not None and active.playing is each
+                            if (active := peer.stream) is not None and active.playing is each
                         ]
                         granted = each.grant(
                             message.count,
@@ -931,18 +965,15 @@ def play_together(
                             limit=limits[id(each)],
                         )
                         stream.held.update((match.key, match) for match in granted)
-                    child.pipe.send(Grant(matches=granted, drained=stopping or not each.pending))
+                    send(child, Grant(matches=granted, drained=stopping or not each.pending))
                 elif isinstance(message, Outcome):
-                    stream = child.streams[message.stream]
                     held = stream.held
                     # A retry during acceptance still belongs to this grant.
                     fail_checkpoints(message.loading_failures)
-                    stream.playing.accept(held[message.match_key], message, started)
+                    each.accept(held[message.match_key], message, started)
                     del held[message.match_key]
                 elif isinstance(message, StreamEnd):
                     fail_checkpoints(message.loading_failures)
-                    stream = child.streams[message.stream]
-                    each = stream.playing
                     if message.error is not None:
                         fail_stream(stream, message.error, startup_failed=message.startup_failed)
                     elif stream.held:
@@ -955,30 +986,8 @@ def play_together(
                             stream,
                             RuntimeError("play_many returned before taking all pending matches"),
                         )
-                    end_stream(stream)
-                elif isinstance(message, (Done, Fatal)):
-                    fail_checkpoints(message.loading_failures)
-                    owners = child.failure_streams
-                    try:
-                        record_report(child, message.report)
-                        if isinstance(message, Fatal):
-                            if isinstance(message.error, RetryRequested):
-                                raise message.error
-                            for stream in owners:
-                                if not stream.ended:
-                                    fail_stream(stream, message.error)
-                                    end_stream(stream)
-                                else:
-                                    stream.playing._remember_failure(
-                                        EtudeError(
-                                            "eval_stream_failed", 500, detail=explain(message.error)
-                                        )
-                                    )
-                    except RetryRequested:
-                        failed_owner = tuple(stream.playing for stream in owners)
-                        raise
-                    child.done = True
-                    child.pipe.close()
+                    child.served.append(each)
+                    child.stream = None
                 else:
                     raise TypeError(f"unexpected game message {type(message).__name__}")
 
@@ -988,20 +997,24 @@ def play_together(
                 except (EOFError, OSError):
                     child.pipe.close()
                 else:
-                    handle_message(child, message)
+                    try:
+                        handle_message(child, message)
+                    except RetryRequested:
+                        attribute_failure(child)
+                        raise
 
             try:
-                initial_targets = spawn_ready()
+                initial_targets = assign_ready()
                 description = placement.describe(
-                    [each.tournament for each in pending],
+                    [each.tournament for each in queues],
                     play_targets={
                         initial_targets[id(each)]
-                        for each in pending
+                        for each in queues
                         if not each.streaming and id(each) in initial_targets
                     },
                     stream_targets={
                         initial_targets[id(each)]
-                        for each in pending
+                        for each in queues
                         if each.streaming and id(each) in initial_targets
                     },
                 )
@@ -1012,7 +1025,7 @@ def play_together(
                     allowance = (
                         None
                         if left is None
-                        else max(0.0, left - max(each.run._slowest for each in pending))
+                        else max(0.0, left - max(each.run._slowest for each in queues))
                     )
                     handles: list[Connection | int] = []
                     for child in live:
@@ -1039,18 +1052,17 @@ def play_together(
                     for child in exited:
                         child.process.join()
                         if not child.done or child.process.exitcode != 0:
-                            failed_owner = tuple(stream.playing for stream in child.failure_streams)
+                            attribute_failure(child)
                             raise RetryRequested("game process exited before returning its match")
                         live.remove(child)
                         child.process.close()
                         child.pipe.close()
-                    spawn_ready()
+                    assign_ready()
             except RetryRequested:
                 # Keep unreturned grants eligible for retry after the children are reaped.
                 for child in live:
-                    for stream in child.streams:
-                        if not stream.ended:
-                            stream.restore()
+                    if child.stream is not None:
+                        child.stream.restore()
                 raise
             finally:
                 for child in live:

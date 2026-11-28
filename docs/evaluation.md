@@ -277,14 +277,16 @@ Etude schedules the matches, caches checkpoints and stores each outcome as
 the generator yields it.
 
 - `matches.target_matches` suggests how many matches this process should hold
-  at once. Etude estimates the first grant when the process starts, accounting
+  at once. Etude estimates the first grant when it assigns the stream, accounting
   for matches its peers already hold. The hint is capped at `max_batch` when a
   loader is declared. Account for the number of games per match when sizing the
   engine's pool.
   Call `await matches.take(n)` once per refill with the total number of free
   slots to get up to `n` pending `(match, agents)` pairs. With a loader, each
-  grant contains at most `max_batch` matches. Both play modes first request
-  matches after loading and setting up the game code. Etude shares pending
+  grant contains at most `max_batch` matches. Accelerator placement budgets one
+  process per two pending matches, rounded up, or one per match when
+  `max_batch=1`. Both play modes first request matches after loading and
+  setting up the game code. Etude shares pending
   matches among empty processes on their first take, including peers still
   starting up. A process that already holds its share can still take at least
   one while grants are open and work remains. An empty grant for `n > 0` means the
@@ -329,7 +331,7 @@ async def advance_halves(
 ) -> tuple[object, object]:
     # half_a stays read-only until its reply arrives.
     pending_a = forward([half_a], rows=rows)
-    step_half(half_b)  # runs while half_a's forward executes on the inference thread
+    step_half(half_b)  # overlaps inference on the local thread or shared agent
     [out_a] = await pending_a  # half_a is writable again; out_a holds NumPy leaves
     pending_b = forward([half_b], rows=rows)
     step_half(half_a)
@@ -346,9 +348,9 @@ the end of the event-loop turn.
   `load`'s forward as `numpy.ndarray` and return to game code as owned writable
   `numpy.ndarray`. Non-NumPy or lazy outputs (such as MLX, Torch or JAX arrays)
   exporting the buffer protocol or CPU `__dlpack__` are materialized into owned
-  `numpy.ndarray` on the inference thread before leaving (with their backing
-  views released on that thread), and non-NumPy input leaves are converted
-  before submit. Non-CPU device tensors (CUDA/MPS) in inputs or outputs fail
+  `numpy.ndarray` by the direct inference thread or shared agent before leaving
+  (with their backing views released there). Non-NumPy input leaves are
+  converted before submit. Non-CPU device tensors (CUDA/MPS) in inputs or outputs fail
   with `ForwardError` asking `load` or game code to move them to CPU/NumPy.
   Etude imports no model library.
 - **Zero-copy inputs on direct inference.** A top-level C-contiguous non-object
@@ -395,28 +397,28 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 
 A successful match is reused across an experiment's tournaments in the same
 environment. If a game process exits unexpectedly or a wait for results expires,
-queued and in-flight matches can retry. A failure after all of a game process's
-streams end applies to the tournaments it served. Stored results are reused.
+queued and in-flight matches can retry. A process failure is attributed to
+its current tournament. A failure during teardown applies to the tournaments
+the process served. Stored results are reused.
 A stop records `stopped` for the group and the tournaments it interrupts.
 Tournaments that already finished or failed keep their status. An ordinary
 `play` error fails one match. A refused table or an invalid outcome type
 fails its match and stops grants for the tournament while held matches finish.
 Ordinary failed matches require `--retry-failed`. Errors importing or setting
-up authored game code fail the tournament while siblings continue. A loader
-import error fails its tournament in direct mode and the group in shared mode.
+up authored game code fail the tournament while siblings continue. An error
+importing the loader fails tournaments that need it. Code-only siblings continue.
 Etude reports `eval_startup_failed` for setup errors and `eval_stream_failed`
 for stream errors with no match failure to record. Ungranted matches remain
 available on resume.
 
 A failed forward raises `ForwardError` at the awaiting call, with the checkpoint
-key on `.checkpoint`. In shared inference, a serialization error in a
+key on `.checkpoint`. On either transport, a serialization error in a
 request or reply raises a non-retryable `ForwardError` at each call batched
 into that request. Other requests in the same message or merged forward
-continue. A lost connection
-interrupts the group and leaves unfinished matches eligible for retry. In
-`play`, Etude records the match as failed even if the game catches the error.
-In `play_many`, catch it to drop
-affected slots and yield `(match, error)` while unrelated matches complete.
+continue. A lost connection interrupts the group and leaves unfinished matches
+eligible for retry. In `play`, Etude records the match as failed even if the game
+catches the error. In `play_many`, catch it to drop affected slots and yield
+`(match, error)` while unrelated matches complete.
 Checkpoint load failures apply to unfinished matches seating that checkpoint,
 including any that yield fallback tables. [Limits](limits.md) covers process,
 event-loop and API side effects.

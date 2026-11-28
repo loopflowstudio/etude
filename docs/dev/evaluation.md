@@ -137,10 +137,10 @@ with evaluating(
   layout, checkpoint bytes per inference owner and startup line. The
   checkpoint reservation is `Agents.memory_gb` or half of host memory.
   - Shared inference (`bus="socket"`) requires a declared, detected CUDA or
-    Metal accelerator and more than one game process. Each game process serves
-    one tournament and gets one thread. The agent process gets the remaining
-    cores and the full checkpoint reservation. Both accelerators cap the number
-    of game processes at `max_batch`.
+    Metal accelerator and more than one game process. Each game process gets
+    one thread. The agent process gets the remaining cores and the full
+    checkpoint reservation. Both accelerators cap the number of game processes
+    at `max_batch`.
   - In direct inference (`bus="local"`), each process can serve the tournament
     queues in turn and keeps its cache across streams. Direct copies share the
     checkpoint reservation and use `max(1, (cpus - processes) // processes)`
@@ -149,18 +149,20 @@ with evaluating(
   - Code-only games (`bus=None`) use one thread per game process and skip the
     accelerator probe.
 
-  Each game process has one event loop. Async `play` flushes forwards on a
-  zero-delay loop barrier. It sizes each stream's concurrency from its
+  Each game process has one event loop and serves one assigned tournament
+  stream at a time. Async `play` flushes forwards on a zero-delay loop
+  barrier. It sizes each stream's concurrency from its
   tournament's match share. Shared `play` caps the share at
   `ceil(max_batch / processes)`. Direct checkpoint `play` caps it at
   `max_batch`, and code-only `play` runs one match per process and bypasses
-  the shared agent. Direct `play_many` sizes
-  for one process per `max_batch` matches, rounded up. Shared and code-only
-  `play_many` size for one process per match. Both play modes request their
-  first matches after loading and setting up the callback. Active streams
-  without held matches count toward pending process demand. A freed dedicated
-  process slot goes to the
-  tournament with unmet demand and the fewest active processes. Each
+  the shared agent. Checkpoint `play_many` sizes for one process per
+  `max_batch` matches on CPU and one per `min(2, max_batch)` matches on an
+  accelerator, rounded up. Code-only groups size for one process per match.
+  Both play modes request their first matches after loading and setting up
+  the callback. Active streams without held matches already cover part of the
+  pending demand. A free process goes to the tournament with unmet demand and
+  the fewest active processes.
+  Existing processes take new assignments before Etude spawns more. Each
   `play_many` generator submits forwards on the call and requests matches for
   its free slots.
   Both play modes use the same share calculation and `Placement.match_limit`
@@ -257,8 +259,8 @@ with evaluating(
   finish. Broken streams fail their held matches.
   Errors importing or setting up authored game code fail the tournament with
   `eval_startup_failed` and leave ungranted matches available on resume.
-  A loader import error fails its tournament in direct mode and the group in
-  shared mode. A stream error with no match failure to record uses
+  A loader import error fails tournaments that need it. Code-only siblings
+  continue. A stream error with no match failure to record uses
   `eval_stream_failed`.
   A game process that exits without reporting, a failed shared-agent connection
   or an explicit retry interrupts the group and keeps unfinished matches
@@ -276,7 +278,7 @@ with evaluating(
   A retryable error is returned for each tournament with queued or in-flight
   matches. Matches dropped from the queue after a permanent failure remain
   unplayed. The group raises `Terminated` after closing its members when a stop
-  interrupted them. A game process failure belongs to its unfinished streams.
+  interrupted them. A game process failure belongs to its current assignment.
   A failure after all streams end applies to all tournaments that process
   served. Already stored matches are reused on retry.
 - **Progress.** Each stored match prints one line to stderr:

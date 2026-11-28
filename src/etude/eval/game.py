@@ -103,8 +103,8 @@ class CheckpointFailure:
 
 
 @dataclass(frozen=True)
-class Stream:
-    """One tournament stream executed by a game process."""
+class Assign:
+    """The next tournament stream for a game process."""
 
     tournament: str
     function: Function
@@ -114,9 +114,13 @@ class Stream:
 
 
 @dataclass(frozen=True)
+class Stop:
+    """Finish the game process after its last stream."""
+
+
+@dataclass(frozen=True)
 class Take:
     count: int
-    stream: int = 0
 
 
 @dataclass(frozen=True)
@@ -134,13 +138,11 @@ class Outcome:
     seconds: float
     error: BaseException | None = None
     loading_failures: tuple[CheckpointFailure, ...] = ()
-    stream: int = 0
     refused: bool = False
 
 
 @dataclass(frozen=True)
 class StreamEnd:
-    stream: int
     error: BaseException | None = None
     loading_failures: tuple[CheckpointFailure, ...] = ()
     startup_failed: bool = False
@@ -501,8 +503,7 @@ async def _drive_play(
 class _ImportTracker:
     """Thread-filtered game import observer spanning module load, wrappers and play."""
 
-    def __init__(self, module_label: str) -> None:
-        self._module_label = module_label
+    def __init__(self) -> None:
         self._game_thread = threading.current_thread()
         self._before = frozenset(sys.modules)
         self._game_modules: set[str] = set()
@@ -565,13 +566,13 @@ class _ImportTracker:
                     self._game_modules.add(sub)
         return module
 
-    def finish(self) -> Imports:
+    def finish(self, modules: str) -> Imports:
         """Restore `builtins.__import__` and build the process-exit `Imports` report."""
         if self._snapshot is None:
             builtins.__import__ = self._original
             self._snapshot = Imports(
                 pid=os.getpid(),
-                module=self._module_label,
+                module=modules,
                 count=len(self._game_modules),
                 total=len(sys.modules),
                 heavy=tuple(sorted(self._game_heavy)),
@@ -580,9 +581,8 @@ class _ImportTracker:
         return self._snapshot
 
 
-async def _serve_stream(
+async def _serve_streams(
     pipe: Connection,
-    streams: Sequence[Stream],
     *,
     agents: str | None,
     checkout: str | None,
@@ -599,10 +599,13 @@ async def _serve_stream(
     bus_report = BusReport()
     forwarder: _Forwarder | None = None
     outcomes_sent = 0
-    pending_grant: asyncio.Future[Grant] | None = None
     take_lock = asyncio.Lock()
     drained = Grant(matches=(), drained=True)
-    tournaments = tuple(spec.tournament for spec in streams)
+    tournaments: list[str] = []
+    modules: dict[str, None] = {}
+    assignments: asyncio.Queue[Assign | Stop] = asyncio.Queue()
+    pending_grant: asyncio.Future[Grant] | None = None
+    parent_closed = False
 
     async def close_bus() -> None:
         nonlocal bus, bus_report
@@ -628,23 +631,43 @@ async def _serve_stream(
     def make_report() -> GameReport:
         return GameReport(
             pid=os.getpid(),
-            tournaments=tournaments,
-            imports=imports.finish(),
+            tournaments=tuple(tournaments),
+            imports=imports.finish(", ".join(modules)),
             matches=outcomes_sent,
             wall_seconds=time.monotonic() - started,
             bus=bus_report,
         )
 
     def on_pipe_readable() -> None:
+        nonlocal parent_closed
         try:
-            message = cast(Grant, pipe.recv())
+            message = pipe.recv()
         except (EOFError, OSError):
+            parent_closed = True
             loop.remove_reader(pipe.fileno())
             if pending_grant is not None and not pending_grant.done():
                 pending_grant.set_result(drained)
-            return
-        if pending_grant is not None and not pending_grant.done():
-            pending_grant.set_result(message)
+            message = Stop()
+        if isinstance(message, Grant):
+            if pending_grant is not None and not pending_grant.done():
+                pending_grant.set_result(message)
+        else:
+            assignments.put_nowait(message)
+
+    async def request_grant(count: int) -> Grant:
+        nonlocal pending_grant
+        async with take_lock:
+            if parent_closed:
+                return drained
+            future: asyncio.Future[Grant] = loop.create_future()
+            pending_grant = future
+            try:
+                pipe.send(Take(count))
+                return await future
+            except (EOFError, OSError):
+                return drained
+            finally:
+                pending_grant = None
 
     starting = True
     loop.add_reader(pipe.fileno(), on_pipe_readable)
@@ -660,80 +683,61 @@ async def _serve_stream(
                 raise
             except Exception as load_error:
                 build_error = load_error
-        loaded_streams: list[tuple[Callable[..., object], type[Match]] | Exception] = []
-        for spec in streams:
-            if build_error is not None:
-                loaded_streams.append(build_error)
-                continue
-            try:
-                play_fn = spec.function.load(checkout)
-                kind = _match_type(play_fn, streaming=spec.streaming)
-            except RetryRequested:
-                raise
-            except Exception as load_error:
-                loaded_streams.append(load_error)
-            else:
-                loaded_streams.append((play_fn, kind))
-        # Capture pre-bus top-level imports, then keep the thread-filtered hook
-        # active through wrapper loading and play so direct-mode inference-thread
-        # imports are ignored while wrapper and lazy game imports stay visible.
-        imports.capture_pre_bus()
         loader_error: Exception | None = None
-        if any(
-            spec.uses_checkpoints and not isinstance(entry, Exception)
-            for spec, entry in zip(streams, loaded_streams, strict=True)
-        ):
-            if load is not None:
-                with imports.paused():
-                    # Process entry point: only direct-inference games import the local bus.
-                    from etude.eval.batching import LocalForwardBus  # noqa: PLC0415
-
-                local = LocalForwardBus(
-                    load,
-                    checkout=checkout,
-                    max_batch=max_batch,
-                    memory=checkpoint_bytes,
-                    artifacts=artifacts,
-                )
-                bus = local
-                loader_error = await local.startup_error()
-                if isinstance(loader_error, RetryRequested):
-                    raise loader_error
-            elif agents is not None:
-                bus = await SocketForwardBus.connect(agents)
-        if bus is not None and loader_error is None:
-            forwarder = _Forwarder(bus, max_batch=max_batch)
-
-        async def request_grant(stream_index: int, count: int) -> Grant:
-            nonlocal pending_grant
-            async with take_lock:
-                future: asyncio.Future[Grant] = loop.create_future()
-                pending_grant = future
-                try:
-                    pipe.send(Take(count, stream=stream_index))
-                except (EOFError, OSError):
-                    pending_grant = None
-                    return drained
-                try:
-                    return await future
-                finally:
-                    pending_grant = None
-
         starting = False
-        for stream_index, (spec, loaded) in enumerate(zip(streams, loaded_streams, strict=True)):
+        while not parent_closed:
+            spec = await assignments.get()
+            if isinstance(spec, Stop):
+                break
+            if not isinstance(spec, Assign):
+                raise TypeError(f"expected a stream assignment, got {type(spec).__name__}")
+            tournaments.append(spec.tournament)
+            modules[spec.function.module] = None
             stream_error: BaseException | None = None
             setup_failed = True
-            if isinstance(loaded, Exception):
-                stream_error = RuntimeError(explain(loaded))
-            elif spec.uses_checkpoints and loader_error is not None:
-                stream_error = loader_error
+            if build_error is not None:
+                stream_error = RuntimeError(explain(build_error))
             else:
+                try:
+                    play = spec.function.load(checkout)
+                    kind = _match_type(play, streaming=spec.streaming)
+                except RetryRequested:
+                    raise
+                except Exception as load_error:
+                    stream_error = RuntimeError(explain(load_error))
+            if bus is None:
+                imports.capture_pre_bus()
+            if stream_error is None and spec.uses_checkpoints and bus is None:
+                starting = True
+                if load is not None:
+                    with imports.paused():
+                        # Only direct-inference games import the local bus.
+                        from etude.eval.batching import LocalForwardBus  # noqa: PLC0415
+
+                    local = LocalForwardBus(
+                        load,
+                        checkout=checkout,
+                        max_batch=max_batch,
+                        memory=checkpoint_bytes,
+                        artifacts=artifacts,
+                    )
+                    bus = local
+                    loader_error = await local.startup_error()
+                    if isinstance(loader_error, RetryRequested):
+                        raise loader_error
+                elif agents is not None:
+                    bus = await SocketForwardBus.connect(agents)
+                if bus is not None and loader_error is None:
+                    forwarder = _Forwarder(bus, max_batch=max_batch)
+                starting = False
+            if stream_error is None and spec.uses_checkpoints:
+                stream_error = loader_error
+            if stream_error is None:
                 if forwarder is not None:
                     forwarder.eager = spec.streaming
                 try:
-                    play, kind = loaded
                     source: MatchStream = MatchStream(
-                        partial(request_grant, stream_index),
+                        request_grant,
                         kind,
                         forwarder.bind if spec.uses_checkpoints and forwarder is not None else None,
                         build_hook,
@@ -777,7 +781,6 @@ async def _serve_stream(
                                     seconds=elapsed,
                                     error=_portable_error(error) if error is not None else None,
                                     loading_failures=drain_failures(error),
-                                    stream=stream_index,
                                     refused=refused,
                                 )
                             )
@@ -791,7 +794,6 @@ async def _serve_stream(
                         forwarder.clear_pending()
             pipe.send(
                 StreamEnd(
-                    stream=stream_index,
                     error=_portable_error(stream_error) if stream_error is not None else None,
                     loading_failures=drain_failures(),
                     startup_failed=setup_failed,
@@ -823,7 +825,6 @@ async def _serve_stream(
 def run_game_process(
     pipe: Connection,
     resources: Resources,
-    streams: Sequence[Stream],
     *,
     checkpoint_bytes: int,
     threads: int = 1,
@@ -835,13 +836,11 @@ def run_game_process(
 ) -> None:
     """Spawn target for one game process; configures child environment before author imports."""
     resources.configure(threads)
-    module_label = ", ".join(dict.fromkeys(spec.function.module for spec in streams))
     try:
-        with _ImportTracker(module_label) as imports:
+        with _ImportTracker() as imports:
             asyncio.run(
-                _serve_stream(
+                _serve_streams(
                     pipe,
-                    streams,
                     agents=agents,
                     checkout=checkout,
                     build=build,
