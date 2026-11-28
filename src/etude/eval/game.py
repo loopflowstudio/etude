@@ -197,6 +197,9 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         self._build = build
         self._target_matches = target_matches
         self._drained = False
+        # An empty grant while holding matches means this stream is at its
+        # share; the parent cannot grant more until a held match finishes.
+        self._at_share = False
         self._take_lock = asyncio.Lock()
         self._held: dict[int, _TakenMatch] = {}
 
@@ -210,10 +213,11 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         if count <= 0:
             return []
         async with self._take_lock:
-            if self._drained:
+            if self._drained or self._at_share:
                 return []
             grant = await self._request(count)
             self._drained = grant.drained
+            self._at_share = not grant.matches and bool(self._held)
         seats: list[tuple[Match[_MatchConfig], Sequence[object]]] = []
         for match in grant.matches:
             if self._kind is Match:
@@ -226,6 +230,7 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         return seats
 
     def _release(self, match: Match) -> _TakenMatch:
+        self._at_share = False
         taken = self._held.pop(id(match), None)
         if taken is not None:
             return taken

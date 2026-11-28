@@ -1102,7 +1102,12 @@ def play_together(
                     if child.process.is_alive():
                         child.process.terminate()
                 for child in live:
-                    child.process.join()
+                    # A native forward can ignore SIGTERM; escalate as for the shared agent.
+                    remaining = seconds_left()
+                    child.process.join(timeout=2.0 if remaining is None else min(remaining, 2.0))
+                    if child.process.is_alive():
+                        child.process.kill()
+                        child.process.join()
                     child.process.close()
                     child.pipe.close()
             if agent_process is not None:

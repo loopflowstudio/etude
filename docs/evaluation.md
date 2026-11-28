@@ -289,7 +289,8 @@ the generator yields it.
   matches among empty processes on their first take, including peers still
   starting up. A request can return empty while you still hold matches. Keep
   stepping those matches, yield their outcomes, and request more as slots free
-  up. An empty grant for `n > 0` ends the stream when you hold no matches.
+  up; until one of them is yielded, further requests return empty without
+  asking Etude. An empty grant for `n > 0` ends the stream when you hold no matches.
   Further calls return immediately once the stream receives its final grant.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so batching never merges calls past
