@@ -219,9 +219,11 @@ ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 Etude can run several copies of `play_many` in separate game processes. Each
 generator asks for matches from the same tournament queue. Etude plans one
 process per pending code-only match. For checkpoint tournaments it plans one
-process per `max_batch` pending matches on CPU or per `min(2, max_batch)` matches
-on a matching accelerator, rounded up. The host budget caps both. Tournaments
-can use compatible processes freed by siblings as their queues finish.
+process per `max_batch` pending matches on CPU or per `min(4, max_batch)` matches
+on a matching accelerator, rounded up. For example, with 128 pending matches
+and `max_batch=64`, an accelerator tournament starts at most 32 game processes
+even on a 64-core host. The host budget can reduce that count. Tournaments can
+use compatible processes freed by siblings as their queues finish.
 Etude counts active processes awaiting matches toward
 pending demand before starting more. A freed dedicated slot goes to the
 tournament with unmet demand and the fewest active processes.

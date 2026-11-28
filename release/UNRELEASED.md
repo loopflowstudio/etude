@@ -256,10 +256,12 @@ Scores matched.
 
 `Agents(load=load, devices=("cuda", "metal"))` is the default for checkpoint
 loaders. Use `("cuda",)` or `("metal",)` to share only on the corresponding
-hardware for `play` and `play_many`, or `("cpu",)` for direct inference on all hosts. Undeclared or
-unavailable accelerators use direct inference. Startup output names the mode,
-its reason, the game count and the thread budget. Older queued loader records
-without a device declaration use the default.
+hardware for `play` and `play_many`, or `("cpu",)` for direct inference on all
+hosts. Undeclared or unavailable accelerators use direct inference. On an
+accelerator, `play_many` plans one checkpoint game process per four pending
+matches, rounded up and bounded by `max_batch` matches per process. Startup
+output names the mode, its reason, the game count and the thread budget. Older
+queued loader records without a device declaration use the default.
 
 `matches.retry` distinguishes retryable infrastructure failures from ordinary
 game errors without adding another status. Standalone and grouped evals retain

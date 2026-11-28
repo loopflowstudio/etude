@@ -752,7 +752,7 @@ def test_place_sizes_direct_caches_for_a_match(
         (4, (64,), False, 8, None, True, "0", ("socket", 3, 1)),
         (16, (64,), False, 4, None, True, "0", ("socket", 4, 12)),
         (4, (64,), False, 32, 15.5, True, "0", ("socket", 2, 2)),
-        (4, (2, 3), True, 32, None, True, "0", ("socket", 3, 1)),
+        (4, (2, 3), True, 32, None, True, "0", ("socket", 2, 2)),
         (4, (64,), False, 32, None, False, "0", (None, 4, 0)),
         (4, (2, 3), True, 32, None, False, "0", (None, 4, 0)),
         (4, (64,), False, 32, None, True, "", ("local", 4, 1)),
@@ -810,6 +810,25 @@ def test_place_allocates_the_remaining_accelerator_processes_to_streaming(
     assert plan.bus == "socket"
     assert plan.processes == 15
     assert plan.assignments(queues, 32, available=15, checkpoint_slots=15) == (0, 1) * 7 + (0,)
+
+
+@pytest.mark.parametrize("accelerator", ["cuda", "metal"])
+def test_large_accelerator_panel_keeps_four_matches_per_process(
+    monkeypatch: pytest.MonkeyPatch, accelerator: Accelerator
+) -> None:
+    monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 64)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 64 * 1024**3)
+    queues = (TournamentQueue(128, streaming=True, uses_checkpoints=True),)
+    loader = Agents(load=load, max_batch=64).plain(None)
+
+    plan = place(queues, loader=loader)
+
+    assert plan.bus == "socket"
+    assert plan.processes == plan.checkpoint_processes == 32
+    assignments = plan.assignments(queues, loader.max_batch, available=63, checkpoint_slots=63)
+    assert assignments == (0,) * 32
+    assert queues[0].available_share(loader.max_batch, starting=len(assignments)) == 4
 
 
 def test_code_only_and_cpu_streaming_do_not_probe_gpu(
@@ -3703,8 +3722,8 @@ async def large_slot_request(
     [
         ("no accelerator detected", 1, 6, 4, "direct", 1),
         ("no accelerator detected", 3, 6, 4, "direct", 2),
-        ("cuda", 16, 8, 8, "shared", 4),
-        ("metal", 16, 8, 8, "shared", 4),
+        ("cuda", 16, 8, 8, "shared", 2),
+        ("metal", 16, 8, 8, "shared", 2),
     ],
 )
 def test_play_many_caps_large_grants_across_game_processes(

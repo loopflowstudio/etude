@@ -155,7 +155,7 @@ with evaluating(
   modes cap that share at `max_batch` for checkpoint tournaments.
   Code-only `play` runs one match per process and bypasses
   the shared agent. Checkpoint `play_many` sizes for one process per
-  `max_batch` matches on CPU and one per `min(2, max_batch)` matches on an
+  `max_batch` matches on CPU and one per `min(4, max_batch)` matches on an
   accelerator, rounded up. Code-only tournaments size for one process per match.
   Both play modes request their first matches after loading and setting up
   the callback. Active streams without held matches already cover part of the
