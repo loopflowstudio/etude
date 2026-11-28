@@ -351,6 +351,7 @@ last loop: 12 seconds ago
 $ uv run etude limit set ppo --max-usd 60
 ppo  limited to $60.00; $46.00 committed
 $ uv run etude limit unset ppo
+ppo  no spending limit
 ```
 
 `limit set` takes the experiment label. The ceiling covers every run with that

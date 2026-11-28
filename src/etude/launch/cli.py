@@ -349,6 +349,7 @@ def limit_set(
 def limit_unset(experiment: Annotated[str, typer.Argument(help="the experiment label")]) -> None:
     """Remove the stored spending limit for an experiment label."""
     default().unset_limit(experiment)
+    print(f"{experiment}  no spending limit")
 
 
 @app.command()

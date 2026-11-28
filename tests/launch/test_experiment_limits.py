@@ -140,6 +140,7 @@ def test_cli_lists_retained_estimated_commitments_without_provider_keys(
     assert f"{displayed} committed and this launch asks $0.30" in str(refused.value)
     assert b.service.creates == 1
     assert main(["limit", "unset", "ppo"]) == 0
+    assert capsys.readouterr().out == "ppo  no spending limit\n"
     assert limits() == ()
     assert main(["limit", "unset", "ppo"]) == 1
     assert "has no spending limit" in capsys.readouterr().err
