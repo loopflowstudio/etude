@@ -199,8 +199,9 @@ denied (`scripts/test_network.py`).
 Readability matters more now that code is cheap to write: optimise for the
 person reading it.
 
-**Names.** Prefer clarity over cleverness. Use one word per concept and use it
-everywhere. Every word in a path or name should be different from its
+**Names.** Use one name per concept. Before exporting a type, check
+`tests/test_public.py` for the same name used for a different concept.
+Every word in a path or name should be different from its
 neighbours and tell the reader something: `etude.launch.scheduler`, not
 `etude.launch.launcher`. Avoid words that say nothing, such as engine, service,
 contract, api, util or manager. Before choosing a name, an interface or a
@@ -329,6 +330,7 @@ columns must read sensibly when empty; journal records a previous release's
 worker writes must still decode, so new fields on them take defaults.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
-names. Keep the independent inventory in `tests/test_public.py` and authored
-examples consistent; implementation examples in Markdown carry
+names. When the public API changes, update its independent inventory in
+`tests/test_public.py` and its usage examples, including `release/UNRELEASED.md`.
+Implementation examples in Markdown carry
 `<!-- implementation-reference -->` immediately before their code block.
