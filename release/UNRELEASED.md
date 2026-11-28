@@ -462,14 +462,16 @@ libraries). It reports errors as `FILE:LINE: error: ...` with inline `fix:`
 lines (exit `1`), or prints the planned runs, budgets and tournaments as a
 first launch sees them (exit `0`). Pass `--source DIR` to count remaining
 runs and matches against local results, or `--format json` for machine-readable
+output. JSON issue paths are relative inside the working directory, as in text
 output. Exit `2` means nothing was checked.
 
 `etude launch`, `queue`, `eval` and `smoke` print the same `FILE:LINE` and
 `fix:` lines on declaration refusals. Job-intrinsic limits (`max_hours > 0`,
 `max_usd > 0`, `max_attempts >= 1`) are now enforced on `Job` at declaration
-time rather than waiting until submission. `etude guide` prints Etude's
-conventions, workflow, a minimal experiment file and the generated command list
-without touching a database or network. See
+time when supplied. Both `TrainingJob` and `EvalJob` can omit `max_hours` for
+direct local execution. Set it for `check`, `launch`, `queue` and `smoke`.
+`etude guide` prints Etude's conventions, workflow, a minimal experiment file
+and the generated command list without touching a database or network. See
 [Checking an experiment](../docs/launcher.md#checking-an-experiment).
 
 ## Removed commands, options and helpers

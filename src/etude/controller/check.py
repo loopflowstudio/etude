@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 import typer
-from pydantic import computed_field
+from pydantic import computed_field, field_serializer
 
 from etude.call import changed_config, config_type
 from etude.controller.declarations import (
@@ -77,6 +77,13 @@ class Check(Record):
     @property
     def ok(self) -> bool:
         return all(issue.severity != "error" for issue in self.issues)
+
+    @field_serializer("issues", when_used="json")
+    def _json_issues(self, issues: tuple[Issue, ...]) -> tuple[Issue, ...]:
+        return tuple(
+            issue.model_copy(update={"file": SourceLocation(issue.file, issue.line).display_file})
+            for issue in issues
+        )
 
 
 def check_file(

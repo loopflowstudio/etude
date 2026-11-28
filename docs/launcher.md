@@ -21,9 +21,10 @@ compute, though your own game code can still call paid APIs.
 
 An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
-Later passes see new checkpoints and submit their eval matches. Supply finite
-`max_hours` and `max_usd` on jobs that can rent. Training seeds make independent
-runs; eval seeds are indices in the match generator's panel.
+Later passes see new checkpoints and submit their eval matches. Supply a
+positive, finite `max_hours` on every job for `check`, `launch`, `queue` and
+`smoke`. Jobs that can rent also need `max_usd`. Training seeds make
+independent runs. Eval seeds are indices in the match generator's panel.
 
 Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
@@ -103,11 +104,13 @@ file for `etude report FILE`.
   models.py:3: warning: game module game: imported torch via models
     fix: define your game function in a lightweight module and move the import to load's module
   ```
-- **JSON and exit codes.** `--format json` prints one JSON object with
-  `file`, `experiment`, `ok`, `issues`, `training`, `evals`, and `source` on
-  stdout. `kind` is `experiment`, `local_recipe`, or `report_only`.
-  `eval_skipped` indicates that evaluation needs training declarations to pass.
-  Dollar caps are decimal strings.
+- **JSON and exit codes.** `--format json` prints one JSON object on stdout
+  with `file`, `experiment`, `ok`, `issues`, `training`, `evals`, `source`,
+  `kind` and `eval_skipped`. `file` keeps the supplied path. Each issue has
+  `severity`, `file`, `line`, `message` and `fix`. Issue paths inside the
+  working directory are relative, as in text output. `kind` is `experiment`,
+  `local_recipe` or `report_only`. `eval_skipped` indicates that evaluation
+  needs training declarations to pass. Dollar caps are decimal strings.
   Exit status is `0` when there are no errors, `1` when the file has errors,
   and `2` when nothing was checked (unusable file, source or command-line option).
   `launch`, `queue`, `smoke`, `train` and `eval` also exit `2` for unusable

@@ -185,7 +185,7 @@ def advance(
     jobs: list[EvalJob] = []
     if experiment.eval is not None and evaluate:
         try:
-            jobs = asked(experiment.eval, with_queued_runs(state, new))
+            jobs = asked(experiment.eval, with_queued_runs(state, new), local=mode == "local")
         except EtudeError:
             # A policy of a run this pass left out (`--max-usd`) is missing; say which and why.
             for line, _ in lines.values():

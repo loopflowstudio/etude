@@ -270,19 +270,22 @@ def require_training_options(
         raise typer.BadParameter("this invocation skips training_jobs()", param_hint=given[0])
 
 
-def asked(function: EvalFunction, state: ExperimentState) -> list[EvalJob]:
+def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False) -> list[EvalJob]:
+    """Read eval_jobs, requiring a machine allowance for launch validation."""
     defining = function if inspect.isroutine(function) else type(function)
     path = Path(inspect.getfile(inspect.unwrap(defining)))
     with declaration(path, function):
         returned = function(state)
-    given = list(returned) if isinstance(returned, (list, tuple)) else [returned]
-    jobs: list[EvalJob] = []
-    for each in given:
-        if not isinstance(each, EvalJob):
-            raise LauncherError(
-                f"{path.name}: eval_jobs() must return EvalJob",
-                fix="return EvalJob(tournament=tournament, play=play, max_hours=1)",
-                at=function,
-            )
-        jobs.append(each)
+        given = returned if isinstance(returned, (list, tuple)) else [returned]
+        jobs: list[EvalJob] = []
+        for each in given:
+            if not isinstance(each, EvalJob):
+                raise LauncherError(
+                    f"{path.name}: eval_jobs() must return EvalJob",
+                    fix="return EvalJob(tournament=tournament, play=play, max_hours=1)",
+                    at=function,
+                )
+            if not local:
+                each.require_hours()
+            jobs.append(each)
     return jobs

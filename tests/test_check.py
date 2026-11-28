@@ -19,7 +19,7 @@ from etude.eval.tournament import evaluating
 from etude.launch import client, server
 from etude.launch.database import launcher_file
 from etude.records import ArtifactRef, Clock, RunRecord
-from etude.storage import DirectoryStorage
+from etude.storage import DirectoryStorage, default_root
 from tests.run.storage import MeasuredStorage
 
 
@@ -123,8 +123,9 @@ def test_check_reports_independent_errors_and_the_runtime_uses_the_same_fixes(
 ) -> None:
     home = tmp_path / "home"
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    file = _experiment(tmp_path, module="check_game")
-    game = tmp_path / "check_game.py"
+    monkeypatch.chdir(tmp_path)
+    file = _experiment(tmp_path, module="check_game").relative_to(tmp_path)
+    game = Path("check_game.py")
     launch = ["launch", str(file), "--source", str(tmp_path / "stored"), "--quote"]
 
     assert main(["check", str(file)]) == 1
@@ -136,13 +137,31 @@ def test_check_reports_independent_errors_and_the_runtime_uses_the_same_fixes(
     assert "2 errors" in issues
     assert main(["check", str(file), "--format", "json"]) == 1
     result = json.loads(capsys.readouterr().out)
-    assert result["ok"] is False
-    assert result["issues"][0] == {
-        "severity": "error",
+    assert result == {
         "file": str(file),
-        "line": 8,
-        "message": "seeds must be nonempty and distinct",
-        "fix": "seeds=(1, 2, 3)",
+        "experiment": "experiment",
+        "ok": False,
+        "issues": [
+            {
+                "severity": "error",
+                "file": str(file),
+                "line": 8,
+                "message": "seeds must be nonempty and distinct",
+                "fix": "seeds=(1, 2, 3)",
+            },
+            {
+                "severity": "error",
+                "file": str(game),
+                "line": 9,
+                "message": "play must be an async def function",
+                "fix": "async def play(match: Match[Rules], agents: Sequence[Forward]) -> Tables:",
+            },
+        ],
+        "training": [],
+        "evals": [],
+        "source": None,
+        "kind": "experiment",
+        "eval_skipped": False,
     }
     assert main(launch) == 1
     assert "  fix: seeds=(1, 2, 3)" in capsys.readouterr().err
@@ -668,6 +687,7 @@ def test_check_warns_once_at_the_import_in_shared_game_code(
 ) -> None:
     (tmp_path / "torch.py").write_text("# Local stand-in for a model library.\n")
     monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     file, build, observations = _import_experiment(
         tmp_path,
         module="check_warning_game",
@@ -685,18 +705,19 @@ def test_check_warns_once_at_the_import_in_shared_game_code(
     )
     message = "game module check_warning_game: imported torch via check_warning_game_build"
     fix = "define your game function in a lightweight module and move the import to load's module"
+    relative = build.relative_to(tmp_path)
 
     assert main(["check", str(file), "--format", "json"]) == 0
     checked = json.loads(capsys.readouterr().out)
     assert checked["issues"] == [
-        {"severity": "warning", "file": str(build), "line": 6, "message": message, "fix": fix}
+        {"severity": "warning", "file": str(relative), "line": 6, "message": message, "fix": fix}
     ]
     assert checked["ok"] is True
     assert observations.read_text() == "1\n"
 
     assert main(["check", str(file)]) == 0
     output = capsys.readouterr().out
-    assert f"{build}:6: warning: {message}\n  fix: {fix}\n" in output
+    assert f"{relative}:6: warning: {message}\n  fix: {fix}\n" in output
     assert f"{file}: 1 warning\n" in output
 
 
@@ -861,6 +882,45 @@ def test_check_and_launch_name_the_job_missing_max_hours(
     assert f"error: {message}" in capsys.readouterr().out
     assert main(["launch", str(file), "--quote", "--source", str(tmp_path / "runs")]) == 1
     assert message in capsys.readouterr().err
+
+
+def test_eval_runs_without_max_hours_and_launch_commands_require_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "check_unbounded_eval.py").write_text(
+        'async def play(match, agents):\n    return {"games": [{"game": 0, "group": "all", "turns": 1}]}\n'
+    )
+    file = tmp_path / "experiment.py"
+    file.write_text(
+        dedent("""\
+        from check_unbounded_eval import play
+        from etude.eval.match import environment
+        from etude.eval.records import Code, RoundRobin
+        from etude.jobs import EvalJob
+
+        def eval_jobs(state):
+            return EvalJob(
+                tournament=RoundRobin(name="ladder", environment=environment("check"),
+                                      games=1, config={}),
+                enter=(Code(name="a"), Code(name="b")),
+                play=play, repo=None,
+            )
+        """)
+    )
+    source = default_root()
+    assert main(["eval", str(file), "--source", str(source)]) == 0
+    assert "eval ladder: 1 new, 0 running, 0 failed, 1 played" in capsys.readouterr().out
+
+    message = "job 'ladder' needs max_hours: the most hours it may hold a machine"
+    fix = "\n  fix: max_hours=1\n"
+    assert main(["check", str(file), "--source", str(source)]) == 1
+    assert f"{file}:6: error: {message}{fix}" in capsys.readouterr().out
+    for command in ("launch", "queue"):
+        assert main([command, str(file), "--source", str(source)]) == 1
+        assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
+    assert main(["smoke", str(file), "--step", "eval", "--source", str(source)]) == 1
+    assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
+    assert client.default().runs(done=True) == ()
 
 
 def test_check_help_shows_declaration_flags_without_running_them(

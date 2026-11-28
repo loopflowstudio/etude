@@ -1650,7 +1650,7 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
     from etude.controller.declarations import asked  # noqa: PLC0415
 
     wanted = []
-    for job in asked(want, state):
+    for job in asked(want, state, local=True):
         recorded = job.recorded()
         wanted.append(
             Tournament(

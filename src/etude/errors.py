@@ -16,12 +16,15 @@ class SourceLocation(NamedTuple):
     file: Path
     line: int
 
-    def __str__(self) -> str:
+    @property
+    def display_file(self) -> Path:
+        """Show authored paths relative to the working directory when possible."""
         path = self.file.resolve()
         cwd = Path.cwd()
-        if path.is_relative_to(cwd):
-            path = path.relative_to(cwd)
-        return f"{path}:{self.line}"
+        return path.relative_to(cwd) if path.is_relative_to(cwd) else path
+
+    def __str__(self) -> str:
+        return f"{self.display_file}:{self.line}"
 
 
 def function_location(function: Callable[..., object]) -> SourceLocation | None:

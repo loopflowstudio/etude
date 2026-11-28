@@ -694,7 +694,6 @@ class EvalJob(Job):
             )
         object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
-        self.require_hours()
         if isinstance(self.tournament, Benchmark) and self.enter:
             raise LauncherError(
                 f"{self.tournament.name} is a benchmark: give it checkpoints, no entrants",
