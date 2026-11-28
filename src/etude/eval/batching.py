@@ -713,7 +713,7 @@ def _terminate(signum: int, frame: FrameType | None) -> NoReturn:
 
 def _run_agents(
     address: str,
-    load: Function,
+    load: Function | Callable[[CheckpointRef], object],
     checkout: str | None,
     max_batch: int,
     memory: int,
@@ -730,8 +730,11 @@ def _run_agents(
     report.write("[")
     report_end = report.tell()
     wait_seconds = 0.0
+    # Only the process main thread can own SIGTERM handling.
+    owns_signals = threading.current_thread() is threading.main_thread()
     try:
-        signal.signal(signal.SIGTERM, _terminate)
+        if owns_signals:
+            signal.signal(signal.SIGTERM, _terminate)
         with (
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
             selectors.DefaultSelector() as selector,
@@ -783,7 +786,8 @@ def _run_agents(
                     _write_batches(report, flushed)
                     report_end = report.tell()
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if owns_signals:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         # A signal can interrupt an append. Close the array at its last complete flush.
         report.seek(report_end)
         report.write("]")

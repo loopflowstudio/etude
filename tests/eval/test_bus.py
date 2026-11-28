@@ -75,7 +75,7 @@ async def _open_bus(
         with parent, child:
             server = threading.Thread(
                 target=_run_agents,
-                args=(address, load, max_batch, memory, child, scratch),
+                args=(address, load, None, max_batch, memory, child, scratch),
             )
             server.start()
             try:
