@@ -24,7 +24,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "default_root storage_from_uri Storage DirectoryStorage S3Storage ObjectVersion".split()
     ),
     "etude.stopping": ("Stopped",),
-    "etude.errors": tuple("EtudeError LauncherError".split()),
+    "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
     "etude.eval.agents": ("Forward", "ModelForward", "ForwardError"),
     "etude.eval.game": ("MatchStream",),

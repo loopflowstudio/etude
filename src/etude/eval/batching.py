@@ -8,23 +8,26 @@ records; game processes never import this module.
 from __future__ import annotations
 
 import selectors
+import signal
 import socket
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
-from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
-from typing import cast
+from types import FrameType
+from typing import NoReturn, cast
 
 from etude.call import Function
 from etude.errors import RetryRequested, explain
 from etude.eval.agents import (
     Answer,
     CheckpointRequest,
-    ForwardError,
     ForwardResult,
+    decode_requests,
+    encode_answer,
     recv_frame,
     send_frame,
 )
@@ -53,13 +56,15 @@ class _Pending:
     receive_seconds: float
 
 
-def _responses(result: ForwardResult, batch: list[_Pending]) -> list[memoryview]:
-    responses: list[memoryview] = []
+def _responses(
+    key: str, result: ForwardResult, batch: list[_Pending]
+) -> list[tuple[bytes, memoryview]]:
+    responses: list[tuple[bytes, memoryview]] = []
     offset = 0
     for item in batch:
         stop = offset + len(item.request.inputs)
-        part = result if isinstance(result, ForwardError) else result[offset:stop]
-        responses.append(ForkingPickler.dumps(Answer(item.request.id, part)))
+        part = result[offset:stop] if isinstance(result, list) else result
+        responses.append(encode_answer(Answer(item.request.id, key, part)))
         offset = stop
     return responses
 
@@ -74,8 +79,7 @@ class _Batches:
         memory: int,
     ) -> None:
         self.forwards = Forwards(load, memory, max_batch)
-        self.max_batch = max_batch
-        self.pending: dict[str, list[_Pending]] = {}
+        self.pending: dict[str, deque[_Pending]] = {}
         self.batches = 0
         self.rows = 0
 
@@ -91,85 +95,66 @@ class _Batches:
     ) -> None:
         for request in requests:
             pending = _Pending(peer, request, receive_seconds / len(requests))
-            self.pending.setdefault(request.checkpoint.key, []).append(pending)
+            self.pending.setdefault(request.checkpoint.key, deque()).append(pending)
 
-    def _forward(
-        self, key: str, batch: list[_Pending], rows: int
-    ) -> tuple[ForwardResult, list[Batch]]:
+    def _serve(self, batch: list[_Pending], rows: int, wait_seconds: float) -> list[Batch]:
         checkpoint = batch[0].request.checkpoint
         inputs = [item for pending in batch for item in pending.request.inputs]
         answer = self.forwards.answer(checkpoint, inputs, self.pending.keys(), rows=rows)
+
+        started = time.monotonic()
+        responses = _responses(checkpoint.key, answer.result, batch)
+        encoded = time.monotonic()
+        for item, response in zip(batch, responses, strict=True):
+            try:
+                send_frame(item.peer, *response)
+            except (OSError, EOFError):
+                pass  # The game may have been cancelled at its deadline.
+        sent = time.monotonic()
+
+        # A split request incurs transport costs only once, on its first forward.
+        receive_seconds = sum(item.receive_seconds for item in batch)
         observations: list[Batch] = []
         for index, forwarded in enumerate(answer.batches):
             if forwarded.loads:
-                print(f"etude: agents: loaded {key}", file=sys.stderr, flush=True)
+                print(f"etude: agents: loaded {checkpoint.key}", file=sys.stderr, flush=True)
             observations.append(
                 Batch(
-                    checkpoint=key,
+                    checkpoint=checkpoint.key,
                     rows=forwarded.rows,
                     requests=len(batch) if index == 0 else 0,
-                    queue_wait_seconds=0.0,
-                    receive_seconds=0.0,
+                    queue_wait_seconds=wait_seconds if index == 0 else 0.0,
+                    receive_seconds=receive_seconds if index == 0 else 0.0,
+                    encode_seconds=encoded - started if index == 0 else 0.0,
+                    send_seconds=sent - encoded if index == 0 else 0.0,
                     load_seconds=forwarded.load_seconds,
                     forward_seconds=forwarded.forward_seconds,
-                    encode_seconds=0.0,
-                    send_seconds=0.0,
                     forward_calls=forwarded.calls,
                     loads=forwarded.loads,
                 )
             )
-        return answer.result, observations
+        return observations
 
     def flush(self, queue_wait_seconds: float = 0.0) -> list[Batch]:
-        """Flush ready requests by checkpoint, batching up to `max_batch` rows."""
+        """Serve one batch per ready checkpoint before revisiting any checkpoint."""
         observations: list[Batch] = []
-        remaining_wait = queue_wait_seconds
         for key, items in list(self.pending.items()):
-            batch: list[_Pending] = []
-            rows = 0
-            for item in items:
-                if batch and rows + item.request.rows > self.max_batch:
-                    break
-                batch.append(item)
-                rows += item.request.rows
-            del items[: len(batch)]
+            batch = [items.popleft()]
+            rows = batch[0].request.rows
+            while items and rows + items[0].request.rows <= self.forwards.max_batch:
+                batch.append(items.popleft())
+                rows += batch[-1].request.rows
             if not items:
                 del self.pending[key]
-            answer, forwarded = self._forward(key, batch, rows)
-            # Serialize every reply before delivery: an unpicklable answer fails
-            # the whole batch, while successful payloads are encoded only once.
-            started = time.monotonic()
-            try:
-                responses = _responses(answer, batch)
-            except Exception as error:
-                answer = ForwardError(
-                    key,
-                    f"agent {key}: {explain(error)}",
-                    retry=isinstance(error, RetryRequested),
-                )
-                responses = _responses(answer, batch)
-            encode_seconds = time.monotonic() - started
-            receive_seconds = sum(p.receive_seconds for p in batch)
-            started = time.monotonic()
-            for item, response in zip(batch, responses, strict=True):
-                try:
-                    send_frame(item.peer, response)
-                except (OSError, EOFError):
-                    pass  # The game may have been cancelled at its deadline.
-            send_seconds = time.monotonic() - started
-            forwarded[0] = forwarded[0].model_copy(
-                update={
-                    "queue_wait_seconds": remaining_wait,
-                    "receive_seconds": receive_seconds,
-                    "encode_seconds": encode_seconds,
-                    "send_seconds": send_seconds,
-                }
-            )
-            self.rows += sum(batch.rows for batch in forwarded)
-            self.batches += len(forwarded)
-            observations.extend(forwarded)
-            remaining_wait = 0.0
+            observations.extend(self._serve(batch, rows, queue_wait_seconds))
+            queue_wait_seconds = 0.0
+        self.rows += sum(batch.rows for batch in observations)
+        self.batches += len(observations)
         return observations
+
+
+def _terminate(signum: int, frame: FrameType | None) -> NoReturn:
+    raise SystemExit(128 + signum)
 
 
 def _run_agents(
@@ -181,12 +166,23 @@ def _run_agents(
     control: Connection,
     artifacts: str,
 ) -> None:
-    batches = _Batches(load.load(checkout), max_batch, memory)
+    try:
+        loader = load.load(checkout)
+    except Exception as error:
+        detail = explain(error)
+        control.send(
+            RetryRequested(detail) if isinstance(error, RetryRequested) else RuntimeError(detail)
+        )
+        return
+
+    batches = _Batches(loader, max_batch, memory)
     peers: list[socket.socket] = []
     report = Path(artifacts, "batches.json").open("w")
     report.write("[")
+    report_end = report.tell()
     wait_seconds = 0.0
     try:
+        signal.signal(signal.SIGTERM, _terminate)
         with (
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
             selectors.DefaultSelector() as selector,
@@ -211,8 +207,12 @@ def _run_agents(
                         peer = cast(socket.socket, event.fileobj)
                         started = time.monotonic()
                         try:
-                            payload = recv_frame(peer)
-                            requests = cast(list[CheckpointRequest], ForkingPickler.loads(payload))
+                            requests: list[CheckpointRequest] = []
+                            for request in decode_requests(recv_frame(peer)):
+                                if isinstance(request, Answer):
+                                    send_frame(peer, *encode_answer(request))
+                                else:
+                                    requests.append(request)
                         except (EOFError, OSError):
                             selector.unregister(peer)
                             peer.close()
@@ -222,17 +222,20 @@ def _run_agents(
                 flushed = batches.flush(wait_seconds)
                 if flushed:
                     wait_seconds = 0.0
-                for batch in flushed:
-                    if report.tell() > 1:
-                        report.write(",")
-                    report.write(batch.model_dump_json())
-                if flushed:
-                    report.flush()
+                    report.write(
+                        ("," if report_end > 1 else "")
+                        + ",".join(batch.model_dump_json() for batch in flushed)
+                    )
+                    report_end = report.tell()
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # A signal can interrupt an append. Close the array at its last complete flush.
+        report.seek(report_end)
+        report.write("]")
+        report.truncate()
+        report.close()
         for peer in peers:
             peer.close()
-        report.write("]")
-        report.close()
         print(
             f"etude: agents: stopped; {batches.loads} checkpoints loaded, {batches.rows} rows in {batches.batches} batches",
             file=sys.stderr,

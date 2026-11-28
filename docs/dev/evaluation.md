@@ -140,17 +140,26 @@ with evaluating(
   functions or rule types binds each game process to one tournament while
   sharing one GPU agent process. Process count is bounded by pending matches,
   CPUs (leaving one core for the shared agent process when present) and memory.
-  For `play` with checkpoint inference, each process keeps up to
-  `ceil(max_batch / process_limit)` matches in flight. Code-only `play` uses one
-  match per process. Pending forwards flush on a zero-delay loop barrier.
-  The inference thread and checkpoint budgets use the count of processes
-  started for the panel. For `play_many`, the initial slot hint is capped at
-  `max_batch` when a loader is declared. Grants share unfinished matches
-  across processes, accounting for matches already held and pending work for
-  empty processes. A positive request receives at least one while grants are
-  open and work remains. Per-process diagnostics are written to
+  Both play modes cap each process's share at `max_batch` matches in checkpoint
+  tournaments. Code-only `play` uses one match at a time per process and bypasses
+  the shared agent.
+  Pending forwards flush on a zero-delay loop barrier.
+  Inference threads use the count of processes started for the panel. Direct
+  checkpoint memory is shared by the processes that load checkpoints. A new
+  group of direct caches can divide that memory again after the previous
+  caches exit. The startup line gives the matches each `play` process may
+  hold and the initial `target_matches` for `play_many`. `play` refills to its current share as peers finish.
+  Both play modes request grants after loading and setting up the callback.
+  Grants share unfinished matches across processes, accounting for matches
+  already held and pending work for empty processes. An empty process that
+  asks for work receives at least one while grants are open and work remains.
+  A grant closes the stream to further requests when pending work is exhausted
+  or the run stops. The process can still finish held matches.
+  Per-process diagnostics are written to
   `game-{pid}.json`, and shared agent runs record batch row counts and stage
-  timings in `batches.json`. Direct game reports count rows in `local_rows`.
+  timings in `batches.json`. The agent closes the batch array on SIGTERM.
+  Game reports count outcomes sent to the parent in `matches`, including
+  failed and refused outcomes. Direct game reports count rows in `local_rows`.
   `evaluating` has no setting for process count.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
@@ -212,12 +221,24 @@ with evaluating(
   `seat` and `group`, a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused
   or raising match is recorded as failed with its error, nothing else of it
-  is stored. A raised `play` error fails that match alone; a refused table
-  stops new grants for the tournament. In-flight outcomes are retained. In `play_many`, yield
+  is stored. A raised `play` error fails that match alone. A refused table or
+  invalid outcome type fails its match, stops new grants for the tournament,
+  and lets held matches finish. In `play_many`, yield
   `(match, error)` to fail one slot and keep taking pending matches. A raised
   error or an unknown or duplicate yield fails every held match. Returning with
-  held matches unyielded fails each unyielded match. Game-process startup
-  errors interrupt the group and leave unfinished matches eligible for retry.
+  held matches unyielded fails each unyielded match. Errors importing or
+  setting up authored game code fail that tournament and leave ungranted
+  matches pending. A loader import error fails its tournament in direct mode
+  and the checkpoint tournaments in shared mode. A process that fails before
+  receiving its first match reports `eval_startup_failed`.
+  Stream errors with no match failure to record use `eval_stream_failed`.
+  An ordinary checkpoint load failure can end a stream while leaving grants
+  open for matches that seat healthy checkpoints.
+  A game process that exits without reporting, an inference retry or an
+  escaping `RetryRequested` interrupts the group and leaves unfinished
+  matches eligible for retry. Game processes report inference retries and
+  checkpoint load failures with the next outcome or at stream exit, including
+  errors caught by the game.
   A run with failed matches ends failed.
 - **Environments are never pooled.** An eval run has one environment;
   resuming with another is refused, and a report shows each drawn value from the
@@ -417,7 +438,7 @@ with evaluating(
 
 ## Measuring CUDA evaluation
 
-Read `game-*.json` for matches played by each process and `batches.json` for
+Read `game-*.json` for outcomes sent by each game process and `batches.json` for
 rows per forward and time spent waiting for requests.
 `max_batch` defaults to 32 rows and bounds how much the agent process merges.
 An oversized pre-collated request runs alone.

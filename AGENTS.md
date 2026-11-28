@@ -199,8 +199,9 @@ denied (`scripts/test_network.py`).
 Readability matters more now that code is cheap to write: optimise for the
 person reading it.
 
-**Names.** Prefer clarity over cleverness. Use one word per concept and use it
-everywhere. Every word in a path or name should be different from its
+**Names.** Use one name per concept. Before exporting a type, check
+`tests/test_public.py` for the same name used for a different concept.
+Every word in a path or name should be different from its
 neighbours and tell the reader something: `etude.launch.scheduler`, not
 `etude.launch.launcher`. Avoid words that say nothing, such as engine, service,
 contract, api, util or manager. Before choosing a name, an interface or a
@@ -290,12 +291,15 @@ their library; each game process keeps one thread.
 and detected hardware, without a separate topology switch. Probe without
 importing the loader or its framework. The loader owns placement and GPU memory.
 Shared inference leaves a core for the agent process when possible. Pending
-matches and remaining host memory bound the process count. With `play`, checkpoint
-inference divides `max_batch` by the process limit and code-only games use one
-match per process. Budget inference threads and checkpoint memory using the
-number of processes started. `play_many` requests work for its free slots.
-Empty processes share pending matches. Refills account for held matches and
-grant at least one while work remains.
+matches and remaining host memory bound the process count. In either play
+mode, a checkpoint tournament caps each process's fair share at `max_batch`
+matches. Code-only `play` uses one match per process. Size inference threads
+from the processes started and divide direct checkpoint memory among the
+processes that load checkpoints. `play_many` requests work for its free slots.
+Empty processes share pending matches. Refills account for held matches.
+A process holding nothing is granted at least one while grants are open
+and work remains. Once pending work is exhausted or the run stops, the next
+grant closes that stream to further requests while held matches can finish.
 Cap merged shared forwards at `max_batch`. Split oversized requests with one
 input per row and preserve their reply order. Opaque oversized inputs run
 alone. An absent or undeclared accelerator plays direct. Skip the probe for
@@ -326,6 +330,7 @@ columns must read sensibly when empty; journal records a previous release's
 worker writes must still decode, so new fields on them take defaults.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
-names. Keep the independent inventory in `tests/test_public.py` and authored
-examples consistent; implementation examples in Markdown carry
+names. When the public API changes, update its independent inventory in
+`tests/test_public.py` and its usage examples, including `release/UNRELEASED.md`.
+Implementation examples in Markdown carry
 `<!-- implementation-reference -->` immediately before their code block.

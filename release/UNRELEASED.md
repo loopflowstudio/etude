@@ -184,11 +184,12 @@ match duration. Without a rental target, the run waits in the pool's queue
   Import `MatchStream` from `etude.eval.game`. Remove `max_delay_seconds` from
   `Agents`. Ready requests flush immediately.
 - **Remove `workers=`** from `EvalJob(...)` and `evaluating(...)`; it is
-  refused. Etude sizes processes from CPU, memory and pending work. For
-  `play` with checkpoint inference, Etude divides `max_batch` by the
-  process limit, rounding up. Shared inference leaves a core for the agent
-  process when possible. For `play_many`, use `matches.target_matches` to size
-  the game pool and request matches as slots free up.
+  refused. Etude sizes processes from CPU, memory and pending work, and
+  leaves a core for the shared agent process when possible. In a checkpoint
+  tournament each game process holds its fair share of unfinished matches,
+  capped at `max_batch`, in either inference mode. For `play_many`, use `matches.target_matches` to size the game pool,
+  request matches as slots free up, and keep stepping held matches after an
+  empty grant.
 - **Guard Python scripts that play.** `evaluating(...)` without `workers=`
   played in its own process; its games now play in fresh processes, which
   import the script again. Put `run.play` under `if __name__ == "__main__":`.
@@ -209,11 +210,14 @@ match duration. Without a rental target, the run waits in the pool's queue
   `max_usd` are the totals of the eval jobs it plays, and `--max-usd` admits
   it as one run.
 - **Ordinary game errors fail one match.** In `play_many`, yield the match
-  with its error to release and refill the slot. Invalid result tables stop
-  new grants for their tournament. A failed checkpoint load applies to every
-  undelivered scheduled match seating that checkpoint across the group's
-  tournaments, including matches never dispatched. A load raising
-  `RetryRequested` marks those matches with `retry=True`.
+  with its error to release and refill the slot. Refused tables and invalid
+  outcome types stop new grants for their tournament while held matches
+  finish. A checkpoint load failure applies to every undelivered scheduled
+  match seating that checkpoint across the group's tournaments, including
+  matches never dispatched. A loader import error leaves checkpoint matches
+  pending while code-only tournaments continue.
+  A checkpoint load or forward raising `RetryRequested` interrupts the group
+  and marks its unfinished matches `retry=True`.
 - **Some failed matches are replayed without `--retry-failed`.** A match the
   machine failed rather than the game (unfinished at the run's time limit or
   SIGTERM, a failed delivery, an agent process that exited, or code that

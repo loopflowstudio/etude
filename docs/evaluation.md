@@ -163,9 +163,10 @@ when the job is declared.
   seating a checkpoint shares that checkpoint's `Forward` object. Sampling and
   action choice belong in game code, seeded from `match.seed`.
 - A bare checkpoint with no build hook receives its `Forward` directly. Code and
-  API players use `build` too; without checkpoint leaves they run one game per
-  process, start no model-loading process and perform no GPU probe. Your build
-  hook owns API credentials and clients.
+  API players use `build` too. A `play` tournament with no checkpoint leaves
+  runs one match at a time per game process and bypasses the shared agent.
+  A group with no checkpoint leaves skips GPU detection. Your build hook
+  owns API credentials and clients.
 
 [`agent_game.py`](../examples/agent_game.py) shows `Sampled(temperature=...)`
 as identity and `Sampler.choose` as the action method.
@@ -184,17 +185,20 @@ loader, or `("cpu",)` for direct inference without a probe. Etude drops
 With a matching accelerator, game processes send their pending calls in one
 message to a shared agent process, which merges ready requests by checkpoint
 up to `max_batch` rows and writes observations to `artifacts/agents/batches.json`.
-Without a matching accelerator, each game process caches its own checkpoints,
-uses one model-library thread, and gets a share of the checkpoint allowance
-(half of host memory by default). Both modes split oversized requests with one
-input per row and return one ordered reply.
+Without a matching accelerator, each checkpoint-using game process caches its
+own checkpoints, uses one model-library thread, and gets a share of the
+checkpoint allowance (half of host memory by default). Both modes split
+oversized requests with one input per row and return one ordered reply.
 
 Pending matches, CPUs and available host memory bound the game process count.
-For `play` with checkpoint inference, Etude divides `max_batch` by the process
-limit, rounding up, to set each process's match capacity. A small panel can
-fill that capacity with fewer processes. Shared inference leaves a core for
-the agent process when possible. The startup line gives the mode, its reason,
-and the process, slot and thread counts.
+An async `play` panel can start a process per available game core even when
+its pending matches fit into one inference batch.
+In both play modes, a checkpoint tournament gives each process its current
+share of matches, capped at `max_batch` in either inference mode. Shared
+inference leaves a core for the agent process when possible.
+The startup line shows the process and thread counts, the inference mode and
+its reason, how many matches each `play` process may hold, and the initial
+`target_matches` for `play_many`.
 
 Choose tensor placement in `load` and honor Etude's thread environment there.
 Keep model imports in the loading module so shared game processes stay light.
@@ -254,13 +258,17 @@ the generator yields it.
 
 - `matches.target_matches` suggests how many matches this process should hold
   at once, from its initial share of the tournament, capped at `max_batch`
-  when a loader is declared. Size an engine with several games per match
-  accordingly.
+  when the tournament uses checkpoints. Size an engine with several games per
+  match accordingly.
   Call `await matches.take(n)` with the number of free slots to get up to `n`
-  pending `(match, agents)` pairs. Etude shares pending matches among empty
-  processes and accounts for held matches when topping up a process. An empty
-  grant for `n > 0` means the tournament has no pending matches or the run is
-  stopping.
+  pending `(match, agents)` pairs. In both play modes, processes take their first
+  matches after loading and setting up the game code. Etude shares pending
+  matches among empty processes. Refills count held matches against the
+  process's current share and checkpoint match limit. After an empty grant,
+  keep stepping held matches, yield finished outcomes, and request more
+  matches when slots free up. An empty grant for `n > 0` ends the stream
+  when you hold no matches. A grant that exhausts pending work lets subsequent
+  requests return immediately while you finish held matches.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
   `rows=` for a pre-collated batch so the agent process never merges calls past
   `max_batch` rows and reports real row counts. A single pre-collated call
@@ -276,11 +284,9 @@ the generator yields it.
   a copy whose key identifies exactly one held match. Yield as each slot
   finishes so it can backfill without waiting for stragglers.
 - Yield `(match, error)` for an ordinary game error and the remaining slots
-  can keep stepping and take pending matches. Refused tables stop new grants
-  for that tournament. An uncaught exception, an invalid match in a yield,
-  or returning with held or pending matches fails the generator and its
-  held matches. A transient infrastructure failure such as
-  `RetryRequested` interrupts the group and retains unfinished matches for retry.
+  can keep stepping and take pending matches. An uncaught exception, an
+  invalid match in a yield, or returning with held or pending matches fails
+  the generator and its held matches.
 
 ## Results and retry
 
@@ -296,15 +302,33 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 ```
 
 A successful match is reused across an experiment's tournaments in the same
-environment. An ordinary game error fails that match and other matches keep
-playing. Errors retain completed results. Infrastructure failures retry, and
-ordinary game failures require `--retry-failed`. A forward failure raises
-`ForwardError` (with `.checkpoint` naming the checkpoint key) at the awaiting
-call. In `play`, catching `ForwardError` does not hide it from Etude's failure
-retention: the match still fails. In `play_many`, catching `ForwardError` lets
-you drop affected slots and yield `(match, error)` while unrelated matches
-complete. A checkpoint load failure applies to unfinished matches seating
-that checkpoint, including matches that yield fallback tables.
+environment. An ordinary `play` error fails its match and other matches keep
+playing. A refused table or an invalid outcome type in either play mode fails
+its match and stops grants for the tournament while held matches finish.
+Errors importing or setting up authored game code fail its tournament while
+sibling tournaments continue. A loader import error fails its tournament in
+direct mode and the checkpoint tournaments in shared mode. Completed results
+are retained, and matches that were never granted remain pending. Etude reports
+`eval_startup_failed` when a game process fails before receiving its first match.
+A stream error with no match failure to record reports `eval_stream_failed`.
+Infrastructure failures retry, and ordinary failed matches require
+`--retry-failed`. A lost agent connection, an inference deadline or a retry
+from `load` or the model forward interrupts the group and leaves unfinished
+matches eligible for retry. This also happens when game code catches the
+inference retry and returns fallback rows, or lets an authored
+`RetryRequested` escape. An ordinary forward failure raises `ForwardError`
+(with `.checkpoint` naming the checkpoint key) at the awaiting call. In shared
+inference, a game process sends each checkpoint's calls from one event-loop
+turn as one request. A serialization error in one input or output raises a
+non-retryable `ForwardError` at every call in that request. Other checkpoints,
+turns and processes continue.
+Etude records a failed match even when `play` catches `ForwardError`.
+A cancelled `play` task leaves the match eligible for retry.
+In `play_many`, catch `ForwardError`, drop affected slots and yield `(match,
+error)` while unrelated matches complete. An ordinary checkpoint load failure
+fails unfinished matches seating that checkpoint, including matches that yield
+fallback tables. If the load error escapes, the stream's other held matches
+also fail and healthy pending matches can still play.
 [Limits](limits.md) covers process, event-loop and API side effects.
 
 ## Querying

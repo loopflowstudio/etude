@@ -36,8 +36,8 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Generic, cast
 
 from etude.call import Function
-from etude.errors import LauncherError, RetryRequested, explain
-from etude.eval.agents import AgentClient, Forward, ForwardError, ForwardResult
+from etude.errors import LauncherError, RetryRequested
+from etude.eval.agents import AgentClient, Forward, ForwardError, ForwardResult, LoadFailure
 from etude.eval.composition import build_agents
 from etude.eval.records import Match, _MatchConfig
 from etude.eval.resources import Resources, seconds_left
@@ -125,7 +125,7 @@ def measure_imports(module: str) -> Iterator[Callable[[], Imports]]:
 
 
 class GameReport(Record):
-    """One game process's startup imports and measured work."""
+    """One game process's startup imports and measured work, including every sent outcome."""
 
     pid: int
     tournament: str
@@ -151,18 +151,29 @@ class Take:
 
 
 @dataclass(frozen=True)
+class Grant:
+    matches: tuple[Match, ...]
+    exhausted: bool
+
+
+# Checkpoint load errors and inference retries need scheduler action even if caught by play.
+type InferenceFailure = ForwardError | RetryRequested
+
+
+@dataclass(frozen=True)
 class Outcome:
     match_key: str
     result: Tables | Result | BaseException
     seconds: float
-    loading_failures: tuple[ForwardError, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
+    refused: bool = False
 
 
 @dataclass(frozen=True)
 class Done:
     report: GameReport
     error: BaseException | None = None
-    loading_failures: tuple[ForwardError, ...] = ()
+    inference_failures: tuple[InferenceFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -182,7 +193,6 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
     def __init__(
         self,
         pipe: Connection,
-        initial: tuple[Match, ...],
         kind: type[Match[_MatchConfig]],
         bind: Callable[[CheckpointRef], Forward] | None,
         build: Callable[[object, Mapping[str, Forward]], object] | None,
@@ -190,7 +200,6 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         target_matches: int,
     ) -> None:
         self._pipe = pipe
-        self._initial = initial
         self._kind = kind
         self._bind = bind
         self._build = build
@@ -201,24 +210,20 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
 
     @property
     def target_matches(self) -> int:
-        """Suggested matches to hold at once in this process, capped at `max_batch` with a loader."""
+        """Suggested matches to hold at once, capped at `max_batch` when using checkpoints."""
         return self._target_matches
 
     async def take(self, count: int) -> list[tuple[Match[_MatchConfig], Sequence[object]]]:
-        """Request up to `count` pending matches and their built seat agents."""
+        """Request up to `count` matches. An empty grant can leave held matches to play."""
         if count <= 0:
             return []
         async with self._lock:
             if self._exhausted:
                 return []
-            if self._initial:
-                granted, self._initial = self._initial[:count], self._initial[count:]
-            else:
-                granted = await self._request(count)
-                # Pending work only shrinks. An empty grant ends requests from this stream.
-                self._exhausted = not granted
+            granted = await self._request(count)
+            self._exhausted = granted.exhausted
         seats: list[tuple[Match[_MatchConfig], Sequence[object]]] = []
-        for match in granted:
+        for match in granted.matches:
             if self._kind is Match:
                 # The callback accepts the scheduled match's original config type.
                 authored = cast(Match[_MatchConfig], match)
@@ -229,14 +234,14 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
             seats.append((authored, build_agents(match.players, self._bind, self._build)))
         return seats
 
-    async def _request(self, count: int) -> tuple[Match, ...]:
+    async def _request(self, count: int) -> Grant:
         loop = asyncio.get_running_loop()
         ready = asyncio.Event()
         loop.add_reader(self._pipe.fileno(), ready.set)
         try:
             self._pipe.send(Take(count))
             await ready.wait()
-            return cast(tuple[Match, ...], self._pipe.recv())
+            return cast(Grant, self._pipe.recv())
         finally:
             loop.remove_reader(self._pipe.fileno())
 
@@ -258,7 +263,14 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
 
 type Play = Callable[..., Awaitable[Tables | Result]]
 type PlayMany = Callable[..., AsyncIterator[tuple[Match, Tables | Result | Exception]]]
-type _Outcomes = AsyncGenerator[tuple[Match, Tables | Result | BaseException]]
+type _Outcomes = AsyncGenerator[tuple[Match, object]]
+
+
+@dataclass(frozen=True)
+class _PlayFailure:
+    """A raised play exception, distinct from an invalid return value."""
+
+    error: BaseException
 
 
 @lru_cache(maxsize=128)
@@ -327,9 +339,11 @@ class _ForwardBatch:
         for size, future in self.replies:
             if not future.done():
                 if isinstance(result, BaseException):
-                    # Each game owns the traceback and attributes of its ForwardError.
+                    # Each game owns the traceback of its checkpoint or retry exception.
                     future.set_exception(
-                        copy(result) if isinstance(result, ForwardError) else result
+                        copy(result)
+                        if isinstance(result, (ForwardError, RetryRequested))
+                        else result
                     )
                 else:
                     future.set_result(result[offset : offset + size])
@@ -345,11 +359,11 @@ class _Forwarder:
         self._handles: dict[str, Forward] = {}
         self._pending: dict[str, list[_ForwardBatch]] = {}
         self._failed_loads: set[str] = set()
-        self._loading_failures: list[ForwardError] = []
+        self._failures: list[InferenceFailure] = []
 
-    def drain_loading_failures(self) -> tuple[ForwardError, ...]:
-        failures = tuple(self._loading_failures)
-        self._loading_failures.clear()
+    def drain_failures(self) -> tuple[InferenceFailure, ...]:
+        failures = tuple(self._failures)
+        self._failures.clear()
         return failures
 
     def bind(self, checkpoint: CheckpointRef) -> Forward:
@@ -377,21 +391,23 @@ class _Forwarder:
         try:
             return await asyncio.wait_for(future, timeout=seconds_left())
         except TimeoutError as error:
-            raise RetryRequested("agent response exceeded the evaluation deadline") from error
+            failure = RetryRequested("agent response exceeded the evaluation deadline")
+            self._failures.append(failure)
+            raise failure from error
         except ForwardError as error:
             tracker = _match_errors.get()
             if tracker is not None:
                 tracker.append(error)
             raise
 
-    def _deliver(self, batch: _ForwardBatch, result: ForwardResult) -> None:
-        if (
-            isinstance(result, ForwardError)
-            and result.loading
-            and result.checkpoint not in self._failed_loads
-        ):
-            self._failed_loads.add(result.checkpoint)
-            self._loading_failures.append(result)
+    def _deliver(self, batch: _ForwardBatch, result: ForwardResult | BaseException) -> None:
+        if isinstance(result, LoadFailure):
+            result = result.error
+            if result.checkpoint not in self._failed_loads:
+                self._failed_loads.add(result.checkpoint)
+                self._failures.append(result)
+        elif isinstance(result, RetryRequested):
+            self._failures.append(result)
         batch.deliver(result)
 
     def _flush(self) -> None:
@@ -409,7 +425,7 @@ class _Forwarder:
             futures = self.inference.send_batch([(b.checkpoint, b.inputs, b.rows) for b in batches])
         except Exception as error:
             for batch in batches:
-                batch.deliver(error)
+                self._deliver(batch, error)
             return
         for batch, future in zip(batches, futures, strict=True):
             future.add_done_callback(partial(self._answer, batch))
@@ -418,7 +434,7 @@ class _Forwarder:
         try:
             result = future.result()
         except BaseException as error:
-            batch.deliver(error)
+            self._deliver(batch, error)
         else:
             self._deliver(batch, result)
 
@@ -443,11 +459,18 @@ async def _drive_play(
         errors: list[ForwardError] = []
         token = _match_errors.set(errors)
         try:
-            return await play(match, agents)
+            result = await play(match, agents)
+        except RetryRequested:
+            raise
+        except Exception:
+            if not errors:
+                raise
+            raise errors[0] from None
         finally:
             _match_errors.reset(token)
-            if errors:
-                raise errors[0]
+        if errors:
+            raise errors[0]
+        return result
 
     try:
         while True:
@@ -458,8 +481,12 @@ async def _drive_play(
             done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
             for task in [t for t in active if t in done]:
                 match = active.pop(task)
-                error = task.exception()
-                yield match, task.result() if error is None else error
+                error = (
+                    RetryRequested("game task was cancelled")
+                    if task.cancelled()
+                    else task.exception()
+                )
+                yield match, task.result() if error is None else _PlayFailure(error)
     finally:
         for task in active:
             task.cancel()
@@ -468,14 +495,13 @@ async def _drive_play(
 
 
 @dataclass(frozen=True, kw_only=True)
-class Game:
-    """One tournament's callback, initial matches and inference setup."""
+class GameProcessSpec:
+    """One tournament's callback, match capacity and inference setup."""
 
     play: Function
     tournament: str
     streaming: bool
     target_matches: int
-    initial: tuple[Match, ...]
     agent_address: str | None
     checkout: str | None
     build: Function | None
@@ -486,16 +512,14 @@ class Game:
 
 async def _serve_stream(
     pipe: Connection,
-    game: Game,
+    game: GameProcessSpec,
     observe_imports: Callable[[], Imports],
 ) -> None:
     started = time.monotonic()
     client: AgentClient | None = None
     local: Forwards | None = None
     forwarder: _Forwarder | None = None
-    played_count = 0
-
-    starting = True
+    outcomes_sent = 0
     stream_error: BaseException | None = None
     try:
         play = game.play.load(game.checkout)
@@ -508,18 +532,10 @@ async def _serve_stream(
             )
         )
         if (load := game.load) is not None:
-            # Process entry point: only CPU games import the local checkpoint owner.
+            # Process entry point: only direct checkpoint games import the local owner.
             from etude.eval.forwards import Forwards  # noqa: PLC0415
 
-            loaded_fn: Callable[..., object] | None = None
-
-            def load_checkpoint(checkpoint: CheckpointRef) -> object:
-                nonlocal loaded_fn
-                if loaded_fn is None:
-                    loaded_fn = load.load(game.checkout)
-                return loaded_fn(checkpoint)
-
-            local = Forwards(load_checkpoint, game.memory, game.max_batch)
+            local = Forwards(load.load(game.checkout), game.memory, game.max_batch)
             forwarder = _Forwarder(local, game.max_batch)
         elif game.agent_address is not None:
             client = await AgentClient.connect(game.agent_address)
@@ -527,34 +543,38 @@ async def _serve_stream(
 
         source: MatchStream = MatchStream(
             pipe,
-            game.initial,
             kind,
             forwarder.bind if forwarder else None,
             build_hook,
             target_matches=game.target_matches,
         )
-        starting = False
         stream = (
             cast(Callable[[MatchStream], _Outcomes], play)(source)
             if game.streaming
-            else _drive_play(cast(Play, play), source, source.target_matches)
+            else _drive_play(cast(Play, play), source, game.max_batch if forwarder else 1)
         )
         async with aclosing(stream):
             async for match, outcome in stream:
                 taken = source._release(match)
                 elapsed = time.monotonic() - taken.started
-                played_count += 1
-                if isinstance(outcome, BaseException):
-                    outcome = _portable_error(outcome)
-                elif not isinstance(outcome, (Result, Mapping)):
-                    raise TypeError("game outcomes must be tables, a Result or an exception")
-                failures = forwarder.drain_loading_failures() if forwarder else ()
-                pipe.send(Outcome(taken.scheduled_key, outcome, elapsed, failures))
+                result: Tables | Result | BaseException
+                refused = False
+                if isinstance(outcome, (Mapping, Result)):
+                    result = outcome
+                elif isinstance(outcome, _PlayFailure):
+                    result = _portable_error(outcome.error)
+                elif game.streaming and isinstance(outcome, BaseException):
+                    result = _portable_error(outcome)
+                else:
+                    result = TypeError(
+                        f"game outcomes must be tables or a Result, got {type(outcome).__name__}"
+                    )
+                    refused = True
+                failures = forwarder.drain_failures() if forwarder else ()
+                pipe.send(Outcome(taken.scheduled_key, result, elapsed, failures, refused=refused))
+                outcomes_sent += 1
     except Exception as error:
-        if starting and not isinstance(error, RetryRequested):
-            stream_error = RetryRequested(f"game process failed during startup: {explain(error)}")
-        else:
-            stream_error = _portable_error(error)
+        stream_error = _portable_error(error)
     finally:
         if client is not None:
             await client.close()
@@ -562,7 +582,7 @@ async def _serve_stream(
         pid=os.getpid(),
         tournament=game.tournament,
         imports=observe_imports(),
-        matches=played_count,
+        matches=outcomes_sent,
         requests=client.requests if client else 0,
         answers=client.answers if client else 0,
         request_bytes=client.request_bytes if client else 0,
@@ -576,7 +596,7 @@ async def _serve_stream(
         local_forward_seconds=local.forward_seconds if local else 0.0,
         local_load_seconds=local.load_seconds if local else 0.0,
     )
-    failures = forwarder.drain_loading_failures() if forwarder else ()
+    failures = forwarder.drain_failures() if forwarder else ()
     with suppress(EOFError, OSError):
         pipe.send(Done(report, stream_error, failures))
 
@@ -584,7 +604,7 @@ async def _serve_stream(
 def run_game_process(
     pipe: Connection,
     resources: Resources,
-    game: Game,
+    game: GameProcessSpec,
 ) -> None:
     """Spawn target for one game process; configures child environment before author imports."""
     resources.configure(1)

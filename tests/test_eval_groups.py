@@ -8,13 +8,13 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from decimal import Decimal
 from importlib import import_module
 from multiprocessing import active_children, get_context
 from multiprocessing.connection import Connection, wait
-from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -31,16 +31,22 @@ from etude.controller.smoke import Step, smoke_file
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import resources as eval_resources
 from etude.eval.agents import (
+    AgentClient,
     Answer,
     CheckpointRequest,
     Forward,
     ForwardError,
+    LoadFailure,
     ModelForward,
+    decode_answer,
+    decode_requests,
+    encode_answer,
+    encode_request,
     recv_frame,
     send_frame,
 )
 from etude.eval.batching import _Batches
-from etude.eval.game import GameReport, MatchStream
+from etude.eval.game import GameProcessSpec, GameReport, Grant, MatchStream, Outcome, Take
 from etude.eval.loader import AgentLoader
 from etude.eval.match import environment
 from etude.eval.query import _kept_path, statsdb
@@ -49,6 +55,7 @@ from etude.eval.resources import (
     Accelerator,
     Device,
     Inference,
+    Resources,
     _detect_accelerator,
     available_cpus,
     memory_bytes,
@@ -56,7 +63,7 @@ from etude.eval.resources import (
     resources,
 )
 from etude.eval.result import Result, Tables
-from etude.eval.run import Playing, Terminated, _GameProcess
+from etude.eval.run import Playing, Terminated, _GameProcess, _reserve_games
 from etude.eval.tournament import evaluating, played
 from etude.experiment import observe, state_of
 from etude.jobs import (
@@ -614,19 +621,19 @@ def test_play_arity_and_removed_workers_are_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("cpus", "pending", "agents", "memory_gb", "processes", "games"),
+    ("cpus", "pending", "agents", "memory_gb", "processes"),
     [
-        (32, 64, True, None, 32, 1),
-        (16, 64, True, None, 16, 2),
-        (3, 20, True, None, 3, 11),
-        (2, 20, True, None, 2, 16),
-        (8, 20, False, None, 8, 1),
-        (8, 20, True, None, 4, 8),
-        (8, 20, True, 1.5, 2, 16),
-        (8, 1, True, None, 1, 32),
-        (1, 20, True, None, 1, 32),
-        (1, 20, False, None, 1, 1),
-        (8, 20, True, 2.0, 1, 32),
+        (32, 64, True, None, 32),
+        (16, 64, True, None, 16),
+        (3, 20, True, None, 3),
+        (2, 20, True, None, 2),
+        (8, 20, False, None, 8),
+        (8, 20, True, None, 4),
+        (8, 20, True, 1.5, 2),
+        (8, 1, True, None, 1),
+        (1, 20, True, None, 1),
+        (1, 20, False, None, 1),
+        (8, 20, True, 2.0, 1),
     ],
 )
 def test_plan_execution_respects_cpu_pending_and_memory(
@@ -636,7 +643,6 @@ def test_plan_execution_respects_cpu_pending_and_memory(
     agents: bool,
     memory_gb: float | None,
     processes: int,
-    games: int,
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: "no accelerator detected")
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: cpus)
@@ -646,36 +652,28 @@ def test_plan_execution_respects_cpu_pending_and_memory(
     loader = Agents(load=load, memory_gb=memory_gb).plain(None)
     plan = plan_execution(pending, loader, checkpoints=agents)
     reason = "no accelerator detected" if agents else "no checkpoints"
-    assert (plan.processes, plan.games, plan.threads, plan.inference) == (
-        processes,
-        games,
-        1,
-        reason,
-    )
+    assert (plan.processes, plan.threads, plan.inference) == (processes, 1, reason)
 
 
 @pytest.mark.parametrize(
-    ("pending", "batch_inputs", "memory_gb", "agents", "visible", "processes", "games"),
+    ("pending", "memory_gb", "agents", "visible", "processes"),
     [
-        (64, 32, None, True, "0", 3, 11),
-        (3, 32, None, True, "0", 3, 11),
-        (64, 8, None, True, "0", 3, 3),
-        (64, 32, 15.5, True, "0", 2, 16),
-        (64, 32, None, False, "0", 4, 1),
-        (64, 32, None, True, "", 4, 8),
-        (64, 32, None, True, "-1", 4, 8),
+        (64, None, True, "0", 3),
+        (3, None, True, "0", 3),
+        (64, 15.5, True, "0", 2),
+        (64, None, False, "0", 4),
+        (64, None, True, "", 4),
+        (64, None, True, "-1", 4),
     ],
 )
-def test_gpu_games_fill_a_batch_with_pending_and_memory_bounds(
+def test_cuda_plan_bounds_processes_by_cores_pending_and_memory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pending: int,
-    batch_inputs: int,
     memory_gb: float | None,
     agents: bool,
     visible: str,
     processes: int,
-    games: int,
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", _detect_accelerator)
     monkeypatch.setattr("etude.eval.resources.sys.platform", "linux")
@@ -687,10 +685,10 @@ def test_gpu_games_fill_a_batch_with_pending_and_memory_bounds(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
-    loader = Agents(load=load, max_batch=batch_inputs, memory_gb=memory_gb).plain(None)
+    loader = Agents(load=load, memory_gb=memory_gb).plain(None)
     plan = plan_execution(pending, loader, checkpoints=agents)
     expected_shared = agents and visible == "0"
-    assert (plan.processes, plan.games) == (processes, games)
+    assert plan.processes == processes
     assert plan.threads == (max(1, 4 - processes) if expected_shared else 1)
     assert plan.shared is expected_shared
     assert (tmp_path / "nvidia-smi.ran").exists() is expected_shared
@@ -715,39 +713,27 @@ def test_a_failing_nvidia_driver_plays_direct(
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
     plan = plan_execution(64, Agents(load=load).plain(None), checkpoints=True)
-    assert (plan.inference, plan.processes, plan.games) == ("nvidia-smi failed", 4, 8)
+    assert (plan.inference, plan.processes) == ("nvidia-smi failed", 4)
 
 
 @pytest.mark.parametrize(
-    (
-        "plat",
-        "machine",
-        "cpus",
-        "memory_gb",
-        "batch_inputs",
-        "processes",
-        "games",
-        "threads",
-        "accelerator",
-    ),
+    ("plat", "machine", "cpus", "memory_gb", "processes", "threads", "accelerator"),
     [
-        ("darwin", "arm64", 8, None, 32, 7, 5, 1, "metal"),
-        ("darwin", "arm64", 16, None, 8, 15, 1, 1, "metal"),
-        ("darwin", "arm64", 1, None, 32, 1, 32, 1, "metal"),
-        ("darwin", "arm64", 8, 15.5, 32, 2, 16, 6, "metal"),
-        ("darwin", "x86_64", 8, None, 32, 8, 4, 1, None),
-        ("linux", "arm64", 8, None, 32, 8, 4, 1, None),
+        ("darwin", "arm64", 8, None, 7, 1, "metal"),
+        ("darwin", "arm64", 16, None, 15, 1, "metal"),
+        ("darwin", "arm64", 1, None, 1, 1, "metal"),
+        ("darwin", "arm64", 8, 15.5, 2, 6, "metal"),
+        ("darwin", "x86_64", 8, None, 8, 1, None),
+        ("linux", "arm64", 8, None, 8, 1, None),
     ],
 )
-def test_apple_silicon_plan_execution_bounds_games_by_cores_and_memory(
+def test_apple_silicon_plan_bounds_processes_by_cores_and_memory(
     monkeypatch: pytest.MonkeyPatch,
     plat: str,
     machine: str,
     cpus: int,
     memory_gb: float | None,
-    batch_inputs: int,
     processes: int,
-    games: int,
     threads: int,
     accelerator: Accelerator | None,
 ) -> None:
@@ -758,17 +744,15 @@ def test_apple_silicon_plan_execution_bounds_games_by_cores_and_memory(
     monkeypatch.setattr("etude.eval.resources.shutil.which", lambda _: None)
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: cpus)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
-    loader = Agents(load=load, memory_gb=memory_gb, max_batch=batch_inputs).plain(None)
+    loader = Agents(load=load, memory_gb=memory_gb).plain(None)
     plan = plan_execution(64, loader, checkpoints=True)
-    shared = accelerator is not None
-    assert (plan.processes, plan.games, plan.threads, plan.inference) == (
+    assert (plan.processes, plan.threads, plan.inference) == (
         processes,
-        games,
         threads,
         accelerator or "no accelerator detected",
     )
     held = int(memory_gb * 1024**3) if memory_gb is not None else 8 * 1024**3
-    assert plan.checkpoint_bytes == (held if shared else held // processes)
+    assert plan.checkpoint_memory == held
 
 
 @pytest.mark.parametrize(
@@ -807,15 +791,14 @@ def test_probe_skipped_without_checkpoint_loading_or_accelerator(
         (Agents(load=load).plain(None), False, "no checkpoints"),
     ):
         plan = plan_execution(8, loader, checkpoints=checkpoints)
-        assert (plan.inference, plan.processes, plan.games, plan.checkpoint_bytes) == (
+        assert (plan.inference, plan.processes, plan.checkpoint_memory) == (
             reason,
             8,
-            1,
             0,
         )
-    loader = Agents(load=load, devices=("cpu",), max_batch=16).plain(None)
+    loader = Agents(load=load, devices=("cpu",)).plain(None)
     cpu = plan_execution(8, loader, checkpoints=True)
-    assert (cpu.inference, cpu.processes, cpu.games, cpu.threads) == ("cpu-only loader", 8, 2, 1)
+    assert (cpu.inference, cpu.processes, cpu.threads) == ("cpu-only loader", 8, 1)
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -843,13 +826,13 @@ def test_temporary_files_work_after_game_scratch_is_removed(
 
 
 @pytest.mark.parametrize(
-    ("device", "cpus", "memory_gb", "expected_processes", "expected_games"),
+    ("device", "cpus", "memory_gb", "expected_processes"),
     [
-        ("cuda", 1, None, 1, 32),
-        ("cuda", 4, None, 3, 11),
-        ("cuda", 4, 1.75, 1, 32),
-        ("cuda", 8, None, 3, 11),
-        ("metal", 3, None, 2, 16),
+        ("cuda", 1, None, 1),
+        ("cuda", 4, None, 3),
+        ("cuda", 4, 1.75, 1),
+        ("cuda", 8, None, 3),
+        ("metal", 3, None, 2),
     ],
 )
 def test_group_execution_respects_declared_agent_memory(
@@ -859,7 +842,6 @@ def test_group_execution_respects_declared_agent_memory(
     cpus: int,
     memory_gb: float | None,
     expected_processes: int,
-    expected_games: int,
     device: Accelerator,
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: device)
@@ -884,7 +866,7 @@ def test_group_execution_respects_declared_agent_memory(
     assert (
         f"shared inference for one, two, three ({device}); "
         f"{expected_processes} game {'process' if expected_processes == 1 else 'processes'}, "
-        f"up to {expected_games} {'game' if expected_games == 1 else 'games'} each; "
+        "play (up to 1 matches/process); "
         f"{expected_threads} inference {'thread' if expected_threads == 1 else 'threads'}"
         in capfd.readouterr().err
     )
@@ -966,7 +948,8 @@ def test_agent_devices_control_grouping_and_execution(
     ] == [1, 1]
     assert (
         "etude: agents: direct inference for tuned, tuned_peer (cpu-only loader); "
-        "2 game processes, up to 16 games each; 1 inference thread each" in capfd.readouterr().err
+        "2 game processes, play (up to 1 matches/process); 1 inference thread each"
+        in capfd.readouterr().err
     )
     assert not (direct_dir / "grouped/artifacts/agents/batches.json").exists()
 
@@ -993,13 +976,11 @@ def test_released_queued_evaluation_discards_workers_and_max_delay() -> None:
     assert Evaluation.model_validate(v047) == spec
 
 
-class Echo:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def echo(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return inputs
 
-
-def echo(checkpoint: CheckpointRef) -> ModelForward:
-    return Echo()
+    return forward
 
 
 def test_batch_merges_rows_up_to_max_batch_and_runs_oversized_alone() -> None:
@@ -1017,18 +998,22 @@ def test_batch_merges_rows_up_to_max_batch_and_runs_oversized_alone() -> None:
             ],
         )
         first = batches.flush()
-        assert ForkingPickler.loads(recv_frame(first_game)) == Answer(1, [("a", "b")])
-        assert ForkingPickler.loads(recv_frame(second_game)) == Answer(2, [("c", "d")])
+        assert decode_answer(recv_frame(first_game)) == Answer(
+            1, player.checkpoint.key, [("a", "b")]
+        )
+        assert decode_answer(recv_frame(second_game)) == Answer(
+            2, player.checkpoint.key, [("c", "d")]
+        )
         assert [b.rows for b in first] == [4]
         assert [b.requests for b in first] == [2]
         assert batches.loads == 1
         second = batches.flush()
-        assert ForkingPickler.loads(recv_frame(second_game)) == Answer(3, ["e"])
+        assert decode_answer(recv_frame(second_game)) == Answer(3, player.checkpoint.key, ["e"])
         assert [b.rows for b in second] == [1]
         # A single pre-collated call above max_batch runs alone and reports real rows.
         batches.add(first_agent, [CheckpointRequest(4, player.checkpoint, ["big"], 6)])
         oversized = batches.flush()
-        assert ForkingPickler.loads(recv_frame(first_game)) == Answer(4, ["big"])
+        assert decode_answer(recv_frame(first_game)) == Answer(4, player.checkpoint.key, ["big"])
         assert [b.rows for b in oversized] == [6]
 
 
@@ -1038,16 +1023,23 @@ def test_oversized_game_request_uses_bounded_forwards_and_one_ordered_reply() ->
     batches = _Batches(echo, 2, 1024)
     inputs: list[object] = [1, 2, 3, 4, 5]
     with game, agent:
-        batches.add(agent, [CheckpointRequest(1, player.checkpoint, inputs, len(inputs))])
-        observed = batches.flush()
-        assert ForkingPickler.loads(recv_frame(game)) == Answer(1, inputs)
+        batches.add(
+            agent,
+            [CheckpointRequest(1, player.checkpoint, inputs, len(inputs))],
+            receive_seconds=0.2,
+        )
+        observed = batches.flush(queue_wait_seconds=0.3)
+        assert decode_answer(recv_frame(game)) == Answer(1, player.checkpoint.key, inputs)
         assert not wait([game], timeout=0)
         assert [(batch.rows, batch.forward_calls) for batch in observed] == [
             (2, 1),
             (2, 1),
             (1, 1),
         ]
-        assert [batch.requests for batch in observed] == [1, 0, 0]
+        assert [
+            (batch.requests, batch.receive_seconds, batch.queue_wait_seconds) for batch in observed
+        ] == [(1, 0.2, 0.3), (0, 0.0, 0.0), (0, 0.0, 0.0)]
+        assert all(batch.encode_seconds == batch.send_seconds == 0.0 for batch in observed[1:])
         assert batches.loads == 1
 
 
@@ -1068,39 +1060,37 @@ def test_lru_charges_checkpoint_bytes_and_keeps_players_with_waiting_inputs() ->
         for index, player in enumerate((a, b), start=1):
             batches.add(child, [CheckpointRequest(index, player.checkpoint, [player.name], 1)])
             batches.flush()
-            assert ForkingPickler.loads(recv_frame(parent)) == Answer(index, [player.name])
+            assert decode_answer(recv_frame(parent)) == Answer(
+                index, player.checkpoint.key, [player.name]
+            )
         # While a still has waiting rows in pending, loading c evicts b instead of a.
         batches.add(child, [CheckpointRequest(3, c.checkpoint, ["c"], 1)])
         batches.add(child, [CheckpointRequest(4, a.checkpoint, ["a"], 1)])
         batches.flush()
-        assert ForkingPickler.loads(recv_frame(parent)) == Answer(3, ["c"])
-        assert ForkingPickler.loads(recv_frame(parent)) == Answer(4, ["a"])
+        assert decode_answer(recv_frame(parent)) == Answer(3, c.checkpoint.key, ["c"])
+        assert decode_answer(recv_frame(parent)) == Answer(4, a.checkpoint.key, ["a"])
         assert batches.loads == 3
         batches.add(child, [CheckpointRequest(5, b.checkpoint, ["b"], 1)])
         batches.flush()
-        assert ForkingPickler.loads(recv_frame(parent)) == Answer(5, ["b"])
+        assert decode_answer(recv_frame(parent)) == Answer(5, b.checkpoint.key, ["b"])
         assert batches.loads == 4  # b was evicted to make room for c.
     finally:
         parent.close()
         child.close()
 
 
-class WrongAnswers:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def wrong_answers(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return []
 
-
-def wrong_answers(checkpoint: CheckpointRef) -> ModelForward:
-    return WrongAnswers()
-
-
-class UnpicklableAnswers:
-    def __call__(self, inputs: list[object]) -> list[object]:
-        return [lambda: None for _ in inputs]
+    return forward
 
 
 def unpicklable_answers(checkpoint: CheckpointRef) -> ModelForward:
-    return UnpicklableAnswers()
+    def forward(inputs: list[object]) -> list[object]:
+        return [lambda: None for _ in inputs]
+
+    return forward
 
 
 @pytest.mark.parametrize("loader", [wrong_answers, unpicklable_answers])
@@ -1121,6 +1111,124 @@ def test_bad_batch_answers_fail_all_asking_tournaments(
         assert db.sql("select state from runs").fetchall() == [("failed",)] * 2
     finally:
         db.close()
+
+
+def restore_unreadable_value() -> NoReturn:
+    raise ModuleNotFoundError("fixture value is unavailable")
+
+
+class UnreadableValue:
+    def __reduce__(self) -> tuple[Callable[[], NoReturn], tuple[()]]:
+        return restore_unreadable_value, ()
+
+
+class UnencodableValue:
+    def __reduce__(self) -> NoReturn:
+        raise RetryRequested("fixture value cannot be encoded")
+
+
+def wire_failures(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
+        return [
+            UnencodableValue()
+            if row == "encode_output"
+            else UnreadableValue()
+            if row == "decode_output"
+            else row
+            for row in inputs
+        ]
+
+    return forward
+
+
+async def sends_bad_payload(match: Match[Config], agents: Sequence[Forward]) -> Tables:
+    stage = match.config["lane"]
+    value: object = stage
+    if stage == "encode_input":
+        value = UnencodableValue()
+    elif stage == "decode_input":
+        value = UnreadableValue()
+    bad, good = await asyncio.gather(agents[0]([value]), agents[1]([7]), return_exceptions=True)
+    assert good == [7]
+    assert await agents[0]([8]) == [8]
+    assert isinstance(bad, ForwardError)
+    assert bad.checkpoint == match.players[0].name
+    raise bad
+
+
+@pytest.mark.parametrize(
+    ("stage", "operation", "answers"),
+    [
+        ("encode_input", "encode inputs", 2),
+        ("decode_input", "decode inputs", 3),
+        ("encode_output", "encode outputs", 3),
+        ("decode_output", "decode outputs", 3),
+    ],
+)
+def test_bad_wire_payload_fails_only_its_request(
+    tmp_path: Path, stage: str, operation: str, answers: int
+) -> None:
+    agents = Agents(load=wire_failures)
+    selected = group(job(stage, agents, sends_bad_payload), job("healthy", agents))
+    broken, healthy = [spec.address.split("/")[-1] for spec in selected.evaluations]
+    with pytest.raises(EtudeError, match=f"could not {operation}"):
+        hold_group(selected, directory=tmp_path)
+    reports = {r.tournament: r for r in _game_reports(tmp_path / "grouped/artifacts/agents")}
+    assert (reports[stage].requests, reports[stage].answers) == (2, answers)
+    db = statsdb("grouped", tmp_path)
+    try:
+        assert set(db.sql("select run, state, retry from matches").fetchall()) == {
+            (broken, "failed", False),
+            (healthy, "done", False),
+        }
+        assert db.sql("select distinct run from scores").fetchall() == [(healthy,)]
+    finally:
+        db.close()
+
+
+def test_unencodable_output_preserves_the_other_reply_in_a_merged_forward() -> None:
+    checkpoint_ref = checkpoint("one").checkpoint
+    batches = _Batches(wire_failures, 2, 1024)
+    game, agent = socket.socketpair()
+    with game, agent:
+        batches.add(
+            agent,
+            [
+                CheckpointRequest(1, checkpoint_ref, ["encode_output"], 1),
+                CheckpointRequest(2, checkpoint_ref, [7], 1),
+            ],
+        )
+        [batch] = batches.flush()
+        assert (batch.rows, batch.requests, batch.forward_calls) == (2, 2, 1)
+        bad = decode_answer(recv_frame(game))
+        assert (bad.id, bad.checkpoint) == (1, checkpoint_ref.key)
+        assert isinstance(bad.result, ForwardError)
+        assert bad.result.checkpoint == checkpoint_ref.key
+        assert decode_answer(recv_frame(game)) == Answer(2, checkpoint_ref.key, [7])
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_agent_disconnection_retries_unanswered_requests(truncated: bool) -> None:
+    async def exchange() -> None:
+        checkpoint_ref = checkpoint("one").checkpoint
+        game, peer = socket.socketpair()
+        with game, peer:
+            reader, writer = await asyncio.open_connection(sock=game)
+            client = AgentClient(reader, writer)
+            try:
+                futures = client.send_batch([(checkpoint_ref, [1], 1), (checkpoint_ref, [2], 1)])
+                if truncated:
+                    header, body = encode_answer(Answer(1, checkpoint_ref.key, [1]))
+                    send_frame(peer, header, body[:-1])
+                peer.shutdown(socket.SHUT_WR)
+                async with asyncio.timeout(5):
+                    answers = await asyncio.gather(*futures, return_exceptions=True)
+                assert all(isinstance(answer, RetryRequested) for answer in answers)
+            finally:
+                await client.close()
+                await writer.wait_closed()
+
+    asyncio.run(exchange())
 
 
 def test_launched_group_delivers_members_then_the_next_pass_plays_nothing(
@@ -1207,6 +1315,7 @@ def test_eval_only_smoke_starts_one_agent_process(
     assert all(step.outcome == "passed" for step in result.rest)
     log = capfd.readouterr().err
     assert log.count("agents: shared inference") == log.count("agents: stopped") == 1
+    assert "3 game processes" in log
 
 
 async def stop_parent(match: Match, agents: Sequence[Forward]) -> Tables:
@@ -1223,6 +1332,35 @@ def test_sigterm_reaps_agents_and_games_and_records_retry(tmp_path: Path) -> Non
     assert {p.pid for p in active_children()} <= before
     found = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
     assert len(found.new) == len(found.retry) == len(found.failed) == 1
+    assert isinstance(
+        json.loads((tmp_path / "grouped/artifacts/agents/batches.json").read_text()), list
+    )
+
+
+def terminate_on_second_forward(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
+        if inputs == [1]:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return inputs
+
+    return forward
+
+
+def test_agent_sigterm_keeps_completed_batches_in_valid_json(tmp_path: Path) -> None:
+    panel = [Match(players=(checkpoint("one"),), config={"rounds": 2})]
+    with (
+        pytest.raises(RetryRequested, match="agent process"),
+        evaluating(
+            environment("signal"),
+            experiment="signal",
+            matches=panel,
+            run="term",
+            directory=tmp_path,
+        ) as active,
+    ):
+        active.play(multi_round_play, agents=Agents(load=terminate_on_second_forward))
+    batches = json.loads((tmp_path / "signal/term/artifacts/agents/batches.json").read_text())
+    assert [batch["rows"] for batch in batches] == [1]
 
 
 def test_a_failed_load_is_not_attempted_again_in_the_run() -> None:
@@ -1232,16 +1370,16 @@ def test_a_failed_load_is_not_attempted_again_in_the_run() -> None:
         player = checkpoint("one")
         batches.add(child, [CheckpointRequest(1, player.checkpoint, [1], 1)])
         batches.flush()
-        first = ForkingPickler.loads(recv_frame(parent))
-        assert isinstance(first.result, ForwardError) and first.result.loading
-        assert "fixture loading error" in str(first.result)
+        first = decode_answer(recv_frame(parent))
+        assert isinstance(first.result, LoadFailure)
+        assert "fixture loading error" in str(first.result.error)
         # If loading is attempted a second time this function would now succeed.
         batches.forwards.load = echo
         batches.add(child, [CheckpointRequest(2, player.checkpoint, [2], 1)])
         batches.flush()
-        second = ForkingPickler.loads(recv_frame(parent))
-        assert isinstance(second.result, ForwardError) and second.result.loading
-        assert str(second.result) == str(first.result)
+        second = decode_answer(recv_frame(parent))
+        assert isinstance(second.result, LoadFailure)
+        assert str(second.result.error) == str(first.result.error)
         assert batches.loads == 0
     finally:
         parent.close()
@@ -1432,115 +1570,148 @@ hold_group(EvalGroup(evaluations=tuple(evaluation_group(job.lower(ExperimentStat
         assert report.imports.line == 1
 
 
-@pytest.mark.parametrize("grouped", [False, True], ids=["standalone", "group"])
-def test_agent_startup_failure_reports_retryable_matches(
+def build_loader_fixture(player: object, leaves: Mapping[str, Forward]) -> object:
+    return player if isinstance(player, Code) else next(iter(leaves.values()))
+
+
+@pytest.mark.parametrize(
+    ("shared_agents", "mode"),
+    [(False, "error"), (True, "error"), (True, "retry"), (True, "exit")],
+    indirect=["shared_agents"],
+)
+def test_loader_import_failure_preserves_pending_matches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-    grouped: bool,
+    mode: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     outputs = tmp_path / "outputs"
     outputs.mkdir()
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))
     monkeypatch.setenv("ETUDE_FIXTURE_TOKEN", "synthetic-fixture-credential")
-    module = f"bad_agent_import_fixture_{'group' if grouped else 'standalone'}"
+    shared = request.node.callspec.params["shared_agents"]
+    module = f"bad_agent_import_fixture_{shared}_{mode}"
+    failure = {
+        "error": "raise RuntimeError('fixture loader import: ' + os.environ['ETUDE_FIXTURE_TOKEN'])",
+        "retry": "raise RetryRequested('fixture loader import')",
+        "exit": "os._exit(3)",
+    }[mode]
     (tmp_path / f"{module}.py").write_text(
         "import os\n"
         "from multiprocessing import parent_process\n"
         "from etude.checkpoints import CheckpointRef\n"
+        "from etude.errors import RetryRequested\n"
         "from etude.eval.agents import ModelForward\n"
         "if parent_process() is not None:\n"
-        "    raise RuntimeError('startup: ' + os.environ['ETUDE_FIXTURE_TOKEN'])\n"
+        f"    {failure}\n"
         "def load(checkpoint: CheckpointRef) -> ModelForward:\n"
         "    raise AssertionError('the agent should fail before loading')\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    agents = Agents(load=import_module(module).load)
+    agents = Agents(load=import_module(module).load, build=build_loader_fixture)
     selected = job("startup", agents)
-    with pytest.raises(RetryRequested, match="startup"):
-        if grouped:
-            hold_group(group(selected), directory=tmp_path)
-        else:
-            with evaluating(
-                selected.tournament, experiment="grouped", enter=selected.enter, directory=tmp_path
-            ) as active:
-                active.play(play, agents=agents)
-    log = capfd.readouterr().err
-    assert "[redacted]" in log and "synthetic-fixture-credential" not in log
-    assert json.loads((outputs / "etude-result.json").read_text())["tally"]["failed"] == 1
+    jobs = [selected]
+    if mode == "error":
+        jobs.append(
+            EvalJob(
+                tournament=tournament("code-only"),
+                enter=(Code(name="one"), Code(name="two")),
+                play=plain,
+                agents=agents,
+                max_hours=0.1,
+            )
+        )
+    retry = mode != "error"
+    with pytest.raises(
+        RetryRequested if retry else EtudeError,
+        match="during startup" if mode == "exit" else "fixture loader import",
+    ) as caught:
+        hold_group(group(*jobs), directory=tmp_path)
+    if not retry:
+        assert isinstance(caught.value, EtudeError)
+        assert caught.value.code == "eval_startup_failed"
+        assert "fixture loader import: [redacted]" in str(caught.value)
+        if shared:
+            assert str(caught.value.__cause__).startswith("RuntimeError: fixture loader import")
+    assert json.loads((outputs / "etude-result.json").read_text())["tally"]["failed"] == int(retry)
     found = played(
         selected.tournament, experiment="grouped", enter=selected.enter, directory=tmp_path
     )
-    assert len(found.new) == len(found.retry) == len(found.failed) == 1
+    assert len(found.new) == 1
+    assert len(found.retry) == len(found.failed) == int(retry)
+    if mode == "error":
+        sibling = jobs[1]
+        kept = played(
+            sibling.tournament, experiment="grouped", enter=sibling.enter, directory=tmp_path
+        )
+        assert len(kept.delivered) == 1 and not kept.failed
+    assert hold_group(group(job("startup", Agents(load=load))), directory=tmp_path)[0].played == 1
 
 
-@pytest.mark.parametrize("streaming", [False, True], ids=["play", "play_many"])
-def test_game_import_failure_leaves_unfinished_matches_retryable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+@pytest.mark.parametrize(
+    ("streaming", "during_import"),
+    [(False, True), (True, True), (True, False)],
+    ids=["play-import", "play-many-import", "play-many-setup"],
+)
+def test_game_startup_failure_fails_its_tournament_and_leaves_siblings_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool, during_import: bool
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
-    module = f"bad_game_import_fixture_{'stream' if streaming else 'play'}"
+    monkeypatch.setenv("ETUDE_FAIL_FIXTURE_GAME_STARTUP", "1")
     callback = "play_many" if streaming else "play"
+    module = f"bad_game_startup_fixture_{callback}_{during_import}"
+    reject = (
+        "if parent_process() is not None and os.getenv('ETUDE_FAIL_FIXTURE_GAME_STARTUP'):\n"
+        "    raise RuntimeError('fixture game startup failed')\n"
+    )
+    parameters = "matches" if streaming else "match, agents"
     (tmp_path / f"{module}.py").write_text(
+        "import os\n"
         "from multiprocessing import parent_process\n"
-        "if parent_process() is not None:\n"
-        "    raise RuntimeError('fixture game import failed')\n"
-        f"async def {callback}({'matches' if streaming else 'match, agents'}):\n"
-        f"    {'yield' if streaming else 'return'} {{}}\n"
+        + (reject if during_import else "")
+        + f"async def {callback}({parameters}):\n"
+        + ("" if during_import else "".join(f"    {line}\n" for line in reject.splitlines()))
+        + (
+            "    while taken := await matches.take(1):\n"
+            "        for match, _ in taken:\n"
+            "            yield match, {'scores': [{'seat': 0, 'score': 7}]}\n"
+            if streaming
+            else "    return {'scores': [{'seat': 0, 'score': 7}]}\n"
+        )
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     game = getattr(import_module(module), callback)
-    panel = [Match(players=(Code(name="one"),), index=i) for i in range(3)]
-    world = environment("game_startup")
-    with (
-        pytest.raises(
-            RetryRequested, match="game process failed during startup.*fixture game import"
+    selected = group(
+        EvalJob(
+            tournament=tournament("broken"),
+            enter=(Code(name="one"), Code(name="two")),
+            play_many=game if streaming else None,
+            play=None if streaming else game,
+            max_hours=0.1,
         ),
-        evaluating(
-            world, experiment="startup", matches=panel, run="games", directory=tmp_path
-        ) as active,
-    ):
-        if streaming:
-            active.play_many(game)
-        else:
-            active.play(game)
-    db = statsdb("startup", tmp_path)
+        job("healthy", None),
+    )
+    broken, healthy = [spec.address.split("/")[-1] for spec in selected.evaluations]
+    with pytest.raises(EtudeError, match="fixture game startup failed") as caught:
+        hold_group(selected, directory=tmp_path)
+    assert caught.value.code == "eval_startup_failed"
+    db = statsdb("grouped", tmp_path)
     try:
-        assert set(db.sql("select match, state, retry from matches").fetchall()) == {
-            (match.key, "failed", True) for match in panel
+        assert set(db.sql("select run, state from runs").fetchall()) == {
+            (broken, "failed"),
+            (healthy, "finished"),
         }
+        assert db.sql("select run, state, retry from matches").fetchall() == [
+            (healthy, "done", False)
+        ]
+        assert db.sql("select distinct run from scores").fetchall() == [(healthy,)]
     finally:
         db.close()
-    with evaluating(
-        world, experiment="startup", matches=panel, run="games", directory=tmp_path, resume=True
-    ) as active:
-        assert active.play(plain).played == 3
 
-
-def test_game_teardown_error_leaves_ungranted_matches_unrecorded(tmp_path: Path) -> None:
-    panel = [Match(players=(Code(name="one"),))]
-    with evaluating(
-        environment("teardown"),
-        experiment="teardown",
-        matches=panel,
-        run="games",
-        directory=tmp_path,
-    ) as active:
-        playing = Playing(
-            run=active,
-            play=Function(module=__name__, name=plain.__name__),
-            tournament="games",
-            agent_loader=AgentLoader(),
-        )
-        context = get_context("spawn")
-        parent, child = context.Pipe()
-        with parent, child:
-            process = _GameProcess(playing=playing, process=context.Process(), pipe=parent)
-            process.finish(RuntimeError("fixture teardown"), stopping=False)
-            process.process.close()
-        assert isinstance(playing.failure, EtudeError)
-        assert "fixture teardown" in str(playing.failure)
-        assert active.failed == 0
+    monkeypatch.delenv("ETUDE_FAIL_FIXTURE_GAME_STARTUP")
+    repaired, sibling = hold_group(selected, directory=tmp_path)
+    assert (repaired.played, repaired.skipped) == (1, 0)
+    assert (sibling.played, sibling.skipped) == (0, 1)
 
 
 async def catches_agent_error(match: Match, agents: Sequence[Forward]) -> Tables:
@@ -1552,43 +1723,195 @@ async def catches_agent_error(match: Match, agents: Sequence[Forward]) -> Tables
 
 
 class RaisingForward:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
     def __call__(self, inputs: list[object]) -> list[object]:
-        raise ValueError("fixture acting error")
+        raise self.error
 
 
 def raises_forward(checkpoint: CheckpointRef) -> ModelForward:
-    return RaisingForward()
+    return RaisingForward(ValueError("fixture acting error"))
+
+
+def retry_forward(checkpoint: CheckpointRef) -> ModelForward:
+    return RaisingForward(RetryRequested("fixture transient forward error"))
+
+
+async def interrupted_after_forward_error(
+    match: Match[Config], agents: Sequence[Forward]
+) -> Tables:
+    try:
+        await agents[0]([1])
+    except ForwardError:
+        if match.config["lane"] == "cancel":
+            raise asyncio.CancelledError from None
+        # Expire only this child's deadline, before its next await.
+        os.environ["ETUDE_DEADLINE"] = "2000-01-01T00:00:00+00:00"
+    else:
+        raise AssertionError("fixture forward should fail")
+    return await play(match, agents)
+
+
+@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
+@pytest.mark.parametrize(
+    ("lane", "error"),
+    [
+        ("deadline", "agent response exceeded the evaluation deadline"),
+        ("cancel", "game task was cancelled"),
+    ],
+)
+def test_interruption_after_caught_forward_error_is_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, error: str
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    selected = job(lane, Agents(load=raises_forward)).model_copy(
+        update={"play": interrupted_after_forward_error}
+    )
+    with pytest.raises(RetryRequested, match=error):
+        hold_group(group(selected), directory=tmp_path)
+    db = statsdb("grouped", tmp_path)
+    try:
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", True)]
+    finally:
+        db.close()
 
 
 def retry_load(checkpoint: CheckpointRef) -> ModelForward:
     raise RetryRequested("fixture transient loading error")
 
 
-@pytest.mark.parametrize("loader", [raises_load, raises_forward, wrong_answers, retry_load])
+async def catches_inference_retry(match: Match[Config], agents: Sequence[object]) -> Tables:
+    deadline = os.environ.get("ETUDE_DEADLINE")
+    if match.config.get("expire"):
+        os.environ["ETUDE_DEADLINE"] = "2000-01-01T00:00:00+00:00"
+    try:
+        await cast(Forward, agents[0])([1])
+    except Exception as error:
+        assert isinstance(error, RetryRequested)
+    else:
+        raise AssertionError("fixture forward should request retry")
+    finally:
+        if deadline is None:
+            os.environ.pop("ETUDE_DEADLINE", None)
+        else:
+            os.environ["ETUDE_DEADLINE"] = deadline
+    return await plain(match, list(agents))
+
+
+async def stream_catching_inference_retry(
+    matches: MatchStream[Config],
+) -> AsyncIterator[tuple[Match, Tables]]:
+    while taken := await matches.take(1):
+        match, agents = taken[0]
+        tables = await catches_inference_retry(match, agents)
+        if match.config.get("yield"):
+            yield match, tables
+
+
+@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
+@pytest.mark.parametrize("mode", ["play", "outcome", "done"])
+@pytest.mark.parametrize(
+    ("loader", "error"),
+    [(echo, "agent response exceeded"), (retry_forward, "fixture transient forward error")],
+)
+def test_caught_inference_retry_prevents_fallback_outcomes(
+    tmp_path: Path,
+    mode: str,
+    loader: Callable[[CheckpointRef], ModelForward],
+    error: str,
+) -> None:
+    panel = [
+        Match(
+            players=(checkpoint("one"),),
+            config={"expire": loader is echo, "yield": mode == "outcome"},
+        )
+    ]
+    with (
+        pytest.raises(RetryRequested, match=error),
+        evaluating(
+            environment("inference-retry"),
+            experiment="inference-retry",
+            matches=panel,
+            run="caught",
+            directory=tmp_path,
+        ) as active,
+    ):
+        if mode == "play":
+            active.play(catches_inference_retry, agents=Agents(load=loader))
+        else:
+            active.play_many(stream_catching_inference_retry, agents=Agents(load=loader))
+    with statsdb("inference-retry", tmp_path) as db:
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", True)]
+        assert "scores" not in {row[0] for row in db.sql("show tables").fetchall()}
+
+
+def disconnect_after_request(
+    address: str,
+    load: Function,
+    checkout: str | None,
+    max_batch: int,
+    memory: int,
+    threads: int,
+    control: Connection,
+    resources: Resources,
+) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(address)
+        listener.listen(1)
+        control.send(None)
+        peer, _ = listener.accept()
+        with peer:
+            recv_frame(peer)
+        # Keep the process alive so the game must report the lost connection.
+        control.recv()
+
+
+def test_caught_agent_disconnect_prevents_fallback_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("etude.eval.agents._run", disconnect_after_request)
+    with pytest.raises(RetryRequested, match="agent process exited before answering"):
+        hold_group(
+            group(job("disconnected", Agents(load=echo), catches_inference_retry)),
+            directory=tmp_path,
+        )
+    with statsdb("grouped", tmp_path) as db:
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", True)]
+        assert "scores" not in {row[0] for row in db.sql("show tables").fetchall()}
+
+
+@pytest.mark.parametrize(
+    ("loader", "retry"),
+    [
+        (raises_load, False),
+        (raises_forward, False),
+        (wrong_answers, False),
+        (retry_load, True),
+        (retry_forward, True),
+    ],
+)
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
 def test_caught_agent_errors_fail_matches_without_publishing_returned_rows(
-    tmp_path: Path, loader: Callable[[CheckpointRef], ModelForward]
+    tmp_path: Path, loader: Callable[[CheckpointRef], ModelForward], retry: bool
 ) -> None:
     agents = Agents(load=loader)
     jobs = [
         job(name, agents).model_copy(update={"play": catches_agent_error})
         for name in ("one", "two")
     ]
-    with pytest.raises(RetryRequested if loader is retry_load else EtudeError):
+    with pytest.raises(RetryRequested if retry else EtudeError):
         hold_group(group(*jobs), directory=tmp_path)
     for active in jobs:
         found = played(
             active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
         )
         assert len(found.failed) == 1 and not found.delivered
-        assert len(found.retry) == int(loader is retry_load)
+        assert len(found.retry) == int(retry)
     db = statsdb("grouped", tmp_path)
     try:
         assert db.sql("select state from runs").fetchall() == [("failed",)] * 2
-        assert (
-            db.sql("select state, retry from matches").fetchall()
-            == [("failed", loader is retry_load)] * 2
-        )
+        assert db.sql("select state, retry from matches").fetchall() == [("failed", retry)] * 2
         assert "scores" not in {row[0] for row in db.sql("show tables").fetchall()}
     finally:
         db.close()
@@ -1664,21 +1987,28 @@ def test_loader_failure_reaches_undispatched_matches_across_tournaments(
         found = played(
             active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
         )
-        assert len(found.failed) == 2
-        assert len(found.delivered) == 1
-        assert len(found.retry) == len(found.new) == (2 if retry else 0)
-        assert all(any(p.name == "broken" for p in m.players) for m in found.failed)
+        if retry:
+            # A healthy match can finish before a peer's retry reaches the parent.
+            assert len(found.failed) + len(found.delivered) == 3
+            assert len(found.retry) == len(found.new) == len(found.failed) >= 2
+            assert all(
+                all(p.name != "broken" for p in delivery.match.players)
+                for delivery in found.delivered
+            )
+        else:
+            assert len(found.failed) == 2
+            assert len(found.delivered) == 1
+            assert not found.retry and not found.new
+            assert all(any(p.name == "broken" for p in m.players) for m in found.failed)
     db = statsdb("grouped", tmp_path)
     try:
         assert db.sql("select state from runs").fetchall() == [("failed",)] * 2
-        assert (
-            db.sql("select retry from matches where state = 'failed'").fetchall() == [(retry,)] * 4
+        failures = db.sql("select retry, error from matches where state = 'failed'").fetchall()
+        assert len(failures) >= 4
+        assert all(flag == retry and "fixture" in error for flag, error in failures)
+        assert db.sql("select count(*) from matches where state = 'done'").fetchone() == (
+            6 - len(failures),
         )
-        assert all(
-            "fixture" in row[0]
-            for row in db.sql("select error from matches where state = 'failed'").fetchall()
-        )
-        assert db.sql("select count(distinct match) from scores").fetchone() == (2,)
     finally:
         db.close()
 
@@ -1738,13 +2068,11 @@ class WireValue:
         return str, (str(self.value),)
 
 
-class WireAgent:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def wire_agent(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return [WireValue(int(str(row))) for row in inputs]
 
-
-def wire_agent(checkpoint: CheckpointRef) -> ModelForward:
-    return WireAgent()
+    return forward
 
 
 def test_protocol_counts_one_serialization_each_way_and_batches_shared_checkpoint() -> None:
@@ -1760,11 +2088,15 @@ def test_protocol_counts_one_serialization_each_way_and_batches_shared_checkpoin
         for turn in range(2):
             for client, peer in peers:
                 request = CheckpointRequest(turn, cp.checkpoint, [WireValue(turn)], 1)
-                send_frame(client, ForkingPickler.dumps([request]))
-                batches.add(peer, ForkingPickler.loads(recv_frame(peer)))
+                send_frame(client, *encode_request(request))
+                (decoded,) = decode_requests(recv_frame(peer))
+                assert isinstance(decoded, CheckpointRequest)
+                batches.add(peer, [decoded])
             observations.extend(batches.flush())
             for client, _ in peers:
-                assert ForkingPickler.loads(recv_frame(client)) == Answer(turn, [str(turn)])
+                assert decode_answer(recv_frame(client)) == Answer(
+                    turn, cp.checkpoint.key, [str(turn)]
+                )
         assert WireValue.serializations == 8  # Four decisions, one encoding each way.
         assert [batch.rows for batch in observations] == [2, 2]
         assert [batch.requests for batch in observations] == [2, 2]
@@ -1820,9 +2152,9 @@ def test_inference_budgets_follow_started_processes(
     request: pytest.FixtureRequest,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 8)
-    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 4 * 1024**3)
     shared = request.node.callspec.params["shared_agents"]
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 8 if shared else 2)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 4 * 1024**3)
     player = checkpoint("one")
     if not shared:
         # Charge a 512 MiB checkpoint without allocating memory or reading any bytes.
@@ -1840,14 +2172,179 @@ def test_inference_budgets_follow_started_processes(
         assert active.play(multi_round_play, agents=Agents(load=loader, max_batch=24)).played == 6
     artifacts = tmp_path / "budget/small/artifacts/agents"
     reports = _game_reports(artifacts)
-    assert sorted(report.matches for report in reports) == [2, 4]
+    assert sum(report.matches for report in reports) == 6
     log = capfd.readouterr().err
-    assert "2 game processes, up to 4 games each" in log
     if shared:
-        assert "6 inference threads" in log
-        assert set(json.loads((artifacts / "threads.json").read_text()).values()) == {"6"}
+        assert len(reports) == 6
+        assert "6 game processes, play (up to 1 matches/process)" in log
+        assert "2 inference threads" in log
+        assert set(json.loads((artifacts / "threads.json").read_text()).values()) == {"2"}
     else:
-        assert [r.local_loads for r in reports] == [1, 1]
+        assert len(reports) == 2
+        assert "2 game processes, play (up to 3 matches/process)" in log
+        assert [r.local_loads for r in reports] == [int(r.matches > 0) for r in reports]
+
+
+def test_direct_play_reserves_all_32_cores_with_eight_matches_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 32)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
+    panel = [Match(players=(checkpoint("one"),), index=i) for i in range(256)]
+    with evaluating(
+        environment("sizing"), experiment="sizing", matches=panel, run="cpu", directory=tmp_path
+    ) as active:
+        loader = Agents(load=load, devices=("cpu",)).plain(None)
+        playing = Playing(active, Function(module=__name__, name=play.__name__), "cpu", loader)
+        plan = plan_execution(len(panel), loader, checkpoints=True)
+        slots = _reserve_games([playing], plan, [])
+    assert [slot.target_matches for slot in slots] == [8] * 32
+
+
+@pytest.mark.parametrize("accelerator", ["cuda", "metal"])
+@pytest.mark.parametrize(
+    ("cpus", "matches", "max_batch", "target"), [(13, 32, 256, 3), (13, 32, 2, 2), (64, 256, 32, 5)]
+)
+def test_shared_play_gives_each_core_its_checkpoint_match_share(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accelerator: Accelerator,
+    cpus: int,
+    matches: int,
+    max_batch: int,
+    target: int,
+) -> None:
+    monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: cpus)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 32 * 1024**3)
+    panel = [Match(players=(checkpoint("one"),), index=i) for i in range(matches)]
+    with evaluating(
+        environment("sizing"), experiment="sizing", matches=panel, run="shared", directory=tmp_path
+    ) as active:
+        loader = Agents(load=load, max_batch=max_batch).plain(None)
+        playing = Playing(active, Function(module=__name__, name=play.__name__), "shared", loader)
+        plan = plan_execution(len(panel), loader, checkpoints=True)
+        slots = _reserve_games([playing], plan, [])
+    assert [slot.target_matches for slot in slots] == [target] * (cpus - 1)
+
+
+def test_code_only_play_in_a_shared_group_uses_one_match_and_no_agent_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 3)
+    module = "code_only_shared_group_fixture"
+    (tmp_path / f"{module}.py").write_text(
+        "from multiprocessing import parent_process\n"
+        "from typing import NoReturn\n"
+        "from etude.eval.agents import AgentClient\n"
+        "from etude.eval.records import Match\n"
+        "from etude.eval.result import Tables\n"
+        "async def reject_connection(address: str) -> NoReturn:\n"
+        "    raise AssertionError('code-only game tried to connect to the shared agent')\n"
+        "if parent_process() is not None:\n"
+        "    AgentClient.connect = reject_connection\n"
+        "async def play(match: Match, agents: list[object]) -> Tables:\n"
+        "    return {'scores': [{'seat': 0, 'score': 7}]}\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    agents = Agents(load=load, build=build_loader_fixture)
+    code_only = EvalJob(
+        tournament=RoundRobin(
+            name="code-only",
+            environment=environment("grouped"),
+            configs=tuple({"index": index} for index in range(3)),
+            games=1,
+        ),
+        enter=(Code(name="one"), Code(name="two")),
+        play=import_module(module).play,
+        agents=agents,
+        repo=None,
+        max_hours=0.1,
+    )
+    results = hold_group(group(code_only, job("models", agents)), directory=tmp_path)
+    assert [result.played for result in results] == [3, 1]
+    log = capfd.readouterr().err
+    assert "2 game processes, play (up to 1 matches/process)" in log
+    reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+    assert sum(report.requests for report in reports if report.tournament == "models") == 2
+
+
+async def revisits_first_checkpoint(match: Match, agents: Sequence[Forward]) -> Tables:
+    for forward in (agents[0], agents[1], agents[0]):
+        await forward([1])
+    return {"scores": [{"seat": 0, "score": 1}]}
+
+
+def test_direct_checkpoint_cache_budget_excludes_code_only_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 4)
+    agents = Agents(load=echo, build=build_loader_fixture, devices=("cpu",))
+    configs: tuple[Config, ...] = ({"round": 0}, {"round": 1})
+    code = EvalJob(
+        tournament=tournament("code").model_copy(update={"configs": configs}),
+        enter=(Code(name="one"), Code(name="two")),
+        play=plain,
+        agents=agents,
+        repo=None,
+        max_hours=0.1,
+    )
+    models = job("models", agents, revisits_first_checkpoint)
+    # Each owner can keep two 256 MiB checkpoints when it gets half the 1 GiB
+    # budget. Charge their sizes without allocating the advertised bytes.
+    refs = [checkpoint(name).checkpoint for name in ("left", "right")]
+    models = models.model_copy(
+        update={
+            "tournament": models.tournament.model_copy(update={"configs": configs}),
+            "enter": tuple(
+                checkpoint_player(
+                    ref.model_copy(
+                        update={
+                            "artifact": ref.artifact.model_copy(
+                                update={"size_bytes": 256 * 1024**2}
+                            )
+                        }
+                    )
+                )
+                for ref in refs
+            ),
+        }
+    )
+    assert [result.played for result in hold_group(group(code, models), directory=tmp_path)] == [
+        2,
+        2,
+    ]
+    reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+    assert sum(report.local_forward_calls for report in reports) == 6
+    assert all(report.local_loads == 2 for report in reports if report.local_forward_calls)
+
+
+def test_direct_play_batches_eight_rows_per_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
+    agents = Agents(load=load, devices=("cpu",))
+    selected = group(
+        *(
+            EvalJob(
+                tournament=RoundRobin(
+                    name=name,
+                    environment=environment("grouped"),
+                    configs=tuple({"rounds": 1, "slot": slot} for slot in range(8)),
+                    games=1,
+                ),
+                enter=(checkpoint("left"), checkpoint("right")),
+                play=multi_round_play,
+                agents=agents,
+                repo=None,
+                max_hours=0.1,
+            )
+            for name in ("first", "second")
+        )
+    )
+    assert [result.played for result in hold_group(selected, directory=tmp_path)] == [8, 8]
+    reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+    assert [(r.matches, r.local_rows, r.local_forward_calls) for r in reports] == [(8, 8, 1)] * 2
 
 
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
@@ -1924,8 +2421,8 @@ class VectorRules(Record):
     error: str = ""
 
 
-class VectorForward:
-    def __call__(self, inputs: list[object]) -> list[object]:
+def load_vector(checkpoint: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
         return [
             [int(str(row)) + 1 for row in batch]
             if isinstance(batch, tuple)
@@ -1933,9 +2430,7 @@ class VectorForward:
             for batch in inputs
         ]
 
-
-def load_vector(checkpoint: CheckpointRef) -> ModelForward:
-    return VectorForward()
+    return forward
 
 
 async def oversized_rows(match: Match, agents: Sequence[Forward]) -> Tables:
@@ -1991,8 +2486,11 @@ async def vector_slots(
                 )
 
 
-def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path: Path) -> None:
-    matches = [Match(players=(Code(name="one"),), index=index) for index in range(128)]
+@pytest.mark.parametrize(("size", "share"), [(32, 3), (128, 11)])
+def test_play_many_grants_spread_wide_slots_across_12_processes(
+    tmp_path: Path, size: int, share: int
+) -> None:
+    matches = [Match(players=(Code(name="one"),), index=index) for index in range(size)]
     with evaluating(
         environment("vector"), experiment="vector", matches=matches, run="slots", directory=tmp_path
     ) as active:
@@ -2004,19 +2502,15 @@ def test_play_many_grants_spread_a_128_match_panel_across_12_processes(tmp_path:
             streaming=True,
         )
         grants: list[tuple[Match, ...]] = []
-        for unfed in range(12, 0, -1):
-            total_held = sum(map(len, grants))
-            grants.append(playing.grant(64, processes=12, unfed=unfed, total_held=total_held))
-        assert [len(grant) for grant in grants] == [11] * 8 + [10] * 4
+        for process in range(12):
+            peers = [len(grant) for grant in grants] + [0] * (11 - process)
+            grant = playing.grant(64, peers)
+            grants.append(grant)
+            if process == 0:
+                assert not playing.grant(64 - len(grant), peers, held=len(grant))
+        assert [len(grant) for grant in grants] == [share] * 8 + [share - 1] * 4
         assert [match for grant in grants for match in grant] == matches
-        assert playing.grant(64) == ()
-
-        playing.pending.extend(matches)
-        first = playing.grant(64, processes=12, unfed=12)
-        refill = playing.grant(64, processes=12, unfed=11, held=len(first), total_held=len(first))
-        assert len(refill) == 1
-        second = playing.grant(64, processes=12, unfed=11, total_held=len(first) + len(refill))
-        assert len(second) == 11
+        assert playing.grant(64, peers, held=len(grant)) == ()
 
 
 def test_play_many_refills_four_slots_and_caps_an_empty_peers_tail_grant(tmp_path: Path) -> None:
@@ -2032,16 +2526,17 @@ def test_play_many_refills_four_slots_and_caps_an_empty_peers_tail_grant(tmp_pat
             streaming=True,
         )
         for started in range(12):
-            grant = playing.grant(16, processes=12, unfed=12 - started, total_held=16 * started)
+            peers = [16] * started + [0] * (11 - started)
+            grant = playing.grant(16, peers)
             assert grant == tuple(panel[started * 16 : (started + 1) * 16])
 
         # One process repeatedly finishes four of its sixteen matches while its peers play.
         for next_match in range(192, 268, 4):
-            refill = playing.grant(4, processes=12, unfed=0, held=12, total_held=188)
+            refill = playing.grant(4, [16] * 11, held=12)
             assert refill == tuple(panel[next_match : next_match + 4])
 
         # The same process empties all its slots with 32 pending and eleven peers still playing.
-        grant = playing.grant(64, processes=12, unfed=1, total_held=176)
+        grant = playing.grant(64, [16] * 11)
         assert grant == tuple(panel[268:286])
         assert list(playing.pending) == panel[286:]
 
@@ -2052,9 +2547,45 @@ async def records_target_matches(matches: MatchStream) -> AsyncIterator[tuple[Ma
             yield match, {"scores": [{"seat": 0, "score": matches.target_matches}]}
 
 
+async def wide_slots(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables]]:
+    held: deque[Match] = deque()
+    while True:
+        held.extend(match for match, _ in await matches.take(64 - len(held)))
+        if not held:
+            return
+        held.extend(match for match, _ in await matches.take(64 - len(held)))
+        yield held.popleft(), {"scores": [{"seat": 0, "score": len(held) + 1}]}
+
+
+def test_play_many_keeps_taking_after_empty_refills_at_the_checkpoint_match_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    panel = [Match(players=(checkpoint("one"),), index=i) for i in range(5)]
+    with evaluating(
+        environment("vector"), experiment="vector", matches=panel, run="slots", directory=tmp_path
+    ) as active:
+        agents = Agents(load=load_vector, devices=("cpu",), max_batch=2)
+        assert active.play_many(wide_slots, agents=agents).played == 5
+    db = statsdb("vector", tmp_path)
+    try:
+        assert db.sql(
+            "select score, count(*) from scores group by score order by score"
+        ).fetchall() == [
+            (1, 1),
+            (2, 4),
+        ]
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize(("cpus", "max_batch"), [(3, None), (1, 2)], ids=["share", "batch-cap"])
 def test_play_many_targets_its_initial_share_bounded_by_batch_size(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpus: int, max_batch: int | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    cpus: int,
+    max_batch: int | None,
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: cpus)
     player = Code(name="one") if max_batch is None else checkpoint("one")
@@ -2068,9 +2599,166 @@ def test_play_many_targets_its_initial_share_bounded_by_batch_size(
         environment("vector"), experiment="vector", matches=panel, run="slots", directory=tmp_path
     ) as active:
         assert active.play_many(records_target_matches, agents=agents).played == 5
+    assert "play_many (initial target_matches=2)" in capfd.readouterr().err
     db = statsdb("vector", tmp_path)
     try:
         assert db.sql("select score, count(*) from scores group by score").fetchall() == [(2, 5)]
+    finally:
+        db.close()
+
+
+def test_replacement_stream_targets_its_share_while_a_peer_holds_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
+    panel = [Match(players=(Code(name="one"),), index=i) for i in range(14)]
+    with evaluating(
+        environment("vector"), experiment="vector", matches=panel, run="slots", directory=tmp_path
+    ) as active:
+        playing = Playing(
+            run=active,
+            play=Function(module=__name__, name=records_target_matches.__name__),
+            tournament="slots",
+            agent_loader=AgentLoader(),
+            streaming=True,
+        )
+        plan = plan_execution(len(panel) + 1, playing.agent_loader, checkpoints=False)
+        # A sibling tournament has finished, freeing a slot while this process holds six matches.
+        held = playing.grant(6, [0])
+        context = get_context("spawn")
+        parent, child = context.Pipe()
+        process = context.Process()
+        try:
+            survivor = _GameProcess(playing, process, parent, {m.key: m for m in held})
+            [replacement] = _reserve_games([playing], plan, [survivor])
+            assert list(playing.pending) == panel[6:]
+            granted = playing.grant(14, [len(held)])
+            assert replacement.target_matches == len(granted) == 7
+            assert list(playing.pending) == panel[13:]
+        finally:
+            parent.close()
+            child.close()
+            process.close()
+
+
+async def counts_tail_requests(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables]]:
+    requests = 0
+    request = matches._request
+
+    async def count_request(count: int) -> Grant:
+        nonlocal requests
+        requests += 1
+        return await request(count)
+
+    matches._request = count_request  # type: ignore[method-assign]  # Count real pipe requests.
+    taken = await matches.take(3)
+    assert len(taken) == 3
+    initial = requests
+    for match, _ in taken:
+        assert not await matches.take(1)
+        yield match, {"scores": [{"seat": 0, "score": requests - initial}]}
+
+
+def test_play_many_tail_needs_no_take_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    panel = [Match(players=(Code(name="one"),), index=i) for i in range(3)]
+    with evaluating(
+        environment("tail"), experiment="tail", matches=panel, run="tail", directory=tmp_path
+    ) as active:
+        assert active.play_many(counts_tail_requests).played == 3
+    db = statsdb("tail", tmp_path)
+    try:
+        assert db.sql("select score, count(*) from scores group by score").fetchall() == [(0, 3)]
+    finally:
+        db.close()
+
+
+def exits_after_take(pipe: Connection, resources: Resources, game: GameProcessSpec) -> None:
+    pipe.send(Take(1))
+    first = pipe.recv()
+    assert isinstance(first, Grant)
+    [completed] = first.matches
+    pipe.send(Outcome(completed.key, {"scores": [{"seat": 0, "score": 1}]}, 0.0))
+    # Close the read half before sending Take so the reply fails even if the
+    # parent handles the queued message before the child has exited.
+    with socket.socket(fileno=os.dup(pipe.fileno())) as endpoint:
+        endpoint.shutdown(socket.SHUT_RD)
+    pipe.send(Take(1))
+    pipe.close()
+    os._exit(1)
+
+
+def test_game_exiting_after_take_retries_unfinished_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.run.run_game_process", exits_after_take)
+    panel = [Match(players=(Code(name="one"),), index=i) for i in range(3)]
+    with (
+        pytest.raises(RetryRequested, match="before receiving its match grant"),
+        evaluating(
+            environment("crash"), experiment="crash", matches=panel, run="crash", directory=tmp_path
+        ) as active,
+    ):
+        active.play(plain)
+    db = statsdb("crash", tmp_path)
+    try:
+        assert db.sql("select match from scores").fetchall() == [(panel[0].key,)]
+        assert set(
+            db.sql("select match, retry from matches where state = 'failed'").fetchall()
+        ) == {(match.key, True) for match in panel[1:]}
+    finally:
+        db.close()
+
+
+def retry_one_checkpoint(checkpoint: CheckpointRef) -> ModelForward:
+    if checkpoint.key == "transient":
+        return retry_load(checkpoint)
+    return echo(checkpoint)
+
+
+async def retry_while_holding_two_checkpoints(
+    matches: MatchStream,
+) -> AsyncIterator[tuple[Match, Tables]]:
+    taken = await matches.take(2)
+    assert [match.players[0].name for match, _ in taken] == ["transient", "healthy"]
+    for match, agents in taken:
+        try:
+            await cast(Forward, agents[0])([1])
+        except RetryRequested as error:
+            raise RetryRequested(f"stream received load retry: {error}") from error
+        yield match, {"scores": [{"seat": 0, "score": 1}]}
+
+
+@pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
+def test_retryable_load_retries_held_matches_for_other_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    panel = [
+        Match(players=(checkpoint(name),), index=i)
+        for i, name in enumerate(("transient", "healthy", "healthy"))
+    ]
+    with (
+        pytest.raises(RetryRequested, match="stream received load retry: .*transient loading"),
+        evaluating(
+            environment("load-retry"),
+            experiment="load-retry",
+            matches=panel,
+            run="load-retry",
+            directory=tmp_path,
+        ) as active,
+    ):
+        active.play_many(
+            retry_while_holding_two_checkpoints, agents=Agents(load=retry_one_checkpoint)
+        )
+    db = statsdb("load-retry", tmp_path)
+    try:
+        assert set(db.sql("select match, state, retry from matches").fetchall()) == {
+            (match.key, "failed", True) for match in panel
+        }
     finally:
         db.close()
 
@@ -2189,9 +2877,11 @@ async def invalid_stream(matches: MatchStream[Config]) -> AsyncIterator[tuple[Ma
         yield unknown, await plain(match, list(agents))
     if outcome == "escaped":
         raise ValueError("fixture escaped the generator")
-    if outcome == "early":
+    if outcome in ("early", "teardown"):
         for match, agents in taken:
             yield match, await plain(match, list(agents))
+        if outcome == "teardown":
+            raise RuntimeError("fixture teardown")
         return
     result = await plain(match, list(agents))
     yield match, result
@@ -2206,6 +2896,7 @@ async def invalid_stream(matches: MatchStream[Config]) -> AsyncIterator[tuple[Ma
         ("abandoned", "without yielding its held matches", 2),
         ("escaped", "fixture escaped the generator", 2),
         ("early", "returned before taking all pending matches", 0),
+        ("teardown", "fixture teardown", 0),
     ],
 )
 def test_play_many_retains_held_matches_on_a_broken_stream(
@@ -2217,7 +2908,7 @@ def test_play_many_retains_held_matches_on_a_broken_stream(
         for index in range(3)
     ]
     with (
-        pytest.raises(EtudeError, match=detail),
+        pytest.raises(EtudeError, match=detail) as caught,
         evaluating(
             environment("vector"),
             experiment="vector",
@@ -2227,6 +2918,7 @@ def test_play_many_retains_held_matches_on_a_broken_stream(
         ) as active,
     ):
         active.play_many(invalid_stream)
+    assert caught.value.code == ("match_failed" if failed else "eval_stream_failed")
     [report] = _game_reports(tmp_path / "vector/broken/artifacts/agents")
     assert report.matches == 2 - failed
     db = statsdb("vector", tmp_path)
@@ -2275,7 +2967,65 @@ async def checked_result(match: Match[Config], agents: Sequence[object]) -> Tabl
         raise RetryRequested("fixture driver retry")
     if outcome == "schema":
         return {}
+    if outcome == "return":
+        return cast(Tables, ["invalid return"])
+    if outcome == "return-exception":
+        return cast(Tables, ValueError("returned exception"))
     return await plain(match, list(agents))
+
+
+async def checked_pair(
+    matches: MatchStream[Config],
+) -> AsyncIterator[tuple[Match, Tables | Exception]]:
+    while taken := await matches.take(2):
+        for match, agents in taken:
+            yield match, await checked_result(match, agents)
+
+
+@pytest.mark.parametrize(
+    ("streaming", "invalid", "kind"),
+    [
+        (False, "return", "list"),
+        (True, "return", "list"),
+        (False, "return-exception", "ValueError"),
+    ],
+)
+def test_invalid_outcome_fails_one_match_stops_grants_and_retains_held_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool, invalid: str, kind: str
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    panel = [
+        Match(players=(checkpoint("one"),), config={"outcome": outcome}, index=i)
+        for i, outcome in enumerate((invalid, "in-flight", "pending"))
+    ]
+    with (
+        pytest.raises(EtudeError, match=f"game outcomes must be tables or a Result, got {kind}"),
+        evaluating(
+            environment("invalid_return"),
+            experiment="invalid_return",
+            matches=panel,
+            run="policy",
+            directory=tmp_path,
+        ) as active,
+    ):
+        agents = Agents(load=echo, devices=("cpu",), max_batch=2)
+        if streaming:
+            active.play_many(checked_pair, agents=agents)
+        else:
+            active.play(checked_result, agents=agents)
+    db = statsdb("invalid_return", tmp_path)
+    try:
+        assert set(db.sql("select match, state, retry from matches").fetchall()) == {
+            (panel[0].key, "failed", False),
+            (panel[1].key, "done", False),
+        }
+        assert set(db.sql("select match from scores").fetchall()) == {
+            (panel[1].key,),
+        }
+    finally:
+        db.close()
+    reports = _game_reports(tmp_path / "invalid_return/policy/artifacts/agents")
+    assert [report.matches for report in reports] == [2]
 
 
 async def checked_stream(
@@ -2346,6 +3096,8 @@ async def catches_stream_load(
         try:
             await forward([1])
         except ForwardError:
+            if mode == "escape":
+                raise
             if mode == "wrapped":
                 yield match, ValueError("author wrapped a load error")
                 continue
@@ -2353,7 +3105,7 @@ async def catches_stream_load(
 
 
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
-@pytest.mark.parametrize("mode", ["fallback", "wrapped"])
+@pytest.mark.parametrize("mode", ["fallback", "wrapped", "escape"])
 def test_streaming_load_failure_blocks_fallback_rows_and_future_grants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -2365,7 +3117,7 @@ def test_streaming_load_failure_blocks_fallback_rows_and_future_grants(
         Match(players=(checkpoint("healthy"),), config={"outcome": "healthy"}, index=2),
     ]
     with (
-        pytest.raises(EtudeError, match="fixture broken player"),
+        pytest.raises(EtudeError, match="fixture broken player") as caught,
         evaluating(
             environment("vector"),
             experiment="vector",
@@ -2375,6 +3127,7 @@ def test_streaming_load_failure_blocks_fallback_rows_and_future_grants(
         ) as active,
     ):
         active.play_many(catches_stream_load, agents=Agents(load=selective_load))
+    assert caught.value.code == "match_failed"
     db = statsdb("vector", tmp_path)
     try:
         failures = db.sql("select match, error from matches where state = 'failed'").fetchall()

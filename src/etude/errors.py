@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-__all__ = ("EtudeError", "LauncherError")
+__all__ = ("EtudeError", "LauncherError", "RetryRequested")
 
 
 class SourceLocation(NamedTuple):

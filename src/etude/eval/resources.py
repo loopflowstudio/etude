@@ -1,13 +1,12 @@
 """Process environment for game and agent processes.
 
-`plan_execution` chooses shared or direct inference and returns game, thread
+`plan_execution` chooses shared or direct inference and returns process, thread
 and per-owner checkpoint-byte budgets for startup and dispatch. `resources`
 owns temporary fast scratch; `Resources.configure` sets child-only environment
 before author imports, leaving the calling process untouched. Observations are
 kept in the run's durable artifact folder by the group owner.
 """
 
-import math
 import os
 import platform
 import shutil
@@ -149,17 +148,14 @@ def _detect_accelerator() -> Accelerator | _Unavailable:
 
 @dataclass(frozen=True)
 class ExecutionPlan:
-    """Process topology and per-owner checkpoint-byte budget for one eval group.
+    """Process topology and total checkpoint memory for one eval group.
 
     `threads` is each inference owner's thread budget: the shared agent process's
     in shared mode, and each game process's (always one) in direct mode.
     `inference` names the shared accelerator or explains direct play.
-    `games` is the per-process concurrency for async `play`. Streaming authors
-    request matches for their free slots.
     """
 
     processes: int
-    games: int
     inference: Inference
     cpus: int
     checkpoint_memory: int
@@ -171,10 +167,6 @@ class ExecutionPlan:
     @property
     def threads(self) -> int:
         return max(1, self.cpus - self.processes) if self.shared else 1
-
-    @property
-    def checkpoint_bytes(self) -> int:
-        return self.checkpoint_memory if self.shared else self.checkpoint_memory // self.processes
 
 
 def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:
@@ -199,10 +191,9 @@ def plan_execution(
     *,
     checkpoints: bool,
 ) -> ExecutionPlan:
-    """Choose shared or direct inference and size games, threads and checkpoint bytes.
+    """Choose shared or direct inference and budget processes, threads and checkpoint bytes.
 
     Shared inference leaves a core for the agent process when possible.
-    Async checkpoint games divide the batch allowance across game processes.
     """
     if pending < 1:
         raise ValueError("an execution plan needs pending matches")
@@ -220,7 +211,6 @@ def plan_execution(
     return ExecutionPlan(
         inference=inference,
         processes=processes,
-        games=math.ceil(loader.max_batch / processes) if loading else 1,
         cpus=cpus,
         checkpoint_memory=held,
     )

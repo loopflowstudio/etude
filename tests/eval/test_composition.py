@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from etude.checkpoints import CheckpointRef, PolicyKey
-from etude.errors import EtudeError, LauncherError, RetryRequested
+from etude.errors import EtudeError, LauncherError
 from etude.eval.composition import _restore
 from etude.eval.query import statsdb
 from etude.eval.records import (
@@ -38,7 +38,6 @@ from tests.test_eval_groups import (
     job,
     plain,
     selective_load,
-    selective_retry_load,
 )
 from tests.test_eval_groups import (
     shared_agents as shared_agents,
@@ -212,18 +211,15 @@ def test_group_builds_nested_players_and_loads_the_shared_leaf_once(
     assert "agents: shared inference" not in capfd.readouterr().err
 
 
-@pytest.mark.parametrize("retry", [False, True])
 def test_loader_failure_follows_a_checkpoint_inside_every_player_tree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
     broken = checkpoint("broken")
     nested = compose(Shift(over=compose(Shift(over=broken))))
     jobs = [
-        job(
-            name, Agents(load=selective_retry_load if retry else selective_load, build=build)
-        ).model_copy(
+        job(name, Agents(load=selective_load, build=build)).model_copy(
             update={
                 "enter": (broken, nested, checkpoint("left"), checkpoint("right")),
                 "play": asks_or_returns,
@@ -231,7 +227,7 @@ def test_loader_failure_follows_a_checkpoint_inside_every_player_tree(
         )
         for name in ("one", "two")
     ]
-    with pytest.raises(RetryRequested if retry else EtudeError):
+    with pytest.raises(EtudeError):
         hold_group(group(*jobs), directory=tmp_path)
     for active in jobs:
         found = played(
@@ -245,7 +241,7 @@ def test_loader_failure_follows_a_checkpoint_inside_every_player_tree(
         )
         assert len(found.failed) + delivered_broken == 5
         assert len(found.failed) + len(found.delivered) == 6
-        assert len(found.new) == len(found.retry) == (len(found.failed) if retry else 0)
+        assert not found.new and not found.retry
         assert all(
             any(c.key == "broken" for p in m.players for c in player_checkpoints(p))
             for m in found.failed
