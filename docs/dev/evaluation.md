@@ -571,6 +571,35 @@ and delivered 9,441 games/hour at the same mean rows per forward. Capping
 that 64-slot callback at four processes with `max_batch=32` delivered
 9,403 games/hour. Two processes received matches in both runs.
 
+On Manabot `655e9daa2f` with seven CPUs available to Etude, all five of
+these float32 `w384l8` runs completed and replay-verified the 128-game panel.
+Each placement ran once with the same loader and 64-slot engine.
+
+| Pending matches per process target | Placement | Game processes | Games/hour |
+| ---: | --- | ---: | ---: |
+| 2 | Shared | 6 | 9,506 |
+| 4 | Shared | 6 | 9,529 |
+| 8 | Shared | 4 | 8,290 |
+| 16 | Shared | 2 | 4,958 |
+| 32 | Direct | 1 | 2,873 |
+
+The CPU quota gave both the two- and four-match targets six processes on
+the full panel. On a 64-game subset, the four-match target used four
+processes and reached 5,941 games/hour. The two-match target used six and
+reached 6,551 games/hour. The four-match target reduces fragmentation on
+larger hosts and retains more host parallelism than the eight-match target.
+
+On the same panel with trained `w160l8`, the four-match socket run delivered
+8,423 games/hour at 6.47 mean rows per forward. Direct inference delivered
+2,539 games/hour at 16.61 mean rows per forward. The paired runs matched all
+128 replay traces for each checkpoint.
+
+In separate profiler runs, CUDA host-to-device DMA used 1.5–1.9% of forward
+time. Collating requests used 2.0–2.1% in the four-match socket placement.
+With `w160l8`, Manabot's read-only input conversion and its existing pinned
+staging copies used 6.3% of direct forward time and 3.1% of socket forward
+time. Output readback and copies together used less than 0.7% in both modes.
+
 ## Querying
 
 `statsdb(experiment, store)` gives each of your tables across every eval run of
