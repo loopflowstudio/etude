@@ -280,10 +280,11 @@ keeps the completed prefix; changing config or base seed changes match keys.
   `etude.eval.tournament`: `with evaluating(environment, experiment=...,
   matches=matches) as run: run.play(play, agents=Agents(...))`. Put execution
   under `if __name__ == "__main__":`; play, load and build are importable
-  module-level functions. There is one signature, `play(match, agents)`;
-  `run.play_many(play_many, agents=...)` is the streaming form. `Match` has no
-  `seed` field: distinguish matches with `config={"i": n}`. Rerunning the
-  script without `resume=True` opens a new run and plays everything again.
+  module-level functions. Use `async def play(match, agents)` or the streaming
+  form `run.play_many(play_many, agents=...)` with an async generator.
+  For explicit matches, set `index` to vary the computed `match.seed` or use
+  `config={"i": n}` to vary the game configuration. Rerunning the script
+  without `resume=True` opens a new run and plays everything again.
 - Match keys do not include the environment. Two tournaments in one pass whose
   seatings coincide under different environments: the second reports its
   matches `running` and plays them on the next pass (`controller/advance.py`).
