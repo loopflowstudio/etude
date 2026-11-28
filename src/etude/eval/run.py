@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 
 from etude.call import Function
 from etude.errors import EtudeError, RetryRequested, explain, sanitize
-from etude.eval.agents import AgentProcess, ForwardError, running_agents
+from etude.eval.agents import AgentProcess, ForwardError, LoaderImportError, running_agents
 from etude.eval.block import (
     Block,
     Staging,
@@ -735,6 +735,30 @@ def play_together(
             match_bytes=match_bytes,
         )
         queues = pending
+        live: list[_GameProcess] = []
+
+        def fail_loader(error: LoaderImportError) -> None:
+            nonlocal placement, queues
+            if placement.bus is None:
+                return  # A peer already reported the loader failure.
+            refusal = EtudeError("eval_startup_failed", 500, detail=str(error))
+            refusal.__cause__ = error
+            held: Counter[int] = Counter()
+            for child in live:
+                if child.stream is not None:
+                    held[id(child.stream.playing)] += len(child.stream.held)
+            for each in queues:
+                if each.uses_checkpoints and (each.pending or held[id(each)]):
+                    each._remember_failure(refusal)
+                    each.pending.clear()
+            queues = tuple(each for each in queues if not each.uses_checkpoints)
+            placement = place(
+                [
+                    TournamentQueue(len(each.pending) + held[id(each)], streaming=each.streaming)
+                    for each in queues
+                ],
+                loader=agents,
+            )
 
         with ExitStack() as agent_lifetime:
             agent_process: AgentProcess | None = None
@@ -743,21 +767,10 @@ def play_together(
                     agent_process = agent_lifetime.enter_context(
                         running_agents(agents, checkout, owned, placement)
                     )
-                except EtudeError as error:
-                    for each in pending:
-                        if each.uses_checkpoints:
-                            each._remember_failure(error, terminal=True)
-                            each.pending.clear()
-                    queues = tuple(each for each in pending if each.pending)
+                except LoaderImportError as error:
+                    fail_loader(error)
                     if not queues:
                         return
-                    placement = place(
-                        [
-                            TournamentQueue(len(each.pending), streaming=each.streaming)
-                            for each in queues
-                        ],
-                        loader=agents,
-                    )
             agent_address = agent_process.address if agent_process is not None else None
 
             def record_report(child: _GameProcess, report: GameReport | None) -> None:
@@ -783,7 +796,6 @@ def play_together(
                         warned_imports = True
 
             context = multiprocessing.get_context("spawn")
-            live: list[_GameProcess] = []
             grant_error: tuple[_GameProcess, OSError] | None = None
 
             def spawn_one() -> _GameProcess:
@@ -838,7 +850,8 @@ def play_together(
                     for child in live
                     if child.stream is None and not child.stopping and not child.pipe.closed
                 )
-                available = placement.processes - len(live) + len(idle)
+                # Replanning can lower the cap while existing children finish.
+                available = max(0, placement.processes - len(live)) + len(idle)
                 if not available:
                     return started_targets
                 if stopping or not any(each.pending for each in queues):
@@ -978,7 +991,9 @@ def play_together(
                     del held[message.match_key]
                 elif isinstance(message, StreamEnd):
                     fail_checkpoints(message.loading_failures)
-                    if message.error is not None:
+                    if message.startup_failed and isinstance(message.error, LoaderImportError):
+                        fail_loader(message.error)
+                    elif message.error is not None:
                         fail_stream(
                             stream,
                             message.error,
@@ -1035,7 +1050,7 @@ def play_together(
                     allowance = (
                         None
                         if left is None
-                        else max(0.0, left - max(each.run._slowest for each in queues))
+                        else max(0.0, left - max(each.run._slowest for each in pending))
                     )
                     handles: list[Connection | int] = []
                     for child in live:
@@ -1106,11 +1121,10 @@ def play_together(
                 each.failure = error
                 affected = True
             each.pending.clear()
-        owners = failed_owner or (() if affected else pending)
-        if not affected and not owners:
-            raise
-        for each in owners:
-            each.failure = error
+        if not isinstance(error, Terminated):
+            for each in failed_owner or (() if affected else pending):
+                if each.failure is None:
+                    each.failure = error
     finally:
         for each in plays:
             each.run._report.failed += each.run.failed

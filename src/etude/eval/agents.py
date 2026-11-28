@@ -21,7 +21,7 @@ from multiprocessing.connection import Connection, wait
 from multiprocessing.reduction import ForkingPickler
 from typing import TYPE_CHECKING, Protocol
 
-from etude.errors import EtudeError, RetryRequested, explain
+from etude.errors import RetryRequested, explain
 from etude.eval.bus import (
     BusReport,
     Flight,
@@ -43,6 +43,10 @@ if TYPE_CHECKING:
 
 
 type ModelForward = Callable[[list[object]], list[object]]
+
+
+class LoaderImportError(RuntimeError):
+    """A permanent error resolving the group's authored checkpoint loader."""
 
 
 class Forward(Protocol):
@@ -415,15 +419,11 @@ def running_agents(
                 raise RetryRequested("agent process exited during startup")
             raise RetryRequested("agent process failed to start before the deadline")
         try:
-            startup_error: RuntimeError | RetryRequested | None = parent.recv()
+            startup_error: LoaderImportError | RetryRequested | None = parent.recv()
         except EOFError as error:
             raise RetryRequested("agent process exited during startup") from error
-        if isinstance(startup_error, RetryRequested):
-            raise startup_error
         if startup_error is not None:
-            raise EtudeError(
-                "eval_startup_failed", 500, detail=str(startup_error)
-            ) from startup_error
+            raise startup_error
         yield agent
     finally:
         failed = sys.exc_info()[0] is not None

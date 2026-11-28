@@ -49,7 +49,7 @@ from etude.eval.agents import (
 )
 from etude.eval.batching import Batch, _add_socket_batch, _Batches, _send_peer
 from etude.eval.bus import ForwardCall, ForwardOutcome
-from etude.eval.game import Assign, GameReport, Grant, MatchStream, Outcome, StreamEnd, Take
+from etude.eval.game import Assign, GameReport, Grant, MatchStream, Outcome, Stop, StreamEnd, Take
 from etude.eval.loader import AgentLoader
 from etude.eval.match import environment
 from etude.eval.query import _kept_path, statsdb
@@ -855,15 +855,17 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
 def test_direct_checkpoint_budget_excludes_code_only_streams(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 4)
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
     queues = (
         TournamentQueue(1, uses_checkpoints=True),
-        TournamentQueue(3, streaming=True),
+        TournamentQueue(15, streaming=True),
     )
     loader = Agents(load=load, devices=("cpu",)).plain(None)
     placement = place(queues, loader=loader)
-    assert placement.processes == 4
-    assert placement.checkpoint_bytes == 1024**3
+    assert placement.processes == 16
+    assert placement.checkpoint_bytes == 8 * 1024**3
+    assert placement.assignments(queues, loader.max_batch, available=16) == (0,) + (1,) * 15
 
 
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
@@ -1905,7 +1907,8 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
     monkeypatch.syspath_prepend(str(tmp_path))
     code_play = plain if broken else import_module(module).play
     loader = import_module(module).load if broken else load
-    agents = Agents(load=loader, build=build_loader_fixture)
+    # The direct checkpoint reservation initially leaves only one game process.
+    agents = Agents(load=loader, build=build_loader_fixture, memory_gb=1.75 if not shared else None)
     code_only = EvalJob(
         tournament=tournament("code-only", games=3),
         enter=(Code(name="one"), Code(name="two")),
@@ -1915,26 +1918,32 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
         max_hours=0.1,
     )
     model = job("models", agents, games=2)
-    selected = group(code_only, model)
     if not broken:
-        assert [result.played for result in hold_group(selected, directory=tmp_path)] == [3, 2]
+        assert [
+            result.played for result in hold_group(group(code_only, model), directory=tmp_path)
+        ] == [3, 2]
     else:
+        sibling = job("more-models", agents, games=2)
         with pytest.raises(EtudeError, match="eval_startup_failed: .*fixture loader import"):
-            hold_group(selected, directory=tmp_path)
+            hold_group(group(model, sibling, code_only), directory=tmp_path)
         kept = played(
             code_only.tournament, experiment="grouped", enter=code_only.enter, directory=tmp_path
         )
         assert len(kept.delivered) == 3 and not kept.failed
-        missing = played(
-            model.tournament, experiment="grouped", enter=model.enter, directory=tmp_path
-        )
-        assert len(missing.new) == 2 and not missing.failed and not missing.retry
-        if shared:
-            reports = _game_reports(tmp_path / "grouped/artifacts/agents")
-            assert sum(report.matches for report in reports) == 3
-            assert all(
-                report.tournaments == ("code-only",) and not report.bus.calls for report in reports
+        for entry in (model, sibling):
+            missing = played(
+                entry.tournament, experiment="grouped", enter=entry.enter, directory=tmp_path
             )
+            assert len(missing.new) == 2 and not missing.failed and not missing.retry
+        reports = _game_reports(tmp_path / "grouped/artifacts/agents")
+        assert len(reports) == 3
+        assert sum(report.matches for report in reports) == 3
+        assert all(report.bus.calls == 0 for report in reports)
+        assert sorted(report.tournaments for report in reports) == [
+            ("code-only",),
+            ("code-only",),
+            ("code-only",) if shared else ("models", "code-only"),
+        ]
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["play", "play_many"])
@@ -3291,8 +3300,15 @@ async def fail_first_stream_match(
 
 @pytest.mark.parametrize(
     ("first_streaming", "interruption"),
-    [(False, "stop"), (False, "exit"), (True, "stop"), (True, "exit"), (False, "teardown")],
-    ids=["play-stop", "play-crash", "stream-stop", "stream-crash", "teardown"],
+    [
+        (False, "stop"),
+        (False, "exit"),
+        (True, "stop"),
+        (True, "exit"),
+        (False, "teardown"),
+        (False, "late-stop"),
+    ],
+    ids=["play-stop", "play-crash", "stream-stop", "stream-crash", "teardown", "late-stop"],
 )
 def test_interruption_leaves_abandoned_matches_unplayed(
     tmp_path: Path,
@@ -3345,11 +3361,21 @@ def test_interruption_leaves_abandoned_matches_unplayed(
             put(storage, key, data)
 
         monkeypatch.setattr(DirectoryStorage, "put", fail_later_report)
+    if interruption == "late-stop":
+        send = Connection.send
+
+        def terminate_after_streams(pipe: Connection, message: object) -> None:
+            if isinstance(message, Stop):
+                os.kill(os.getpid(), signal.SIGTERM)
+            send(pipe, message)
+
+        monkeypatch.setattr(Connection, "send", terminate_after_streams)
     selected = group(broken, later)
     error, detail = {
         "stop": (Terminated, "received SIGTERM"),
         "exit": (RetryRequested, "game process exited"),
         "teardown": (RetryRequested, "game report .* could not be retained"),
+        "late-stop": (EtudeError, "match_failed"),
     }[interruption]
     with pytest.raises(error, match=detail):
         hold_group(selected, directory=tmp_path)
@@ -3359,11 +3385,8 @@ def test_interruption_leaves_abandoned_matches_unplayed(
         )
 
     root = tmp_path / "grouped/interrupted"
-    for spec, state in zip(
-        selected.evaluations,
-        ("failed", "stopped" if interruption == "stop" else "failed"),
-        strict=True,
-    ):
+    later_state = {"stop": "stopped", "late-stop": "finished"}.get(interruption, "failed")
+    for spec, state in zip(selected.evaluations, ("failed", later_state), strict=True):
         outcome = root / spec.address / "outcome.json"
         assert RunOutcome.model_validate_json(outcome.read_bytes()).state == state
     first = played(broken.tournament, experiment="grouped", enter=players, directory=tmp_path)
@@ -3371,10 +3394,33 @@ def test_interruption_leaves_abandoned_matches_unplayed(
     assert {match.index for match in first.new} == {1, 2}
     assert not first.retry
     second = played(later.tournament, experiment="grouped", enter=players, directory=tmp_path)
-    if interruption == "teardown":
+    if interruption in ("teardown", "late-stop"):
         assert len(second.delivered) == 3
     else:
         assert len(second.failed) == len(second.retry) == 3
+
+
+def crash_after_refused_match(pipe: Connection, resources: Resources, **_: object) -> NoReturn:
+    assert isinstance(pipe.recv(), Assign)
+    pipe.send(Take(1))
+    grant = pipe.recv()
+    assert isinstance(grant, Grant)
+    (match,) = grant.matches
+    pipe.send(Outcome(match.key, None, 0.0, error=ValueError("fixture refusal"), refused=True))
+    pipe.send(StreamEnd())
+    assert isinstance(pipe.recv(), Stop)
+    os._exit(3)
+
+
+def test_teardown_crash_preserves_permanent_tournament_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("etude.eval.run.run_game_process", crash_after_refused_match)
+    entry = job("refused", None)
+    with pytest.raises(EtudeError, match="match_failed: ValueError: fixture refusal"):
+        hold_group(group(entry), directory=tmp_path)
+    found = played(entry.tournament, experiment="grouped", enter=entry.enter, directory=tmp_path)
+    assert len(found.failed) == 1 and not found.retry
 
 
 def test_a_stop_on_the_final_take_leaves_the_tournament_finished(

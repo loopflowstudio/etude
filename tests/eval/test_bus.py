@@ -13,10 +13,9 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from multiprocessing import Pipe
-from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, cast
+from typing import Literal, TextIO, cast
 
 import numpy as np
 import pytest
@@ -31,7 +30,7 @@ from etude.eval.agents import (
     SocketForwardBus,
     running_agents,
 )
-from etude.eval.batching import LocalForwardBus, _run_agents
+from etude.eval.batching import Batch, LocalForwardBus, _run_agents, _write_batches
 from etude.eval.bus import BusReport, ForwardBus, ForwardCall, arrays, normalize_inputs
 from etude.eval.composition import build_agents
 from etude.eval.game import GameReport, MatchStream, _Forwarder
@@ -44,6 +43,7 @@ from etude.eval.tournament import evaluating
 from etude.jobs import Agents, EvalGroup, ExperimentState, evaluation_group, hold_group
 from tests.eval import mirror as mirror_panel
 from tests.eval.arithmetic import checkpoint
+from tests.eval.playing import wait_for_games
 from tests.test_eval_groups import group, job
 
 type _Transport = Literal["local", "socket"]
@@ -1360,6 +1360,37 @@ def test_local_bus_unwritable_report_fails_calls_and_says_why(
     assert "etude: agents: IsADirectoryError" in capsys.readouterr().err
 
 
+def test_local_batch_report_keeps_complete_rows_after_a_partial_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cp = checkpoint("report").checkpoint
+
+    def write_partial(report: TextIO | None, flushed: Sequence[Batch]) -> None:
+        assert report is not None
+        if report.tell() > 1:
+            report.write(",{")
+            report.flush()
+            raise OSError("fixture append interrupted")
+        _write_batches(report, flushed)
+
+    monkeypatch.setattr("etude.eval.batching._write_batches", write_partial)
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: inputs
+
+    async def run() -> None:
+        async with _open_bus("local", load, artifacts=tmp_path) as bus:
+            bus.bind(cp)
+            for inputs in ([1], [2, 3]):
+                [call] = bus.submit([ForwardCall(cp.key, list(inputs), len(inputs))])
+                assert await call == inputs
+
+    asyncio.run(run())
+    (path,) = tmp_path.glob("batches-*.json")
+    (first,) = json.loads(path.read_text())
+    assert Batch.model_validate(first).rows == 1
+
+
 def _load_example_group(path: Path) -> EvalGroup:
     definition = read_experiment(path)
     assert definition.eval is not None
@@ -1563,20 +1594,7 @@ def test_vectorized_example_uses_two_half_numpy_arrays_zero_copy(
 ) -> None:
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 16)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 8 * 1024**3)
-    startup = iter((0, 0, 1, 1))
-
-    def wait_for_each_half(
-        handles: Sequence[Connection | int], timeout: float | None = None
-    ) -> Sequence[object]:
-        index = next(startup, None)
-        if index is None:
-            return wait(handles, timeout=timeout)
-        pipes = [handle for handle in handles if isinstance(handle, Connection)]
-        pipe = pipes[index]
-        assert pipe.poll(10), "vectorized process did not request its next half"
-        return (pipe,)
-
-    monkeypatch.setattr("etude.eval.run.wait", wait_for_each_half)
+    wait_for_games(monkeypatch, processes=2)
     eval_group = _load_example_group(Path("examples/vectorized.py"))
     assert [result.played for result in hold_group(eval_group, directory=tmp_path)] == [8]
     artifacts = tmp_path / "vectorized/artifacts/agents"

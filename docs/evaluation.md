@@ -213,10 +213,11 @@ ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 ```
 
 Etude can run several copies of `play_many` in separate game processes. Each
-generator asks for matches from the same tournament queue. For direct
-inference, Etude plans one process per `max_batch` pending matches, rounded up,
-subject to the host budget. Tournaments can use processes freed by siblings
-as their queues finish. Etude counts active processes awaiting matches toward
+generator asks for matches from the same tournament queue. Etude plans one
+process per pending code-only match. For direct checkpoint inference it plans
+one process per `max_batch` pending matches, rounded up. The host budget caps
+both. Tournaments can use processes freed by siblings as their queues finish.
+Etude counts active processes awaiting matches toward
 pending demand before starting more. A freed dedicated slot goes to the
 tournament with unmet demand and the fewest active processes.
 
@@ -395,15 +396,18 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 A successful match is reused across an experiment's tournaments in the same
 environment. If a game process exits unexpectedly or a wait for results expires,
 queued and in-flight matches can retry. A process failure is attributed to
-its current tournament. A failure during teardown applies to the tournaments
-the process served. Stored results are reused.
-A stop records `stopped` for the group and the tournaments it interrupts.
+its current tournament. A failure during teardown makes successful tournaments
+the process served eligible for retry. Permanent failures keep their original
+errors, and stored results are reused.
+A stop that interrupts work records `stopped` for the group and the affected
+tournaments.
 Tournaments that already finished or failed keep their status. An ordinary
 `play` error fails one match. A refused table or an invalid outcome type
 fails its match and stops grants for the tournament while held matches finish.
 Ordinary failed matches require `--retry-failed`. Errors importing or setting
 up authored game code fail the tournament while siblings continue. An error
-importing the loader fails tournaments that need it. Code-only siblings continue.
+importing the loader fails tournaments that still need it. Etude releases the
+checkpoint budget and allocates the available slots to code-only siblings.
 Etude reports `eval_startup_failed` for setup errors and `eval_stream_failed`
 for stream errors with no match failure to record. Ungranted matches remain
 available on resume.

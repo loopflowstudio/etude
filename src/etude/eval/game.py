@@ -43,7 +43,13 @@ from pydantic import Field
 
 from etude.call import Function
 from etude.errors import RetryRequested, explain
-from etude.eval.agents import Forward, ForwardError, SocketForwardBus, _ForwardFailure
+from etude.eval.agents import (
+    Forward,
+    ForwardError,
+    LoaderImportError,
+    SocketForwardBus,
+    _ForwardFailure,
+)
 from etude.eval.bus import BusReport, ForwardBus, ForwardCall
 from etude.eval.composition import build_agents
 from etude.eval.records import Match, _MatchConfig
@@ -690,7 +696,6 @@ async def _serve_streams(
                 raise
             except Exception as load_error:
                 build_error = load_error
-        loader_error: Exception | None = None
         starting = False
         while not parent_closed:
             spec = await assignments.get()
@@ -729,16 +734,18 @@ async def _serve_streams(
                         artifacts=artifacts,
                     )
                     bus = local
-                    loader_error = await local.startup_error()
-                    if isinstance(loader_error, RetryRequested):
-                        raise loader_error
+                    try:
+                        await local.wait_until_ready()
+                    except LoaderImportError as failure:
+                        await close_bus()
+                        starting = False
+                        pipe.send(StreamEnd(error=failure, startup_failed=True))
+                        continue
                 elif agents is not None:
                     bus = await SocketForwardBus.connect(agents)
-                if bus is not None and loader_error is None:
+                if bus is not None:
                     forwarder = _Forwarder(bus, max_batch=max_batch)
                 starting = False
-            if stream_error is None and spec.uses_checkpoints:
-                stream_error = loader_error
             if stream_error is None:
                 if forwarder is not None:
                     forwarder.eager = spec.streaming

@@ -189,8 +189,9 @@ with evaluating(
   `artifacts/agents/batches-{pid}.json` per direct game process and
   `artifacts/agents/batches.json` for the shared agent process. The shared
   agent has up to two seconds within the run deadline to close its report
-  and closes it on SIGTERM. Game reports count all outcomes sent, including
-  failed and refused outcomes. `evaluating` has no setting for process count.
+  and closes it on SIGTERM. Both reports keep the last complete append when
+  exiting after an interrupted write. Game reports count all outcomes sent,
+  including failed and refused outcomes. `evaluating` has no setting for process count.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
   loading the fewest checkpoints not yet used, then those reusing the most
@@ -257,9 +258,9 @@ with evaluating(
   finish. Broken streams fail their held matches.
   Errors importing or setting up authored game code fail the tournament with
   `eval_startup_failed` and leave ungranted matches available on resume.
-  A loader import error fails tournaments that need it. Code-only siblings
-  continue. A stream error with no match failure to record uses
-  `eval_stream_failed`.
+  A loader import error fails tournaments with unfinished checkpoint work and
+  recalculates placement for code-only siblings. A stream error with no match
+  failure to record uses `eval_stream_failed`.
   A game process that exits without reporting, a failed shared-agent connection
   or an explicit retry interrupts the group and keeps unfinished matches
   eligible for retry.
@@ -277,8 +278,9 @@ with evaluating(
   matches. Matches dropped from the queue after a permanent failure remain
   unplayed. The group raises `Terminated` after closing its members when a stop
   interrupted them. A game process failure belongs to its current assignment.
-  A failure after all streams end applies to all tournaments that process
-  served. Already stored matches are reused on retry.
+  A failure after all streams end applies to successful tournaments that
+  process served. Permanent failures keep their original errors. Already stored
+  matches are reused on retry.
 - **Progress.** Each stored match prints one line to stderr:
   `etude: RUN: 12/36 matches played, 220s elapsed`.
 - **Storage.** Stored matches are sealed into blocks every five minutes (or

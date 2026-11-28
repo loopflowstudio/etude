@@ -35,6 +35,7 @@ from etude.eval.agents import (
     Answer,
     CheckpointRequest,
     ForwardError,
+    LoaderImportError,
     _ForwardFailure,
     _Message,
     decode_requests,
@@ -428,16 +429,24 @@ def _write_batches(report: TextIO | None, flushed: Sequence[Batch]) -> None:
     report.flush()
 
 
+def _close_batch_report(report: TextIO, end: int) -> None:
+    # Close the array at its last complete append, even after a partial write.
+    with report:
+        report.seek(end)
+        report.write("]" if end else "[]")
+        report.truncate()
+
+
 def _resolve_loader(
     load: Function | Callable[..., object], checkout: str | None
-) -> Callable[..., object] | Exception:
+) -> Callable[..., object] | LoaderImportError | RetryRequested:
     """Resolve author code on its inference owner before grants start."""
     try:
         return load.load(checkout) if isinstance(load, Function) else load
     except RetryRequested as error:
         return RetryRequested(explain(error))
     except Exception as error:
-        return RuntimeError(explain(error))
+        return LoaderImportError(explain(error))
 
 
 def _inference_loop(
@@ -449,11 +458,12 @@ def _inference_loop(
     report_path: Path | None,
     loop: asyncio.AbstractEventLoop,
     deliver: Callable[[_LocalReply], None],
-    status: Callable[[Exception | None], None],
+    status: Callable[[LoaderImportError | RetryRequested | None], None],
 ) -> None:
     """Dedicated inference thread body; owns `Forwards`, loader and all loaded models."""
     bound: dict[str, CheckpointRef] = {}
     report: TextIO | None = None
+    report_end = 0
     wait_seconds = 0.0
 
     def post(reply: _LocalReply) -> None:
@@ -498,6 +508,7 @@ def _inference_loop(
             report_path.parent.mkdir(parents=True, exist_ok=True)
             report = report_path.open("w")
             report.write("[")
+            report_end = report.tell()
         loop.call_soon_threadsafe(status, None)
         while True:
             if not batches.pending:
@@ -519,6 +530,8 @@ def _inference_loop(
             if flushed:
                 wait_seconds = 0.0
                 _write_batches(report, flushed)
+                if report is not None:
+                    report_end = report.tell()
     except BaseException as error:
         cause = explain(error)
         failure = RetryRequested(f"inference thread exited unexpectedly: {cause}")
@@ -530,8 +543,7 @@ def _inference_loop(
     finally:
         if report is not None:
             try:
-                report.write("]")
-                report.close()
+                _close_batch_report(report, report_end)
             except OSError:
                 pass  # A full disk must not keep callers from failing fast.
 
@@ -549,7 +561,9 @@ class LocalForwardBus:
         artifacts: Path | None = None,
     ) -> None:
         self._loop = asyncio.get_running_loop()
-        self._startup: asyncio.Future[Exception | None] = self._loop.create_future()
+        self._startup: asyncio.Future[LoaderImportError | RetryRequested | None] = (
+            self._loop.create_future()
+        )
         self._inbox: queue.SimpleQueue[_LocalMessage] = queue.SimpleQueue()
         self._bound: set[str] = set()
         self._book = _FlightBook(_ForwardFailure)
@@ -572,19 +586,21 @@ class LocalForwardBus:
         )
         self._thread.start()
 
-    def _update_status(self, error: Exception | None) -> None:
+    def _update_status(self, error: LoaderImportError | RetryRequested | None) -> None:
         if error is not None:
             self._book.fail_all(error)
         if not self._startup.done():
             self._startup.set_result(error)
 
-    async def startup_error(self) -> Exception | None:
+    async def wait_until_ready(self) -> None:
         """Wait for the inference thread to resolve the loader and open observations."""
         try:
             async with asyncio.timeout(seconds_left()):
-                return await asyncio.shield(self._startup)
+                failure = await asyncio.shield(self._startup)
         except TimeoutError as error:
             raise RetryRequested("inference thread failed to start before the deadline") from error
+        if failure is not None:
+            raise failure
 
     @property
     def flight(self) -> Flight:
@@ -788,11 +804,7 @@ def _run_agents(
     finally:
         if owns_signals:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        # A signal can interrupt an append. Close the array at its last complete flush.
-        report.seek(report_end)
-        report.write("]")
-        report.truncate()
-        report.close()
+        _close_batch_report(report, report_end)
         for peer in peers:
             peer.close()
         print(

@@ -116,13 +116,13 @@ def test_code_players_build_author_objects_without_an_agent_process(
     assert not (tmp_path / "grouped/artifacts/agents/batches.json").exists()
 
 
-def test_cpu_games_in_a_group_load_checkpoints_in_each_game_process(
+def test_warm_cpu_game_reuses_a_loaded_checkpoint_across_tournaments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         "etude.eval.resources._detect_accelerator", lambda: "no accelerator detected"
     )
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4)
+    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
     small = checkpoint("small")
     players = (compose(Mirror(over=small)), compose(Mirror(over=small, choice="greedy")))
