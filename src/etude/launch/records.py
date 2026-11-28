@@ -847,6 +847,11 @@ class Standing(Record):
         return max(self.status.usd, Target(pool=launch.pool, rent=launch.rent).ask_usd(launch.spec))
 
     @property
+    def commitment_estimated(self) -> bool:
+        """Whether an estimated bill determines the committed amount."""
+        return self.status.estimated and self.committed_usd == self.status.usd
+
+    @property
     def placement(self) -> Literal["queued", "running"]:
         """Whether a run that has not ended still waits for a machine."""
         return "queued" if self.status.phase in {"queued", "renting"} else "running"

@@ -203,13 +203,14 @@ warning. `wait` still exits when its runs finish. Workers read their own disk or
 bucket inboxes; they never need a reachable address for the server.
 
 `etude view` serves HTTP in a separate process. Its background poll reads
-standing, requested consoles and local machine inventory in one database
-snapshot. It reads the heartbeat from `server-heartbeat`. The scheduler's
-`MachineStatus` records supply both `etude machines` and the view. Each
-unfinished attempt occupies a slot. With a selected server, the view batches
-standing, heartbeat and requested console tails in one SSH exchange at most
-once every 30 seconds. Each tail carries the last 500 lines of the CLI transcript,
-the latest collection time and any gaps across the retained streams.
+standing, experiment spending limits, requested consoles and local machine
+inventory in one database snapshot. It reads the heartbeat from `server-heartbeat`.
+The scheduler's `MachineStatus` records supply both `etude machines` and the view.
+Each unfinished attempt occupies a slot. With a selected server, the view batches
+standing, spending limits, heartbeat and requested console tails in one SSH
+exchange at most once every 30 seconds. Each tail carries the last 500 lines
+of the CLI transcript, the latest collection time and any gaps across the
+retained streams.
 
 The view indexes files and launcher standing independently under
 `ETUDE_HOME/views`. Each file pass compares the listed object versions and

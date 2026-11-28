@@ -156,6 +156,7 @@ class ObservationRequest(Record):
 
 class LauncherObservation(Record):
     runs: tuple[Standing, ...] = ()
+    limits: tuple[ExperimentLimit, ...] = ()
     machines: tuple[MachineStatus, ...] | None = None
     last_loop: datetime | None = None
     consoles: dict[str, ConsoleTail] = Field(default_factory=dict)
@@ -169,6 +170,7 @@ class LauncherObservation(Record):
             requested = set(consoles)
             return cls(
                 runs=runs,
+                limits=scheduler.limits(standing=runs),
                 machines=scheduler.machine_statuses() if machines else None,
                 last_loop=last_loop(),
                 consoles={

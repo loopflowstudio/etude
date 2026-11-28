@@ -123,6 +123,11 @@ def training_jobs() -> list[TrainingJob]:
     assert main(["limit", "unset", "ppo"]) == 0
     assert limit("ppo") is None
     assert exchanges == 23
+    ceiling = backend.scheduler.set_limit("ppo", Decimal(3))
+    observation = PythonClient("fixture").observation(())
+    assert observation.limits == (ceiling,)
+    assert [entry.record.id for entry in observation.runs] == ["ppo/base@0"]
+    assert exchanges == 24
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 

@@ -109,8 +109,10 @@ cohorts, which sat between, are removed.
   was set. Unfinished runs with a rental target commit `max(spent, max_usd)`.
   Finished runs and runs on owned pools count any attributed rental spend.
   Owned-pool launches ask for `$0`, and `--max-usd 0` freezes new paid
-  commitments. `--max-usd` is removed from `etude launch FILE` and
-  `etude queue FILE` and is refused with a hint to run `etude limit set`.
+  commitments. The experiment's Status tab in `etude view` shows its ceiling,
+  total commitments and in-flight holds. `--max-usd` is removed from
+  `etude launch FILE` and `etude queue FILE` and is refused with a hint to run
+  `etude limit set`.
 - **The SSH controller is the server.** `etude server set HOST`; the setting
   file is `~/.etude/server`, and a selection is set again after upgrading.
   "Controller" now means the pass over an experiment file.

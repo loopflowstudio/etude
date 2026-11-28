@@ -359,6 +359,9 @@ Clients sharing an `etude server` share its limit. Use `etude limits` to read
 totals and the last loop time from the database. This read needs no provider
 keys or provider calls. A `~` marks an estimated total, and `in flight` shows
 the portion held by launches awaiting admission or rental reconciliation.
+The experiment's Status tab in `etude view` shows the same ceiling and
+commitments above its runs. With no stored ceiling it shows the commitment
+from recorded launcher runs. A view with only run files shows `$0.00 committed`.
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
@@ -490,11 +493,12 @@ The optional SSH server keeps the scheduler running independently of this
 terminal. Configure it with `etude server` commands; `etude server --help`
 lists setup, selection and run operations. Client calls use the selected server;
 tracking and reports read the chosen directory or bucket. A local `etude view`
-polls the selected server for run placement, scheduler heartbeat and requested
-consoles at most once every 30 seconds. Pass `--source` to read the corresponding
-run files. For a selected server, `/machines` names the host and points to
-`etude machines`. With a local launcher, that page shows machine windows and
-costs and links each occupied slot to its run. See the [live view guide](tracking.md#live-view).
+polls the selected server for run placement, spending limits, scheduler heartbeat
+and requested consoles at most once every 30 seconds. Pass `--source` to read
+the corresponding run files. For a selected server, `/machines` names the host
+and points to `etude machines`. With a local launcher, that page shows machine
+windows and costs and links each occupied slot to its run. See the
+[live view guide](tracking.md#live-view).
 
 The server holds the provider credentials. Jobs receive only scoped grants.
 

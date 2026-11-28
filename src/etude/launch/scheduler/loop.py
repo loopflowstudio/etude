@@ -388,16 +388,34 @@ class Scheduler:
             limit = self._store.limit(experiment)
             return None if limit is None else self._measure_limit(limit, self._clock())
 
-    def limits(self) -> tuple[ExperimentLimit, ...]:
+    def limits(
+        self, *, standing: tuple[Standing, ...] | None = None
+    ) -> tuple[ExperimentLimit, ...]:
         """Read all configured spending limits on one database snapshot."""
         with self._store.reading():
             now = self._clock()
-            return tuple(self._measure_limit(limit, now) for limit in self._store.limits())
+            limits = self._store.limits()
+            if standing is None:
+                return tuple(self._measure_limit(limit, now) for limit in limits)
+            by_experiment: dict[str, list[Standing]] = {limit.experiment: [] for limit in limits}
+            for item in standing:
+                if (runs := by_experiment.get(item.record.experiment)) is not None:
+                    runs.append(item)
+            return tuple(
+                self._measure_limit(limit, now, standing=by_experiment[limit.experiment])
+                for limit in limits
+            )
 
     def _measure_limit(
-        self, limit: ExperimentCeiling, now: datetime, requests: Sequence[LaunchRequest] = ()
+        self,
+        limit: ExperimentCeiling,
+        now: datetime,
+        requests: Sequence[LaunchRequest] = (),
+        *,
+        standing: Sequence[Standing] | None = None,
     ) -> ExperimentLimit:
-        standing = self.standing(limit.experiment)
+        if standing is None:
+            standing = self.standing(limit.experiment)
         commitments = {item.record.id: item.committed_usd for item in standing}
         reserved = _additional_usd(self._store.reservations(limit.experiment, now), commitments)
         measured = ExperimentLimit(
@@ -406,10 +424,7 @@ class Scheduler:
             set_at=limit.set_at,
             committed_usd=sum(commitments.values(), Decimal(0)) + reserved,
             reserved_usd=reserved,
-            estimated=any(
-                item.status.estimated and commitments[item.record.id] == item.status.usd
-                for item in standing
-            ),
+            estimated=any(item.commitment_estimated for item in standing),
         )
         ask = _additional_usd(requests, commitments)
         if not limit.allows(measured.committed_usd, ask):

@@ -12,6 +12,7 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, closing, contextmanager
 from datetime import UTC, datetime, timedelta, tzinfo
+from decimal import Decimal
 from html import unescape
 from http.client import HTTPConnection
 from pathlib import Path
@@ -1248,6 +1249,52 @@ def test_first_evaluation_files_enable_the_report_without_training_curves(tmp_pa
         assert _version(_get(server, route + "?observe=1")) == "ready"
         report = _get(server, route)
         assert "Refresh report" in report and "Partial results" in report
+
+
+def test_experiment_spending_refreshes_with_the_selected_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = bench(home())
+    backend.clock.now = datetime.now(UTC) - timedelta(minutes=12)
+    spec = job(name="learn", experiment="lab")
+    (finished,) = backend.scheduler.launch(RunRequest(id="learn@0", seed=0, job=spec), rent="l4")
+    backend.run(601)
+    assert backend.scheduler.read(finished).done
+    backend.clock.now = datetime.now(UTC)
+    backend.scheduler.set_limit("lab", Decimal(50))
+    backend.scheduler.set_limit("other", Decimal(70))
+    pending = RunRequest(id="learn@1", seed=1, job=spec)
+    preparing = backend.scheduler.prepare_launch((pending,), rent="l4")
+    observed = LauncherObservation.read(())
+    assert tuple(limit.experiment for limit in observed.limits) == ("lab", "other")
+    assert observed.runs[0].record.id == finished
+    cached = LauncherObservation.model_validate_json(observed.model_dump_json(exclude={"limits"}))
+    assert cached.limits == () and cached.runs == observed.runs
+
+    source = DirectoryStorage(tmp_path / "runs")
+    _start_run(source, finished, 7, job="learn")
+    with Server(source, None, ("127.0.0.1", 0)) as server:
+        _ingest(server)
+        route = "/experiments/lab"
+        full = _get(server, route)
+        assert "~$5.10 of $50.00 committed ($5.00 in flight)" in full
+        assert "$70.00" not in full
+
+        backend.scheduler.submit_launch(preparing.id, preparing.addressed((pending,)), queued=True)
+        server.refresh_launcher()
+        # Admission transfers the preparation's hold to the queued run.
+        updated = _get(server, route + "/status")
+        assert "~$5.10 of $50.00 committed" in updated and "in flight" not in updated
+        backend.scheduler.unset_limit("lab")
+        server.refresh_launcher()
+        assert "~$5.10 committed" in _get(server, route + "/status")
+
+        # A different endpoint has supplied no launcher facts for this view yet.
+        (home() / "server").write_text("team@fixture")
+        monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+        file_only = _get(server, route + "/status")
+        assert ">$0.00 committed</p>" in file_only and "$5.10" not in file_only
+    backend.store.close()
 
 
 def test_experiment_status_tracks_jobs_placement_and_sealed_clocks(tmp_path: Path) -> None:
