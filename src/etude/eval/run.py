@@ -670,6 +670,7 @@ class _GameStream:
 class _GameProcess:
     process: multiprocessing.context.SpawnProcess
     pipe: Connection
+    can_use_checkpoints: bool
     stream: _GameStream | None = None
     served: list[Playing] = field(default_factory=list)
     stopping: bool = False
@@ -796,18 +797,22 @@ def play_together(
             context = multiprocessing.get_context("spawn")
             grant_error: tuple[_GameProcess, OSError] | None = None
 
-            def spawn_one() -> _GameProcess:
+            def spawn_one(*, can_use_checkpoints: bool) -> _GameProcess:
+                bus = placement.bus if can_use_checkpoints else None
+                threads = placement.code_threads
+                if bus is not None:
+                    threads = placement.inference_threads if bus == "local" else 1
                 parent, child_pipe = context.Pipe()
                 process = context.Process(
                     target=run_game_process,
                     args=(child_pipe, owned),
                     kwargs={
-                        "threads": placement.inference_threads if placement.bus == "local" else 1,
-                        "agents": agent_address,
+                        "threads": threads,
+                        "agents": agent_address if bus == "socket" else None,
                         "checkout": checkout,
                         "build": agents.build,
-                        "load": agents.load if placement.bus == "local" else None,
-                        "checkpoint_bytes": placement.checkpoint_bytes,
+                        "load": agents.load if bus == "local" else None,
+                        "checkpoint_bytes": placement.checkpoint_bytes if bus == "local" else 0,
                         "max_batch": agents.max_batch,
                     },
                 )
@@ -818,7 +823,9 @@ def play_together(
                     raise
                 finally:
                     child_pipe.close()
-                return _GameProcess(process=process, pipe=parent)
+                return _GameProcess(
+                    process=process, pipe=parent, can_use_checkpoints=can_use_checkpoints
+                )
 
             def attribute_failure(child: _GameProcess) -> None:
                 nonlocal failed_owner
@@ -843,18 +850,29 @@ def play_together(
             def assign_ready() -> dict[int, int]:
                 nonlocal stopping
                 started_targets: dict[int, int] = {}
-                idle = deque(
+                idle = [
                     child
                     for child in live
                     if child.stream is None and not child.stopping and not child.pipe.closed
-                )
+                ]
                 # Replanning can lower the cap while existing children finish.
-                available = max(0, placement.processes - len(live)) + len(idle)
+                spawnable = max(0, placement.processes - len(live))
+                available = spawnable + len(idle)
                 if not available:
                     return started_targets
                 if stopping or not any(each.pending for each in queues):
                     stop_idle(idle)
                     return started_targets
+                idle_checkpoint = deque(child for child in idle if child.can_use_checkpoints)
+                idle_code = deque(child for child in idle if not child.can_use_checkpoints)
+                checkpoint_spawns = min(
+                    spawnable,
+                    max(
+                        0,
+                        placement.checkpoint_processes
+                        - sum(child.can_use_checkpoints for child in live),
+                    ),
+                )
                 serving: Counter[int] = Counter()
                 unfed: Counter[int] = Counter()
                 total_held: Counter[int] = Counter()
@@ -877,6 +895,7 @@ def play_together(
                     ],
                     agents.max_batch,
                     available=available,
+                    checkpoint_slots=len(idle_checkpoint) + checkpoint_spawns,
                 )
                 specs: dict[int, Assign] = {}
                 for index, count in Counter(assignments).items():
@@ -899,11 +918,22 @@ def play_together(
                         uses_checkpoints=each.uses_checkpoints,
                     )
                     started_targets[key] = target
-                for index in assignments:
-                    if idle:
-                        child = idle.popleft()
+                # Reserve compatible idle children before code-only streams reuse them.
+                for index in sorted(
+                    assignments, key=lambda index: not specs[index].uses_checkpoints
+                ):
+                    needs_checkpoints = specs[index].uses_checkpoints
+                    ready = idle_checkpoint if needs_checkpoints else idle_code or idle_checkpoint
+                    if ready:
+                        child = ready.popleft()
                     else:
-                        child = spawn_one()
+                        # Keep enough children eligible for checkpoint work even when
+                        # a code-only stream takes the first assignment on that slot.
+                        can_use_checkpoints = needs_checkpoints or (
+                            len(live) + checkpoint_spawns == placement.processes
+                        )
+                        child = spawn_one(can_use_checkpoints=can_use_checkpoints)
+                        checkpoint_spawns -= can_use_checkpoints
                         live.append(child)
                     send(child, specs[index])
                     child.stream = _GameStream(playing=queues[index])

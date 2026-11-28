@@ -26,11 +26,12 @@ failure recovery requires.
   Multiple `async def play` matches share one `asyncio` event loop per game
   process; blocking the loop without awaiting stalls the other games in that
   process until the run deadline. Checkpoint workloads with a declared,
-  detected CUDA or Metal accelerator and multiple game processes use one
-  shared agent process. Other checkpoint workloads use direct inference in
-  each game process. Your loader must honor the thread environment and owns
-  device selection and GPU memory residency. If a game process crashes during
-  play, queued and in-flight matches are recorded as retryable failures.
+  detected CUDA or Metal accelerator and multiple checkpoint game processes
+  use one shared agent process. Other checkpoint workloads use direct inference
+  in the game processes assigned checkpoint work. Your loader must honor the
+  thread environment and owns device selection and GPU memory residency. If a
+  game process crashes during play, queued and in-flight matches are recorded
+  as retryable failures.
   Tournaments that already finished or failed keep their status.
 - Direct inference isolates loaded models on the inference thread, but a game
   module that defines `load` (or imports the same stateful module) still shares

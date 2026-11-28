@@ -55,6 +55,7 @@ from etude.eval.match import environment
 from etude.eval.query import _kept_path, statsdb
 from etude.eval.records import Code, Config, Match, RoundRobin, checkpoint_player
 from etude.eval.resources import (
+    THREAD_VARIABLES,
     Accelerator,
     Device,
     Inference,
@@ -807,7 +808,7 @@ def test_place_allocates_the_remaining_accelerator_processes_to_streaming(
     plan = place(queues, loader=Agents(load=load, max_batch=32).plain(None))
     assert plan.bus == "socket"
     assert plan.processes == 15
-    assert plan.assignments(queues, 32, available=plan.processes) == (0, 1) * 7 + (0,)
+    assert plan.assignments(queues, 32, available=15, checkpoint_slots=15) == (0, 1) * 7 + (0,)
 
 
 def test_code_only_and_cpu_streaming_do_not_probe_gpu(
@@ -822,6 +823,8 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
     assert place((TournamentQueue(6),), loader=AgentLoader()) == Placement(
         bus=None,
         processes=4,
+        checkpoint_processes=0,
+        code_threads=1,
         inference_threads=0,
         checkpoint_bytes=0,
         reason="no loader",
@@ -832,6 +835,8 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
     ) == Placement(
         bus=None,
         processes=4,
+        checkpoint_processes=0,
+        code_threads=1,
         inference_threads=0,
         checkpoint_bytes=0,
         reason="no loader",
@@ -846,26 +851,42 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
     ) == Placement(
         bus="local",
         processes=1,
+        checkpoint_processes=1,
+        code_threads=4,
         inference_threads=3,
         checkpoint_bytes=8 * 1024**3,
         reason="cpu-only loader",
     )
 
 
-def test_direct_checkpoint_budget_excludes_code_only_streams(
+@pytest.mark.parametrize(
+    ("code_matches", "processes", "code_threads", "inference_threads"),
+    [(15, 15, 1, 1), (1, 3, 5, 9)],
+)
+def test_checkpoint_process_cap_leaves_room_for_code_only_streams(
     monkeypatch: pytest.MonkeyPatch,
+    code_matches: int,
+    processes: int,
+    code_threads: int,
+    inference_threads: int,
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
     queues = (
-        TournamentQueue(1, uses_checkpoints=True),
-        TournamentQueue(15, streaming=True),
+        TournamentQueue(10, uses_checkpoints=True),
+        TournamentQueue(code_matches, streaming=True),
     )
-    loader = Agents(load=load, devices=("cpu",)).plain(None)
+    loader = Agents(load=load, max_batch=2).plain(None)
     placement = place(queues, loader=loader)
-    assert placement.processes == 16
+    assert placement.bus == "socket"
+    assert placement.processes == processes
+    assert placement.checkpoint_processes == 2
+    assert placement.code_threads == code_threads
+    assert placement.inference_threads == inference_threads
     assert placement.checkpoint_bytes == 8 * 1024**3
-    assert placement.assignments(queues, loader.max_batch, available=16) == (0,) + (1,) * 15
+    assert placement.assignments(
+        queues, loader.max_batch, available=processes, checkpoint_slots=2
+    ) == (0, 1, 0) + (1,) * (processes - 3)
 
 
 @pytest.mark.parametrize("shared_agents", [False, True], indirect=True)
@@ -1875,7 +1896,7 @@ def build_loader_fixture(player: object, leaves: Mapping[str, Forward]) -> objec
 
 @pytest.mark.parametrize(
     ("shared_agents", "broken"),
-    [(False, True), (True, True), (True, False)],
+    [(False, True), (True, True), (True, False), (False, False)],
     indirect=["shared_agents"],
 )
 def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
@@ -1922,6 +1943,9 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
         assert [
             result.played for result in hold_group(group(code_only, model), directory=tmp_path)
         ] == [3, 2]
+        if not shared:
+            [report] = _game_reports(tmp_path / "grouped/artifacts/agents")
+            assert report.tournaments == ("code-only", "models")
     else:
         sibling = job("more-models", agents, games=2)
         with pytest.raises(EtudeError, match="eval_startup_failed: .*fixture loader import"):
@@ -1944,6 +1968,58 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
             ("code-only",),
             ("code-only",) if shared else ("models", "code-only"),
         ]
+
+
+@pytest.mark.parametrize(
+    ("device", "code_games", "model_names"),
+    [("no accelerator detected", 15, ("first", "second")), ("cuda", 8, ("first",))],
+    ids=["direct-cache-cap", "cuda-single-checkpoint-process"],
+)
+def test_mixed_group_keeps_code_slots_outside_checkpoint_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    device: Inference,
+    code_games: int,
+    model_names: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: device)
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 16 * 1024**3)
+    wait_for_games(monkeypatch, processes=code_games + 1)
+    agents = Agents(load=load, build=build_loader_fixture, memory_gb=4, max_batch=2)
+    # Inject checkpoint byte lengths while the loader reads the ordinary tiny fixture.
+    players = []
+    for name in ("left", "right"):
+        ref = checkpoint(name).checkpoint
+        artifact = ref.artifact.model_copy(update={"size_bytes": 1536 * 1024**2})
+        players.append(checkpoint_player(ref.model_copy(update={"artifact": artifact})))
+    code = EvalJob(
+        tournament=tournament("code", games=code_games),
+        enter=(Code(name="left"), Code(name="right")),
+        play=plain,
+        agents=agents,
+        repo=None,
+        max_hours=0.1,
+    )
+    models = [
+        job(name, agents).model_copy(update={"enter": tuple(players)}) for name in model_names
+    ]
+    selected = group(code, *models)
+    results = hold_group(selected, directory=tmp_path)
+    assert [result.played for result in results] == [code_games] + [1] * len(models)
+    artifacts = tmp_path / "grouped/artifacts/agents"
+    reports = _game_reports(artifacts)
+    assert len(reports) == code_games + 1
+    [owner] = [report for report in reports if report.tournaments != ("code",)]
+    assert owner.tournaments == model_names
+    assert owner.matches == len(models)
+    assert owner.bus.calls > 0 and owner.bus.wire_bytes == 0
+    assert all(report.bus.calls == 0 for report in reports if report.pid != owner.pid)
+    assert not (artifacts / "batches.json").exists()
+    [batch_file] = artifacts.glob("batches-*.json")
+    assert sum(batch["loads"] for batch in json.loads(batch_file.read_bytes())) == 2
+    with statsdb("grouped", tmp_path) as db:
+        assert db.sql("select count(*) from scores").fetchone() == (code_games + 2 * len(models),)
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["play", "play_many"])
@@ -4058,6 +4134,33 @@ def test_code_only_play_many_group_runs_without_bus(
     assert {report.tournaments for report in reports} == {("first",), ("second",)}
     assert sum(report.matches for report in reports) == 4
     assert all(report.bus.calls == 0 for report in reports)
+
+
+async def code_only_thread_slots(
+    matches: MatchStream[VectorRules],
+) -> AsyncIterator[tuple[Match[VectorRules], Tables]]:
+    [(match, _)] = await matches.take(1)
+    [threads] = {int(os.environ[name]) for name in THREAD_VARIABLES}
+    yield match, {"vector_scores": [{"seat": 0, "score": threads}]}
+
+
+def test_single_code_only_stream_gets_the_hosts_thread_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 16)
+    code = EvalJob(
+        tournament=RoundRobin(
+            name="threads", environment=environment("grouped"), config=VectorRules(), games=1
+        ),
+        enter=(Code(name="left"), Code(name="right")),
+        play_many=code_only_thread_slots,
+        repo=None,
+        max_hours=0.1,
+    )
+    [result] = hold_group(group(code), directory=tmp_path)
+    assert result.played == 1
+    with statsdb("grouped", tmp_path) as db:
+        assert db.sql("select score from vector_scores").fetchall() == [(16,)]
 
 
 @pytest.mark.parametrize("shared_agents", [False], indirect=True)

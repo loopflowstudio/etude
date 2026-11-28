@@ -278,21 +278,23 @@ count. `play` is an async match function. `play_many` is an async generator
 that takes matches for free slots and yields each outcome with its match object.
 Sampling belongs in game code, seeded from `match.seed`. Player
 wrappers are frozen author records; checkpoint leaves share loading and batches.
-The shared agent process or each direct game process holds checkpoint forwards;
-game processes build wrappers and play; say neither "server", "worker" nor "policy"
-for any of these ("policy" is reserved for policy keys).
+The shared agent process or each checkpoint-capable direct game process holds
+checkpoint forwards. Game processes build wrappers and play. Say neither
+"server", "worker" nor "policy" for any of these ("policy" is reserved for policy keys).
 Etude sets the model-library thread environment before importing the checkpoint
 loading module. Direct game processes load through the same cache/eviction owner
 as shared inference and report failures to the parent even when play catches
 them. Loaders must honor their inference budget when configuring the library.
-Shared inference game processes keep one thread each.
+Game processes that call shared inference keep one thread each.
 `Agents.devices` declares loader capabilities in hardware terms (default
 `("cuda", "metal")`). Derive shared or direct inference from that declaration,
-detected hardware and the number of game processes. Probe without
+detected hardware and the number of checkpoint game processes. Probe without
 importing the loader or its framework. The loader owns placement and GPU memory.
-Shared inference leaves a core for the agent process when possible. Pending
-matches and remaining host memory bound the process count. Both play modes
-cap each checkpoint process's share at `max_batch` matches.
+Shared inference leaves a core for the agent process when possible and caps
+checkpoint game processes at `max_batch`. Pending matches and remaining host
+memory bound the total process count. Dedicated code-only game processes get
+an equal share of CPUs across planned game processes, with one thread minimum.
+Both play modes cap each checkpoint process's share at `max_batch` matches.
 Code-only `play` runs one match per process. On CPU, checkpoint `play_many`
 sizes for one process per `max_batch` matches, rounded up. On an accelerator
 it sizes for one process per `min(2, max_batch)` matches, rounded up. Both play

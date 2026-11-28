@@ -183,9 +183,10 @@ default devices. Use `("cuda",)` for a CUDA-only loader,
 `("metal",)` for an Apple GPU loader, or `("cpu",)` for direct inference
 without a probe. Etude drops `"cpu"` from mixed declarations.
 
-With a matching accelerator and multiple game processes, the games send
-pending calls to a shared agent process, which merges ready requests by checkpoint
-up to `max_batch` rows and writes observations to `artifacts/agents/batches.json`.
+With a matching accelerator and multiple checkpoint game processes, the games
+send pending calls to a shared agent process. It merges ready requests by
+checkpoint up to `max_batch` rows and writes observations to
+`artifacts/agents/batches.json`.
 Both modes split oversized requests with one input per row and return one
 ordered reply. With direct inference, each game process that uses checkpoints
 keeps its own cache and gets a share of the checkpoint allowance (half of host
@@ -195,8 +196,9 @@ Pending matches, CPUs and available host memory bound the game process count.
 An async `play` panel can use multiple game processes even when its pending
 matches fit in one inference batch. In both play modes, a checkpoint tournament
 gives each process its current match share, capped at `max_batch`.
-Shared inference caps the number of game processes at `max_batch` and leaves
-a core for the agent process when possible. The startup line shows the
+Shared inference caps the number of checkpoint game processes at `max_batch`
+and leaves a core for the agent process when possible. Code-only tournaments
+can fill the remaining game process slots. The startup line shows the
 inference mode and its reason, process and thread counts, initial matches
 per process for `play`, and initial `target_matches` for `play_many`.
 
@@ -214,16 +216,18 @@ ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 
 Etude can run several copies of `play_many` in separate game processes. Each
 generator asks for matches from the same tournament queue. Etude plans one
-process per pending code-only match. For direct checkpoint inference it plans
-one process per `max_batch` pending matches, rounded up. The host budget caps
-both. Tournaments can use processes freed by siblings as their queues finish.
+process per pending code-only match. For checkpoint tournaments it plans one
+process per `max_batch` pending matches on CPU or per `min(2, max_batch)` matches
+on a matching accelerator, rounded up. The host budget caps both. Tournaments
+can use compatible processes freed by siblings as their queues finish.
 Etude counts active processes awaiting matches toward
 pending demand before starting more. A freed dedicated slot goes to the
 tournament with unmet demand and the fewest active processes.
 
-In direct mode, Etude sets each game process's model and BLAS thread environment
-variables (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, etc.)
-before author modules are imported.
+Etude sets thread environment variables such as `OMP_NUM_THREADS` and
+`OPENBLAS_NUM_THREADS` before importing author modules. Dedicated code-only
+processes divide the host CPU count by the planned game process count, rounded
+down with a floor of one thread.
 
 For engines that step many games together and collate observations themselves,
 write an async generator `play_many(matches)` instead of `play(match, agents)`:
@@ -376,8 +380,8 @@ Grouped `play` and `play_many` tournaments share a process budget and the
 
 | Placement | Inference transport |
 |---|---|
-| Declared CUDA or Metal accelerator detected and more than one game process | One shared agent process over a private Unix socket. Its checkpoint cache serves every tournament. |
-| One game process or no matching accelerator | A direct inference thread and checkpoint cache in each game process. Each process can reuse loaded checkpoints across tournament queues. |
+| Declared CUDA or Metal accelerator detected and more than one checkpoint game process | One shared agent process over a private Unix socket. Its checkpoint cache serves every checkpoint tournament. |
+| One checkpoint game process or no matching accelerator | A direct inference thread and cache in each process assigned checkpoint work. It can reuse loaded checkpoints across tournament queues. |
 | No checkpoint loader or no checkpoints | Game processes only. |
 
 ## Results and retry

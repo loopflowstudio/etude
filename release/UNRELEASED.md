@@ -158,10 +158,10 @@ A pass hands down compatible eval jobs as one run on one machine.
 An eval job may declare `agents=Agents(load=..., build=...)`. You write the
 game as `async def play(match, agents)` or as a streaming `play_many(matches)`
 async generator. `load(checkpoint)` returns a deterministic model forward.
-Etude shares checkpoint inference across multiple game processes on declared,
-detected NVIDIA or Apple Silicon hardware (native arm64 Python). Direct game
-processes cache their own forwards on dedicated inference threads and pass
-C-contiguous NumPy input arrays without copying.
+Etude shares checkpoint inference across multiple checkpoint game processes
+on declared, detected NVIDIA or Apple Silicon hardware (native arm64 Python).
+Direct game processes cache their forwards on dedicated inference threads and
+pass C-contiguous NumPy input arrays without copying.
 The forward returns one output per input, in order, independently of batch
 composition. Your game owns sampling, seeded from `match.seed`; player-record
 fields describe greedy/sample choice and temperature. The build hook returns

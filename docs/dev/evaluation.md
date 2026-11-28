@@ -134,21 +134,20 @@ with evaluating(
   `Seating` makes one match per config. Seat swaps belong
   inside `play`. Group `all` holds every seat; a player may sit in two seats.
 - **Game processes and placement.** `Placement` owns the group's process
-  layout, checkpoint bytes per inference owner and startup line. The
+  layout, checkpoint process count, bytes per cache and startup line. The
   checkpoint reservation is `Agents.memory_gb` or half of host memory.
   - Shared inference (`bus="socket"`) requires a declared, detected CUDA or
-    Metal accelerator and more than one game process. Each game process gets
-    one thread. The agent process gets the remaining cores and the full
-    checkpoint reservation. Both accelerators cap the number of game processes
-    at `max_batch`.
-  - In direct inference (`bus="local"`), each process can serve the tournament
-    queues in turn and keeps its cache across streams. Processes that can hold
-    a direct cache share the checkpoint reservation. Direct copies use
-    `max(1, (cpus - processes) // processes)` inference threads each.
-    Process count is capped so each cache can fit the
-    largest pending match's known checkpoint bytes, with a one-process floor.
-  - Code-only games (`bus=None`) use one thread per game process and skip the
-    accelerator probe.
+    Metal accelerator and more than one checkpoint game process. Each
+    checkpoint game process gets one thread. The agent process gets the
+    remaining cores and the full checkpoint reservation. `max_batch` caps the
+    number of checkpoint game processes.
+  - In direct inference (`bus="local"`), checkpoint-capable processes keep
+    their caches across streams and share the checkpoint reservation. Their
+    count is capped so each cache can fit the largest pending match's known
+    checkpoint bytes, with a one-process floor. They divide the remaining
+    cores for inference, with at least one thread per process.
+  - Dedicated code-only processes use `max(1, cpus // processes)` threads.
+    A group with no checkpoint work (`bus=None`) skips the accelerator probe.
 
   Each game process has one event loop and serves one assigned tournament
   stream at a time. Async `play` flushes forwards on a zero-delay loop
@@ -162,7 +161,8 @@ with evaluating(
   the callback. Active streams without held matches already cover part of the
   pending demand. A free process goes to the tournament with unmet demand and
   the fewest active processes.
-  Existing processes take new assignments before Etude spawns more. Each
+  Compatible idle processes take new assignments before Etude spawns more.
+  Checkpoint streams take checkpoint-capable slots first. Each
   `play_many` generator submits forwards on the call and requests matches for
   its free slots.
   Both play modes use the same share calculation for targets and grants. The
