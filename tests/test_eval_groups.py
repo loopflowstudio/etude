@@ -866,7 +866,7 @@ def test_group_execution_respects_declared_agent_memory(
     assert (
         f"shared inference for one, two, three ({device}); "
         f"{expected_processes} game {'process' if expected_processes == 1 else 'processes'}, "
-        "play (initial target_matches=1); "
+        "play (up to 1 matches/process); "
         f"{expected_threads} inference {'thread' if expected_threads == 1 else 'threads'}"
         in capfd.readouterr().err
     )
@@ -946,7 +946,7 @@ def test_agent_devices_control_grouping_and_execution(
     ] == [1, 1]
     assert (
         "etude: agents: direct inference for tuned, tuned_peer (cpu-only loader); "
-        "2 game processes, play (initial target_matches=1); 1 inference thread each"
+        "2 game processes, play (up to 1 matches/process); 1 inference thread each"
         in capfd.readouterr().err
     )
     assert not (direct_dir / "grouped/artifacts/agents/batches.json").exists()
@@ -2062,12 +2062,12 @@ def test_inference_budgets_follow_started_processes(
     log = capfd.readouterr().err
     if shared:
         assert len(reports) == 6
-        assert "6 game processes, play (initial target_matches=1)" in log
+        assert "6 game processes, play (up to 1 matches/process)" in log
         assert "2 inference threads" in log
         assert set(json.loads((artifacts / "threads.json").read_text()).values()) == {"2"}
     else:
         assert len(reports) == 2
-        assert "2 game processes, play (initial target_matches=3)" in log
+        assert "2 game processes, play (up to 3 matches/process)" in log
         assert [r.local_loads for r in reports] == [int(r.matches > 0) for r in reports]
 
 
@@ -2150,7 +2150,7 @@ def test_code_only_play_in_a_shared_group_uses_one_match_and_no_agent_socket(
     results = hold_group(group(code_only, job("models", agents)), directory=tmp_path)
     assert [result.played for result in results] == [3, 1]
     log = capfd.readouterr().err
-    assert "2 game processes, play (initial target_matches=1)" in log
+    assert "2 game processes, play (up to 1 matches/process)" in log
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
     assert sum(report.requests for report in reports if report.tournament == "models") == 2
 

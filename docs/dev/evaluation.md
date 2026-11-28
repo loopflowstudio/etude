@@ -147,8 +147,8 @@ with evaluating(
   Inference threads use the count of processes started for the panel. Direct
   checkpoint memory is shared by the processes that load checkpoints. A new
   group of direct caches can divide that memory again after the previous
-  caches exit. The startup line gives the initial `target_matches` for each
-  play mode. `play` refills to its current share as peers finish.
+  caches exit. The startup line gives the matches each `play` process may
+  hold and the initial `target_matches` for `play_many`. `play` refills to its current share as peers finish.
   Both play modes request grants after loading and setting up the callback.
   Grants share unfinished matches across processes, accounting for matches
   already held and pending work for empty processes. An empty process that

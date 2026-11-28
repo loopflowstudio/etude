@@ -197,7 +197,8 @@ In both play modes, a checkpoint tournament gives each process its current
 share of matches, capped at `max_batch` in either inference mode. Shared
 inference leaves a core for the agent process when possible.
 The startup line shows the process and thread counts, the inference mode and
-its reason, and the initial `target_matches` for each play mode.
+its reason, how many matches each `play` process may hold, and the initial
+`target_matches` for `play_many`.
 
 Choose tensor placement in `load` and honor Etude's thread environment there.
 Keep model imports in the loading module so shared game processes stay light.

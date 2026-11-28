@@ -1019,7 +1019,9 @@ def _log_execution(
         )
         if targets:
             hint = str(targets[0]) if len(targets) == 1 else f"{targets[0]}–{targets[-1]}"
-            capacities.append(f"{name} (initial target_matches={hint})")
+            label = "initial target_matches=" if streaming else "up to "
+            unit = "" if streaming else " matches/process"
+            capacities.append(f"{name} ({label}{hint}{unit})")
     capacity = "; ".join(capacities)
     if plan.inference in ("no loader", "no checkpoints"):
         print(f"etude: {process_count}, {capacity}", file=sys.stderr, flush=True)

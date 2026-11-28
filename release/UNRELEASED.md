@@ -184,11 +184,10 @@ match duration. Without a rental target, the run waits in the pool's queue
   Import `MatchStream` from `etude.eval.game`. Remove `max_delay_seconds` from
   `Agents`. Ready requests flush immediately.
 - **Remove `workers=`** from `EvalJob(...)` and `evaluating(...)`; it is
-  refused. Etude sizes processes from CPU, memory and pending work. For
-  `play`, shared inference divides `max_batch` across game processes using
-  checkpoints and rounds up. It leaves a core for the agent process when
-  possible. Direct checkpoint inference allows up to `max_batch` matches per
-  process. For `play_many`, use `matches.target_matches` to size the game pool,
+  refused. Etude sizes processes from CPU, memory and pending work, and
+  leaves a core for the shared agent process when possible. In a checkpoint
+  tournament each game process holds its fair share of unfinished matches,
+  capped at `max_batch`, in either inference mode. For `play_many`, use `matches.target_matches` to size the game pool,
   request matches as slots free up, and keep stepping held matches after an
   empty grant.
 - **Guard Python scripts that play.** `evaluating(...)` without `workers=`
