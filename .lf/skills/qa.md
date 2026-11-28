@@ -287,7 +287,10 @@ keeps the completed prefix; changing config or base seed changes match keys.
 - Interrupting `etude eval` with SIGINT exits 0 with no summary line; the
   next plain `etude eval` plays only the unfinished matches. Drive it with a
   Python driver that reads output on a thread and sends SIGINT after N
-  `matches played` lines. Read results with `statsdb(EXPERIMENT).sql(...)`;
+  `matches played` lines. A fixed sleep in async `play` finishes every match
+  together (all are in flight at once), so the signal lands after the last;
+  sleep `Random(match.seed).uniform(1, 25)` so results trickle in.
+  Streaming games use `run.play_many(play_many, agents=...)` the same way. Read results with `statsdb(EXPERIMENT).sql(...)`;
   `matches` has `run, match, state, retry, error`, `scores` has
   `seat, score, run, match`.
 - To measure Manabot's real `Prepared`, run `uv run --no-sync python -I`
