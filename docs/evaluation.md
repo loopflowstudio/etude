@@ -134,7 +134,9 @@ explicitly.
 writing a `build` hook. `fn` is an importable top-level `def` or `async def`
 with `ModelForward`'s contract (a list of inputs in, a list of outputs of the
 same length and order out). `fn` is excluded from serialization, identity and
-equality. `Code.version` defaults to the digest of `fn`'s defining file. Passing
+equality, so `Code(name="fair", fn=fair) == Code(name="fair")`. Matches are
+keyed by the baseline's name and config: rename it when `fn` changes what it
+answers, or its stored matches are reused. Passing
 `Code(config=..., fn=...)`, putting `Code(fn=...)` inside `compose()`, or
 binding two different functions to the same `Code` key is refused at
 declaration. Use `Code(name=..., config=...)` with `Agents(build=...)` for
