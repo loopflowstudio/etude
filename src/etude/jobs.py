@@ -69,7 +69,7 @@ from etude.eval.records import (
     Seat,
     Seating,
     TournamentRun,
-    as_seat,
+    as_opponents,
     assemble,
     code_functions,
     digest,
@@ -743,13 +743,8 @@ class EvalJob(Job):
         )
         world = environment(game)
         name = value.get("name")
-        selected: tuple[Opponent, ...] = (
-            tuple(opponents)
-            if isinstance(opponents, Sequence) and not isinstance(opponents, (str, bytes))
-            else (opponents,)
-        )
         seatings = _seatings(
-            tuple(as_seat(player) for player in selected),
+            as_opponents(opponents),
             config=game_config(kind, config),
             games=games,
             base_seed=value.get("base_seed", 0),

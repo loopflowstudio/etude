@@ -553,27 +553,25 @@ if __name__ == "__main__":
 - **`experiment.arena(*, play=... | play_many=..., agents=..., measure=None, config=..., games=..., base_seed=0, environment=None)`**
   binds the game and an `etude.Environment` (default `etude.environment(play)`)
   to the experiment. `config` defaults to the default instance of `play`'s
-  `Match[Rules]` annotation. Arenas share the experiment's listing and add their
-  own results to it. Repeated scores use that listing.
+  `Match[Rules]` annotation. All arenas in an experiment share its listing
+  and add their completed runs to it.
 - **`arena.score(player, vs, *, games=None, measure=None, retry_failed=False)`**
-  accepts a checkpoint (`run.final`), `Code` or composed player in either seat,
-  with `vs` as one opponent or a sequence of opponents. It builds explicit
-  matches `(player, opponent)` for indices `0..games-1`, reuses any already
-  delivered in that environment (including matches played by `Benchmark` or
-  `RoundRobin` tournaments), plays only the missing matches in a standalone
-  eval run, and returns `etude.MatchScore(value, interval, matches, played, reused)`
-  measuring seat 0 and groups that include it, with a whole-match bootstrap
-  interval. Pass `measure=` here or set a default when you create the arena.
-  If the score names a missing table or column, the error lists the available
-  tables or columns. Fix the measurement and score again to reuse the completed
-  matches. Ctrl-C raises `etude.Stopped` after in-flight matches finish.
-  Re-run the script to continue scoring.
-  When all matches are delivered, the call returns with `played=0` without
-  spawning game processes. It replays retryable failures automatically. For
-  other failures, it raises with the failure count and first error. Pass
-  `retry_failed=True` to replay those too. Changing `vs` across iterations
-  schedules the exact pairings requested. Results appear in `etude report`
-  under matches outside tournaments.
+  takes a checkpoint, `Code` or composed player in either seat. Give one opponent
+  or a sequence with `vs=`. For each pair it requests indices `0..games-1` and
+  reuses matches already delivered in the environment, including tournament
+  matches. It plays missing matches in a standalone eval run. When all are
+  available, it returns with `played=0` and starts no game processes.
+
+  The returned `MatchScore` counts `matches`, `played` and `reused`. Its
+  `value` measures seat 0 and groups containing that seat. Its `interval`
+  resamples whole matches. Set `measure=` on the arena or the call. A missing
+  table or column error lists the available names. Correct the measure and
+  call again to score the same results.
+
+  Ctrl-C raises `etude.Stopped` after in-flight matches finish. Re-run the
+  script to continue. Retryable failures replay automatically. Other failures
+  report their count and first error and require `retry_failed=True` to replay.
+  Standalone results appear under matches outside tournaments in `etude report`.
 - **Inside `with etude.track()`:** calling `arena.score` during a local training
   run writes a standalone eval run with its own identity and progress. Pass
   the checkpoint from `run.checkpoint(path)` directly to `arena.score` after

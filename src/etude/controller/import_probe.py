@@ -24,18 +24,16 @@ class ImportProbe(Record):
     location: SourceLocation
 
     @property
-    def functions(self) -> tuple[Path, Function, Function | None, tuple[Function, ...]]:
+    def functions(self) -> tuple[Function, ...]:
         """Each callable must resolve, even when its module was checked for another job."""
-        return self.checkout, self.play, self.build, self.code
+        hooks = (self.build,) if self.build is not None else ()
+        return (self.play, *hooks, *self.code)
 
 
 def _check(game: ImportProbe) -> Issue | None:
     with ImportTracker() as imports:
-        game.play.load(game.checkout)
-        if game.build is not None:
-            game.build.load(game.checkout)
-        for code in game.code:
-            code.load(game.checkout)
+        for function in game.functions:
+            function.load(game.checkout)
         imports.capture_loaded()
         measured = imports.report(game.play.module)
     if (warning := measured.warning()) is None:

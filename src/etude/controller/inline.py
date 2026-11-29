@@ -32,6 +32,8 @@ from etude.eval.records import (
     Match,
     Opponent,
     Player,
+    Seat,
+    as_opponents,
     as_seat,
     resolve_player,
 )
@@ -91,19 +93,16 @@ class Experiment:
     def _evals(self) -> StoredRuns:
         return StoredRuns.read(self.name, self._listing)
 
-    def _remember(self, root: Path) -> RunListing:
-        """Replace the files of one written run without re-listing the source."""
-        prefix = root.relative_to(self.directory).as_posix() + "/"
+    def _include_arena_run(self, address: str) -> None:
+        """Add a freshly allocated arena run without re-listing the experiment."""
         added = {
-            prefix + name: version for name, version in DirectoryStorage(root).versions("").items()
+            f"{address}/{name}": version
+            for name, version in DirectoryStorage(self.directory / address).versions("").items()
         }
-        files = {
-            key: version
-            for key, version in self._listing.objects.items()
-            if not key.startswith(prefix)
-        }
-        self._listing = RunListing(self._storage, files | added, known=self._declarations)
-        return RunListing(self._storage, added)
+        self._evals.add_standalone(RunListing(self._storage, added))
+        self._listing = RunListing(
+            self._storage, {**self._listing.objects, **added}, known=self._declarations
+        )
 
     def _invalidate_listing(self) -> None:
         self.__dict__.pop("_listing", None)
@@ -235,9 +234,8 @@ class Arena:
         if measurement is None:
             raise ValueError("give measure= on arena.score() or experiment.arena()")
         _score_columns(measurement.table, measurement.value, measurement.per)
-        subject = self._player(player)
-        given = vs if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)) else (vs,)
-        opponents = tuple(self._player(opponent) for opponent in given)
+        subject = self._player(as_seat(player))
+        opponents = tuple(self._player(seat) for seat in as_opponents(vs))
         if not opponents:
             raise ValueError("vs= needs at least one opponent")
         code = _eval_code((subject, *opponents), self._agents)
@@ -250,11 +248,9 @@ class Arena:
         )
         results = self._experiment._evals.environment_results(self.environment.identity)
         plan = results.plan(matches)
-        retry = {match.key for match in plan.retry}
-        failed = tuple(match for match in plan.failed if match.key not in retry)
-        if failed and not retry_failed:
+        if not retry_failed and (failed := plan.permanent_failures):
             _raise_failed(results, failed)
-        pending = (*plan.new, *failed)
+        pending = plan.pending(retry_failed=retry_failed)
         played = 0
         if pending:
             try:
@@ -283,8 +279,7 @@ class Arena:
             reused=len(plan.delivered),
         )
 
-    def _player(self, given: Opponent) -> Player:
-        player = as_seat(given)
+    def _player(self, player: Seat) -> Player:
         if not isinstance(player, (CheckpointPlayer, Code, Composition)):
             raise EtudeError("match_player_has_unresolved_checkpoint", 422)
         return resolve_player(player, (), experiment=self._experiment.name)
@@ -319,9 +314,7 @@ class Arena:
             except Terminated as error:
                 raise Stopped(str(error)) from error
             finally:
-                experiment._evals.add_standalone(
-                    experiment._remember(experiment.directory / address)
-                )
+                experiment._include_arena_run(address)
 
 
 def _game_count(games: int) -> int:

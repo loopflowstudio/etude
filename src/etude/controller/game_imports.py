@@ -21,10 +21,10 @@ from etude.controller.import_probe import ImportProbe
 def check_game_imports(games: Iterable[ImportProbe]) -> Iterator[Issue]:
     seen = set()
     for game in games:
-        functions = game.functions
-        if functions in seen:
+        key = (game.checkout, game.functions)
+        if key in seen:
             continue
-        seen.add(functions)
+        seen.add(key)
         if (issue := _check_game_imports(game)) is not None:
             yield issue
             if issue.severity == "error":

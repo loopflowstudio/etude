@@ -4,46 +4,41 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from etude.checkpoints import CheckpointRecord as CheckpointRecord
-    from etude.checkpoints import CheckpointRef as CheckpointRef
-    from etude.controller.inline import Arena as Arena
-    from etude.controller.inline import Experiment as Experiment
-    from etude.controller.inline import MatchScore as MatchScore
-    from etude.errors import RetryRequested as RetryRequested
-    from etude.eval.agents import Forward as Forward
-    from etude.eval.agents import ForwardError as ForwardError
-    from etude.eval.agents import ModelForward as ModelForward
-    from etude.eval.game import MatchStream as MatchStream
-    from etude.eval.match import environment as environment
-    from etude.eval.query import Estimate as Estimate
-    from etude.eval.query import compare as compare
-    from etude.eval.query import statsdb as statsdb
-    from etude.eval.records import Benchmark as Benchmark
-    from etude.eval.records import CheckpointPlayer as CheckpointPlayer
-    from etude.eval.records import CheckpointSlot as CheckpointSlot
-    from etude.eval.records import Code as Code
-    from etude.eval.records import Composition as Composition
-    from etude.eval.records import Environment as Environment
-    from etude.eval.records import Match as Match
-    from etude.eval.records import RoundRobin as RoundRobin
-    from etude.eval.records import Seat as Seat
-    from etude.eval.records import Seating as Seating
-    from etude.eval.records import checkpoint_player as checkpoint_player
-    from etude.eval.records import compose as compose
-    from etude.eval.result import Result as Result
-    from etude.eval.result import Tables as Tables
-    from etude.jobs import Agents as Agents
-    from etude.jobs import EvalJob as EvalJob
-    from etude.jobs import ExperimentState as ExperimentState
-    from etude.jobs import TrainingJob as TrainingJob
-    from etude.jobs import TrainingRunSummary as TrainingRunSummary
-    from etude.jobs import continue_from as continue_from
-    from etude.records import Record as Record
-    from etude.report import Report as Report
-    from etude.report import Score as Score
-    from etude.spec import Until as Until
-    from etude.stopping import Stopped as Stopped
-    from etude.train.tracking import track as track
+    from etude.checkpoints import CheckpointRecord, CheckpointRef
+    from etude.controller.inline import Arena, Experiment, MatchScore
+    from etude.errors import RetryRequested
+    from etude.eval.agents import Forward, ForwardError, ModelForward
+    from etude.eval.game import MatchStream
+    from etude.eval.match import environment
+    from etude.eval.query import Estimate, compare, statsdb
+    from etude.eval.records import (
+        Benchmark,
+        CheckpointPlayer,
+        CheckpointSlot,
+        Code,
+        Composition,
+        Environment,
+        Match,
+        RoundRobin,
+        Seat,
+        Seating,
+        checkpoint_player,
+        compose,
+    )
+    from etude.eval.result import Result, Tables
+    from etude.jobs import (
+        Agents,
+        EvalJob,
+        ExperimentState,
+        TrainingJob,
+        TrainingRunSummary,
+        continue_from,
+    )
+    from etude.records import Record
+    from etude.report import Report, Score
+    from etude.spec import Until
+    from etude.stopping import Stopped
+    from etude.train.tracking import track
 
 __all__ = (
     "Agents",

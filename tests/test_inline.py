@@ -514,6 +514,23 @@ def test_arena_refuses_etude_records_that_are_not_players(tmp_path: Path, value:
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("versions", [[("a", 1), ("b", 1)], [("a", None), ("a", 1), ("a", 2)]])
+def test_arena_checks_checkpoint_contents_before_reusing_a_match_key(
+    tmp_path: Path, versions: list[tuple[str, int | None]]
+) -> None:
+    experiment = etude.Experiment("conflict", directory=tmp_path)
+    opponents = [
+        etude.CheckpointRef(
+            address="weights",
+            artifact=ArtifactRef(uri="weights", sha256=digit * 64, size_bytes=size),
+        )
+        for digit, size in versions
+    ]
+    with pytest.raises(EtudeError, match="checkpoint_key_conflict"):
+        experiment.arena(play=play, games=1, measure=MEASURE).score(ONE, vs=opponents)
+    assert not experiment.state().eval_runs
+
+
 def test_arena_refuses_a_missing_code_forward_before_opening_a_run(tmp_path: Path) -> None:
     experiment = etude.Experiment("guarded", directory=tmp_path / "runs")
     arena = experiment.arena(

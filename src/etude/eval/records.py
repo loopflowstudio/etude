@@ -1308,6 +1308,12 @@ def as_seat(value: Opponent) -> Seat:
     return _SEAT.validate_python(value)
 
 
+def as_opponents(vs: Opponent | Sequence[Opponent]) -> tuple[Seat, ...]:
+    # A misspelled string player should be diagnosed as one value.
+    given = vs if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)) else (vs,)
+    return tuple(as_seat(player) for player in given)
+
+
 def code_functions(players: Iterable[Seat], repo: Path | None = None) -> dict[str, Function]:
     """Keep executable code beside the game, outside portable player records."""
     found: dict[str, Function] = {}
@@ -1821,6 +1827,8 @@ def validate_checkpoints(checkpoints: Iterable[CheckpointRef]) -> None:
                 409,
                 detail=f"{checkpoint.key}: different contents at {a.uri} and {b.uri}",
             )
+        if a.size_bytes is None and b.size_bytes is not None:
+            found[checkpoint.key] = checkpoint
 
 
 def _checkpoint_refs(run: TournamentRun) -> Iterable[CheckpointRef]:

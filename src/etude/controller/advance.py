@@ -236,9 +236,7 @@ def advance(
             runs=stored,
             lines=policy_lines,
         )
-        new_matches = list(
-            {m.key: m for m in (*found.new, *(found.failed if retry_failed else ()))}.values()
-        )
+        new_matches = found.pending(retry_failed=retry_failed)
         pending = [match for match in new_matches if match.key not in running]
         done = TournamentDecision(
             tournament=recorded.tournament.name,

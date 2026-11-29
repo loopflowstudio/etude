@@ -170,15 +170,12 @@ def evaluating(
         )
         asked = _called(added, experiment=experiment, on_the_go=on_the_go, lines=lines, runs=runs)
         added, so_far = asked.recorded, asked.played
-        every = [*(each.match for each in so_far.delivered), *so_far.failed, *so_far.new]
-        delivered = {each.match.key for each in so_far.delivered}
-        pending = [
-            match
-            for match in ordered(
-                sorted({m.key: m for m in every}.values(), key=lambda match: match.key)
-            )
-            if match.key not in delivered
-        ]
+        delivered = {each.match.key: each.match for each in so_far.delivered}
+        # Keep the tournament's checkpoint order when resuming part of its schedule.
+        every = sorted(
+            (*delivered.values(), *so_far.pending(retry_failed=True)), key=lambda match: match.key
+        )
+        pending = [match for match in ordered(every) if match.key not in delivered]
     run = (
         run
         or os.environ.get("ETUDE_RUN")
@@ -321,10 +318,19 @@ class Played(Record):
     delivered: tuple[Delivered, ...]
     # Failed, with nothing delivered since; counted, not replayed.
     failed: tuple[Match, ...]
-    # Never attempted.
+    # Ready for play, including automatically retryable failures.
     new: tuple[Match, ...]
     # Failed matches carrying retry=True, also included in new.
     retry: tuple[Match, ...] = ()
+
+    @property
+    def permanent_failures(self) -> tuple[Match, ...]:
+        retryable = {match.key for match in self.retry}
+        return tuple(match for match in self.failed if match.key not in retryable)
+
+    def pending(self, *, retry_failed: bool) -> tuple[Match, ...]:
+        """Retryable failures already have a place among the new matches."""
+        return (*self.new, *self.permanent_failures) if retry_failed else self.new
 
 
 def played(
@@ -434,10 +440,12 @@ class _EnvironmentResults:
 
     def plan(self, matches: Iterable[Match]) -> Played:
         """Validate and partition exactly the requested matches by their stored outcomes."""
-        selected = {match.key: match for match in matches}
-        seated = tuple(
-            c for match in selected.values() for p in match.players for c in player_checkpoints(p)
-        )
+        selected: dict[Digest, Match] = {}
+        seated: list[CheckpointRef] = []
+        for match in matches:
+            # Match keys omit fingerprints. Check every supplied copy before reusing one.
+            seated.extend(ref for player in match.players for ref in player_checkpoints(player))
+            selected[match.key] = match
         keys = {c.key for c in seated}
         validate_checkpoints(
             (*seated, *(c for key in keys for c in self.checkpoints_by_key.get(key, {}).values()))

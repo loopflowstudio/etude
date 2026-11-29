@@ -29,7 +29,6 @@ from etude.errors import EtudeError, LauncherError, SourceLocation
 from etude.experiment import TrainingRuns, observe
 from etude.identity import run_address
 from etude.jobs import load_job_function
-from etude.records import RunRecord
 from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
@@ -200,32 +199,28 @@ def _prepare(
                     detail=f"{address}; give start= with the original checkpoint {prior.start}",
                 )
             raise EtudeError("run_name_taken", detail=address, fix="choose a new job= or seed=")
-        if resume or script:
-            storage = DirectoryStorage(base)
-            prefix = root.relative_to(base).as_posix() + "/"
-            data = read_located(
-                storage,
-                LocatedRun(name=root.name, file=prior, folders=(prefix,)),
-                storage.keys(prefix),
-            )
-            target = _resume_target(data, root, prior, until=until)
-            if isinstance(target, _Finished):
-                return target
-            until = target
-            if script and not resume:
-                state = data.stored_state
-                if state != "stopped":
-                    action = {
-                        "failed": "give resume=True to retry it",
-                        "finished": "give resume=True to extend it to the later target",
-                        "running": "give resume=True once the previous process has exited",
-                    }[state]
-                    raise EtudeError(
-                        "run_name_taken", detail=f"{address} is recorded as {state}. {action}"
-                    )
-                resume = True
-        if not resume:
+        if not (resume or script):
             raise run_name_taken(address)
+        storage = DirectoryStorage(base)
+        prefix = root.relative_to(base).as_posix() + "/"
+        data = read_located(
+            storage,
+            LocatedRun(name=root.name, file=prior, folders=(prefix,)),
+            storage.keys(prefix),
+        )
+        target = _resume_target(data, root, until=until)
+        if isinstance(target, _Finished):
+            return target
+        until = target
+        state = data.stored_state
+        if not resume and state != "stopped":
+            action = {
+                "failed": "give resume=True to retry it",
+                "finished": "give resume=True to extend it to the later target",
+                "running": "give resume=True once the previous process has exited",
+            }[state]
+            raise EtudeError("run_name_taken", detail=f"{address} is recorded as {state}. {action}")
+        resume = True
     values = {
         **{v.name: v.value for v in environment},
         "ETUDE_EXPERIMENT": label,
@@ -258,7 +253,6 @@ def _prepare(
         settings=settings,
         values=values,
         address=address,
-        root=root,
         experiment=label,
         seconds=seconds,
     )
@@ -279,7 +273,6 @@ class _Training:
     settings: BaseModel
     values: dict[str, str]
     address: str
-    root: Path
     experiment: str
     seconds: float | None
 
@@ -318,17 +311,6 @@ def _train(attempt: _Training, *, json_output: bool) -> bool:
     if json_output:
         _print_outcome(attempt.address, attempt.experiment, stopped=stopped)
     return stopped
-
-
-@contextmanager
-def _training_attempt(attempt: _Training) -> Iterator[None]:
-    values = dict(attempt.values)
-    if attempt.seconds is not None:
-        values["ETUDE_DEADLINE"] = datetime.fromtimestamp(
-            time.time() + attempt.seconds, UTC
-        ).isoformat()
-    with _attempt(values):
-        yield
 
 
 def _place_inputs(inputs: tuple[Input, ...], directory: Path, artifacts: Path) -> None:
@@ -380,7 +362,6 @@ def _print_outcome(address: str, experiment: str, *, stopped: bool) -> None:
 def _resume_target(
     data: RunData,
     root: Path,
-    prior: RunRecord,
     *,
     until: Until | None,
 ) -> Until | _Finished | None:
@@ -391,28 +372,33 @@ def _resume_target(
     """
     if until is None and data.writers and data.writers[-1].until is not None:
         until = Until.model_validate(data.writers[-1].until)
-    if until is not None and until.clock not in {clock.name for clock in prior.clocks}:
+    if until is not None and until.clock not in {clock.name for clock in data.clocks}:
         raise ValueError(f"undeclared clock: {until.clock!r}")
-    if data.outcome is not None and data.outcome.state == "finished":
+    if data.stored_state == "finished":
         positions = [
             data.reached,
             *(item.at for item in saved_states(root / "out")),
             *(item.at for item in data.checkpoints),
         ]
         reached = {
-            clock.name: max(at.get(clock.name, 0) for at in positions) for clock in prior.clocks
+            clock.name: max(at.get(clock.name, 0) for at in positions) for clock in data.clocks
         }
         if until is None or until.value <= reached[until.clock]:
             return _Finished(
                 address=data.address,
-                experiment=prior.experiment,
+                experiment=data.experiment,
                 position=", ".join(f"{clock}={value:g}" for clock, value in reached.items()),
             )
     return until
 
 
 @contextmanager
-def _attempt(values: dict[str, str]) -> Iterator[None]:
+def _training_attempt(attempt: _Training) -> Iterator[None]:
+    values = dict(attempt.values)
+    if attempt.seconds is not None:
+        values["ETUDE_DEADLINE"] = datetime.fromtimestamp(
+            time.time() + attempt.seconds, UTC
+        ).isoformat()
     # Clear inherited launch settings: a local call is its own attempt.
     names = set(values) | {key for key in os.environ if key.startswith("ETUDE_")}
     prior = {key: os.environ[key] for key in names if key in os.environ}
