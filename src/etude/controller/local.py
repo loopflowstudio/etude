@@ -41,6 +41,7 @@ from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import TrainingRunSummary, load_job_function
+from etude.launch import client
 from etude.records import RunRecord
 from etude.run import RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
@@ -95,12 +96,15 @@ def train(
     label = definition.name
     base = directory if directory is not None else default_root()
     if definition.training is not None:
+        # A direct train in the default directory knows the local launcher's
+        # allocations, including runs cancelled before their first save.
+        retained = client.standing(label, local=True) if directory is None and not complete else ()
         # Recipes may complete without writing records, so remember addresses tried here.
         attempted: set[str] = set()
         failed = False
         while True:
             remaining()
-            state = observe(base, label, retained=())
+            state = observe(base, label, retained=retained)
             requests = read_training_jobs(
                 file,
                 given,

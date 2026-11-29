@@ -825,9 +825,9 @@ def test_known_run_address_survives_a_changed_job_name(
     command: str,
 ) -> None:
     b = bench(tmp_path)
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
     b.scheduler.queue(
         [
             RunRequest(
@@ -854,12 +854,10 @@ def test_known_run_address_survives_a_changed_job_name(
 def test_a_launch_cancelled_before_its_first_save_resumes_here(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    upgrade(tmp_path / "home", development=True)
     b = bench(tmp_path)
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
     recipe = """
 from pydantic import BaseModel
 from etude.jobs import TrainingJob

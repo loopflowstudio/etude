@@ -1036,10 +1036,10 @@ def test_directory_source_takes_precedence_for_directory_only_commands(
 @pytest.mark.parametrize(
     ("command", "source"),
     [(command, source) for command in ("check", "train", "run") for source in ("runs", ".")]
-    + [("report", "."), ("report", "..")],
+    + [("train", None), ("report", "."), ("report", "..")],
 )
 def test_local_source_paths_stay_offline_with_a_selected_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, source: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, source: str | None
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -1069,7 +1069,7 @@ def train(config: Config) -> None:
 def training_jobs() -> list[TrainingJob[Config]]:
     return [TrainingJob(name="base", train=train, config=Config(), max_hours=1)]
 """)
-    records = work / source
+    records = home / "track" if source is None else work / source
     if command == "check":
         (work / ".git").mkdir()
     elif command == "report":
@@ -1085,7 +1085,8 @@ def training_jobs() -> list[TrainingJob[Config]]:
         return subprocess.CompletedProcess(argv, 255, stderr=b"server unreachable")
 
     monkeypatch.setattr(server, "_ssh", unreachable)
-    status = main([command, str(file), "--source", source])
+    source_args = [] if source is None else ["--source", source]
+    status = main([command, str(file), *source_args])
     assert exchanges == 0
     assert status == 0
     if command in ("train", "run"):

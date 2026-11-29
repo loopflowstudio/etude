@@ -228,7 +228,7 @@ def _storage_request[T](operation: Callable[[], T]) -> T:
 
     try:
         return call(operation)
-    except FileNotFoundError:
+    except (FileNotFoundError, TimeoutError):
         raise
     except (
         CredentialRetrievalError,
@@ -661,7 +661,7 @@ def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
     timeout = socket_timeout()
     config = Config(connect_timeout=timeout, read_timeout=timeout, max_pool_connections=64)
     if provider == "s3":
-        return boto3.client("s3", config=config, region_name=region)
+        return _storage_request(lambda: boto3.client("s3", config=config, region_name=region))
     try:
         account, access, secret = (
             os.environ[name]

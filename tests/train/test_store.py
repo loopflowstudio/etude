@@ -560,6 +560,23 @@ def test_refused_bucket_credentials_are_one_diagnostic_with_a_fix(
         assert missing.value.fix is not None
 
 
+def test_incomplete_bucket_credentials_are_reported_before_the_first_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    with pytest.raises(EtudeError) as incomplete:
+        S3Storage("etude-keys", region="us-east-1")
+    assert incomplete.value.code == "storage_credentials_refused"
+    assert "PartialCredentialsError" in str(incomplete.value)
+    assert incomplete.value.fix is not None
+
+
 def test_destination_without_delete_keeps_covered_blocks_readable(tmp_path: Path) -> None:
     bucket = AppendOnlyDirectory(tmp_path / "bucket")
     run = open_run(
