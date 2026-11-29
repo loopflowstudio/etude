@@ -58,8 +58,8 @@ uv run etude report experiment.py --open
   `forward.batch(array)` for a pre-collated array. Use
   `etude.Code(name=..., fn=...)` for an inline baseline without `build`, and
   `etude.EvalJob(play=..., agents=..., checkpoints=state.checkpoints, vs=..., games=...)`
-  for a short benchmark. Set `environment=etude.environment(...)` to share
-  an environment across evaluations or include the game's source files in its
+  for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
+  to share an environment across evaluations or include the game's source files in its
   identity. `vs=etude.CheckpointSlot()` creates a `self` seating. Game functions,
   loaders, `Code(fn=...)` baselines, `build` hooks and player wrapper records
   must be importable top-level definitions in a `.py` module. Put

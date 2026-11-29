@@ -26,10 +26,10 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 A **match** is the unit: players in, tables out, counted once by its key.
 The short `EvalJob` form above takes `vs=` (one opponent or a sequence of
 opponents) and `games=`. `config=` defaults to the default instance of `play`'s
-`Match[Rules]` annotation, `base_seed=` to `0`, `name=` to the experiment's name
-and `environment=` to `etude.environment(<play's module>)`. Pass
-`environment=etude.environment("coin-prediction", files=[...])` to include game
-files in the environment's identity. The short form builds one
+`Match[Rules]` annotation, `base_seed=` to `0` and `name=` to the experiment's
+name. Its game environment is `etude.environment(<play's module>)`; to include
+game files in the environment's identity, use an explicit `Benchmark` with
+`environment=etude.environment("coin-prediction", files=[...])`. The short form builds one
 `(CheckpointSlot(), opponent)` seating per opponent. `vs=etude.CheckpointSlot()`
 seats the same checkpoint on both sides and names the seating `self`.
 `state.checkpoints` lists every training run's checkpoints in run
@@ -37,7 +37,7 @@ order. Give each short job a distinct `name=` when one declaration returns
 several tournaments. One job can take the experiment's name by default.
 
 Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
-custom seat orders, seating names or tags, or a round robin:
+a custom game environment, seat orders, seating names or tags, or a round robin:
 
 ```python
 import etude
@@ -62,8 +62,7 @@ checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
 (pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
 as the subject: both sides contribute results, and your report chooses whose
 score to show. With `tournament=`, set the game environment and seating options
-on the tournament. A tuple of launch variables passed as `environment=` still
-sets process variables on the job.
+on the tournament. On every job, `environment=` sets process variables.
 
 An `EvalJob` declares the match generator and how to play (`play=` for
 `async def play(match, agents)`, or `play_many=` for a vectorized engine).

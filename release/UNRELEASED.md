@@ -24,7 +24,6 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 
 Play code can use `await forward.one(observation)` and
 `await forward.batch(array)` to receive a single result directly.
-Use `environment=` to set a short benchmark's game environment.
 `vs=etude.CheckpointSlot()` creates a seating named `self`. Keep an explicit
 `tournament=` when preserving custom seating names.
 
