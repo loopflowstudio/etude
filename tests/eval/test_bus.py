@@ -2290,6 +2290,99 @@ def test_shared_merged_bad_reply_preserves_sibling(value: str, message: str) -> 
     asyncio.run(run())
 
 
+def test_shared_peer_loss_during_merged_forward_releases_its_queued_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint_ref = checkpoint("merged").checkpoint
+    abandoned = checkpoint("abandoned").checkpoint
+    staged, submitted, forwarding, disconnected = (threading.Event() for _ in range(4))
+    retired: list[_Peer] = []
+    flush = _Batches.flush
+
+    def flush_merged(batches: _Batches[bytes], queue_wait_seconds: float = 0) -> list[Batch]:
+        if abandoned.key not in batches.pending:
+            return flush(batches, queue_wait_seconds)
+        calls = batches.pending[checkpoint_ref.key]
+        if len(calls) == 1:
+            assert not staged.is_set(), "the sibling request did not reach the agent"
+            staged.set()
+            assert submitted.wait(5)
+            return []  # Take the sibling's readable socket on the next selector turn.
+        peer = cast(_Peer, calls[0].peer)
+        assert peer.segments and batches.pending[abandoned.key][0].peer is peer
+        result = flush(batches, queue_wait_seconds)
+        assert not peer.segments
+        retired.append(peer)
+        return result
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        def forward(inputs: list[object]) -> list[object]:
+            if len(inputs) == 2:
+                forwarding.set()
+                assert disconnected.wait(5)
+            return inputs
+
+        return forward
+
+    monkeypatch.setattr(_Batches, "flush", flush_merged)
+
+    async def play(address: str) -> None:
+        healthy = await ShmForwardBus.connect(address)
+        try:
+            healthy.bind(checkpoint_ref)
+            value = np.arange(16, dtype="f4")
+            [warm] = healthy.submit([ForwardCall(checkpoint_ref.key, [value], 1)])
+            await asyncio.wait_for(warm, 5)
+            broken = await ShmForwardBus.connect(address)
+            try:
+                broken.bind(checkpoint_ref)
+                broken.bind(abandoned)
+                for answer in broken.submit(
+                    [ForwardCall(ref.key, [value], 1) for ref in (checkpoint_ref, abandoned)]
+                ):
+                    answer.cancel()
+                assert await asyncio.to_thread(staged.wait, 5)
+                [sibling] = healthy.submit([ForwardCall(checkpoint_ref.key, [value + 1], 1)])
+                submitted.set()
+                assert await asyncio.to_thread(forwarding.wait, 5)
+            finally:
+                await broken.close()
+                disconnected.set()
+            [output] = await asyncio.wait_for(sibling, 5)
+            np.testing.assert_array_equal(output, value + 1)
+            [after] = healthy.submit([ForwardCall(checkpoint_ref.key, [value + 2], 1)])
+            [output] = await asyncio.wait_for(after, 5)
+            np.testing.assert_array_equal(output, value + 2)
+        finally:
+            await healthy.close()
+
+    with TemporaryDirectory(dir="/tmp", prefix="etude-bus-") as scratch:
+        address = scratch + "/agents.sock"
+        parent, child = Pipe()
+        with parent, child:
+            agent = threading.Thread(
+                target=_run_agents, args=(address, load, None, 2, 1024, child, str(tmp_path))
+            )
+            agent.start()
+            try:
+                assert parent.poll(5) and parent.recv() is None
+                asyncio.run(play(address))
+            finally:
+                submitted.set()
+                disconnected.set()
+                parent.send(None)
+                agent.join(5)
+            assert not agent.is_alive()
+
+    assert len(retired) == 1
+    report = json.loads((tmp_path / "batches.json").read_bytes())
+    assert [(batch["checkpoint"], batch["requests"], batch["loads"]) for batch in report] == [
+        (checkpoint_ref.key, 1, 1),
+        (checkpoint_ref.key, 2, 0),
+        (checkpoint_ref.key, 1, 0),
+    ]
+
+
 def test_shared_stalled_peer_allows_sibling_forward_and_shutdown() -> None:
     encoded_large_reply = threading.Event()
 

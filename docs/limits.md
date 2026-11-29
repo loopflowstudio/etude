@@ -32,12 +32,11 @@ failure recovery requires.
   thread environment and owns device selection and GPU memory residency. If a
   game process crashes during play, only the matches it held are recorded as
   retryable failures while sibling game processes and the shared agent keep
-  running. A crash with no held matches, or a second crash for a tournament
-  without a completed match in between, stops assigning that tournament and
-  marks its remaining pending matches retryable. Crash containment covers
-  process exits, not hangs (which run until the evaluation deadline) or
-  deterministic per-seed crashes (which cost their process's held matches on
-  retry until the attempt limit).
+  running. An exit before the first match grant, or an exit of a replacement
+  before the tournament accepts another outcome, stops grants for that
+  tournament and marks its remaining pending matches retryable. Hung games run
+  until the evaluation deadline. A deterministic per-seed crash can cost its
+  process's held matches on each retry until the attempt limit.
   Tournaments that already finished or failed keep their status.
 - Under shared inference, each game process's anonymous shared-memory arena
   counts against the container's RAM limit. Linux memfd segments use the

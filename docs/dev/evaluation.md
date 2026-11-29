@@ -273,13 +273,16 @@ with evaluating(
   `Grant` send, goes through `handle_game_exit`: only its held matches are
   failed with `retry=True` while sibling game processes keep playing and the
   shared agent keeps its loaded checkpoints up. `stream.held` updates only
-  after `Grant` succeeds, so undelivered matches return to pending instead of
-  being failed. A crash with no held matches (import, `build()`, setup), or a
-  second crash for a tournament with no match completed since the last crash,
-  stops assigning that tournament and fails its remaining pending matches as
-  `retry=True` instead of respawning indefinitely. A teardown crash never
-  downgrades a permanent tournament failure. An agent process exit, an
-  inference retry or an escaping `RetryRequested` still interrupts the group
+  after `Grant` succeeds. A failed send restores the tentative grant in order
+  and the parent drains buffered outcomes before reaping the child. Pipe EOF
+  from a live child triggers termination with escalation to SIGKILL.
+  An exit before the first match grant, or an exit from a replacement assigned
+  since the last crash without an accepted outcome in between, stops that
+  tournament and marks its remaining pending matches `retry=True`. Concurrent
+  exits of processes assigned before the first crash count as one failed
+  attempt. A teardown crash with no lost work preserves tournament status.
+  An agent process exit, an inference retry or an escaping `RetryRequested`
+  still interrupts the group
   and keeps unfinished matches eligible for retry. Game processes report
   inference retries and checkpoint load failures with the next outcome or at
   stream exit, including errors caught by the game.

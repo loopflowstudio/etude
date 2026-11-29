@@ -2921,37 +2921,113 @@ def exits_after_take(pipe: Connection, resources: Resources, **_: object) -> Non
     first = pipe.recv()
     assert isinstance(first, Grant)
     [completed] = first.matches
-    pipe.send(Outcome(completed.key, {"scores": [{"seat": 0, "score": 1}]}, 0.0))
-    # Close the read half before sending Take so the reply fails even if the
-    # parent handles the queued message before the child has exited.
-    with socket.socket(fileno=os.dup(pipe.fileno())) as endpoint:
-        endpoint.shutdown(socket.SHUT_RD)
-    pipe.send(Take(1))
-    pipe.close()
-    os._exit(1)
+    assert isinstance(completed.config, Mapping)
+    lose_held = completed.config["lose_held"] is True
+    if completed.index == 0:
+        if lose_held:
+            pipe.send(Take(1))
+            held = pipe.recv()
+            assert isinstance(held, Grant) and [match.index for match in held.matches] == [1]
+        # The parent sees the failed refill before it can read this outcome.
+        pipe.send(Take(2))
+        pipe.send(Outcome(completed.key, {"scores": [{"seat": 0, "score": 0}]}, 0.0))
+        os._exit(3)
+
+    # The replacement receives the rolled-back matches first, in their original order.
+    start = 2 if lose_held else 1
+    assert completed.index == start
+    for index in range(start, 5):
+        if index > start:
+            pipe.send(Take(1))
+            next_grant = pipe.recv()
+            assert isinstance(next_grant, Grant)
+            [completed] = next_grant.matches
+            assert completed.index == index
+        pipe.send(Outcome(completed.key, {"scores": [{"seat": 0, "score": index}]}, 0.0))
+    pipe.send(StreamEnd())
+    # Reap an idle process that exits without a final report.
+    assert isinstance(pipe.recv(), Stop)
+    os._exit(4)
 
 
-def test_game_exiting_after_take_retries_unfinished_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("lose_held", [False, True], ids=["refill", "held"])
+def test_failed_grant_rolls_back_matches_and_preserves_buffered_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose_held: bool
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
     monkeypatch.setattr("etude.eval.run.run_game_process", exits_after_take)
-    panel = [Match(players=(Code(name="one"),), index=i) for i in range(3)]
+    send = Connection.send
+    refill_failed = False
+
+    def fail_refill(pipe: Connection, message: object) -> None:
+        nonlocal refill_failed
+        if isinstance(message, Grant) and len(message.matches) == 2:
+            refill_failed = True
+            raise BrokenPipeError("fixture failed refill")
+        send(pipe, message)
+
+    def read_before_reaping(
+        handles: Sequence[Connection | int], timeout: float | None = None
+    ) -> Sequence[object]:
+        if not refill_failed:
+            [pipe] = [handle for handle in handles if isinstance(handle, Connection)]
+            assert pipe.poll(10), "the fixture did not request a refill"
+            return [pipe]
+        return wait(handles, timeout=10)
+
+    monkeypatch.setattr(Connection, "send", fail_refill)
+    monkeypatch.setattr("etude.eval.run.wait", read_before_reaping)
+    panel = [
+        Match(players=(Code(name="one"),), config={"lose_held": lose_held}, index=i)
+        for i in range(5)
+    ]
+    error = (
+        pytest.raises(RetryRequested, match="game process exited") if lose_held else nullcontext()
+    )
     with (
-        pytest.raises(RetryRequested, match="before receiving its match grant"),
+        error,
         evaluating(
             environment("crash"), experiment="crash", matches=panel, run="crash", directory=tmp_path
         ) as active,
     ):
-        active.play(plain)
-    db = statsdb("crash", tmp_path)
-    try:
-        assert db.sql("select match from scores").fetchall() == [(panel[0].key,)]
-        assert set(
-            db.sql("select match, retry from matches where state = 'failed'").fetchall()
-        ) == {(match.key, True) for match in panel[1:]}
-    finally:
-        db.close()
+        active.play_many(records_target_matches)
+    with statsdb("crash", tmp_path) as db:
+        assert db.sql("select match, score from scores order by score").fetchall() == [
+            (match.key, match.index) for match in panel if not (lose_held and match.index == 1)
+        ]
+        assert db.sql("select match, retry from matches where state = 'failed'").fetchall() == (
+            [(panel[1].key, True)] if lose_held else []
+        )
+
+
+def closes_pipe_before_take(pipe: Connection, resources: Resources, **_: object) -> None:
+    assert isinstance(pipe.recv(), Assign)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    pipe.close()
+    signal.pause()
+
+
+def test_startup_pipe_eof_reaps_a_live_game_and_retries_pending_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.run.run_game_process", closes_pipe_before_take)
+
+    def bounded_wait(
+        handles: Sequence[Connection | int], timeout: float | None = None
+    ) -> Sequence[object]:
+        ready = wait(handles, timeout=10)
+        assert ready, "the closed game pipe did not wake the supervisor"
+        return ready
+
+    monkeypatch.setattr("etude.eval.run.wait", bounded_wait)
+    entry = job("startup", None, games=3)
+    with pytest.raises(RetryRequested, match="game process exited"):
+        hold_group(group(entry), directory=tmp_path)
+    found = played(entry.tournament, experiment="grouped", enter=entry.enter, directory=tmp_path)
+    assert found.failed == found.retry and len(found.retry) == 3 and not found.delivered
+    [exit_log] = [line for line in capfd.readouterr().err.splitlines() if "pid=" in line]
+    assert "exit=-9 tournament=startup retry=3 action=stop crashes=1" in exit_log
 
 
 def retry_one_checkpoint(checkpoint: CheckpointRef) -> ModelForward:
@@ -3342,50 +3418,149 @@ async def exit_game(match: Match, agents: list[object]) -> NoReturn:
     os._exit(3)
 
 
-def test_direct_crash_leaves_a_siblings_completed_tournament_finished(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def play_after_crash(match: Match[Config], agents: Sequence[object]) -> Tables:
+    assert match.index is not None
+    if match.index < int(str(match.config["crashes"])):
+        os._exit(3)
+    return {"scores": [{"seat": 0, "score": match.index}]}
+
+
+@pytest.mark.parametrize("crashes", [2, 4], ids=["siblings", "then-replacements"])
+def test_only_a_replacement_crash_without_progress_stops_the_tournament(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], crashes: int
 ) -> None:
     monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
-    monkeypatch.setenv("ETUDE_RUN_ADDRESS", "grouped/crash-test")
-    crash_handles: tuple[Connection | int, ...] = ()
-    complete_pipe: Connection | None = None
-    completed = False
-    recv = Connection.recv
+    passes = 0
 
-    def receive(pipe: Connection) -> object:
-        nonlocal completed
-        message: object = recv(pipe)
-        if pipe is complete_pipe and isinstance(message, StreamEnd):
-            completed = True
-        return message
-
-    def finish_sibling_first(
+    def wait_for_crash_cohort(
         handles: Sequence[Connection | int], timeout: float | None = None
     ) -> Sequence[object]:
-        nonlocal crash_handles, complete_pipe
+        nonlocal passes
+        passes += 1
+        if passes > 2:
+            return wait(handles, timeout=10)
+        cohort = [handle for handle in handles if isinstance(handle, Connection) == (passes == 1)]
+        assert len(cohort) == 2
+        for handle in cohort:
+            assert wait([handle], timeout=10), "the fixture cohort did not reach its exit"
+        return cohort
+
+    monkeypatch.setattr("etude.eval.run.wait", wait_for_crash_cohort)
+    panel = [
+        Match(players=(Code(name="one"),), config={"crashes": crashes}, index=i) for i in range(6)
+    ]
+    with (
+        pytest.raises(RetryRequested, match="game process exited"),
+        evaluating(
+            environment("cohort"), experiment="cohort", matches=panel, directory=tmp_path
+        ) as active,
+    ):
+        active.play(play_after_crash)
+    with statsdb("cohort", tmp_path) as db:
+        failed = 6 if crashes == 4 else 2
+        assert set(
+            db.sql("select match, retry from matches where state = 'failed'").fetchall()
+        ) == {(match.key, True) for match in panel[:failed]}
+        if failed == 2:
+            assert db.sql("select score from scores order by score").fetchall() == [
+                (i,) for i in range(2, 6)
+            ]
+    log = capfd.readouterr().err
+    assert log.count("after a replacement exited without an outcome") == int(crashes == 4)
+    assert "retry=1 action=respawn crashes=2" in log
+
+
+async def stop_after_crash(match: Match, agents: list[object]) -> Tables:
+    if match.index == 0:
+        os._exit(3)
+    return await request_stop(match, agents)
+
+
+def test_stop_after_a_game_crash_retains_the_stop_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 1)
+    monkeypatch.setenv("ETUDE_STOP_FILE", str(tmp_path / "stop"))
+    panel = [Match(players=(Code(name="one"),), index=i) for i in range(3)]
+    with (
+        pytest.raises(Terminated, match="evaluation stopped"),
+        evaluating(
+            environment("crash"), experiment="crash", matches=panel, directory=tmp_path
+        ) as active,
+    ):
+        active.play(stop_after_crash)
+    with statsdb("crash", tmp_path) as db:
+        assert set(db.sql("select match, state, retry from matches").fetchall()) == {
+            (panel[0].key, "failed", True),
+            (panel[1].key, "done", False),
+            (panel[2].key, "failed", True),
+        }
+
+
+def test_signal_during_grant_keeps_the_tentative_match_eligible_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    send = Connection.send
+
+    def signal_on_grant(pipe: Connection, message: object) -> None:
+        if isinstance(message, Grant) and message.matches:
+            signal.raise_signal(signal.SIGTERM)
+        send(pipe, message)
+
+    monkeypatch.setattr(Connection, "send", signal_on_grant)
+    entry = job("interrupted-grant", None)
+    with pytest.raises(Terminated, match="received SIGTERM"):
+        hold_group(group(entry), directory=tmp_path)
+    found = played(entry.tournament, experiment="grouped", enter=entry.enter, directory=tmp_path)
+    assert found.failed == found.retry and len(found.retry) == 1 and not found.delivered
+
+
+async def exit_after_forward(match: Match, agents: Sequence[Forward]) -> NoReturn:
+    assert await agents[0]([1]) == [2]
+    os._exit(3)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "shared"])
+def test_game_crash_leaves_sibling_playing_and_shared_checkpoint_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool
+) -> None:
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2 if direct else 3)
+    monkeypatch.setenv("ETUDE_RUN_ADDRESS", "grouped/crash-test")
+    crash_handles: tuple[Connection | int, ...] = ()
+
+    def finish_crash_first(
+        handles: Sequence[Connection | int], timeout: float | None = None
+    ) -> Sequence[object]:
+        nonlocal crash_handles
         if not crash_handles:
             crash_handles = tuple(handles[:2])
-            complete_pipe = cast(Connection, handles[2])
-        if not completed:
-            ready = wait([handle for handle in handles if handle not in crash_handles], timeout=10)
-            assert ready, "the sibling tournament did not finish"
+        if crash_handles[0] in handles:
+            ready = wait(crash_handles, timeout=10)
+            assert ready, "the crashing game did not exit"
             return ready
         return wait(handles, timeout=timeout)
 
-    monkeypatch.setattr(Connection, "recv", receive)
-    monkeypatch.setattr("etude.eval.run.wait", finish_sibling_first)
-    agents = Agents(load=load, devices=("cpu",))
-    broken, finished = job("crash", agents, exit_game), job("sibling", agents, plain, games=2)
+    monkeypatch.setattr("etude.eval.run.wait", finish_crash_first)
+    agents = Agents(load=load, devices=("cpu",) if direct else ("cuda",), max_batch=2)
+    broken = job("crash", agents, exit_after_forward)
+    finished = job("sibling", agents, games=3)
     selected = group(broken, finished)
     with pytest.raises(RetryRequested, match="game process exited"):
         hold_group(selected, directory=tmp_path)
 
-    outcome = tmp_path / "grouped/crash-test" / selected.evaluations[1].address / "outcome.json"
+    root = tmp_path / "grouped/crash-test"
+    outcome = root / selected.evaluations[1].address / "outcome.json"
     assert RunOutcome.model_validate_json(outcome.read_bytes()).state == "finished"
     kept = played(
         finished.tournament, experiment="grouped", enter=finished.enter, directory=tmp_path
     )
-    assert len(kept.delivered) == 2 and not kept.failed
+    assert len(kept.delivered) == 3 and not kept.failed
+    missed = played(broken.tournament, experiment="grouped", enter=broken.enter, directory=tmp_path)
+    assert missed.failed == missed.retry and len(missed.retry) == 1
+    if not direct:
+        batches = json.loads((root / "artifacts/agents/batches.json").read_text())
+        assert sum(batch["loads"] for batch in batches) == 2
+        assert sum(batch["rows"] for batch in batches) == 7
 
 
 async def hold_stream_match(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables]]:
@@ -3583,13 +3758,25 @@ def test_a_stop_on_the_final_take_leaves_the_tournament_finished(
     assert RunOutcome.model_validate_json(outcome.read_bytes()).state == "finished"
 
 
-@pytest.mark.parametrize("crash", [False, True])
-def test_mixed_eval_group_attributes_checkpoint_failures_to_both_play_functions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: bool
+@pytest.mark.parametrize("failure", ["refusal", "game-exit", "agent-exit"])
+def test_mixed_group_attributes_load_failure_by_inference_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 2)
+    monkeypatch.setattr(
+        eval_resources, "available_cpus", lambda: 3 if failure == "agent-exit" else 2
+    )
     monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 2 * 1024**3)
-    agents = Agents(load=exits_load if crash else selective_load)
+    if failure == "agent-exit":
+
+        def play_crashing_match_first(
+            handles: Sequence[Connection | int], timeout: float | None = None
+        ) -> Sequence[object]:
+            ready = wait([handles[0], handles[-1]], timeout=10)
+            assert ready, "the shared loader did not exit"
+            return ready
+
+        monkeypatch.setattr("etude.eval.run.wait", play_crashing_match_first)
+    agents = Agents(load=selective_load if failure == "refusal" else exits_load)
     broken, left, right = (checkpoint(name) for name in ("broken", "left", "right"))
     ordinary = job("ordinary", agents).model_copy(update={"enter": (broken, left)})
     stream = EvalJob(
@@ -3602,13 +3789,19 @@ def test_mixed_eval_group_attributes_checkpoint_failures_to_both_play_functions(
         repo=None,
         max_hours=0.1,
     )
-    with pytest.raises(RetryRequested if crash else EtudeError):
+    with pytest.raises(EtudeError if failure == "refusal" else RetryRequested):
         hold_group(group(ordinary, stream), directory=tmp_path)
 
     found = played(stream.tournament, experiment="grouped", enter=stream.enter, directory=tmp_path)
-    if crash:
+    if failure == "agent-exit":
         assert len(found.failed) == len(found.retry) == len(found.new) == 3
         assert not found.delivered
+    elif failure == "game-exit":
+        assert len(found.delivered) == 3 and not found.failed
+        missed = played(
+            ordinary.tournament, experiment="grouped", enter=ordinary.enter, directory=tmp_path
+        )
+        assert len(missed.retry) == 1
     else:
         assert not found.retry
         assert len(found.failed) == 2

@@ -421,12 +421,13 @@ A successful match is reused across an experiment's tournaments in the same
 environment. If a game process exits unexpectedly during play, only the matches
 it held are recorded as retryable failures (`retry=True`): sibling game
 processes keep playing, and the shared agent keeps its loaded checkpoints up.
-If a game process crashes with no held matches (for example during import or
-setup), or crashes a second time for the same tournament without completing a
-match since the last crash, Etude stops assigning that tournament and marks its
-remaining pending matches retryable instead of respawning indefinitely. A
-teardown crash never downgrades a permanent tournament failure, and stored
-results are reused.
+Etude stops granting matches to a tournament if a process exits before its
+first match grant, or if a replacement exits before the tournament accepts
+another outcome. The remaining pending matches are then marked retryable.
+An exit between matches after progress leaves pending matches available to
+other game processes or a replacement. Etude preserves buffered outcomes and
+stored results. A teardown crash with no lost work preserves the tournament's
+status.
 A stop that interrupts work records `stopped` for the group and the affected
 tournaments.
 Tournaments that already finished or failed keep their status. An ordinary
