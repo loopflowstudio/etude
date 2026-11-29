@@ -164,7 +164,7 @@ the imports of the game module and its optional `build` hook. Run
 `etude check FILE --help` to see the flags defined by `training_jobs()`.
 Pass those flags after `FILE`.
 A plain file defining only `train(config)` checks as a local recipe
-(`etude train FILE`). A file defining only `report()` checks as a report-only
+(`etude run FILE`). A file defining only `report()` checks as a report-only
 file for `etude report FILE`.
 
 - **Offline state.** By default `check` evaluates declarations as a first

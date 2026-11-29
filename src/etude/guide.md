@@ -23,7 +23,7 @@ limit):
 ```sh
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
-uv run etude limit set experiment --max-usd 5
+uv run etude limit set 'experiment' --max-usd 5
 uv run etude run experiment.py --gpu L4
 ```
 
@@ -66,7 +66,7 @@ uv run etude wait
 - **Experiment files.** Define `training_jobs()` (optionally taking
   `state: ExperimentState`), `eval_jobs(state: ExperimentState)` and optionally
   `report() -> Report`. A plain file with only `train(config)` is a local
-  recipe for `etude train`. A file with only `report()` can be used with
+  recipe for `etude run` (or `etude train`). A file with only `report()` can be used with
   `etude report`.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
