@@ -352,7 +352,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     for selected in jobs:
         # Retain a partial delivery, then resume the remaining match and fail it.
         with evaluating(
-            selected.tournament,
+            selected.recorded().tournament,
             experiment="grouped",
             enter=selected.enter,
             directory=source.root,
@@ -365,7 +365,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
         with (
             pytest.raises(RetryRequested if transient else EtudeError),
             evaluating(
-                selected.tournament,
+                selected.recorded().tournament,
                 experiment="grouped",
                 enter=selected.enter,
                 directory=source.root,
@@ -471,7 +471,9 @@ def test_a_deadline_before_play_stops_the_tournament_with_retryable_matches(
     active = job("deadline", None)
     with pytest.raises(Terminated, match="execution deadline"):
         hold_group(group(active), directory=tmp_path)
-    result = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    result = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(result.new) == len(result.failed) == len(result.retry) == 1
     db = statsdb("grouped", tmp_path)
     try:
@@ -529,7 +531,9 @@ def test_a_wait_expiring_stops_and_reaps_games_with_retryable_failures(
     active = job("expired-wait", None)
     with pytest.raises(RetryRequested, match="deadline reached"):
         hold_group(group(active), directory=tmp_path)
-    result = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    result = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(result.failed) == len(result.retry) == len(result.new) == 1
 
 
@@ -601,7 +605,9 @@ def test_loading_failure_never_records_success_and_only_process_exit_retries(
     active = job("failure", agents)
     with pytest.raises(RetryRequested if exit_process else EtudeError):
         hold_group(group(active), directory=tmp_path)
-    found = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    found = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(found.failed) == 1 and not found.delivered
     assert len(found.retry) == len(found.new) == int(exit_process)
     db = statsdb("grouped", tmp_path)
@@ -1651,7 +1657,9 @@ def test_sigterm_reaps_agents_and_games_and_records_retry(
     with pytest.raises(Terminated):
         hold_group(selected, directory=tmp_path)
     assert {p.pid for p in active_children()} <= before
-    found = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    found = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(found.new) == len(found.retry) == len(found.failed) == 1
     root = tmp_path / address
     member = root / selected.evaluations[0].address
@@ -1996,12 +2004,18 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
         with pytest.raises(EtudeError, match="eval_startup_failed: .*fixture loader import"):
             hold_group(group(model, sibling, code_only), directory=tmp_path)
         kept = played(
-            code_only.tournament, experiment="grouped", enter=code_only.enter, directory=tmp_path
+            code_only.recorded().tournament,
+            experiment="grouped",
+            enter=code_only.enter,
+            directory=tmp_path,
         )
         assert len(kept.delivered) == 3 and not kept.failed
         for entry in (model, sibling):
             missing = played(
-                entry.tournament, experiment="grouped", enter=entry.enter, directory=tmp_path
+                entry.recorded().tournament,
+                experiment="grouped",
+                enter=entry.enter,
+                directory=tmp_path,
             )
             assert len(missing.new) == 2 and not missing.failed and not missing.retry
         reports = _game_reports(tmp_path / "grouped/artifacts/agents")
@@ -2321,7 +2335,10 @@ def test_caught_agent_errors_fail_matches_without_publishing_returned_rows(
         hold_group(group(*jobs), directory=tmp_path)
     for active in jobs:
         found = played(
-            active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+            active.recorded().tournament,
+            experiment="grouped",
+            enter=active.enter,
+            directory=tmp_path,
         )
         assert len(found.failed) == 1 and not found.delivered
         assert len(found.retry) == int(retry)
@@ -2393,7 +2410,10 @@ def test_loader_failure_reaches_undispatched_matches_across_tournaments(
         hold_group(selected, directory=tmp_path)
     for active in jobs:
         found = played(
-            active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+            active.recorded().tournament,
+            experiment="grouped",
+            enter=active.enter,
+            directory=tmp_path,
         )
         assert len(found.failed) == 2
         assert len(found.delivered) == 1
@@ -2445,7 +2465,9 @@ def test_later_permanent_loader_failure_keeps_tournament_retryable(
     )
     with pytest.raises(RetryRequested):
         hold_group(group(active), directory=tmp_path)
-    found = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    found = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(found.retry) >= 1
     assert len(found.failed) == 3
 
@@ -2464,9 +2486,14 @@ def test_earlier_permanent_tournament_keeps_group_retryable(
     )
     with pytest.raises(RetryRequested):
         hold_group(group(broken, transient), directory=tmp_path)
-    first = played(broken.tournament, experiment="grouped", enter=broken.enter, directory=tmp_path)
+    first = played(
+        broken.recorded().tournament, experiment="grouped", enter=broken.enter, directory=tmp_path
+    )
     second = played(
-        transient.tournament, experiment="grouped", enter=transient.enter, directory=tmp_path
+        transient.recorded().tournament,
+        experiment="grouped",
+        enter=transient.enter,
+        directory=tmp_path,
     )
     assert len(first.failed) == 1 and not first.retry
     assert len(second.retry) == 1
@@ -2494,7 +2521,7 @@ def test_loader_failure_preserves_previously_delivered_matches(
     )
     selected = group(active)
     matches = played(
-        active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
     ).new
     # Deliver the broken player's match with left before attempting its load with right.
     first = next(m for m in matches if {p.name for p in m.players} == {"broken", "left"})
@@ -2504,7 +2531,9 @@ def test_loader_failure_preserves_previously_delivered_matches(
     selected = EvalGroup(evaluations=(spec,))
     with pytest.raises(EtudeError):
         hold_group(selected, directory=tmp_path)
-    found = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    found = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(found.failed) == 1
     assert len(found.delivered) == 2
     assert not found.new
@@ -3417,11 +3446,14 @@ def test_interrupted_tournament_keeps_completed_tournament_finished(
     ):
         assert RunOutcome.model_validate_json((folder / "outcome.json").read_bytes()).state == state
     completed = played(
-        ordinary.tournament, experiment="grouped", enter=ordinary.enter, directory=tmp_path
+        ordinary.recorded().tournament,
+        experiment="grouped",
+        enter=ordinary.enter,
+        directory=tmp_path,
     )
     assert len(completed.delivered) == 1 and not completed.failed
     interrupted = played(
-        stream.tournament, experiment="grouped", enter=stream.enter, directory=tmp_path
+        stream.recorded().tournament, experiment="grouped", enter=stream.enter, directory=tmp_path
     )
     assert len(interrupted.new) == len(interrupted.failed) == len(interrupted.retry) == 3
 
@@ -3471,7 +3503,10 @@ def test_direct_crash_leaves_a_siblings_completed_tournament_finished(
     outcome = tmp_path / "grouped/crash-test" / selected.evaluations[1].address / "outcome.json"
     assert RunOutcome.model_validate_json(outcome.read_bytes()).state == "finished"
     kept = played(
-        finished.tournament, experiment="grouped", enter=finished.enter, directory=tmp_path
+        finished.recorded().tournament,
+        experiment="grouped",
+        enter=finished.enter,
+        directory=tmp_path,
     )
     assert len(kept.delivered) == 2 and not kept.failed
 
@@ -3515,11 +3550,14 @@ def test_report_failure_fails_its_owner_while_a_sibling_is_running(
         outcome = tmp_path / "grouped/mixed" / spec.address / "outcome.json"
         assert RunOutcome.model_validate_json(outcome.read_bytes()).state == "failed"
     delivered = played(
-        ordinary.tournament, experiment="grouped", enter=ordinary.enter, directory=tmp_path
+        ordinary.recorded().tournament,
+        experiment="grouped",
+        enter=ordinary.enter,
+        directory=tmp_path,
     )
     assert len(delivered.delivered) == 1 and not delivered.failed
     interrupted = played(
-        sibling.tournament, experiment="grouped", enter=sibling.enter, directory=tmp_path
+        sibling.recorded().tournament, experiment="grouped", enter=sibling.enter, directory=tmp_path
     )
     assert len(interrupted.failed) == len(interrupted.retry) == 1
 
@@ -3623,11 +3661,15 @@ def test_interruption_leaves_abandoned_matches_unplayed(
     for spec, state in zip(selected.evaluations, ("failed", later_state), strict=True):
         outcome = root / spec.address / "outcome.json"
         assert RunOutcome.model_validate_json(outcome.read_bytes()).state == state
-    first = played(broken.tournament, experiment="grouped", enter=players, directory=tmp_path)
+    first = played(
+        broken.recorded().tournament, experiment="grouped", enter=players, directory=tmp_path
+    )
     assert [match.index for match in first.failed] == [0]
     assert {match.index for match in first.new} == {1, 2}
     assert not first.retry
-    second = played(later.tournament, experiment="grouped", enter=players, directory=tmp_path)
+    second = played(
+        later.recorded().tournament, experiment="grouped", enter=players, directory=tmp_path
+    )
     if interruption in ("teardown", "late-stop"):
         assert len(second.delivered) == 3
     else:
@@ -3653,7 +3695,9 @@ def test_teardown_crash_preserves_permanent_tournament_failure(
     entry = job("refused", None)
     with pytest.raises(EtudeError, match="match_failed: ValueError: fixture refusal"):
         hold_group(group(entry), directory=tmp_path)
-    found = played(entry.tournament, experiment="grouped", enter=entry.enter, directory=tmp_path)
+    found = played(
+        entry.recorded().tournament, experiment="grouped", enter=entry.enter, directory=tmp_path
+    )
     assert len(found.failed) == 1 and not found.retry
 
 
@@ -3693,7 +3737,9 @@ def test_mixed_eval_group_attributes_checkpoint_failures_to_both_play_functions(
     with pytest.raises(RetryRequested if crash else EtudeError):
         hold_group(group(ordinary, stream), directory=tmp_path)
 
-    found = played(stream.tournament, experiment="grouped", enter=stream.enter, directory=tmp_path)
+    found = played(
+        stream.recorded().tournament, experiment="grouped", enter=stream.enter, directory=tmp_path
+    )
     if crash:
         assert len(found.failed) == len(found.retry) == len(found.new) == 3
         assert not found.delivered
@@ -3833,7 +3879,9 @@ def test_stop_during_first_direct_stream_leaves_later_matches_unstarted(
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
     [report] = reports
     assert report.tournaments == ("first",) and report.matches == 1
-    retained = played(later.tournament, experiment="grouped", enter=later.enter, directory=tmp_path)
+    retained = played(
+        later.recorded().tournament, experiment="grouped", enter=later.enter, directory=tmp_path
+    )
     assert len(retained.new) == len(retained.retry) == 1
     assert not retained.delivered
 
