@@ -326,6 +326,16 @@ def test_stop_drains_results_before_marking_unfinished_matches(
         assert recorded[matches[1].key].retry
 
 
+def test_stop_after_the_final_outcome_keeps_the_evaluation_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_STOP_FILE", str(tmp_path / "stop"))
+    matches = _matches([((), 1)])
+    with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
+        assert run.play(_request_stop, workers=1).played == 1
+        assert run._stored()[matches[0].key].state == "done"
+
+
 def test_lowered_tournaments_share_a_pool_and_resume(tmp_path: Path) -> None:
     jobs = [
         EvalJob(

@@ -40,7 +40,7 @@ from etude.report import Matches, Score
 from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.train.tracking import TrainingRun
 from tests.eval.games import play, play_failing_deal_one, play_teams, play_with_evidence
-from tests.eval.playing import play_matches, play_tournament, wait_for_games
+from tests.eval.playing import play_matches, play_tournament
 from tests.eval.stored import stored_inference
 from tests.experiments import authored, experiment_file
 from tests.run.storage import CountedClient, MeasuredStorage
@@ -398,9 +398,9 @@ def duel(first: Player, second: Player, deal: int = 0) -> Match:
     return Match(players=(first, second), config={"deal": deal}, games=2)
 
 
-async def recorded_execution(match: Match, agents: list[object]) -> Result:
+def recorded_execution(match: Match) -> Result:
     return Result(
-        tables=await play(match, agents),
+        tables=play(match),
         execution={
             "device": os.environ["ETUDE_TEST_DEVICE"],
             "compute": os.environ["ETUDE_TEST_COMPUTE"],
@@ -1511,9 +1511,8 @@ def report():
 def test_partially_scored_seated_point_keeps_failed_and_unplayed_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
-    wait_for_games(monkeypatch, processes=2)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.memory_bytes", lambda: 2 * 1024**3)
     runs = tmp_path / "runs"
     with open_run(
         experiment="lab",

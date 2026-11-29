@@ -346,8 +346,9 @@ finish and on `SIGTERM`.
   `etude.errors.RetryRequested` interrupts the group, seals completed work and
   marks unfinished matches `retry=True`. `SIGTERM` or the run deadline stops
   dispatch, sends a clean stop message, waits up to 2 seconds within the
-  remaining deadline before killing workers, drains buffered outcomes, seals
-  blocks and raises `Terminated`.
+  remaining deadline before killing workers, drains buffered outcomes and seals
+  blocks. Unfinished tournaments record retryable matches and raise
+  `Terminated`. Finished and failed tournaments keep their outcomes.
 
 [Limits](limits.md) covers process isolation and API side effects.
 

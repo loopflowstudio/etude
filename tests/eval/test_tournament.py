@@ -200,8 +200,8 @@ def test_an_aligned_hours_seat_takes_the_other_jobs_latest_checkpoint_once_it_ha
 def test_checkpoints_held_on_the_go_then_a_seating_added_in_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.memory_bytes", lambda: 2 * 1024**3)
     bucket = DirectoryStorage(tmp_path / "bucket")
     checkpoints = trained(tmp_path, bucket)
     progress = anchors(tmp_path)
@@ -218,12 +218,10 @@ def test_checkpoints_held_on_the_go_then_a_seating_added_in_batch(
     with ThreadPoolExecutor(2) as pool:
         played = list(pool.map(on_the_go, checkpoints[1:], later, ["second", "third"]))
     assert played == [per_checkpoint] * 2
-    # Durable delivery costs stay fixed. Each game process uploads one report.
+    # Each machine uploads only the run records and sealed results.
     for measured in later:
         assert (measured.listings, measured.requests) == (1, 0)
-        reports = sum("/artifacts/agents/game-" in key for key in measured.uploaded)
-        assert reports == 2
-        assert measured.uploads - reports == 22
+        assert measured.uploads == 22
     # A retry on another empty machine replays nothing.
     again = MeasuredStorage(bucket)
     assert on_the_go(checkpoints[0], again, "retry") == 0
@@ -700,8 +698,8 @@ def test_eval_runs_from_etude_sdk_0_2_load_and_are_never_counted_as_played(
 def test_played_says_who_delivered_each_match_last_what_failed_and_what_is_new(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 6)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 6)
+    monkeypatch.setattr("etude.eval.pool.memory_bytes", lambda: 2 * 1024**3)
     bucket = DirectoryStorage(tmp_path / "bucket")
     progress = anchors(tmp_path)
     checkpoints = trained(tmp_path, bucket)

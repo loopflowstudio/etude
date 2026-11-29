@@ -1,4 +1,4 @@
-"""Eval runs end to end: play matches in game processes, resume from storage, query with DuckDB."""
+"""Play matches in eval workers, resume from storage, and query results with DuckDB."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from tests.eval.games import (
     play_text_hits,
     play_unkeyed,
 )
-from tests.eval.playing import play_matches, wait_for_games
+from tests.eval.playing import play_matches
 from tests.eval.stored import stored_inference
 from tests.run.storage import CountedClient, MeasuredStorage
 
@@ -185,7 +185,7 @@ def test_a_row_without_seat_or_group_is_refused_and_nothing_of_its_match_is_stor
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
     players = roster(tmp_path)
     with pytest.raises(EtudeError) as refused:
         play_matches(
@@ -526,9 +526,8 @@ def test_a_launched_eval_run_reports_its_tally_a_few_times_not_once_per_match(
 def test_a_launched_eval_run_that_fails_reports_what_it_played_and_what_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
-    wait_for_games(monkeypatch, processes=2)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.memory_bytes", lambda: 2 * 1024**3)
     outputs = tmp_path / "outputs"
     outputs.mkdir()
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))

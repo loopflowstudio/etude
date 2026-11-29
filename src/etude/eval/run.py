@@ -510,9 +510,13 @@ class Playing:
     def remember_failure(
         self, error: EtudeError | RetryRequested, *, terminal: bool = False
     ) -> None:
-        if self.failure is None or (
-            not isinstance(self.failure, RetryRequested)
-            and (terminal or isinstance(error, RetryRequested))
+        if (
+            self.failure is None
+            or isinstance(error, Terminated)
+            or (
+                not isinstance(self.failure, RetryRequested)
+                and (terminal or isinstance(error, RetryRequested))
+            )
         ):
             self.failure = error
 
@@ -574,10 +578,10 @@ def play_together(
             play_pool(plays, workers=workers, checkout=checkout)
     except RetryRequested as error:
         affected = [each.retry_matches(each.run.matches, error) for each in plays]
-        if isinstance(error, Terminated):
-            raise
+        # Let each tournament close with its own outcome after the pool has drained.
         if (
-            plays
+            not isinstance(error, Terminated)
+            and plays
             and not any(affected)
             and not any(isinstance(each.failure, RetryRequested) for each in plays)
         ):

@@ -1927,8 +1927,8 @@ def test_reports_index_and_poll_show_the_last_served_build_without_source_reads(
         assert "<td>Working tree</td>" in refreshed and refreshed.endswith("<td>3</td>")
 
 
-async def _score_duel(match: Match, agents: list[object]) -> Tables:
-    return {"scores": (await play(match, agents))["plays"]}
+def _score_duel(match: Match) -> Tables:
+    return {"scores": play(match)["plays"]}
 
 
 def test_reports_headline_follows_the_eval_curve_with_or_without_training(tmp_path: Path) -> None:
@@ -2894,7 +2894,7 @@ def test_run_page_serves_the_selected_launchers_retained_console_and_stored_deta
 def test_evaluation_link_survives_partial_delivery_failed_read_and_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    jobs = [eval_job(name, None) for name in ("ladder", "gauntlet")]
+    jobs = [eval_job(name) for name in ("ladder", "gauntlet")]
     group = eval_group(*jobs)
     request = group_evaluations(
         [job.lower(ExperimentState(experiment="grouped")) for job in jobs], group.evaluations

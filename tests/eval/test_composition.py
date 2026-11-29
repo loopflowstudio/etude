@@ -1,13 +1,11 @@
 """Player trees share checkpoint loading while retaining independent results."""
 
-import json
 from pathlib import Path
 
 import pytest
 
 from etude.checkpoints import CheckpointRef, PolicyKey
-from etude.errors import EtudeError, LauncherError
-from etude.eval.composition import _restore
+from etude.errors import EtudeError
 from etude.eval.query import statsdb
 from etude.eval.records import (
     Aligned,
@@ -25,23 +23,15 @@ from etude.eval.records import (
     compose,
     player_checkpoints,
     relocate_player,
+    restore,
 )
 from etude.eval.tournament import evaluating, played, scores
-from etude.jobs import Agents, EvalJob, ExperimentState, checkpoint_inputs, hold_group
+from etude.jobs import ExperimentState, checkpoint_inputs, hold_group
 from etude.page import build as build_page
 from etude.records import ArtifactRef
-from tests.eval.arithmetic import Shift, build, checkpoint, load
+from tests.eval.arithmetic import Shift, checkpoint, play_batch
 from tests.eval.trees import Ensemble, Tagged
-from tests.test_eval_groups import (
-    asks_or_returns,
-    group,
-    job,
-    plain,
-    selective_load,
-)
-from tests.test_eval_groups import (
-    shared_agents as shared_agents,
-)
+from tests.test_eval_groups import group, job, plain, tournament
 
 
 def test_nested_players_keep_identity_while_sharing_checkpoint_bytes() -> None:
@@ -62,9 +52,9 @@ def test_nested_players_keep_identity_while_sharing_checkpoint_bytes() -> None:
 def test_relocated_entrants_resume_without_replaying(tmp_path: Path, wrapped: bool) -> None:
     small = checkpoint("small")
     player = compose(Ensemble(members=(small, compose(Shift(over=small))))) if wrapped else small
-    tournament = job("relocated", None).tournament
+    panel = tournament("relocated")
     with evaluating(
-        tournament,
+        panel,
         experiment="trees",
         enter=(player, Code(name="heuristic")),
         directory=tmp_path,
@@ -73,7 +63,7 @@ def test_relocated_entrants_resume_without_replaying(tmp_path: Path, wrapped: bo
         assert active.play(plain).played == 1
     moved = relocate_player(player, {"small": "file:///another/machine/weights"})
     with evaluating(
-        tournament,
+        panel,
         experiment="trees",
         enter=(moved, Code(name="heuristic")),
         directory=tmp_path,
@@ -90,7 +80,7 @@ def test_relocated_benchmark_leaves_and_pairings_resume_without_replaying(tmp_pa
     def benchmark(opponent: Composition) -> Benchmark:
         return Benchmark(
             name="relocated",
-            environment=job("unused", None).tournament.environment,
+            environment=tournament("unused").environment,
             seatings=(
                 Seating(
                     name="relative",
@@ -130,9 +120,9 @@ def test_resume_rejects_changed_checkpoint_bytes_and_author_locations(
 ) -> None:
     small = checkpoint("small")
     tree = compose(Ensemble(members=(small,), options={"uri": "file:///authored"}))
-    tournament = job("same", None).tournament
+    panel = tournament("same")
     with evaluating(
-        tournament,
+        panel,
         experiment="trees",
         enter=(tree, Code(name="heuristic")),
         directory=tmp_path,
@@ -152,7 +142,7 @@ def test_resume_rejects_changed_checkpoint_bytes_and_author_locations(
     changed_tree = compose(Ensemble(members=(changed_bytes,), options={"uri": "file:///authored"}))
     with pytest.raises(EtudeError) as refused:
         with evaluating(
-            tournament,
+            panel,
             experiment="trees",
             enter=(changed_tree if changed == "bytes" else changed_data, Code(name="heuristic")),
             directory=tmp_path,
@@ -171,26 +161,21 @@ def test_same_named_author_types_have_distinct_labels_and_keys() -> None:
     assert first.key != second.key
 
 
-def test_group_builds_nested_players_and_loads_the_shared_leaf_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+def test_group_restores_nested_players_and_loads_the_shared_leaf_once(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 3)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
     small = checkpoint("small")
     shifted = compose(Shift(over=small))
     deeper = compose(Shift(over=shifted, amount=2))
     jobs = [
-        job(name, Agents(load=load, build=build)).model_copy(
-            update={"enter": (small, shifted, deeper)}
+        job(name, workers=1).model_copy(
+            update={"enter": (small, shifted, deeper), "play": None, "play_batch": play_batch}
         )
         for name in ("ladder", "gauntlet")
     ]
     selected = group(*jobs)
     assert [r.played for r in hold_group(selected, directory=tmp_path)] == [3, 3]
-    assert capfd.readouterr().err.count("agents: loaded") == 1
-    batches = json.loads((tmp_path / "grouped/artifacts/agents/batches.json").read_text())
-    assert {b["checkpoint"] for b in batches} == {"small"}
-    assert sum(b["rows"] for b in batches) == 12
+    assert capfd.readouterr().out.splitlines() == ["fixture loaded small"]
     db = statsdb("grouped", tmp_path)
     try:
         assert {row[0] for row in db.sql("select name from players").fetchall()} == {
@@ -208,21 +193,18 @@ def test_group_builds_nested_players_and_loads_the_shared_leaf_once(
     note = next(n for n in page.notes if n.startswith("Drawn as anchors"))
     assert all(p.name in note for p in page.players)
     assert [r.played for r in hold_group(selected, directory=tmp_path)] == [0, 0]
-    assert "agents: shared inference" not in capfd.readouterr().err
+    assert "etude: eval:" not in capfd.readouterr().err
 
 
-def test_loader_failure_follows_a_checkpoint_inside_every_player_tree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
+def test_author_loading_failure_only_fails_matches_seating_that_leaf(tmp_path: Path) -> None:
     broken = checkpoint("broken")
     nested = compose(Shift(over=compose(Shift(over=broken))))
     jobs = [
-        job(name, Agents(load=selective_load, build=build)).model_copy(
+        job(name, workers=1).model_copy(
             update={
                 "enter": (broken, nested, checkpoint("left"), checkpoint("right")),
-                "play": asks_or_returns,
+                "play": None,
+                "play_batch": play_batch,
             }
         )
         for name in ("one", "two")
@@ -233,14 +215,7 @@ def test_loader_failure_follows_a_checkpoint_inside_every_player_tree(
         found = played(
             active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
         )
-        # A game that returned before the first load failed remains delivered.
-        # Every other match containing the failed leaf must retain that failure.
-        delivered_broken = sum(
-            any(c.key == "broken" for p in result.match.players for c in player_checkpoints(p))
-            for result in found.delivered
-        )
-        assert len(found.failed) + delivered_broken == 5
-        assert len(found.failed) + len(found.delivered) == 6
+        assert (len(found.failed), len(found.delivered)) == (5, 1)
         assert not found.new and not found.retry
         assert all(
             any(c.key == "broken" for p in m.players for c in player_checkpoints(p))
@@ -297,10 +272,8 @@ def test_benchmark_scores_keep_players_with_one_or_several_checkpoint_leaves(
             ("ensemble", ensemble),
         )
     )
-    tournament = Benchmark(
-        name="all", environment=job("unused", None).tournament.environment, seatings=seatings
-    )
-    with evaluating(tournament, experiment="trees", checkpoint=small, directory=tmp_path) as active:
+    panel = Benchmark(name="all", environment=tournament("unused").environment, seatings=seatings)
+    with evaluating(panel, experiment="trees", checkpoint=small, directory=tmp_path) as active:
         assert active.play(plain).played == 4
     db = statsdb("trees", tmp_path)
     try:
@@ -315,7 +288,7 @@ def test_benchmark_scores_keep_players_with_one_or_several_checkpoint_leaves(
         db.close()
 
 
-def test_mapping_fields_are_data_and_keep_their_types_in_the_build_hook() -> None:
+def test_restore_preserves_mapping_fields_and_their_types() -> None:
     small = checkpoint("small")
     record = Ensemble(
         members=(compose(Shift(over=small)),),
@@ -323,7 +296,7 @@ def test_mapping_fields_are_data_and_keep_their_types_in_the_build_hook() -> Non
     )
     tree = compose(record)
     assert [c.key for c in player_checkpoints(tree)] == ["small"]
-    restored = _restore(tree)
+    restored = restore(tree)
     assert isinstance(restored, Ensemble)
     assert isinstance(restored.members, tuple)
     assert isinstance(restored.members[0], Shift)
@@ -336,7 +309,7 @@ def test_checkpoint_inputs_deduplicate_and_relocate_every_tree_leaf() -> None:
     match = Match(players=(small, tree))
     inputs = checkpoint_inputs((match,), ExperimentState(experiment="trees"))
     assert set(inputs) == {"small", "belief"}
-    spec = group(job("relocate", None)).evaluations[0].model_copy(update={"matches": (match,)})
+    spec = group(job("relocate")).evaluations[0].model_copy(update={"matches": (match,)})
     relocated = spec.relocate({key: f"file:///inputs/{key}" for key in inputs})
     assert relocated.matches is not None
     [moved] = relocated.matches
@@ -354,20 +327,8 @@ def test_author_kind_fields_do_not_impersonate_checkpoint_records() -> None:
     tree = compose(Tagged(over=small))
     assert tree.key != small.key
     assert [c.key for c in player_checkpoints(tree)] == ["small"]
-    restored = _restore(tree)
+    restored = restore(tree)
     assert isinstance(restored, Tagged) and restored.over == small
-
-
-def test_a_composed_player_needs_its_build_hook_at_declaration() -> None:
-    active = job("wrapped", Agents(load=load))
-    with pytest.raises(LauncherError, match="build"):
-        EvalJob(
-            tournament=active.tournament,
-            play=active.play,
-            agents=active.agents,
-            enter=(checkpoint("small"), compose(Shift(over=checkpoint("small")))),
-            max_hours=0.1,
-        )
 
 
 def test_one_seed_selects_one_held_line_for_fixed_and_composed_opponents() -> None:
@@ -429,7 +390,7 @@ def test_composed_policy_seats_resolve_each_experiment_and_role() -> None:
         games=3,
     )
     benchmark = Benchmark(
-        name="policies", environment=job("unused", None).tournament.environment, seatings=(seating,)
+        name="policies", environment=tournament("unused").environment, seatings=(seating,)
     )
     assert benchmark.experiments == frozenset({"rival", "belief"})
     lines = (
