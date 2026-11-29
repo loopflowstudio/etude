@@ -78,9 +78,9 @@ class ConfiguredTarget:
         if not selected():
             if not queued:
                 self._require_grant()
-            prepared = [freeze(run) for run in runs]
-            remaining()
             if not launcher_file(home()).exists():
+                prepared = [freeze(run) for run in runs]
+                remaining()
                 client.writable()
         submit = client.queue if queued else client.launch
         return submit(prepared, self.pool, rent=self.rent)
