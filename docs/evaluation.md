@@ -543,7 +543,9 @@ if __name__ == "__main__":
   as does extending a finished run with a later `until=`. `resume=True`
   also works when a stage starts for the first time. Pass
   `start=checkpoint` to supply `run.input("start")`. Keep the same
-  checkpoint when resuming or reusing a warm-started stage.
+  checkpoint when resuming or reusing a warm-started stage. After a stage runs,
+  the experiment refreshes its listing so its arenas can reuse matches played
+  by the training recipe.
 - **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
   **`experiment.db()`** opens the DuckDB match database reusing the
   experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
@@ -551,8 +553,8 @@ if __name__ == "__main__":
 - **`experiment.arena(*, play=... | play_many=..., agents=..., measure=None, config=..., games=..., base_seed=0, environment=None)`**
   binds the game and an `etude.Environment` (default `etude.environment(play)`)
   to the experiment. `config` defaults to the default instance of `play`'s
-  `Match[Rules]` annotation. The arena lists storage once and updates its
-  in-memory index as it plays, so repeated calls do not re-list storage.
+  `Match[Rules]` annotation. Arenas share the experiment's listing and add their
+  own results to it. Repeated scores use that listing.
 - **`arena.score(player, vs, *, games=None, measure=None, retry_failed=False)`**
   accepts a checkpoint (`run.final`), `Code` or composed player in either seat,
   with `vs` as one opponent or a sequence of opponents. It builds explicit

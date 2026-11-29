@@ -105,10 +105,13 @@ class Experiment:
         self._listing = RunListing(self._storage, files | added, known=self._declarations)
         return RunListing(self._storage, added)
 
-    def state(self) -> ExperimentState:
-        """Observe current local runs, refreshing the listing used by arenas and db()."""
+    def _invalidate_listing(self) -> None:
         self.__dict__.pop("_listing", None)
         self.__dict__.pop("_evals", None)
+
+    def state(self) -> ExperimentState:
+        """Observe current local runs, refreshing the listing used by arenas and db()."""
+        self._invalidate_listing()
         return stored_state(self._listing, self.name)
 
     def db(self) -> duckdb.DuckDBPyConnection:
@@ -158,8 +161,8 @@ class Experiment:
                     with _training_attempt(attempt):
                         attempt.recipe(attempt.settings)
                 finally:
-                    if "_listing" in self.__dict__:
-                        self._remember(attempt.root)
+                    # A recipe can write sibling eval runs through another Experiment.
+                    self._invalidate_listing()
         return stored_state(self._listing, self.name).run(attempt.address)
 
     def arena(

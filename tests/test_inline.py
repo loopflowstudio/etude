@@ -135,28 +135,49 @@ def test_experiment_trains_in_process_and_reuses_finished_runs(tmp_path: Path) -
         experiment.train(train, TrainingConfig(value=8), seed=3)
 
 
-def test_checkpoint_is_seated_and_promoted_inside_training(tmp_path: Path) -> None:
-    experiment = etude.Experiment("promotion", directory=tmp_path)
+def train_selfplay(config: TrainingConfig) -> None:
+    with etude.track(config=config) as run:
+        model = run.out / "value.txt"
+        model.write_text(str(config.value))
+        saved = run.checkpoint(model)
+        assert saved is not None and saved.path == model
+        arena = etude.Experiment(run.experiment).arena(
+            play=play, agents=etude.Agents(load=load_value), games=2, measure=MEASURE
+        )
+        assert arena.score(saved, vs=ONE) == etude.MatchScore(
+            value=1, interval=(1, 1), matches=2, played=2, reused=0
+        )
+        run.tag(saved, "best")
+
+
+def test_checkpoints_are_promoted_in_training_and_reused_between_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "runs"
+    experiment = etude.Experiment("promotion", directory=root)
+    measured = MeasuredStorage(DirectoryStorage(root))
+    monkeypatch.setattr(experiment, "_storage", measured)
+    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
     arena = experiment.arena(
-        play=play, agents=etude.Agents(load=load_value), games=1, measure=MEASURE
+        play=play, agents=etude.Agents(load=load_value), games=2, measure=MEASURE
     )
+    reused = etude.MatchScore(value=1, interval=(1, 1), matches=2, played=0, reused=2)
 
-    def train(config: TrainingConfig) -> None:
-        with etude.track(config=config) as run:
-            model = run.out / "value.txt"
-            model.write_text(str(config.value))
-            saved = run.checkpoint(model)
-            assert saved is not None and saved.path == model
-            assert arena.score(saved, vs=ONE) == etude.MatchScore(
-                value=1, interval=None, matches=1, played=1, reused=0
-            )
-            run.tag(saved, "best")
+    first = experiment.train(train_selfplay, TrainingConfig(), job="stage1")
+    assert first.final is not None and first.final.tags == ("best",)
+    assert measured.listed == [""]
+    assert arena.score(first.final, vs=ONE) == reused
+    assert measured.listed == [""]
 
-    stage = experiment.train(train, TrainingConfig())
-    assert stage.final is not None and stage.final.tags == ("best",)
-    assert arena.score(stage.final, vs=ONE) == etude.MatchScore(
-        value=1, interval=None, matches=1, played=0, reused=1
-    )
+    second = experiment.train(train_selfplay, TrainingConfig(value=3), job="stage2")
+    assert second.final is not None and second.final.tags == ("best",)
+    assert measured.listed == ["", ""]
+    assert arena.score(second.final, vs=ONE) == reused
+
+    assert experiment.train(train_selfplay, TrainingConfig(value=3), job="stage2") == second
+    assert arena.score(first.final, vs=ONE) == reused
+    assert arena.score(second.final, vs=ONE) == reused
+    assert measured.listed == ["", ""]
 
 
 def test_a_short_eval_graduates_to_explicit_seating_and_reuses_matches(
@@ -558,6 +579,7 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
     assert arena.score(ONE, vs=ZERO) == etude.MatchScore(
         value=1, interval=None, matches=1, played=0, reused=1
     )
+    assert measured.listed == [""]
 
     # A score inside a training attempt must write an independent eval run.
     outputs = tmp_path / "results"
@@ -590,7 +612,7 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
         value=0, interval=None, matches=1, played=0, reused=1
     )
     assert set((tmp_path / "pairs" / "artifacts" / "agents").glob("game-*.json")) == game_reports
-    assert measured.listed == [""]
+    assert measured.listed == ["", ""]
     with experiment.db() as db:
         assert db.sql("select count(*) from schedule").fetchone() == (1,)
         assert db.sql("select count(*) from matches where newest = 1").fetchone() == (2,)
