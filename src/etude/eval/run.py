@@ -43,8 +43,7 @@ from etude.eval.block import (
 from etude.eval.game import (
     GAME_IMPORT_FIX,
     Assign,
-    Done,
-    Fatal,
+    GameEnd,
     GameReport,
     Grant,
     InferenceFailure,
@@ -751,19 +750,14 @@ def play_together(
                         return
             agent_address = agent_process.address if agent_process is not None else None
 
-            def record_report(child: _GameProcess, report: GameReport | None) -> None:
+            def record_report(child: _GameProcess, report: GameReport) -> None:
                 nonlocal warned_imports
-                if report is None:
-                    return
                 name = f"game-{report.pid}.json"
                 try:
                     DirectoryStorage(owned.artifacts).put(name, report.model_dump_json().encode())
                 except OSError as error:
                     raise RetryRequested(f"game report {name} could not be retained") from error
-                related = (
-                    child.served if child.stream is None else [*child.served, child.stream.playing]
-                )
-                checkpoint_streams = [each for each in related if each.uses_checkpoints]
+                checkpoint_streams = [each for each in child.served if each.uses_checkpoints]
                 if not warned_imports and checkpoint_streams:
                     warning = report.imports.warning(
                         count_limit=placement.bus == "socket"
@@ -899,6 +893,7 @@ def play_together(
                         live.append(child)
                     send(child, specs[index])
                     child.stream = _GameStream(playing=queues[index])
+                    child.served.append(queues[index])
                 return list(specs.values())
 
             def fail_stream(
@@ -924,15 +919,14 @@ def play_together(
             def handle_message(child: _GameProcess, message: object) -> None:
                 nonlocal stopping, grant_error
                 stream = child.stream
-                if isinstance(message, (Done, Fatal)):
+                if isinstance(message, GameEnd):
                     record_report(child, message.report)
-                    if isinstance(message, Fatal) and isinstance(message.error, RetryRequested):
+                    if isinstance(message.error, RetryRequested):
                         raise message.error
                     apply_inference_failures(message.inference_failures)
-                    if isinstance(message, Fatal):
+                    if message.error is not None:
                         if stream is not None:
                             fail_stream(stream, message.error)
-                            child.served.append(stream.playing)
                             child.stream = None
                         else:
                             for each in child.served:
@@ -1001,7 +995,6 @@ def play_together(
                             stream,
                             RuntimeError("play_many returned before taking all pending matches"),
                         )
-                    child.served.append(each)
                     child.stream = None
                 else:
                     raise TypeError(f"unexpected game message {type(message).__name__}")

@@ -16,6 +16,7 @@ from multiprocessing import Pipe
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -1290,6 +1291,33 @@ def test_local_bus_counts_fortran_contiguous_consistently_at_top_level_and_neste
     assert report.copied_bytes == 2 * nbytes
     assert report.pickled == 1
     assert report.handoff_seconds > 0.0
+
+
+def test_disconnect_during_connect_retries_the_first_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def disconnected(
+        factory: Callable[[], asyncio.Protocol], address: str
+    ) -> tuple[asyncio.Transport, asyncio.Protocol]:
+        transport = Mock(spec=asyncio.Transport)
+        protocol = factory()
+        # The event loop can deliver EOF before the task awaiting connect resumes.
+        protocol.connection_made(transport)
+        protocol.connection_lost(None)
+        return transport, protocol
+
+    async def run() -> None:
+        monkeypatch.setattr(asyncio.get_running_loop(), "create_unix_connection", disconnected)
+        bus = await SocketForwardBus.connect("fixture.sock")
+        try:
+            ref = checkpoint("disconnected").checkpoint
+            bus.bind(ref)
+            [answer] = bus.submit([ForwardCall(ref.key, [1], 1)])
+            assert answer.done()
+            with pytest.raises(RetryRequested, match="agent process exited"):
+                await answer
+        finally:
+            await bus.close()
+
+    asyncio.run(run())
 
 
 def test_socket_bus_counts_pickled_per_call() -> None:

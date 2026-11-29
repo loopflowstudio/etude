@@ -19,7 +19,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, wait
 from multiprocessing.reduction import ForkingPickler
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 from etude.errors import RetryRequested, explain
 from etude.eval.bus import (
@@ -205,12 +205,31 @@ def recv_frame(sock: socket.socket) -> bytes:
     return _recv_exact(sock, size)
 
 
-class _FrameProtocol(asyncio.Protocol):
-    def __init__(self, on_frame: Callable[[bytes], None], on_eof: Callable[[], None]) -> None:
-        self._on_frame = on_frame
-        self._on_eof = on_eof
+class SocketForwardBus(asyncio.Protocol):
+    """Async Unix-socket `ForwardBus` from one game process to the shared agent process."""
+
+    def __init__(self) -> None:
+        self._book = _FlightBook(ForwardError)
         self._buffer = bytearray()
         self._expected: int | None = None
+        self._transport: asyncio.Transport
+
+    @classmethod
+    async def connect(cls, address: str) -> SocketForwardBus:
+        try:
+            _, bus = await asyncio.wait_for(
+                asyncio.get_running_loop().create_unix_connection(cls, address),
+                timeout=seconds_left(),
+            )
+        except TimeoutError as error:
+            raise RetryRequested("agent connection exceeded the evaluation deadline") from error
+        except OSError as error:
+            raise RetryRequested("agent process is unavailable") from error
+        return bus
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        # create_unix_connection provides a bidirectional stream before any data callbacks.
+        self._transport = cast(asyncio.Transport, transport)
 
     def data_received(self, data: bytes) -> None:
         self._buffer.extend(data)
@@ -225,47 +244,14 @@ class _FrameProtocol(asyncio.Protocol):
             payload = bytes(self._buffer[: self._expected])
             del self._buffer[: self._expected]
             self._expected = None
-            self._on_frame(payload)
+            self._receive(payload)
 
     def connection_lost(self, exc: Exception | None) -> None:
-        self._on_eof()
-
-
-class SocketForwardBus:
-    """Async Unix-socket `ForwardBus` from one game process to the shared agent process."""
-
-    def __init__(self, transport: asyncio.Transport) -> None:
-        self._transport = transport
-        self._book = _FlightBook(ForwardError)
+        self._book.fail_all(RetryRequested("agent process exited before answering"))
 
     @property
     def flight(self) -> Flight:
         return self._book.flight
-
-    @classmethod
-    async def connect(cls, address: str) -> SocketForwardBus:
-        loop = asyncio.get_running_loop()
-        bus: SocketForwardBus | None = None
-
-        def on_frame(payload: bytes) -> None:
-            assert bus is not None
-            bus._receive(payload)
-
-        def on_eof() -> None:
-            if bus is not None:
-                bus._book.fail_all(RetryRequested("agent process exited before answering"))
-
-        try:
-            transport, _ = await asyncio.wait_for(
-                loop.create_unix_connection(lambda: _FrameProtocol(on_frame, on_eof), address),
-                timeout=seconds_left(),
-            )
-        except TimeoutError as error:
-            raise RetryRequested("agent connection exceeded the evaluation deadline") from error
-        except OSError as error:
-            raise RetryRequested("agent process is unavailable") from error
-        bus = cls(transport)
-        return bus
 
     def bind(self, checkpoint: CheckpointRef) -> None:
         self._book.bind(checkpoint)

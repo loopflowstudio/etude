@@ -1558,7 +1558,7 @@ from tempfile import TemporaryDirectory
 from etude.call import Function
 from etude.eval.agents import CheckpointRequest, decode_requests, encode_answer, recv_frame, send_frame
 from etude.eval.bus import ForwardOutcome
-from etude.eval.game import Assign, Done, Grant, Outcome, Stop, StreamEnd, Take, run_game_process
+from etude.eval.game import Assign, GameEnd, Grant, Outcome, Stop, StreamEnd, Take, run_game_process
 from etude.eval.records import Match
 from etude.eval.resources import Resources
 from tests.eval.arithmetic import checkpoint
@@ -1593,7 +1593,7 @@ with TemporaryDirectory(dir="/tmp", prefix="etude-test-") as scratch, socket.soc
         assert isinstance(end, StreamEnd) and end.error is None
         parent.send(Stop())
         done = parent.recv()
-        assert isinstance(done, Done)
+        assert isinstance(done, GameEnd) and done.error is None
         assert done.report.bus.calls == done.report.bus.answers == 1
         assert done.report.matches == 1
         print(done.report.imports.model_dump_json())

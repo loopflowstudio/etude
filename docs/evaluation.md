@@ -185,16 +185,17 @@ default devices. Use `("cuda",)` for a CUDA-only loader,
 `("metal",)` for an Apple GPU loader, or `("cpu",)` for direct inference
 without a probe. Etude drops `"cpu"` from mixed declarations.
 
-With a matching accelerator and multiple checkpoint game processes, the games
-send pending calls to a shared agent process. It merges ready requests by
-checkpoint up to `max_batch` rows and writes observations to
-`artifacts/agents/batches.json`.
-Both modes split oversized requests with one input per row and return one
-ordered reply. With direct inference, each game process that uses checkpoints
-keeps its own cache and gets a share of the checkpoint allowance (half of host
-memory by default) and writes its observations to
-`artifacts/agents/batches-{pid}.json`. Direct inference threads are sized from
-the process count.
+Grouped `play` and `play_many` tournaments share their process budget and
+checkpoint allowance (`Agents.memory_gb`, half of host memory by default).
+
+| Checkpoint workload | Inference and cache | Batch report under `artifacts/agents/` |
+| --- | --- | --- |
+| Matching accelerator and multiple checkpoint game processes | One shared agent process serves all checkpoint tournaments over a private Unix socket. | `batches.json` |
+| One checkpoint game process or no matching accelerator | Each checkpoint game process has a direct inference thread and a share of the cache budget. Its cache survives tournament changes. | `batches-{pid}.json` |
+| No loader or no checkpoints | Only game processes run. | None |
+
+Both inference modes merge ready calls by checkpoint up to `max_batch` rows.
+They split oversized calls with one input per row and return one ordered reply.
 
 Pending matches, CPUs and available host memory bound the game process count.
 An async `play` panel can use multiple game processes even when its pending
@@ -369,15 +370,6 @@ the end of the event-loop turn.
   avoids it. Model outputs are copied into owned writable arrays before crossing
   back to the game loop, so outputs never alias an in-flight input array or a
   reused buffer inside `load`.
-
-Grouped `play` and `play_many` tournaments share a process budget and the
-`Agents.memory_gb` checkpoint allowance.
-
-| Placement | Inference transport |
-|---|---|
-| Declared CUDA or Metal accelerator detected and more than one checkpoint game process | One shared agent process over a private Unix socket. Its checkpoint cache serves every checkpoint tournament. |
-| One checkpoint game process or no matching accelerator | A direct inference thread and cache in each process assigned checkpoint work. It can reuse loaded checkpoints across tournament queues. |
-| No checkpoint loader or no checkpoints | Game processes only. |
 
 ## Results and retry
 

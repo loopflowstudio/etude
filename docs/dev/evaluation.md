@@ -149,50 +149,44 @@ with evaluating(
   - Dedicated code-only processes use `max(1, cpus // processes)` threads.
     A group with no checkpoint work (`bus=None`) skips the accelerator probe.
 
-  Each game process has one event loop and serves one assigned tournament
-  stream at a time. Async `play` flushes forwards on a zero-delay loop
-  barrier. It refills up to its tournament's current match share. Both play
-  modes cap that share at `max_batch` for checkpoint tournaments.
-  Code-only `play` runs one match per process and bypasses
-  the shared agent. Checkpoint `play_many` sizes for one process per
-  `max_batch` matches on CPU and one per `min(4, max_batch)` matches on an
-  accelerator, rounded up. Code-only tournaments size for one process per match.
-  Both play modes request their first matches after loading and setting up
-  the callback. Active streams without held matches already cover part of the
-  pending demand. A free process goes to the tournament with unmet demand and
-  the fewest active processes.
-  Compatible idle processes take new assignments before Etude spawns more.
-  Checkpoint streams take checkpoint-capable slots first. Each
-  `play_many` generator submits forwards on the call and requests matches for
-  its free slots.
-  Both play modes use the same share calculation for targets and grants. The
-  startup line shows the initial matches per process for `play` and
-  `target_matches` for `play_many`.
-  Shares account for held matches and split pending work among empty
-  processes, including those still starting. An empty process asking for work
-  receives at least one while grants are open and work remains. A process at
-  its share can take again after finishing a held match. Only processes serving
-  that tournament count toward grant shares. The last grant closes the
-  stream's requests locally while held matches finish.
-  Both play modes share the agent process for checkpoint inference.
-  Per-process diagnostics go to `artifacts/agents/game-{pid}.json`
-  (`GameReport` with `tournaments: tuple[str, ...]`), keeping a game-thread-filtered
-  `builtins.__import__` hook active from module load through player wrapper
-  loading and play until process exit (with `"mlx"` alongside `"torch"`,
-  `"jax"`, `"tensorflow"` in `_HEAVY`) so inference-thread imports are ignored
-  while wrapper and lazy game imports stay visible. Import warnings print once
-  on stderr for heavy ML libraries when a bus is active. Socket `play` also
-  warns when the module count exceeds `MAX_GAME_IMPORTS`. `GameReport` embeds a
-  frozen `BusReport` (`calls`, `answers`, `arrays`, `arrays_copied`, `pickled`,
-  `pickled_bytes`, `copied_bytes`, `wire_bytes`, `handoff_seconds`,
-  `round_trip_seconds`).
-  Batch row counts and stage timings use one `Batch` record:
-  `artifacts/agents/batches-{pid}.json` per direct game process and
-  `artifacts/agents/batches.json` for the shared agent process. The shared
-  agent has up to two seconds within the run deadline to close its report
-  and closes it on SIGTERM. Both reports keep the last complete append when
-  exiting after an interrupted write. Game reports count all outcomes sent,
-  including failed and refused outcomes. `evaluating` has no setting for process count.
+  Each game process runs one tournament stream at a time on one event loop.
+  `play` batches calls at the end of the loop turn. `play_many` submits on
+  each call. Code-only `play` runs one match per process.
+
+  Each pending match can use a process, except for checkpoint `play_many`.
+  Its process demand is the number of pending matches divided by `max_batch`
+  on CPU or `min(4, max_batch)` on an accelerator, rounded up. Empty active
+  streams already cover part of that demand. Etude assigns compatible idle
+  processes before spawning more, reserving checkpoint-capable slots for
+  checkpoint work first. The tournament with unmet demand and the fewest
+  active processes gets the next compatible slot.
+
+  After setup, each stream requests matches from its tournament. Its initial
+  target and subsequent grants share one calculation over pending and held
+  matches, capped at `max_batch` for checkpoint streams. Empty processes,
+  including those starting, split pending matches and receive at least one
+  per positive request while grants are open and work remains. A process at
+  its share can request more after finishing a held match. The final grant
+  closes requests while held matches finish. Startup logs show initial
+  matches per process for `play` and `target_matches` for `play_many`.
+
+  Each game process sends one final report with any process error.
+  `artifacts/agents/game-{pid}.json` lists assigned tournaments, counts all
+  sent outcomes (including failures and refusals), and embeds a `BusReport`.
+  Compare `calls` and `answers` for completed requests. `arrays` counts
+  inputs passed by pointer, and `arrays_copied` and `copied_bytes` count
+  input copies. `pickled` and `pickled_bytes` measure game-side serialization.
+  `wire_bytes` counts socket traffic in both directions. `handoff_seconds`
+  and `round_trip_seconds` measure transfer work and elapsed request time.
+  A game-thread import hook covers wrapper loading
+  and play. Heavy imports (Torch, JAX, TensorFlow or MLX) warn once per group
+  with checkpoint work. Socket `play` also warns above `MAX_GAME_IMPORTS`.
+
+  The direct thread and shared agent record batch rows and stage timings in
+  `artifacts/agents/batches-{pid}.json` and `artifacts/agents/batches.json`,
+  respectively. Both retain the last complete append after an interrupted
+  write. The shared agent closes its report on SIGTERM and gets up to two
+  seconds within the run deadline for shutdown. Etude chooses the process count.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
   loading the fewest checkpoints not yet used, then those reusing the most
