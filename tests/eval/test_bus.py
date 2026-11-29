@@ -308,6 +308,54 @@ def test_model_inplace_write_fails_with_forward_error_and_leaves_game_array_inta
     asyncio.run(run())
 
 
+def test_forward_of_a_view_and_its_base_restores_both_arrays(transport: _Transport) -> None:
+    cp = checkpoint("shared_base").checkpoint
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [int(cast(np.ndarray, array).sum()) for array in inputs]
+
+    async def run() -> None:
+        async with _open_bus(transport, load) as bus:
+            bus.bind(cp)
+            base = np.arange(4)
+            view = base[1:3]
+            [together] = bus.submit([ForwardCall(cp.key, [base, view], 2)])
+            assert not base.flags.writeable and not view.flags.writeable
+            assert await asyncio.wait_for(together, 5.0) == [6, 3]
+            assert base.flags.writeable and view.flags.writeable
+
+            first, second = bus.submit(
+                [ForwardCall(cp.key, [view], 1), ForwardCall(cp.key, [base], 1)]
+            )
+            assert await asyncio.wait_for(first, 5.0) == [3]
+            assert await asyncio.wait_for(second, 5.0) == [6]
+            assert base.flags.writeable and view.flags.writeable
+
+    asyncio.run(run())
+
+
+def test_direct_bus_snapshots_a_view_whose_writeable_flag_cannot_be_restored() -> None:
+    cp = checkpoint("stride_view").checkpoint
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [int(cast(np.ndarray, inputs[0]).sum())]
+
+    async def run() -> BusReport:
+        async with _open_bus("local", load) as bus:
+            bus.bind(cp)
+            backing = np.arange(4)
+            view = np.lib.stride_tricks.as_strided(backing, backing.shape, backing.strides)
+            [answer] = bus.submit([ForwardCall(cp.key, [view], 1)])
+            view[:] = 0
+            assert await asyncio.wait_for(answer, 5.0) == [6]
+            assert view.flags.writeable
+            return await bus.close()
+
+    report = asyncio.run(run())
+    assert report.arrays == 0
+    assert report.arrays_copied == 1
+
+
 def test_outputs_never_share_memory_with_inputs(transport: _Transport) -> None:
     cp = checkpoint("alias").checkpoint
 
@@ -1140,11 +1188,11 @@ def test_local_bus_passes_dataclass_arrays_by_pointer_and_locks_them_in_flight()
         bus = LocalForwardBus(load, max_batch=8, memory=1024 * 1024)
         bus.bind(cp)
         prepared = _prepared(128)
-        assert normalize_inputs([prepared]).values[0] is prepared
         leaves = _prepared_arrays(prepared)
         try:
             [fut] = bus.submit([ForwardCall(cp.key, [prepared], rows=128)])
             assert await asyncio.to_thread(entered.wait, 5.0)
+            assert normalize_inputs([prepared]).values[0] is prepared
             for leaf in leaves:
                 with pytest.raises(ValueError, match="read-only"):
                     leaf[0] = 0
@@ -1215,7 +1263,9 @@ def test_dataclass_buffer_leaves_normalize_into_a_copy_and_cycles_terminate() ->
         parent: Node | None = None
 
     source = np.arange(4, dtype=np.float32)
-    root = Node(data=np.arange(2, dtype=np.float32))
+    read_only = np.arange(2, dtype=np.float32)
+    read_only.flags.writeable = False
+    root = Node(data=read_only)
     root.parent = root
     child = Node(data=_LazyBuffer(source))
     child.parent = child

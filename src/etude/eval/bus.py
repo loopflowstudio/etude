@@ -181,12 +181,14 @@ def _normalize(
         if key not in leaves:
             np = _numpy()
             if np is not None and isinstance(item, np.ndarray):
-                leaves[key] = np.array(item, copy=True, order="C") if copy_arrays else item
+                array = None
+                if copy_arrays or (copied is not None and item.flags.writeable):
+                    array = np.array(item, copy=True, order="C")
             else:
                 array = _as_array(item, "output" if copied is None else "input")
-                leaves[key] = item if array is None else array
-                if array is not None and copied is not None:
-                    copied.append(array)
+            leaves[key] = item if array is None else array
+            if array is not None and copied is not None:
+                copied.append(array)
         return leaves[key]
 
     def visit_container(item: object) -> object:
@@ -226,7 +228,7 @@ def _normalize(
 
 
 def normalize_inputs(values: list[object]) -> Normalized:
-    """Convert non-NumPy inputs on the game thread and account for their copies."""
+    """Copy unlocked and non-NumPy array inputs on the game thread after locking."""
     copied: list[ndarray] = []
     normalized = _normalize(values, copied=copied)
     return Normalized(
@@ -273,27 +275,43 @@ def freeze(inputs: list[object]) -> None:
 
 
 @dataclass
+class _ArrayLock:
+    array: ndarray
+    calls: int = 1
+    waiting_views: dict[int, _ArrayLock] | None = None
+
+
+@dataclass
 class Flight:
     """Game-side arrays locked read-only while a forward holds them.
 
-    Only arrays writeable on entry are locked, and each is counted so one
-    array submitted twice unlocks after its last answer. Lock state is touched
-    only on the game process's event loop.
+    Arrays with reversible flags are counted so each unlocks after its last
+    answer. A released view stays read-only while its base is locked. Lock
+    state is touched only on the game process's event loop.
     """
 
-    _held: dict[int, int] = field(default_factory=dict)
+    _held: dict[int, _ArrayLock] = field(default_factory=dict)
 
     def lock(self, values: list[object]) -> list[ndarray]:
         locked: list[ndarray] = []
         try:
             for array in arrays(values):
                 key = id(array)
-                count = self._held.get(key, 0)
-                if count == 0:
+                lock = self._held.get(key)
+                if lock is None:
                     if not array.flags.writeable:
                         continue
+                    base = array.base
+                    if base is not None and id(base) not in self._held:
+                        try:
+                            # Some exporters cannot restore this flag even before it changes.
+                            array.flags.writeable = True
+                        except ValueError:
+                            continue  # Normalization snapshots writable inputs.
                     array.flags.writeable = False
-                self._held[key] = count + 1
+                    self._held[key] = _ArrayLock(array)
+                else:
+                    lock.calls += 1
                 locked.append(array)
         except BaseException:
             # An author's dataclass field can raise after earlier leaves were locked.
@@ -303,13 +321,25 @@ class Flight:
 
     def unlock(self, locked: list[ndarray]) -> None:
         for array in locked:
-            key = id(array)
-            count = self._held[key]
-            if count > 1:
-                self._held[key] = count - 1
-            else:
-                del self._held[key]
-                array.flags.writeable = True
+            lock = self._held[id(array)]
+            lock.calls -= 1
+            if not lock.calls:
+                self._restore(lock)
+
+    def _restore(self, lock: _ArrayLock) -> None:
+        key = id(lock.array)
+        base = self._held.get(id(lock.array.base))
+        if base is not None:
+            if base.waiting_views is None:
+                base.waiting_views = {}
+            base.waiting_views[key] = lock
+            return
+        lock.array.flags.writeable = True
+        del self._held[key]
+        if lock.waiting_views is not None:
+            for view in lock.waiting_views.values():
+                if not view.calls:
+                    self._restore(view)
 
 
 @dataclass(frozen=True)

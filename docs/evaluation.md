@@ -357,10 +357,11 @@ the end of the event-loop turn.
   dataclass instances also move without copying their payload bytes.
   Non-C-contiguous arrays, non-NumPy array leaves, mutable `bytearray`s and
   plain Python containers are copied. Unpicklable inputs raise `ForwardError`.
-- **Read-only in flight, no aliasing.** In both `play` and `play_many`, a
-  writeable NumPy array handed to `forward(...)` is marked read-only on the call
-  until its answer arrives—writing to it while in flight raises `ValueError`—and
-  restored afterwards; an array already read-only on entry stays read-only.
+- **Read-only in flight.** In both `play` and `play_many`, Etude locks a writable
+  NumPy input on the call and restores it after its last reply. If its base
+  array is still in flight, the view stays locked until the base unlocks.
+  Arrays that start read-only keep that flag. A writable array whose flag
+  NumPy cannot restore is copied at submission.
   Cancelling the await does not unlock the array early: it unlocks once the
   inference thread finishes that forward. The model receives a read-only view,
   so an in-place mutation such as `x /= 255` inside `load`'s forward raises
