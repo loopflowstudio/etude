@@ -188,8 +188,8 @@ opened before the run appears names the source the view is watching.
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with live curves, run states, spend and latest file write |
 | `/status` | The experiment list used to refresh `/` |
-| `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
-| `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
+| `/experiments/NAME` | Spending commitments, run table and selected run detail on Status, with a separate Report tab |
+| `/experiments/NAME/status` | The spending summary, table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
 | `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
 | `/runs/ADDRESS` | Training Overview, or an evaluation’s status and link to its report |

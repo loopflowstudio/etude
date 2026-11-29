@@ -54,6 +54,7 @@ from etude.launch.schemas import (
     log_piece,
 )
 from etude.launch.storage.bucket import BucketJournal
+from etude.launch.storage.files import write
 from etude.launch.storage.s3 import Bucket, Grant
 from etude.launch.storage.transport import HTTPReply, emit
 from etude.launch.worker import courier as courier_module
@@ -1044,6 +1045,32 @@ def test_a_twelve_hour_log_is_sent_once_in_a_few_hundred_pieces(
     assert (len(pieces), puts.count(folder + "a1.json")) == (197, 198)
     record = AttemptRecord.model_validate_json(storage.objects[folder + "a1.json"])
     assert ["etude/run1/" + key for key in record.log_pieces("a1")] == pieces
+
+
+def test_a_delivered_attempt_record_can_have_the_same_size_and_mtime_as_its_exit_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = Storage()
+    courier, attempt, _ = machine(tmp_path, storage)
+
+    def write_on_same_tick(path: Path, text: str) -> None:
+        write(path, text)
+        if path == attempt / "record.json":
+            os.utime(path, (1, 1))
+
+    monkeypatch.setattr(courier_module, "write", write_on_same_tick)
+    # With a three-digit log end, null -> [100] offsets false -> true.
+    body = b"x" * 99 + b"\n"
+    (attempt / "log").write_bytes(body)
+    (attempt / "finished.json").write_text(_finished())
+
+    courier.carry_out()
+
+    prefix = "etude/run1/"
+    record = AttemptRecord.model_validate_json(storage.objects[prefix + "attempts/a1.json"])
+    assert record.delivered
+    (piece,) = record.log_pieces("a1")
+    assert storage.objects[prefix + piece] == body
 
 
 def test_a_growing_worker_log_is_sent_once_in_appended_pieces(

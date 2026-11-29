@@ -6,13 +6,15 @@ Offline reference for experiment authors and coding agents.
 
 Save and commit the example below as `experiment.py` in a uv project with
 `etude-sdk[eval]` installed. For the rental commands, use your configured
-on-demand name in place of `gpu`. Validate the file offline, quote the pass,
-launch, then wait for runs to finish and rentals to be deleted.
+on-demand name in place of `gpu`. Validate the file offline, set the
+experiment's spending limit, quote the pass, launch, then wait for runs to
+finish and rentals to be deleted.
 
 ```sh
 uv run etude check experiment.py
-uv run etude launch experiment.py --rent gpu --max-usd 5 --quote
-uv run etude launch experiment.py --rent gpu --max-usd 5
+uv run etude limit set 'experiment' --max-usd 5
+uv run etude launch experiment.py --rent gpu --quote
+uv run etude launch experiment.py --rent gpu
 uv run etude wait
 ```
 

@@ -150,58 +150,53 @@ with evaluating(
     A group with no checkpoint work (`inference=None`) skips the accelerator
     probe.
 
-  Each game process has one event loop and serves one assigned tournament
-  stream at a time. Async `play` flushes forwards on a zero-delay loop
-  barrier. It refills up to its tournament's current match share. Both play
-  modes cap that share at `max_batch` for checkpoint tournaments.
-  Code-only `play` runs one match per process and bypasses
-  the shared agent. Checkpoint `play_many` sizes for one process per
-  `max_batch` matches on CPU and one per `min(2, max_batch)` matches on an
-  accelerator, rounded up. Code-only tournaments size for one process per match.
-  Both play modes request their first matches after loading and setting up
-  the callback. Active streams without held matches already cover part of the
-  pending demand. A free process goes to the tournament with unmet demand and
-  the fewest active processes.
-  Compatible idle processes take new assignments before Etude spawns more.
-  Checkpoint streams take checkpoint-capable slots first. Each
-  `play_many` generator submits forwards on the call and requests matches for
-  its free slots.
-  Both play modes use the same share calculation for targets and grants. The
-  startup line shows the initial matches per process for `play` and
+  Each game process runs one tournament stream at a time on one event loop.
+  `play` batches calls at the end of the loop turn. `play_many` submits on
+  each call. Code-only `play` runs one match per process.
+
+  Each pending match can use a process, except for checkpoint `play_many`.
+  Its process demand is the number of pending matches divided by `max_batch`
+  on CPU or `min(4, max_batch)` on an accelerator, rounded up. Empty active
+  streams already cover part of that demand. Etude assigns compatible idle
+  processes before spawning more, reserving checkpoint-capable slots for
+  checkpoint work first. The tournament with unmet demand and the fewest
+  active processes gets the next compatible slot.
+
+  After setup, each stream requests matches from its tournament. Its initial
+  target and subsequent grants share one calculation over pending and held
+  matches and the processes serving that tournament, capped at `max_batch`
+  for checkpoint streams. Empty processes, including those starting, split
+  pending matches and receive at least one per positive request while grants
+  are open and work remains. A process at its share can request more after
+  finishing a held match. The final grant closes requests while held matches
+  finish. Startup logs show initial matches per process for `play` and
   `target_matches` for `play_many`.
-  Shares account for held matches and split pending work among empty
-  processes, including those still starting. An empty process asking for work
-  receives at least one while grants are open and work remains. A process at
-  its share can take again after finishing a held match. Only processes serving
-  that tournament count toward grant shares. The last grant closes the
-  stream's requests locally while held matches finish.
-  Both play modes share the agent process for checkpoint inference.
-  Per-process diagnostics go to `artifacts/agents/game-{pid}.json`
-  (`GameReport` with `tournaments: tuple[str, ...]` and
-  `inference: Literal["direct", "shared"] | None`), keeping a
-  game-thread-filtered `builtins.__import__` hook active from module load
-  through player wrapper loading and play until process exit (with `"mlx"`
-  alongside `"torch"`, `"jax"`, `"tensorflow"` in `_HEAVY`) so inference-thread
-  imports are ignored while wrapper and lazy game imports stay visible. Import
-  warnings print once on stderr for heavy ML libraries when a bus is active.
-  Shared `play` also warns when the module count exceeds `MAX_GAME_IMPORTS`.
-  `GameReport` embeds a frozen `BusReport` (`calls`, `answers`, `arrays`,
-  `arrays_copied`, `pickled`, `pickled_bytes`, `copied_bytes`, `wire_bytes`,
-  `shared_bytes`, `fallback_calls`, `handoff_seconds`, `round_trip_seconds`).
-  `shared_bytes` counts shared-memory payload bytes in both directions (matching
-  `wire_bytes`); `fallback_calls` counts calls whose inputs or reply went in
-  band for lack of shared memory or reservation; `arrays_copied` counts
-  avoidable layout/conversion copies on direct inference and the one input copy
-  into shared memory on shared inference.
-  Batch row counts and stage timings use one `Batch` record:
-  `artifacts/agents/batches-{pid}.json` per direct game process and
-  `artifacts/agents/batches.json` for the shared agent process. Both
-  `LocalForwardBus` and the shared agent print `etude: agents: stopped; ...`
-  on shutdown. The shared agent has up to two seconds within the run deadline
-  to close its report and closes it on SIGTERM. Both reports keep the last
-  complete append when exiting after an interrupted write. Game reports count
-  all outcomes sent, including failed and refused outcomes. `evaluating` has no
-  setting for process count.
+
+  Each game process sends one final report with any process error.
+  `artifacts/agents/game-{pid}.json` lists assigned tournaments and the
+  `inference` mode (`"direct"`, `"shared"` or `None`), counts all sent outcomes
+  (including failures and refusals), and embeds a frozen `BusReport`.
+  Compare `calls` and `answers` for completed requests. `arrays` counts inputs
+  passed by pointer. `arrays_copied` and `copied_bytes` count game-side input
+  copies, including layout and conversion copies in direct mode and copies into
+  the arena in shared mode. `pickled` and `pickled_bytes` measure game-side
+  serialization. `wire_bytes` counts socket traffic and `shared_bytes` counts
+  shared-memory payload, both across requests and replies. `fallback_calls`
+  counts calls whose inputs or reply traveled in band when shared memory or
+  reply space was unavailable. `handoff_seconds` and `round_trip_seconds`
+  measure transfer work and elapsed request time.
+  A game-thread import hook covers module load, wrapper loading and play
+  through process exit. Heavy imports (Torch, JAX, TensorFlow or MLX) warn once
+  per group with checkpoint work. Shared `play` also warns above
+  `MAX_GAME_IMPORTS`.
+
+  The direct thread and shared agent use `Batch` to record rows and stage
+  timings in `artifacts/agents/batches-{pid}.json` and
+  `artifacts/agents/batches.json`, respectively. Both retain the last complete
+  append after an interrupted write. The shared agent closes its report on
+  SIGTERM and gets up to two seconds within the run deadline for shutdown.
+  Both modes print `etude: agents: stopped` on shutdown. Etude chooses the
+  process count.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
   loading the fewest checkpoints not yet used, then those reusing the most
@@ -381,11 +376,12 @@ reports the bytes it moved. The ledger sends the batch of successfully packed
 calls and returns encoding errors to their callers. The barrier holds a
 reference in the same lock ledger until submission acquires its own. A writable
 NumPy input stays locked through the last reply using it, including after
-cancellation. Batching uses `_Batches` to merge ready requests up to
-`max_batch` and `Forwards` to load and evict checkpoints. `_Batches` tags
-pending entries with a peer token so `drop_peer(peer)` removes a dead peer's
-queued requests before its mappings close, and runs reply encoding per request
-to keep per-caller error attribution.
+cancellation. Views wait for a locked base to unlock, and submission snapshots
+writable arrays whose flags cannot be restored. Batching uses `_Batches` to
+merge ready requests up to `max_batch` and `Forwards` to load and evict
+checkpoints. `_Batches` tags pending entries with a peer token so
+`drop_peer(peer)` removes a dead peer's queued requests before its mappings
+close. Reply encoding runs per request to keep per-caller error attribution.
 
 **Direct inference.** `LocalForwardBus` (`etude.eval.local_bus`) queues
 requests to a non-daemon inference thread. Only that thread holds the loaded
@@ -635,6 +631,35 @@ fell from 30.3 to 5.6 seconds. The 64-slot arm also ran with `max_batch=64`
 and delivered 9,441 games/hour at the same mean rows per forward. Capping
 that 64-slot callback at four processes with `max_batch=32` delivered
 9,403 games/hour. Two processes received matches in both runs.
+
+On Manabot `655e9daa2f` with seven CPUs available to Etude, all five of
+these float32 `w384l8` runs completed and replay-verified the 128-game panel.
+Each placement ran once with the same loader and 64-slot engine.
+
+| Pending matches per process target | Placement | Game processes | Games/hour |
+| ---: | --- | ---: | ---: |
+| 2 | Shared | 6 | 9,506 |
+| 4 | Shared | 6 | 9,529 |
+| 8 | Shared | 4 | 8,290 |
+| 16 | Shared | 2 | 4,958 |
+| 32 | Direct | 1 | 2,873 |
+
+The CPU quota gave both the two- and four-match targets six processes on
+the full panel. On a 64-game subset, the four-match target used four
+processes and reached 5,941 games/hour. The two-match target used six and
+reached 6,551 games/hour. The four-match target reduces fragmentation on
+larger hosts and retains more host parallelism than the eight-match target.
+
+On the same panel with trained `w160l8`, the four-match socket run delivered
+8,423 games/hour at 6.47 mean rows per forward. Direct inference delivered
+2,539 games/hour at 16.61 mean rows per forward. The paired runs matched all
+128 replay traces for each checkpoint.
+
+In separate profiler runs, CUDA host-to-device DMA used 1.5–1.9% of forward
+time. Collating requests used 2.0–2.1% in the four-match socket placement.
+With `w160l8`, Manabot's read-only input conversion and its existing pinned
+staging copies used 6.3% of direct forward time and 3.1% of socket forward
+time. Output readback and copies together used less than 0.7% in both modes.
 
 ## Querying
 

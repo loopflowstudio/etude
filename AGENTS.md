@@ -300,7 +300,7 @@ an equal share of CPUs across planned game processes, with one thread minimum.
 Both play modes cap each checkpoint process's share at `max_batch` matches.
 Code-only `play` runs one match per process. On CPU, checkpoint `play_many`
 sizes for one process per `max_batch` matches, rounded up. On an accelerator
-it sizes for one process per `min(2, max_batch)` matches, rounded up. Both play
+it sizes for one process per `min(4, max_batch)` matches, rounded up. Both play
 modes size their targets and grants from their tournament's share of pending
 and held matches across processes, rounded up and reduced by what they hold.
 Grants start after game setup. Empty processes share pending matches and

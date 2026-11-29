@@ -35,13 +35,13 @@ from etude.launch.logs import ConsoleTail
 from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.records import (
+    ExperimentLimit,
     Launch,
     LogSnapshot,
     MachineStatus,
     Quote,
     Standing,
     Status,
-    Target,
 )
 from etude.launch.scheduler.loop import Pacer, Scheduler
 from etude.launch.source import freeze, retain, source_archive, stored
@@ -64,6 +64,16 @@ class Source(Record):
     sha256: str
     body: str
 
+    @classmethod
+    def read(cls, repo: str, commit: str) -> Source:
+        body = source_archive(repo, commit)
+        return cls(
+            repo=repo,
+            commit=commit,
+            sha256=hashlib.sha256(body).hexdigest(),
+            body=base64.b64encode(body).decode(),
+        )
+
     @field_validator("commit")
     @classmethod
     def _valid_commit(cls, value: str) -> str:
@@ -79,6 +89,13 @@ class LaunchInput(Record):
     sources: tuple[Source, ...] = ()
     queued: bool = False
     launch: str | None = None
+
+    def retain_sources(self) -> None:
+        for source in self.sources:
+            body = base64.b64decode(source.body, validate=True)
+            if hashlib.sha256(body).hexdigest() != source.sha256:
+                raise LauncherError("source archive digest mismatch")
+            retain(source.repo, source.commit, body)
 
 
 class FetchRequest(Record):
@@ -119,6 +136,36 @@ class StandingRequest(Record):
     job: str | None = None
 
 
+class LimitsRequest(Record):
+    operation: Literal["limits"] = "limits"
+    experiment: str | None = None
+    for_default_target: bool = False
+
+    def read(self) -> tuple[ExperimentLimit, ...]:
+        if address := selected():
+            return TypeAdapter(tuple[ExperimentLimit, ...]).validate_json(
+                PythonClient(address)._request(self)
+            )
+        return self.read_local()
+
+    def read_local(self) -> tuple[ExperimentLimit, ...]:
+        with retained_scheduler() as scheduler:
+            if scheduler is None or (
+                self.for_default_target and scheduler.default_target().rent is None
+            ):
+                return ()
+            if self.experiment is None:
+                return scheduler.limits()
+            limit = scheduler.limit(self.experiment)
+            return (limit,) if limit is not None else ()
+
+
+def read_limit(experiment: str, *, for_default_target: bool = False) -> ExperimentLimit | None:
+    """For a declaration using the default target, only a rentable target needs a ceiling."""
+    limits = LimitsRequest(experiment=experiment, for_default_target=for_default_target).read()
+    return limits[0] if limits else None
+
+
 class ObservationRequest(Record):
     operation: Literal["observation"] = "observation"
     consoles: tuple[str, ...]
@@ -126,6 +173,7 @@ class ObservationRequest(Record):
 
 class LauncherObservation(Record):
     runs: tuple[Standing, ...] = ()
+    limits: tuple[ExperimentLimit, ...] = ()
     machines: tuple[MachineStatus, ...] | None = None
     last_loop: datetime | None = None
     consoles: dict[str, ConsoleTail] = Field(default_factory=dict)
@@ -139,6 +187,7 @@ class LauncherObservation(Record):
             requested = set(consoles)
             return cls(
                 runs=runs,
+                limits=scheduler.limits(standing=runs),
                 machines=scheduler.machine_statuses() if machines else None,
                 last_loop=last_loop(),
                 consoles={
@@ -192,6 +241,7 @@ type Request = Annotated[
     | OutputRequest
     | RunOperation
     | StandingRequest
+    | LimitsRequest
     | ObservationRequest
     | WaitRequest
     | EvidenceRequest
@@ -211,6 +261,7 @@ type Response = (
     | Usage
     | LogSnapshot
     | LauncherObservation
+    | tuple[ExperimentLimit, ...]
     | tuple[RunRecord, ...]
     | tuple[Standing, ...]
     | Launch
@@ -317,68 +368,9 @@ def _ssh(address: str, argv: Sequence[str], **options: Any) -> subprocess.Comple
     return done
 
 
-def prepare(address: str, submission: LaunchInput) -> LaunchInput:
-    client = PythonClient(address)
-    launch = Launch.model_validate_json(
-        client._request(SubmissionRequest(operation="prepare_launch", submission=submission))
-    )
-    requested = tuple(
-        run.model_copy(update={"id": request.run})
-        for run, request in zip(submission.runs, launch.requests, strict=True)
-    )
-    try:
-        return _with_sources(
-            submission.model_copy(
-                update={"launch": launch.id, "runs": tuple(freeze(run) for run in requested)}
-            ),
-            client,
-        )
-    except Exception as error:
-        message = explain(error)
-        try:
-            client._request(FailLaunchRequest(launch=launch.id, message=message))
-        except Exception:
-            message += "; server evidence update unconfirmed"
-        raise LaunchError(launch.id, tuple(r.run for r in launch.requests), message) from error
-
-
-def _with_sources(submission: LaunchInput, client: PythonClient) -> LaunchInput:
-    """Attach transport bytes to already frozen intent, without submitting a new run."""
-    missing = set(
-        TypeAdapter(tuple[str, ...]).validate_json(
-            client._request(SubmissionRequest(operation="missing_sources", submission=submission))
-        )
-    )
-    sources: dict[tuple[str, str], Source] = {}
-    for run in submission.runs:
-        job = run.job
-        if run.id in missing and job.repo is not None:
-            repo = job.repo
-            assert job.revision is not None
-            commit = job.revision
-            key = (repo, commit)
-            if key not in sources:
-                body = source_archive(repo, commit)
-                sources[key] = Source(
-                    repo=repo,
-                    commit=commit,
-                    sha256=hashlib.sha256(body).hexdigest(),
-                    body=base64.b64encode(body).decode(),
-                )
-    return submission.model_copy(update={"sources": tuple(sources.values())})
-
-
 def forward(address: str, argv: Sequence[str]) -> int:
     """Run the same CLI on the selected host, preserving its output and exit status."""
     return _ssh(address, argv).returncode
-
-
-def _retain(sources: Sequence[Source]) -> None:
-    for source in sources:
-        body = base64.b64decode(source.body, validate=True)
-        if hashlib.sha256(body).hexdigest() != source.sha256:
-            raise LauncherError("source archive digest mismatch")
-        retain(source.repo, source.commit, body)
 
 
 def _save_output(raw: EncodedOutput, request: FetchRequest) -> Path:
@@ -417,30 +409,46 @@ class PythonClient:
             raise LauncherError(detail or "server request failed; outcome unknown")
         return done.stdout
 
-    def _submit(
-        self,
-        runs: Sequence[RunRequest],
-        target: Target,
-        queued: bool,
-    ) -> tuple[str, ...]:
-        submission = prepare(
-            self.address,
-            LaunchInput(
-                runs=tuple(runs),
-                pool=target.pool,
-                rent=target.rent,
-                queued=queued,
-            ),
+    def _prepare_sources(self, launch: Launch, submission: LaunchInput) -> LaunchInput:
+        runs = tuple(freeze(run) for run in launch.addressed(submission.runs))
+        prepared = submission.model_copy(update={"launch": launch.id, "runs": runs})
+        missing = set(
+            TypeAdapter(tuple[str, ...]).validate_json(
+                self._request(SubmissionRequest(operation="missing_sources", submission=prepared))
+            )
         )
+        sources: dict[tuple[str, str], Source] = {}
+        for run in runs:
+            if run.id in missing and run.job.repo is not None:
+                assert run.job.revision is not None  # frozen above
+                key = (run.job.repo, run.job.revision)
+                if key not in sources:
+                    sources[key] = Source.read(*key)
+        return prepared.model_copy(update={"sources": tuple(sources.values())})
+
+    def _submit(self, submission: LaunchInput) -> tuple[str, ...]:
+        launch = Launch.model_validate_json(
+            self._request(SubmissionRequest(operation="prepare_launch", submission=submission))
+        )
+        ids = tuple(request.run for request in launch.requests)
+        try:
+            prepared = self._prepare_sources(launch, submission)
+        except BaseException as error:
+            message = explain(error)
+            try:
+                self._request(FailLaunchRequest(launch=launch.id, message=message))
+            except Exception:
+                message += "; server evidence update unconfirmed"
+            if not isinstance(error, Exception):
+                raise
+            raise LaunchError(launch.id, ids, message) from error
         try:
             return TypeAdapter(tuple[str, ...]).validate_json(
-                self._request(SubmissionRequest(operation="launch", submission=submission))
+                self._request(SubmissionRequest(operation="launch", submission=prepared))
             )
         except Exception as error:
-            assert submission.launch is not None
-            raise LaunchError(
-                submission.launch, tuple(str(run.id) for run in submission.runs), explain(error)
-            ) from error
+            # Once submitted, a lost reply can mean the runs were admitted.
+            raise LaunchError(launch.id, ids, explain(error)) from error
 
     def queue(
         self,
@@ -449,8 +457,9 @@ class PythonClient:
         *,
         rent: str | None = None,
     ) -> tuple[str, ...]:
-        given = [runs] if isinstance(runs, (Job, RunRequest)) else runs
-        return self._submit(expand_runs(given), Target(pool=pool, rent=rent), True)
+        return self._submit(
+            LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent, queued=True)
+        )
 
     def launch(
         self,
@@ -459,8 +468,7 @@ class PythonClient:
         *,
         rent: str | None = None,
     ) -> tuple[str, ...]:
-        given = [runs] if isinstance(runs, (Job, RunRequest)) else runs
-        return self._submit(expand_runs(given), Target(pool=pool, rent=rent), False)
+        return self._submit(LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent))
 
     def quote(
         self,
@@ -540,11 +548,13 @@ class PythonClient:
 
 def receive(open_scheduler: Callable[[], Scheduler]) -> int:
     request = _REQUEST.validate_json(sys.stdin.buffer.read())
-    response = (
-        LauncherObservation.read(request.consoles)
-        if isinstance(request, ObservationRequest)
-        else _answer(open_scheduler(), request)
-    )
+    response: Response
+    if isinstance(request, ObservationRequest):
+        response = LauncherObservation.read(request.consoles)
+    elif isinstance(request, LimitsRequest):
+        response = request.read_local()
+    else:
+        response = _answer(open_scheduler(), request)
     print(ServerReply(response).model_dump_json())
     return 0
 
@@ -557,6 +567,8 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 submission.runs, submission.pool, rent=submission.rent
             )
         case SubmissionRequest(operation="missing_sources", submission=submission):
+            if submission.launch is not None:
+                scheduler.renew_preparation(submission.launch)
             response = tuple(
                 run.id
                 for run in submission.runs
@@ -566,23 +578,16 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 and not stored(run.job.repo, run.job.revision).is_file()
             )
         case SubmissionRequest(operation="launch", submission=submission):
-            try:
-                _retain(submission.sources)
-            except Exception as error:
-                if submission.launch is not None:
-                    scheduler.fail_launch(submission.launch, explain(error))
-                raise
-            if submission.launch is not None:
-                ids = scheduler.submit_launch(
-                    submission.launch,
-                    submission.runs,
-                    Target(pool=submission.pool, rent=submission.rent),
-                    queued=submission.queued,
-                )
-            else:
-                send = scheduler.queue if submission.queued else scheduler.launch
-                ids = send(submission.runs, submission.pool, rent=submission.rent)
-            response = tuple(ids)
+            identity, runs = submission.launch, submission.runs
+            if identity is None:
+                launch = scheduler.prepare_launch(runs, submission.pool, rent=submission.rent)
+                identity, runs = launch.id, launch.addressed(runs)
+            response = scheduler.submit_launch(
+                identity,
+                runs,
+                queued=submission.queued,
+                retain_source=submission.retain_sources,
+            )
         case SubmissionRequest(operation="quote", submission=submission):
             response = scheduler.quote(submission.runs, submission.pool, rent=submission.rent)
         case FailLaunchRequest():

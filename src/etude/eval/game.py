@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from numpy import ndarray
 
     from etude.checkpoints import CheckpointRef
+    from etude.eval.batching import LocalForwardBus
 
 MAX_GAME_IMPORTS = 256
 _HEAVY = frozenset({"torch", "jax", "tensorflow", "mlx"})
@@ -155,15 +156,9 @@ class StreamEnd:
 
 
 @dataclass(frozen=True)
-class Done:
+class GameEnd:
     report: GameReport
-    inference_failures: tuple[InferenceFailure, ...] = ()
-
-
-@dataclass(frozen=True)
-class Fatal:
-    error: BaseException
-    report: GameReport | None = None
+    error: BaseException | None = None
     inference_failures: tuple[InferenceFailure, ...] = ()
 
 
@@ -493,7 +488,9 @@ class _Forwarder:
         return fresh
 
 
-def _portable_error(error: BaseException) -> BaseException:
+def _portable_error(error: BaseException | None) -> BaseException | None:
+    if error is None:
+        return None
     try:
         ForkingPickler.dumps(error)
         return error
@@ -561,7 +558,6 @@ class ImportTracker:
         self._first_location: SourceLocation | None = None
         self._paused = False
         self._original = builtins.__import__
-        self._snapshot: Imports | None = None
 
     def __enter__(self) -> ImportTracker:
         builtins.__import__ = self._importing
@@ -622,22 +618,18 @@ class ImportTracker:
                     self._game_modules.add(sub)
         return module
 
-    def finish(self, modules: str) -> Imports:
-        """Stop observing imports and report what the game loaded."""
-        if self._snapshot is None:
-            builtins.__import__ = self._original
-            location = self._first_location
-            self._snapshot = Imports(
-                pid=os.getpid(),
-                module=modules,
-                count=len(self._game_modules),
-                total=len(sys.modules),
-                heavy=tuple(sorted(self._game_heavy)),
-                importer=self._first_importer,
-                file=location.file if location is not None else None,
-                line=location.line if location is not None else None,
-            )
-        return self._snapshot
+    def report(self, modules: str) -> Imports:
+        location = self._first_location
+        return Imports(
+            pid=os.getpid(),
+            module=modules,
+            count=len(self._game_modules),
+            total=len(sys.modules),
+            heavy=tuple(sorted(self._game_heavy)),
+            importer=self._first_importer,
+            file=location.file if location is not None else None,
+            line=location.line if location is not None else None,
+        )
 
 
 async def _serve_streams(
@@ -655,6 +647,7 @@ async def _serve_streams(
     started = time.monotonic()
     loop = asyncio.get_running_loop()
     bus: ForwardBus | None = None
+    direct: LocalForwardBus | None = None
     inference_started = False
     bus_report = BusReport()
     forwarder: _Forwarder | None = None
@@ -667,7 +660,7 @@ async def _serve_streams(
     parent_closed = False
 
     async def close_bus() -> None:
-        nonlocal bus, bus_report
+        nonlocal bus, bus_report, direct
         if forwarder is not None:
             forwarder.clear_pending()
         if bus is not None:
@@ -676,19 +669,15 @@ async def _serve_streams(
             # Let `fail_all` callbacks run so inference failures drain and unawaited
             # futures settle before process exit.
             await asyncio.sleep(0)
+        if direct is not None:
+            # A direct inference thread that failed after startup (or outlived the
+            # deadline) fails the process, as the shared agent's exit status does.
+            owner, direct = direct, None
+            if owner.failure is not None:
+                raise owner.failure
 
     def drain_failures() -> tuple[InferenceFailure, ...]:
         return forwarder.drain_failures() if forwarder else ()
-
-    def make_report() -> GameReport:
-        return GameReport(
-            pid=os.getpid(),
-            tournaments=tuple(tournaments),
-            imports=imports.finish(", ".join(modules)),
-            matches=outcomes_sent,
-            wall_seconds=time.monotonic() - started,
-            bus=bus_report,
-        )
 
     def on_pipe_readable() -> None:
         nonlocal parent_closed
@@ -720,6 +709,7 @@ async def _serve_streams(
         finally:
             pending_grant = None
 
+    process_error: BaseException | None = None
     starting = True
     loop.add_reader(pipe.fileno(), on_pipe_readable)
     try:
@@ -774,7 +764,7 @@ async def _serve_streams(
                         memory=checkpoint_bytes,
                         artifacts=artifacts,
                     )
-                    bus = local
+                    bus = direct = local
                     try:
                         await local.wait_until_ready()
                     except LoaderImportError as failure:
@@ -836,7 +826,7 @@ async def _serve_streams(
                                     match_key=taken.scheduled_key,
                                     result=result,
                                     seconds=elapsed,
-                                    error=_portable_error(error) if error is not None else None,
+                                    error=_portable_error(error),
                                     inference_failures=drain_failures(),
                                     refused=refused,
                                 )
@@ -851,32 +841,39 @@ async def _serve_streams(
                         forwarder.clear_pending()
             pipe.send(
                 StreamEnd(
-                    error=_portable_error(stream_error) if stream_error is not None else None,
+                    error=_portable_error(stream_error),
                     inference_failures=drain_failures(),
                     startup_failed=setup_failed,
                 )
             )
-        await close_bus()
-        pipe.send(Done(report=make_report(), inference_failures=drain_failures()))
     except Exception as error:
-        with suppress(Exception):
-            await close_bus()
         if starting and not isinstance(error, RetryRequested):
             error = RetryRequested(f"game process failed during startup: {explain(error)}")
-        try:
-            pipe.send(
-                Fatal(
-                    error=_portable_error(error),
-                    report=make_report(),
-                    inference_failures=drain_failures(),
-                )
-            )
-        except (EOFError, OSError):
-            pass
+        process_error = error
     finally:
         loop.remove_reader(pipe.fileno())
-        with suppress(Exception):
+        try:
             await close_bus()
+        except Exception as error:
+            if process_error is None:
+                process_error = error
+
+    report = GameReport(
+        pid=os.getpid(),
+        tournaments=tuple(tournaments),
+        imports=imports.report(", ".join(modules)),
+        matches=outcomes_sent,
+        wall_seconds=time.monotonic() - started,
+        bus=bus_report,
+    )
+    with suppress(EOFError, OSError):
+        pipe.send(
+            GameEnd(
+                report=report,
+                error=_portable_error(process_error),
+                inference_failures=drain_failures(),
+            )
+        )
 
 
 def run_game_process(

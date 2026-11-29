@@ -226,11 +226,11 @@ class Placement:
         if play_targets:
             low, high = min(play_targets), max(play_targets)
             if low != high:
-                capacity.append(f"{low}–{high} games each")
+                capacity.append(f"{low}–{high} matches each")
             elif high == 1:
-                capacity.append("1 game each")
+                capacity.append("1 match each")
             else:
-                capacity.append(f"up to {high} games each")
+                capacity.append(f"up to {high} matches each")
         if stream_targets:
             low, high = min(stream_targets), max(stream_targets)
             hint = str(low) if low == high else f"{low}–{high}"
@@ -271,8 +271,8 @@ def _streaming_batch(inference: Inference | Literal["no pending matches"], max_b
     if inference in ("no loader", "no checkpoints", "no pending matches"):
         return 1
     if inference in ("cuda", "metal"):
-        # Give vectorized games room to step a second slot during a forward.
-        return min(2, max_batch)
+        # Keep enough matches together for vectorized stepping and batched forwards.
+        return min(4, max_batch)
     return max_batch
 
 

@@ -16,12 +16,14 @@ from multiprocessing import Pipe
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from etude.checkpoints import CheckpointRef
-from etude.controller.declarations import asked, read_experiment
+from etude.controller.declarations import asked
+from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError, RetryRequested
 from etude.eval.agents import (
     Forward,
@@ -304,6 +306,54 @@ def test_model_inplace_write_fails_with_forward_error_and_leaves_game_array_inta
             assert obs.flags.writeable
 
     asyncio.run(run())
+
+
+def test_forward_of_a_view_and_its_base_restores_both_arrays(transport: _Transport) -> None:
+    cp = checkpoint("shared_base").checkpoint
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [int(cast(np.ndarray, array).sum()) for array in inputs]
+
+    async def run() -> None:
+        async with _open_bus(transport, load) as bus:
+            bus.bind(cp)
+            base = np.arange(4)
+            view = base[1:3]
+            [together] = bus.submit([ForwardCall(cp.key, [base, view], 2)])
+            assert not base.flags.writeable and not view.flags.writeable
+            assert await asyncio.wait_for(together, 5.0) == [6, 3]
+            assert base.flags.writeable and view.flags.writeable
+
+            first, second = bus.submit(
+                [ForwardCall(cp.key, [view], 1), ForwardCall(cp.key, [base], 1)]
+            )
+            assert await asyncio.wait_for(first, 5.0) == [3]
+            assert await asyncio.wait_for(second, 5.0) == [6]
+            assert base.flags.writeable and view.flags.writeable
+
+    asyncio.run(run())
+
+
+def test_direct_bus_snapshots_a_view_whose_writeable_flag_cannot_be_restored() -> None:
+    cp = checkpoint("stride_view").checkpoint
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [int(cast(np.ndarray, inputs[0]).sum())]
+
+    async def run() -> BusReport:
+        async with _open_bus("local", load) as bus:
+            bus.bind(cp)
+            backing = np.arange(4)
+            view = np.lib.stride_tricks.as_strided(backing, backing.shape, backing.strides)
+            [answer] = bus.submit([ForwardCall(cp.key, [view], 1)])
+            view[:] = 0
+            assert await asyncio.wait_for(answer, 5.0) == [6]
+            assert view.flags.writeable
+            return await bus.close()
+
+    report = asyncio.run(run())
+    assert report.arrays == 0
+    assert report.arrays_copied == 1
 
 
 def test_outputs_never_share_memory_with_inputs(transport: _Transport) -> None:
@@ -803,6 +853,8 @@ def test_play_barrier_keeps_in_flight_inputs_locked_if_close_cannot_join(
                 assert report.calls == 1
                 assert report.answers == 0
                 assert not running.flags.writeable
+                assert isinstance(bus, LocalForwardBus)
+                assert bus.failure is not None
             finally:
                 release.set()
 
@@ -1136,11 +1188,11 @@ def test_local_bus_passes_dataclass_arrays_by_pointer_and_locks_them_in_flight()
         bus = LocalForwardBus(load, max_batch=8, memory=1024 * 1024)
         bus.bind(cp)
         prepared = _prepared(128)
-        assert normalize_inputs([prepared]).values[0] is prepared
         leaves = _prepared_arrays(prepared)
         try:
             [fut] = bus.submit([ForwardCall(cp.key, [prepared], rows=128)])
             assert await asyncio.to_thread(entered.wait, 5.0)
+            assert normalize_inputs([prepared]).values[0] is prepared
             for leaf in leaves:
                 with pytest.raises(ValueError, match="read-only"):
                     leaf[0] = 0
@@ -1211,7 +1263,9 @@ def test_dataclass_buffer_leaves_normalize_into_a_copy_and_cycles_terminate() ->
         parent: Node | None = None
 
     source = np.arange(4, dtype=np.float32)
-    root = Node(data=np.arange(2, dtype=np.float32))
+    read_only = np.arange(2, dtype=np.float32)
+    read_only.flags.writeable = False
+    root = Node(data=read_only)
     root.parent = root
     child = Node(data=_LazyBuffer(source))
     child.parent = child
@@ -1287,6 +1341,33 @@ def test_local_bus_counts_fortran_contiguous_consistently_at_top_level_and_neste
     assert report.copied_bytes == 2 * nbytes
     assert report.pickled == 1
     assert report.handoff_seconds > 0.0
+
+
+def test_disconnect_during_connect_retries_the_first_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def disconnected(
+        factory: Callable[[], asyncio.Protocol], address: str
+    ) -> tuple[asyncio.Transport, asyncio.Protocol]:
+        transport = Mock(spec=asyncio.Transport)
+        protocol = factory()
+        # The event loop can deliver EOF before the task awaiting connect resumes.
+        protocol.connection_made(transport)
+        protocol.connection_lost(None)
+        return transport, protocol
+
+    async def run() -> None:
+        monkeypatch.setattr(asyncio.get_running_loop(), "create_unix_connection", disconnected)
+        bus = await SocketForwardBus.connect("fixture.sock")
+        try:
+            ref = checkpoint("disconnected").checkpoint
+            bus.bind(ref)
+            [answer] = bus.submit([ForwardCall(ref.key, [1], 1)])
+            assert answer.done()
+            with pytest.raises(RetryRequested, match="agent process exited"):
+                await answer
+        finally:
+            await bus.close()
+
+    asyncio.run(run())
 
 
 def test_socket_bus_counts_pickled_per_call() -> None:
@@ -1370,14 +1451,20 @@ def test_local_batch_report_keeps_complete_rows_after_a_partial_append(
 
     monkeypatch.setattr(_BatchReport, "append", write_partial)
 
-    async def run() -> None:
-        async with _open_bus("local", _identity_load, artifacts=tmp_path) as bus:
-            bus.bind(cp)
-            for inputs in ([1], [2, 3]):
-                [call] = bus.submit([ForwardCall(cp.key, list(inputs), len(inputs))])
-                assert await call == inputs
+    async def run() -> RetryRequested | None:
+        bus = LocalForwardBus(_identity_load, max_batch=8, memory=1024 * 1024, artifacts=tmp_path)
+        await bus.wait_until_ready()
+        bus.bind(cp)
+        for inputs in ([1], [2, 3]):
+            [call] = bus.submit([ForwardCall(cp.key, list(inputs), len(inputs))])
+            assert await call == inputs
+        await bus.close()
+        return bus.failure
 
-    asyncio.run(run())
+    # The last reply arrived before the append failed; closing still reports the loss.
+    failure = asyncio.run(run())
+    assert failure is not None
+    assert "fixture append interrupted" in str(failure)
     (path,) = tmp_path.glob("batches-*.json")
     (first,) = json.loads(path.read_text())
     assert Batch.model_validate(first).rows == 1

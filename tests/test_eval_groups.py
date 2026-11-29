@@ -224,7 +224,9 @@ def test_pending_group_queues_during_training_within_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: bool, budget: str
 ) -> None:
     b = bench(tmp_path)
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
+    b.scheduler.set_limit("grouped", Decimal(budget))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
     source = DirectoryStorage(tmp_path / "source")
@@ -254,7 +256,6 @@ def test_pending_group_queues_during_training_within_budget(
                 pool="waiting",
                 rent="l4",
                 mode="queue",
-                max_usd=Decimal(budget),
             )
         assert (measured.listings, measured.requests) == (1, 10 if history else 2)
         assert all(measured.got.count(key) == 1 for key in measured.got)
@@ -262,7 +263,8 @@ def test_pending_group_queues_during_training_within_budget(
         assert observed.provider == observed.bucket == observed.ssh == observed.git == 0
         if budget == "1":
             assert all(
-                d.state == "not queued" and "--max-usd" in (d.reason or "") for d in decisions
+                d.state == "not queued" and d.reason == "limit $1.00: $0.00 committed; asks $2.00"
+                for d in decisions
             )
             assert b.scheduler.runs() == ()
         else:
@@ -275,7 +277,6 @@ def test_pending_group_queues_during_training_within_budget(
                 pool="waiting",
                 rent="l4",
                 mode="queue",
-                max_usd=Decimal(budget),
             )
             assert all(d.new == 0 and d.running == 1 and d.launched is None for d in again)
             assert len(b.scheduler.runs()) == 1
@@ -308,7 +309,6 @@ def test_pending_group_uses_existing_room_or_one_rental(
             source=source,
             rent="l4",
             mode="queue" if capacity == "unavailable" else "launch",
-            max_usd=Decimal(2),
         )
         assert decisions[0].launched == decisions[1].launched
         if capacity == "unavailable":
@@ -320,7 +320,7 @@ def test_pending_group_uses_existing_room_or_one_rental(
         records = b.scheduler.runs()
         assert len([r for r in records if r.experiment == "grouped"]) == 1
         creates = b.service.creates
-        again = advance(definition, source=source, rent="l4", mode="queue", max_usd=Decimal(2))
+        again = advance(definition, source=source, rent="l4", mode="queue")
         assert all(d.new == 0 and d.running == 1 and d.launched is None for d in again)
         assert b.scheduler.runs() == records
         assert b.service.creates == creates
@@ -752,7 +752,7 @@ def test_place_sizes_direct_caches_for_a_match(
         (4, (64,), False, 8, None, True, "0", ("socket", 3, 1)),
         (16, (64,), False, 4, None, True, "0", ("socket", 4, 12)),
         (4, (64,), False, 32, 15.5, True, "0", ("socket", 2, 2)),
-        (4, (2, 3), True, 32, None, True, "0", ("socket", 3, 1)),
+        (4, (2, 3), True, 32, None, True, "0", ("socket", 2, 2)),
         (4, (64,), False, 32, None, False, "0", (None, 4, 0)),
         (4, (2, 3), True, 32, None, False, "0", (None, 4, 0)),
         (4, (64,), False, 32, None, True, "", ("local", 4, 1)),
@@ -810,6 +810,25 @@ def test_place_allocates_the_remaining_accelerator_processes_to_streaming(
     assert plan.bus == "socket"
     assert plan.processes == 15
     assert plan.assignments(queues, 32, available=15, checkpoint_slots=15) == (0, 1) * 7 + (0,)
+
+
+@pytest.mark.parametrize("accelerator", ["cuda", "metal"])
+def test_large_accelerator_panel_keeps_four_matches_per_process(
+    monkeypatch: pytest.MonkeyPatch, accelerator: Accelerator
+) -> None:
+    monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
+    monkeypatch.setattr(eval_resources, "available_cpus", lambda: 64)
+    monkeypatch.setattr(eval_resources, "memory_bytes", lambda: 64 * 1024**3)
+    queues = (TournamentQueue(128, streaming=True, uses_checkpoints=True),)
+    loader = Agents(load=load, max_batch=64).plain(None)
+
+    plan = place(queues, loader=loader)
+
+    assert plan.bus == "socket"
+    assert plan.processes == plan.checkpoint_processes == 32
+    assignments = plan.assignments(queues, loader.max_batch, available=63, checkpoint_slots=63)
+    assert assignments == (0,) * 32
+    assert queues[0].available_share(loader.max_batch, starting=len(assignments)) == 4
 
 
 def test_code_only_and_cpu_streaming_do_not_probe_gpu(
@@ -890,7 +909,7 @@ def test_checkpoint_process_cap_leaves_room_for_code_only_streams(
     ) == (0, 1, 0) + (1,) * (processes - 3)
     assert placement.describe(["ckpt"], play_targets={2}, stream_targets={1}) == (
         f"etude: agents: shared inference for ckpt ({placement.reason}); "
-        f"{processes} game processes (2 with checkpoints), up to 2 games each, "
+        f"{processes} game processes (2 with checkpoints), up to 2 matches each, "
         f"slots requested by play_many (initial target_matches=1); "
         f"{inference_threads} inference thread{'s' if inference_threads > 1 else ''}"
     )
@@ -1095,7 +1114,7 @@ def test_group_execution_respects_declared_agent_memory(
     mode = "shared" if shared else "direct"
     assert (
         f"{mode} inference for one, two, three ({device}); "
-        f"{expected_processes} {process}, 1 game each; "
+        f"{expected_processes} {process}, 1 match each; "
         f"{expected_threads} inference {thread}" in capfd.readouterr().err
     )
     artifacts = tmp_path / "grouped/artifacts/agents"
@@ -1178,7 +1197,7 @@ def test_agent_devices_control_grouping_and_execution(
     ] == [1, 1]
     assert (
         "etude: agents: direct inference for tuned, tuned_peer (cpu-only loader); "
-        "2 game processes, 1 game each; 1 inference thread each" in capfd.readouterr().err
+        "2 game processes, 1 match each; 1 inference thread each" in capfd.readouterr().err
     )
     assert not (direct_dir / "grouped/artifacts/agents/batches.json").exists()
 
@@ -1539,7 +1558,7 @@ from tempfile import TemporaryDirectory
 from etude.call import Function
 from etude.eval.agents import CheckpointRequest, decode_requests, encode_answer, recv_frame, send_frame
 from etude.eval.bus import ForwardOutcome
-from etude.eval.game import Assign, Done, Grant, Outcome, Stop, StreamEnd, Take, run_game_process
+from etude.eval.game import Assign, GameEnd, Grant, Outcome, Stop, StreamEnd, Take, run_game_process
 from etude.eval.records import Match
 from etude.eval.resources import Resources
 from tests.eval.arithmetic import checkpoint
@@ -1574,7 +1593,7 @@ with TemporaryDirectory(dir="/tmp", prefix="etude-test-") as scratch, socket.soc
         assert isinstance(end, StreamEnd) and end.error is None
         parent.send(Stop())
         done = parent.recv()
-        assert isinstance(done, Done)
+        assert isinstance(done, GameEnd) and done.error is None
         assert done.report.bus.calls == done.report.bus.answers == 1
         assert done.report.matches == 1
         print(done.report.imports.model_dump_json())
@@ -2742,6 +2761,7 @@ def test_barrier_batches_across_multiple_processes(
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 3)
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
+    wait_for_games(monkeypatch, processes=2)
     cp = checkpoint("one")
     matches = [
         Match(players=(cp,), config={"rounds": 3, "slot": index}, games=1) for index in range(8)
@@ -3164,7 +3184,7 @@ def test_mixed_play_functions_share_checkpoint_inference(
     mode = "shared" if shared else "direct"
     processes = "3 game processes" if shared else "1 game process"
     threads = "1 inference thread" if shared else "3 inference threads"
-    play_target = ", 1 game each" if shared else ""
+    play_target = ", 1 match each" if shared else ""
     assert startup == [
         f"etude: agents: {mode} inference for first, second, ordinary ({accelerator}); "
         f"{processes}{play_target}, slots requested by play_many (initial target_matches=2); "
@@ -3702,8 +3722,8 @@ async def large_slot_request(
     [
         ("no accelerator detected", 1, 6, 4, "direct", 1),
         ("no accelerator detected", 3, 6, 4, "direct", 2),
-        ("cuda", 16, 8, 8, "shared", 4),
-        ("metal", 16, 8, 8, "shared", 4),
+        ("cuda", 16, 8, 8, "shared", 2),
+        ("metal", 16, 8, 8, "shared", 2),
     ],
 )
 def test_play_many_caps_large_grants_across_game_processes(
@@ -3828,9 +3848,15 @@ def test_released_shared_slot_takes_waiting_tournament_before_expanding_active_o
     ) -> Sequence[object]:
         nonlocal released
         if released is None:
-            (released,) = [
-                pipe for pipe, specs in game_assignments.items() if specs[0].tournament == "short"
-            ]
+            active, released = (
+                next(
+                    pipe for pipe, specs in game_assignments.items() if specs[0].tournament == name
+                )
+                for name in ("active", "short")
+            )
+            # Give the active tournament its first grant, with matches still pending.
+            assert active.poll(10), "the active tournament did not request matches"
+            return (active,)
         if len(game_assignments[released]) == 1:
             assert released.poll(10), "the short tournament did not release its slot"
             return (released,)
@@ -3839,16 +3865,16 @@ def test_released_shared_slot_takes_waiting_tournament_before_expanding_active_o
     monkeypatch.setattr("etude.eval.run.wait", delay_active_process)
     agents = Agents(load=load, max_batch=2)
     jobs = (
-        job("active", agents, plain, games=2),
+        job("active", agents, plain, games=3),
         job("short", agents, plain),
         job("waiting", agents, plain),
     )
-    assert [result.played for result in hold_group(group(*jobs), directory=tmp_path)] == [2, 1, 1]
+    assert [result.played for result in hold_group(group(*jobs), directory=tmp_path)] == [3, 1, 1]
     reports = _game_reports(tmp_path / "grouped/artifacts/agents")
-    assert {(report.tournaments, report.matches) for report in reports} == {
-        (("active",), 2),
-        (("short", "waiting"), 2),
-    }
+    assert len(reports) == 2
+    assert sum(report.matches for report in reports) == 5
+    [reused] = [report for report in reports if report.tournaments[0] == "short"]
+    assert reused.tournaments[:2] == ("short", "waiting")
 
 
 def test_play_many_sends_no_take_after_the_last_match_is_granted(
@@ -4040,9 +4066,10 @@ def test_drained_async_queue_releases_process_while_peer_still_holds_games(
             )
         }
     )
+    # Leave enough demand for a third stream while the first two are still starting.
     stream = EvalJob(
         tournament=RoundRobin(
-            name="stream", environment=environment("grouped"), config=VectorRules(), games=8
+            name="stream", environment=environment("grouped"), config=VectorRules(), games=12
         ),
         enter=ordinary.enter,
         play_many=code_only_vector_slots,
@@ -4054,7 +4081,7 @@ def test_drained_async_queue_releases_process_while_peer_still_holds_games(
         result.played for result in hold_group(group(ordinary, stream), directory=tmp_path)
     ] == [
         8,
-        8,
+        12,
     ]
     assert replaced
 
@@ -4633,7 +4660,7 @@ def test_async_startup_grants_keep_every_shared_game_process_busy(
     )
     assert [r.played for r in hold_group(group(small_job), directory=small_root)] == [5]
     small_err = capfd.readouterr().err
-    assert "4 game processes, up to 2 games each; 1 inference thread" in small_err
+    assert "4 game processes, up to 2 matches each; 1 inference thread" in small_err
     reports = _game_reports(small_root / "grouped/artifacts/agents")
     assert sorted(report.matches for report in reports) == [1, 1, 1, 2]
 

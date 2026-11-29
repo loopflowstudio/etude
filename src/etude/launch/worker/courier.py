@@ -727,7 +727,7 @@ class Courier:
         )
         if done:
             # Before any file: what fails below must not hide how the job ended.
-            self._note(home, run, attempt, record)
+            self._note(run, attempt, record)
         self._track(run, done or final)
         if (home / "log").exists():
             log = self._logs.setdefault(attempt, _Log(time.monotonic()))
@@ -737,7 +737,7 @@ class Courier:
         if done:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
-        self._note(home, run, attempt, record)
+        self._note(run, attempt, record)
         if done:
             self._delivered.add(attempt)
             remove_tree(outputs)
@@ -747,14 +747,16 @@ class Courier:
         for name in ("sources", "inputs", "attempts"):
             remove_tree(self._home / name)
 
-    def _note(self, home: Path, run: str, attempt: str, record: AttemptRecord) -> None:
-        """Store the attempt's record, when it changed."""
-        note = home / "record.json"
-        content = record.model_dump_json()
-        if not note.exists() or note.read_text() != content:
-            write(note, content)
+    def _note(self, run: str, attempt: str, record: AttemptRecord) -> None:
+        """Publish changes even when the exit and delivery records have the same size."""
+        key = f"attempts/{attempt}.json"
+        body = record.model_dump_json().encode()
+        digest = hashlib.sha256(body).hexdigest()
+        if self._sent.get((run, key)) == digest:
+            return
         with attribute(purpose="control"):
-            self._put(note, run, f"attempts/{attempt}.json")
+            self._runs[run].write_bytes(key, body)
+        self._sent[run, key] = digest
 
     def _seal_pieces(self, path: Path, folder: _Folder, name: str, log: _Log) -> None:
         """Store what was written to `path` since the last piece, as new pieces of `name`.

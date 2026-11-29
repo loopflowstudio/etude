@@ -185,14 +185,17 @@ default devices. Use `("cuda",)` for a CUDA-only loader,
 `("metal",)` for an Apple GPU loader, or `("cpu",)` for direct inference
 without a probe. Etude drops `"cpu"` from mixed declarations.
 
-With a matching accelerator and multiple checkpoint game processes, the games
-send pending calls to a shared agent process. It merges ready requests by
-checkpoint up to `max_batch` rows and writes observations to
-`artifacts/agents/batches.json`.
-Both modes split oversized requests with one input per row and return one
-ordered reply. With direct inference, each game process that uses checkpoints
-keeps its own cache and gets a share of the checkpoint allowance (half of host
-memory by default). Direct inference threads are sized from the process count.
+Grouped `play` and `play_many` tournaments share their process budget and
+checkpoint allowance (`Agents.memory_gb`, half of host memory by default).
+
+| Checkpoint workload | Inference and cache | Batch report under `artifacts/agents/` |
+| --- | --- | --- |
+| Matching accelerator and multiple checkpoint game processes | One shared agent process serves all checkpoint tournaments. Each game process uses anonymous shared memory for arrays and a private Unix socket for control. | `batches.json` |
+| One checkpoint game process or no matching accelerator | Each checkpoint game process has a direct inference thread and a share of the cache budget. Its cache survives tournament changes. | `batches-{pid}.json` |
+| No loader or no checkpoints | Only game processes run. | None |
+
+Both inference modes merge ready calls by checkpoint up to `max_batch` rows.
+They split oversized calls with one input per row and return one ordered reply.
 
 Pending matches, CPUs and available host memory bound the game process count.
 An async `play` panel can use multiple game processes even when its pending
@@ -218,7 +221,7 @@ ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 
 ```text
 etude: agents: direct inference for vector (cpu-only loader); 2 game processes, slots requested by play_many (initial target_matches=4); ...
-etude: agents: shared inference for vector_shared (metal); 4 game processes, slots requested by play_many (initial target_matches=2); ...
+etude: agents: shared inference for vector_shared (metal); 2 game processes, slots requested by play_many (initial target_matches=4); ...
 etude: agents: stopped; 1 checkpoints loaded, ...
 ```
 
@@ -230,9 +233,11 @@ inspect `artifacts/agents/game-*.json` for each process's `inference` mode and
 Etude can run several copies of `play_many` in separate game processes. Each
 generator asks for matches from the same tournament queue. Etude plans one
 process per pending code-only match. For checkpoint tournaments it plans one
-process per `max_batch` pending matches on CPU or per `min(2, max_batch)` matches
-on a matching accelerator, rounded up. The host budget caps both. Tournaments
-can use compatible processes freed by siblings as their queues finish.
+process per `max_batch` pending matches on CPU or per `min(4, max_batch)` matches
+on a matching accelerator, rounded up. For example, with 128 pending matches
+and `max_batch=64`, an accelerator tournament starts at most 32 game processes
+even on a 64-core host. The host budget can reduce that count. Tournaments can
+use compatible processes freed by siblings as their queues finish.
 Etude counts active processes awaiting matches toward
 pending demand before starting more. A freed dedicated slot goes to the
 tournament with unmet demand and the fewest active processes.
@@ -365,24 +370,24 @@ the end of the event-loop turn.
   plain Python containers are copied. Unpicklable inputs raise `ForwardError`.
 - **Shared-memory arrays on shared inference.** Each game process allocates an
   anonymous shared-memory arena (`memfd_create` on Linux, unlinked POSIX shared
-  memory on macOS) and sends only control descriptors over its private Unix
-  socket. Each call copies its input arrays once into the arena—with no pickle
-  for plain C-contiguous arrays and pickle protocol 5 control bytes for nested
-  containers—so payload bytes stay off the socket. The agent reads read-only
-  views of the arena and writes replies into a per-call reservation, which the
-  game copies into owned writable arrays. Arena segments grow geometrically and
-  retire when idle, keeping host memory proportional to in-flight calls. If an
-  allocation hits the container memory limit (`ENOSPC`) or a reply exceeds its
-  reservation (including a checkpoint's first reply on a game process before
-  its reply size is known), that call travels in band over the socket and
-  returns the same outputs.
-- **Read-only in flight, no aliasing.** In both `play` and `play_many`, a
-  writeable NumPy array handed to `forward(...)` is marked read-only on the call
-  until its answer arrives—writing to it while in flight raises `ValueError`—and
-  restored afterwards; an array already read-only on entry stays read-only.
-  Cancelling the await does not unlock the array early: it unlocks once the
-  forward finishes. The model receives a read-only view, so an in-place
-  mutation such as `x /= 255` inside `load`'s forward raises `ValueError`
+  memory on macOS) and sends control messages over its private Unix socket.
+  Each call copies its input arrays once into the arena. Plain C-contiguous
+  arrays use typed descriptors and nested containers use pickle protocol 5
+  control bytes. The agent reads read-only views of the arena and writes replies
+  into a per-call reservation. The game copies those replies into owned writable
+  arrays. Segments grow geometrically and idle undersized segments retire,
+  keeping host memory proportional to in-flight calls. If allocation fails
+  with `ENOSPC`, the call travels in band over the socket.
+  Replies travel in band when they exceed their reservation or when a game
+  process receives its first reply for a checkpoint and learns the size.
+- **Read-only in flight.** In both `play` and `play_many`, Etude locks a writable
+  NumPy input on the call and restores it after its last reply. If its base
+  array is still in flight, the view stays locked until the base unlocks.
+  Arrays that start read-only keep that flag. A writable array whose flag
+  NumPy cannot restore is copied at submission.
+  Cancelling the await leaves the array locked until the forward finishes.
+  The model receives a read-only view, so an in-place mutation such as
+  `x /= 255` inside `load`'s forward raises `ValueError`
   (delivered to the game as `ForwardError`) without modifying the game's array.
   A loader calling `torch.from_numpy(x)` on CPU sees PyTorch's one-time
   read-only warning; copying to a device or calling `torch.tensor(x)` avoids
@@ -398,15 +403,6 @@ memory or a reply reservation was unavailable), and `arrays_copied` (avoidable
 layout/conversion copies on direct inference, or the input copy into shared
 memory on shared inference). Both modes print an `etude: agents: stopped`
 summary to stderr on shutdown.
-
-Grouped `play` and `play_many` tournaments share a process budget and the
-`Agents.memory_gb` checkpoint allowance.
-
-| Placement | Inference transport |
-|---|---|
-| Declared CUDA or Metal accelerator detected and more than one checkpoint game process | One shared agent process with a private Unix socket for control and per-process anonymous shared memory for arrays. Its checkpoint cache serves every checkpoint tournament. |
-| One checkpoint game process or no matching accelerator | A direct inference thread and cache in each process assigned checkpoint work. It can reuse loaded checkpoints across tournament queues. |
-| No checkpoint loader or no checkpoints | Game processes only. |
 
 ## Results and retry
 

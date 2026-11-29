@@ -35,7 +35,7 @@ def _check(game: ImportProbe) -> Issue | None:
         if game.build is not None:
             game.build.load(game.checkout)
         imports.capture_loaded()
-        measured = imports.finish(game.play.module)
+        measured = imports.report(game.play.module)
     if (warning := measured.warning()) is None:
         return None
     # Load diagnostics only after measuring the author's modules.

@@ -258,7 +258,9 @@ tournament drawn as `Curve(matches=tuple(Matches(seating=...) ...))` for the
 caption. Put `time.sleep(float(os.environ.get("QA_PAUSE", "0")))` in `play`, and
 interrupt `etude eval` from a Python driver that reads output on a thread. Serve
 `home/track/reports` with `uv run python -m http.server PORT`, since the browse
-extension does not open `file://`. Hover the columns between points: a stub
+extension does not open `file://`. When the extension is not connected, headless Chrome
+(`--headless=new --user-data-dir=TMP --virtual-time-budget=4000 --screenshot=FILE URL`)
+runs the charts. Hover the columns between points: a stub
 toward a break, or `not in these matches` drawn as a line end, is a defect.
 To compare with main, `git archive main | tar -x -C DIR`, copy the lab and point
 its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
@@ -266,7 +268,7 @@ its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
 ## Etude: evaluation recovery and placement
 
 Copy `examples/{agents.py,agent_game.py,agent_models.py,agent.txt}` into another
-committed lab to exercise wrappers and shared checkpoint leaves. Keep one
+committed lab (`vectorized.py` also needs `vector_game.py` and `vector_models.py`) to exercise wrappers and shared checkpoint leaves. Keep one
 `config={"lane": name}` per seating and indexed matches. Increasing `games`
 keeps the completed prefix; changing config or base seed changes match keys.
 
@@ -302,24 +304,23 @@ keeps the completed prefix; changing config or base seed changes match keys.
   Read results with `statsdb(EXPERIMENT).sql(...)`;
   `matches` has `run, match, state, retry, error`, `scores` has
   `seat, score, run, match`.
-- To measure Manabot's real `Prepared`, run `uv run --no-sync python -I`
-  from its checkout with this branch's `src` first on `sys.path`. Build
-  observations with `managym.Env`, `encode_observation` and `prepare(...)`.
-  Bind a checkpoint on a `LocalForwardBus` whose forward returns one scalar
-  per input. Submit the prepared batch with its row count, await the
-  reply and read `arrays`, `arrays_copied` and `pickled_bytes` from
-  `await bus.close()`. Keep Manabot's checkout and environment intact.
+- Verify zero-copy claims with the game's actual nested payload. For Manabot,
+  run `uv run --no-sync python -I` in its checkout with this branch's `src`
+  first on `sys.path`. Submit a `Prepared` from `prepare(...)` with its row
+  count to a bound `LocalForwardBus` checkpoint. After the reply, check
+  `await bus.close()` for a positive `arrays` count, zero `arrays_copied`
+  and only metadata in `pickled_bytes` for eligible inputs.
 
-Both play modes share one agent on a declared, detected accelerator when
-multiple game processes use checkpoints. On native arm64 macOS, exercise
-Metal with a panel large enough to start those processes and check the
-`shared inference … (metal)` line and `artifacts/agents/batches.json`.
-Declare `devices=("cpu",)` to exercise direct inference on the same Mac.
-Code-only builds skip the hardware probe. Check controlled CPU/memory
-capacity, cross-tournament batching, multiple leaves, eviction and partial-batch
-drain with bounded fixtures; never create resource pressure. Keep complete
-results and protocol counts separate from timing observations. Hardware capacity
-does not select the author's model device. Do not rent just to refresh QA notes.
+On arm64 macOS, use enough checkpoint matches to exercise shared Metal inference.
+Check the placement line and `artifacts/agents/batches.json`. Declare
+`devices=("cpu",)` for direct inference. Use bounded fixtures for host capacity,
+cross-tournament batching, multiple leaves, eviction and partial-batch drain.
+
+For accelerator placement changes, replay the same seeded panel and checkpoint
+under each placement on the target hardware. Verify replay parity and report
+game process count, games/hour and rows per forward together. For staging
+changes, profile collation, host copies, device transfer and output copies
+separately from the throughput run. Rent only within an explicit allowance.
 
 Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for
