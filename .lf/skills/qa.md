@@ -66,6 +66,7 @@ The `eval` extra belongs to the dependency, `etude-sdk[eval]`.
 REPO="$PWD"
 LAB=$(mktemp -d /tmp/etude-qa-XXXXXX)
 cp examples/prototype.py "$LAB/experiment.py"
+cp examples/coin_model.py "$LAB/"   # the prototype imports it
 cd "$LAB"
 cat > pyproject.toml <<EOF
 [project]
@@ -98,7 +99,7 @@ step. For broken variants, commit them into the lab and run `check` directly
 so `$?` captures its exit status. The prototype uses the default accelerator
 declaration, so `check` probes its game imports even on a CPU-only host.
 
-Require one finished training run (`experiment/coin@0`), eight played matches,
+Require one finished training run (the compact address `experiment`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
@@ -209,12 +210,23 @@ pause per update so the driver can stop training between saves. Use
 `uv run python` to start `uv run etude train experiment.py` as a subprocess.
 Send SIGINT to that process four seconds after launch. Training prints no
 progress lines, so waiting on `readline` can block the driver. A background
-shell job may ignore SIGINT. Require exit 75, then follow the resume command
-printed by the next plain `etude train experiment.py`. Read
+shell job may ignore SIGINT. Require exit 75; the next plain `etude train
+experiment.py` refuses `run_name_taken: experiment; use --resume`, and
+`etude train experiment.py --resume` finishes it. Read
 `etude.train.read.read(etude.storage.default_root(), "experiment",
-"coin@0").points("heads", "updates")`. Check the update numbers in `.x` and
+"experiment").points("heads", "updates")`. Check the update numbers in `.x` and
 the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
+
+For a script that owns `main()`, copy `examples/curriculum.py` (it imports
+`prototype`, so copy that too) and run `uv run python curriculum.py` twice:
+64 played, then `played=0 reused=64` at the same value. Report it with
+`etude report curriculum.py --experiment coin`; the header must count the
+arena-scored final as evaluated. Ctrl-C a paced `experiment.train(...)` script
+with the same subprocess driver: it raises `Stopped` naming the run address and
+"run the script again", and the unedited rerun resumes. Exercise wrong input
+from a script: `vs="fair"`, a misspelled `Score` table or column (matches stay
+reusable), a lambda `Code(fn=)`, and `etude.Misspelt`.
 
 To check block selection, copy the run folder on every poll while it writes.
 The copies hold level-1 blocks and tails that the final fold replaces with a

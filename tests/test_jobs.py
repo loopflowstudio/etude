@@ -519,7 +519,7 @@ def test_an_evaluation_holds_what_its_tournament_takes() -> None:
 
     progress = Benchmark(name="anchors", environment=environment("duel"))
     entrant = Code(name="fixed", source=[Path(__file__)])
-    with pytest.raises(LauncherError, match="give it checkpoints, no entrants"):
+    with pytest.raises(LauncherError, match="a benchmark takes checkpoints"):
         EvalJob(
             tournament=progress,
             play=noop,

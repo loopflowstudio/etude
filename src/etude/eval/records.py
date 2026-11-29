@@ -1305,6 +1305,11 @@ _SEAT: TypeAdapter[Seat] = TypeAdapter(Seat)
 
 
 def as_seat(value: Opponent) -> Seat:
+    if isinstance(value, (str, bytes)):
+        raise LauncherError(
+            f"{value!r} is not a player",
+            fix="seat a checkpoint, etude.Code(name=..., fn=...) or a composed player",
+        )
     return _SEAT.validate_python(value)
 
 

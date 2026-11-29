@@ -159,6 +159,12 @@ class Experiment:
                 try:
                     with _training_attempt(attempt):
                         attempt.recipe(attempt.settings)
+                except Stopped as stop:
+                    reason = f"{stop}; " if str(stop) else ""
+                    raise Stopped(
+                        f"{attempt.address} stopped after saving; {reason}"
+                        "run the script again to continue"
+                    ) from None
                 finally:
                     # A recipe can write sibling eval runs through another Experiment.
                     self._invalidate_listing()
@@ -309,12 +315,15 @@ class Arena:
                     if isinstance(result, (EtudeError, RetryRequested)):
                         raise result
                     if stop is not None and stop.exists():
-                        raise Stopped("evaluation stopped on request")
+                        raise Stopped(_ARENA_STOPPED)
                     return result.played
             except Terminated as error:
-                raise Stopped(str(error)) from error
+                raise Stopped(f"{error}; {_ARENA_STOPPED}") from error
             finally:
                 experiment._include_arena_run(address)
+
+
+_ARENA_STOPPED = "evaluation stopped on request; delivered matches are kept for the next score"
 
 
 def _game_count(games: int) -> int:

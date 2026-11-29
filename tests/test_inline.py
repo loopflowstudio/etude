@@ -18,6 +18,7 @@ from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.eval.game import Play
 from etude.eval.tournament import evaluating
+from etude.page import Pages
 from etude.records import ArtifactRef, RunRecord
 from etude.storage import DirectoryStorage
 from etude.train.tracking import TrainingRun
@@ -179,6 +180,12 @@ def test_checkpoints_are_promoted_in_training_and_reused_between_stages(
     assert arena.score(second.final, vs=ONE) == reused
     assert measured.listed == ["", ""]
 
+    page = Pages(root).build(None, experiment="promotion")
+    assert {(c.run, c.tournament, c.played) for c in page.coverage} == {
+        ("stage1@0", "", 2),
+        ("stage2@0", "", 2),
+    }
+
 
 def test_a_short_eval_graduates_to_explicit_seating_and_reuses_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -270,7 +277,7 @@ def test_curriculum_resumes_after_ctrl_c_and_starts_its_second_stage(
 
     monkeypatch.setattr(TrainingRun, "save", save)
     script = str(examples / "curriculum.py")
-    with pytest.raises(etude.Stopped):
+    with pytest.raises(etude.Stopped, match="coin/stage1@0 stopped after saving; run the script"):
         runpy.run_path(script, run_name="__main__")
     (first,) = etude.Experiment("coin", directory=tmp_path).state().runs
     assert first.address == "coin/stage1@0" and first.state == "stopped"
@@ -492,7 +499,7 @@ def test_arena_reports_a_string_opponent_as_one_bad_value(tmp_path: Path, value:
     arena = etude.Experiment("opponent", directory=tmp_path).arena(
         play=play, games=1, measure=MEASURE
     )
-    with pytest.raises(ValueError, match="fair"):
+    with pytest.raises(LauncherError, match="'fair' is not a player"):
         arena.score(ONE, vs=cast(etude.Code, value))
     assert not list(tmp_path.iterdir())
 

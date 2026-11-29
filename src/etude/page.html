@@ -596,7 +596,7 @@ function tables() {
   const h2 = node("tr"); for (const h of ["Training run", "Checkpoint", "Where it stood", "Tournament", "Played", "Failed", "Not yet played"]) h2.appendChild(node("th", null, h)); q.appendChild(h2);
   for (const c of D.coverage) {
     const m = markOf(c.run, c.ordinal), row = node("tr");
-    for (const [v, n] of [[c.run], [c.ordinal, 1], [m ? Object.entries(m.at).map(([k, v]) => `${k} ${num(v)}`).join(", ") : "–"], [c.tournament], [c.played, 1], [c.failed, 1], [c.unplayed, 1]]) row.appendChild(node("td", n ? "n" : "", String(v)));
+    for (const [v, n] of [[c.run], [c.ordinal, 1], [m ? Object.entries(m.at).map(([k, v]) => `${k} ${num(v)}`).join(", ") : "–"], [c.tournament || "outside a tournament"], [c.played, 1], [c.failed, 1], [c.unplayed, 1]]) row.appendChild(node("td", n ? "n" : "", String(v)));
     q.appendChild(row);
   }
   const f = document.getElementById("failures"); f.replaceChildren();

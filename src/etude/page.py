@@ -288,7 +288,7 @@ class Commit(Record):
 
 
 class Coverage(Record):
-    """How far one checkpoint's matches in one tournament have got."""
+    """How far one checkpoint's matches in one tournament, or outside any (''), have got."""
 
     run: str
     ordinal: int
@@ -713,7 +713,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 7
+_PAGE_CACHE_VERSION = 8
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -1461,7 +1461,7 @@ def _read_evals(
             commits=commits,
             cells=tuple(c for c in cells if players[c.subject].placed or c.is_anchor(players)),
             points=points,
-            coverage=_coverage(saved, held),
+            coverage=_coverage(saved, held, _outside_played(db, players)),
             failures=_failures(db, held, players),
             latest_result_ms=None if latest is None else latest[0],
             absent=absent,
@@ -2544,12 +2544,39 @@ class _CheckpointIn:
     tournament: str
 
 
-def _coverage(saved: dict[str, _Saved], held: Sequence[_HeldTournament]) -> tuple[Coverage, ...]:
-    """Each checkpoint's matches in each tournament: played, failed since, and not yet played."""
+def _outside_played(
+    db: duckdb.DuckDBPyConnection, players: Sequence[Placement]
+) -> Counter[_CheckpointIn]:
+    """Matches each training checkpoint played outside a tournament, under tournament ''."""
+    bound = {
+        each.key: _CheckpointIn(each.run, each.ordinal, "")
+        for each in players
+        if each.run is not None and each.ordinal is not None
+    }
+    played: Counter[_CheckpointIn] = Counter()
+    for player, count in db.sql(
+        """
+        select s.player, count(distinct h.match) from _page_held h
+        join seats s on s.run = h.run and s.match = h.match
+        where h.view = '' and h.tournament = '' group by s.player
+        """
+    ).fetchall():
+        if (checkpoint := bound.get(player)) is not None:
+            played[checkpoint] += count
+    return played
+
+
+def _coverage(
+    saved: dict[str, _Saved],
+    held: Sequence[_HeldTournament],
+    outside: Counter[_CheckpointIn],
+) -> tuple[Coverage, ...]:
+    """Each checkpoint's matches in each tournament, and outside any under tournament '':
+    played, failed since, and not yet played."""
     # Report entry point: evaluation imports stay out of non-evaluation pages.
     from etude.eval.records import player_checkpoints  # noqa: PLC0415
 
-    played: Counter[_CheckpointIn] = Counter()
+    played: Counter[_CheckpointIn] = Counter(outside)
     failed: Counter[_CheckpointIn] = Counter()
     unplayed: Counter[_CheckpointIn] = Counter()
     for each in held:
