@@ -338,7 +338,10 @@ def _storage(source: str | None, known: Sequence[Storage]) -> Storage:
     if matching:
         return next((item for item in matching if item.region == region), matching[0])
     if provider == "s3" and not region:
-        raise LauncherError("an S3 delivery source needs AWS_REGION or AWS_DEFAULT_REGION")
+        raise LauncherError(
+            "an S3 delivery source needs AWS_REGION or AWS_DEFAULT_REGION",
+            fix="set AWS_REGION to the bucket's region or use --source with a configured storage",
+        )
     stem = re.sub(r"[^a-z0-9_-]+", "-", f"{bucket}-{prefix}".lower()).strip("-")
     names = {item.name for item in known}
     name = stem

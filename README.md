@@ -4,6 +4,10 @@ Etude is for people building training and multi-agent evaluations: run your
 Python on local, SSH or rented machines, keep results in your own storage,
 and resume unfinished work. You own the learning algorithm and game rules.
 
+Use these commands in your uv project with a declared experiment, such as the
+prototype in the getting-started guide. Renting also needs provider and bucket
+credentials.
+
 ```sh
 uv add 'etude-sdk[eval]'                              # Python 3.12, in your project
 uv run etude check experiment.py                      # validate declarations offline
@@ -15,7 +19,7 @@ uv run etude run experiment.py --gpu L4               # same file on a rented GP
 uv run etude view experiment.py --source "$ETUDE_STORAGE"
 ```
 
-The smallest training file (`experiment.py`) is:
+For a local recipe you can run with `etude run recipe.py`, define only `train(config)`:
 
 ```python
 from pydantic import BaseModel

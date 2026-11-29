@@ -22,7 +22,7 @@ experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
 report: reports/experiment.html
-experiment: $0.31 of $2.00 committed
+experiment: $0.31 of $2.00 committed, rented machines deleted
 ```
 
 `etude run` takes an experiment file from nothing to a report and stays

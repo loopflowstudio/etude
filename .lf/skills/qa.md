@@ -101,9 +101,6 @@ declaration, so `check` probes its game imports even on a CPU-only host.
 Require one finished training run (`experiment/coin@0`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
-Claude in Chrome refuses `file://`: serve the reports folder with
-`uv run --no-project python -m http.server PORT --bind 127.0.0.1`, record its PID
-and kill that process when done.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
 print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`
@@ -503,13 +500,14 @@ etude ondemand add demo-gpu --provider runpod --gpu "NVIDIA RTX A6000" --vcpus 4
 etude launch examples/prototype.py --rent demo-cpu --max-usd 0.50 && etude wait
 ```
 
-`etude run --gpu` needs only the database upgrade, `ETUDE_STORAGE=r2://manabot/launch/…`
-and `etude limit set prototype --max-usd 2`; unset `AWS_*`/`AWS_PROFILE` and set
-`AWS_CONFIG_FILE=/nonexistent` so an expired SSO profile does not interfere.
-`etude run examples/prototype.py --gpu L4 --timeout 1800` rented two RunPod L4s
-($0.69/hour) for about $0.01 total; a re-run without `RUNPOD_API_KEY` must exit 0.
+With the R2 and RunPod credentials loaded, use a fresh `ETUDE_HOME` to check
+automatic GPU setup. Repeat `etude run` without `RUNPOD_API_KEY` to confirm
+that completed work can be reopened without a provider key.
 
 ```sh
+export ETUDE_STORAGE=r2://YOUR_BUCKET/launch/QA_PREFIX
+etude limit set prototype --max-usd 2
+etude run examples/prototype.py --gpu L4 --provider runpod --timeout 1800
 etude machines --all                     # ended rentals read `deleted, …, ended`
 ```
 

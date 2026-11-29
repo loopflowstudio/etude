@@ -2087,7 +2087,9 @@ class Scheduler:
                 offer = offer if offer is not None else self._offer(ondemand)
             except Exception as trouble:  # noqa: BLE001
                 # No price, no rental: the runs stay queued, and status says why.
-                self._trouble[ondemand.name] = PlacementWait(explain(trouble))
+                name = type(trouble).__name__
+                detail = explain(trouble).partition("\n")[0].removeprefix(f"{name}: ")
+                self._trouble[ondemand.name] = PlacementWait(detail or name)
                 return None
             problem = refusal(ondemand, in_use, offer, manual=manual)
         if problem is not None and problem.message == "at its machine limit":

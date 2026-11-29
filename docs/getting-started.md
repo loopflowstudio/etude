@@ -59,12 +59,13 @@ baseline. See [evaluation](evaluation.md) for wrappers and model libraries.
 
 Export your bucket URI in `ETUDE_STORAGE` and inject a provider key (for example
 `RUNPOD_API_KEY`, `VAST_API_KEY`, or `AWS_*`) and bucket credentials through
-your secret store. Substitute your bucket name below. The prototype caps each
-job at $0.50 and 0.01 hours. Preview the offers with `--quote`, set the
+your secret store. Substitute your bucket name and region below. The prototype
+caps each job at $0.50 and 0.01 hours. Preview the offers with `--quote`, set the
 experiment ceiling, then run with `--gpu L4 --open` to rent a machine.
 
 ```text
-$ uv add 'etude-sdk[eval,s3]'
+$ uv sync --extra s3
+$ export AWS_REGION=us-west-2
 $ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude run examples/prototype.py --gpu L4 --quote
 $ uv run etude limit set prototype --max-usd 2
@@ -82,13 +83,12 @@ prototype/coin@0  finished
 eval prediction: 8 new, 0 running, 0 failed, running prototype/evals-a1b2c3d4e5f6
 ...
 report: reports/prototype.html
-prototype: $0.14 of $2.00 committed
+prototype: $0.14 of $2.00 committed, rented machines deleted
 ```
 
 Etude rents the cheapest available L4, streams job output and queues evals
-as checkpoints arrive. When it prints the final report and exits successfully,
-the launcher has confirmed deletion of the rentals. Repeat the command to
-rebuild the report from the delivered results.
+as checkpoints arrive. The closing line confirms the rentals were deleted.
+Repeat the command to rebuild the report from the delivered results.
 
 Fetch the published checkpoint to inspect it locally:
 

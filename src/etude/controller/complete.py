@@ -308,16 +308,21 @@ def _follow(
         if not unfinished and not finishing:
             assert result is not None
             ids = tuple(item.record.id for item in seen)
+            settled = client.wait(*ids, timeout=remaining()) if ids else []
             if ids:
-                client.wait(*ids, timeout=remaining())
                 stream.show(seen, final=True)
             if result.failed_training:
                 _show_training_retries(
                     command, definition, result.failed_training, target, source_option, reattach
                 )
             report.show(seen, final=True)
+            summary = []
             if limit := client.limit(definition.name):
-                print(f"{definition.name}: {limit.format_committed(show_limit=True)}", flush=True)
+                summary.append(limit.format_committed(show_limit=True))
+            if any(status.rental_ended is True for status in settled):
+                summary.append("rented machines deleted")
+            if summary:
+                print(f"{definition.name}: {', '.join(summary)}", flush=True)
             result.require_eval_delivery()
             return int(
                 bool(

@@ -587,6 +587,7 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     assert output.count("attached/base@0 | log of ") == 1
     assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
     assert output.count("report: ") == 1
+    assert "rented machines deleted" in output
     assert (root / "reports/attached.html").is_file()
     if mode == "refused-seed":
         assert "attached/extra@0  new, not queued: limit" in output
@@ -1120,6 +1121,19 @@ def test_gpu_run_refuses_an_unknown_source_before_probing(
     assert main([*automatic.args, "--source", "missing"]) == 1
     assert "--source 'missing' names no storage" in capsys.readouterr().err
     assert automatic.offers == [] and automatic.service.creates == 0
+    assert not launcher_file(automatic.home).exists()
+
+
+def test_gpu_run_explains_how_to_set_the_bucket_region(
+    automatic: _Automatic,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("AWS_DEFAULT_REGION")
+
+    assert main(automatic.args) == 1
+    assert "set AWS_REGION to the bucket's region" in capsys.readouterr().err
+    assert not automatic.offers
     assert not launcher_file(automatic.home).exists()
 
 

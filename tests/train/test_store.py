@@ -1144,7 +1144,7 @@ def test_placing_a_checkpoint_verifies_and_reuses_its_bytes(
         client = CountedClient(boto3.client("s3", region_name="us-east-1"))
         client.create_bucket(Bucket="runs")
         client.put_object(Bucket="runs", Key="producer/out/weights%?#.pt", Body=body)
-        monkeypatch.setattr("etude.storage._client", lambda provider: client)
+        monkeypatch.setattr("etude.storage._client", lambda provider, *, region: client)
         if uri == "file":
             path = tmp_path / "weights%?#.pt"
             path.write_bytes(body)
