@@ -13,11 +13,12 @@ uv run etude eval examples/prototype.py
 uv run etude report examples/prototype.py --open
 ```
 
-[`examples/prototype.py`](../examples/prototype.py) is the complete local
+[`examples/prototype.py`](../examples/prototype.py) is the local
 experiment. It learns a coin's bias, publishes a JSON checkpoint, compares its
 predictions with a fair-coin baseline, and reports the win rate without a model
-library. For a separate project, copy it as `experiment.py`, run `uv init` if
-needed, then `uv add 'etude-sdk[eval]'`.
+library. For a separate project, copy it as `experiment.py` and copy
+[`coin_model.py`](../examples/coin_model.py) beside it. Run `uv init` if needed, then
+`uv add 'etude-sdk[eval]'`.
 
 `etude check` runs the file's declarations locally and prints the planned
 matches. If a declaration fails, it points to the source line and shows a fix

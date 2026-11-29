@@ -41,6 +41,46 @@ class Function(BaseModel):
     def __str__(self) -> str:
         return f"{self.module}:{self.name}"
 
+    @classmethod
+    def named(cls, function: Callable[..., object], repo: Path | None = None) -> Function:
+        """Name author code by the import path available in its checkout or environment."""
+        authored = inspect.unwrap(function)
+        module, name = authored.__module__, authored.__qualname__
+        if module in {"__main__", "<run_path>"} and "<" not in name:
+            # Scripts and runpy declarations are imported by the child under their file's name.
+            where = Path(inspect.getfile(authored)).resolve()
+            if where.suffix == ".py" and where.is_file() and where.stem.isidentifier():
+                folder = where.parent
+                if repo is None or where.is_relative_to(repo):
+                    path = str(folder.relative_to(repo)) if repo is not None else str(folder)
+                    return cls(module=where.stem, name=name, path="" if path == "." else path)
+        if module in {"__main__", "<run_path>"} or "<" in name:
+            raise LauncherError(
+                f"{name} must be defined at the top of an importable module",
+                fix="move the function into a .py file beside your notebook or script and import it",
+                at=function,
+            )
+        file = getattr(sys.modules.get(module), "__file__", None)
+        if repo is None or file is None:
+            return cls(module=module, name=name)
+        where = Path(file).resolve()
+        if where.is_relative_to(Path(sys.prefix).resolve()) or not where.is_relative_to(repo):
+            return cls(module=module, name=name)
+        relative = where.relative_to(repo).parts
+        parts = module.split(".")
+        expected = (
+            (*parts, "__init__.py")
+            if where.name == "__init__.py"
+            else (*parts[:-1], parts[-1] + ".py")
+        )
+        if relative[-len(expected) :] != expected:
+            raise LauncherError(
+                f"{module} is at {'/'.join(relative)} in {repo}, where the job cannot import it as {module}",
+                fix=f"make the module importable as {module} from the job's checkout",
+                at=function,
+            )
+        return cls(module=module, name=name, path="/".join(relative[: -len(expected)]))
+
     def load(self, checkout: Path | str | None = None) -> Callable[..., object]:
         """Import the module, from `path` below the checkout, and find the function.
 

@@ -196,7 +196,7 @@ def advance(
             for line, _ in lines.values():
                 print(line)
             raise
-    tournaments = [job.recorded() for job in jobs]
+    tournaments = [job.recorded(experiment.name) for job in jobs]
     others = find_line_experiments(tournaments) - {experiment.name}
     policy_lines = read_tournament_lines(
         RunListing.read(source, experiments=others) if scoped and others else listing,
@@ -227,7 +227,7 @@ def advance(
     groups: dict[str, list[_PendingEvaluation]] = {}
     for evaluation, recorded in zip(jobs, tournaments, strict=True):
         found = played(
-            evaluation.tournament,
+            recorded.tournament,
             experiment=experiment.name,
             checkpoints=recorded.checkpoints,
             enter=recorded.entrants,
@@ -239,7 +239,7 @@ def advance(
         )
         pending = [match for match in new_matches if match.key not in running]
         done = TournamentDecision(
-            tournament=evaluation.tournament.name,
+            tournament=recorded.tournament.name,
             new=len(pending),
             running=len(new_matches) - len(pending),
             # Retryable failures are replayed with the new matches, not counted twice.

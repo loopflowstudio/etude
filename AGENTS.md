@@ -213,8 +213,9 @@ name. Relative imports are a lint error. Put every import at the top of its
 module: an import inside a function is a lint error except for the documented CLI and
 optional-dependency exceptions above. If that makes two
 modules import each other, move the shared part or pass it in; do not hide the
-cycle inside a function. Keep every `__init__.py` empty, so importing one
-module never loads the rest.
+cycle inside a function. Keep package initializers empty except for the lazy
+author exports in `etude/__init__.py`. Etude's implementation imports names
+from their defining modules.
 
 **Layout.** Lay the package out by the parts of the system: one folder per part the docs name, such as the controller, scheduler, provisioner and worker, called what the docs call it. Each part's import rule is enforced by a test. A grouping that is not a part of the system is not a folder.
 

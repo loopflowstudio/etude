@@ -139,16 +139,17 @@ def _evaluate(definition: Experiment, source: Storage, store: DirectoryStorage) 
     steps: list[SmokeStep] = []
     runnable = []
     for job in jobs:
+        tournament = job.recorded(experiment).tournament
         outside = (
-            job.tournament.experiments - {experiment}
-            if isinstance(job.tournament, Benchmark)
+            tournament.experiments - {experiment}
+            if isinstance(tournament, Benchmark)
             else frozenset()
         )
         if outside:
             steps.append(
                 SmokeStep(
                     step="eval",
-                    name=job.tournament.name,
+                    name=tournament.name,
                     outcome="not_smoked",
                     detail="cross-experiment seats: " + ", ".join(sorted(outside)),
                 )
@@ -158,16 +159,17 @@ def _evaluate(definition: Experiment, source: Storage, store: DirectoryStorage) 
     lines = read_tournament_lines(
         listing,
         state,
-        [job.recorded() for job in runnable],
+        [job.recorded(experiment) for job in runnable],
     )
     batches: dict[str, list[Job]] = {}
     path = definition.file
     assert path is not None
     for job in runnable:
-        tiny = job.model_copy(update={"tournament": _tiny_tournament(job.tournament)})
-        recorded = tiny.recorded()
+        tournament = _tiny_tournament(job.tournament)
+        tiny = job.model_copy(update={"tournament": tournament})
+        recorded = tiny.recorded(experiment)
         pending = played(
-            tiny.tournament,
+            recorded.tournament,
             experiment=experiment,
             checkpoints=recorded.checkpoints,
             enter=recorded.entrants,

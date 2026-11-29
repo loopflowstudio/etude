@@ -194,7 +194,7 @@ def _plan_evaluations(
     with declaration(file, evaluate):
         pending: Iterable[Sequence[Match] | None]
         if listing is not None:
-            tournaments = [job.recorded() for job in jobs]
+            tournaments = [job.recorded(state.experiment) for job in jobs]
             lines = read_tournament_lines(listing, state, tournaments, include_standing=False)
             pending = (
                 played(
@@ -216,13 +216,14 @@ def _plan_evaluations(
             require_checkout(lowered, evaluate)
             (spec,) = evaluation_group(lowered).evaluations
             probe = None
-            if spec.agents.load is not None and spec.agents.devices != ("cpu",):
+            if spec.code or spec.agents.load is not None and spec.agents.devices != ("cpu",):
                 game = job.play or job.play_many
                 assert game is not None  # A lowered job has one game function.
                 probe = ImportProbe(
                     checkout=Path(lowered.repo) if lowered.repo else file.resolve().parent,
                     play=spec.play,
                     build=spec.agents.build,
+                    code=tuple(spec.code.values()),
                     location=function_location(game) or SourceLocation(file, 1),
                 )
             yield _plan_tournament(lowered, spec), probe

@@ -20,13 +20,14 @@ class ImportProbe(Record):
     checkout: Path
     play: Function
     build: Function | None
+    code: tuple[Function, ...] = ()
     location: SourceLocation
 
     @property
-    def modules(self) -> tuple[Path, str, str, tuple[str, str] | None]:
+    def modules(self) -> tuple[Path, tuple[tuple[str, str], ...]]:
         """Import cost depends on the modules, irrespective of which functions a job uses."""
-        build = (self.build.module, self.build.path) if self.build is not None else None
-        return self.checkout, self.play.module, self.play.path, build
+        functions = (self.play, self.build, *self.code)
+        return self.checkout, tuple(sorted({(f.module, f.path) for f in functions if f}))
 
 
 def _check(game: ImportProbe) -> Issue | None:
@@ -34,6 +35,8 @@ def _check(game: ImportProbe) -> Issue | None:
         game.play.load(game.checkout)
         if game.build is not None:
             game.build.load(game.checkout)
+        for code in game.code:
+            code.load(game.checkout)
         imports.capture_loaded()
         measured = imports.report(game.play.module)
     if (warning := measured.warning()) is None:

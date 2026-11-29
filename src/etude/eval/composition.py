@@ -12,7 +12,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from etude.checkpoints import CheckpointRef
 from etude.eval.agents import Forward
-from etude.eval.records import CheckpointPlayer, Composition, Player, player_checkpoints
+from etude.eval.records import CheckpointPlayer, Code, Composition, Player, player_checkpoints
 
 _PLAYER: TypeAdapter[Player] = TypeAdapter(Player)
 _FIELDS: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
@@ -65,6 +65,7 @@ def build_agents(
     players: Sequence[Player],
     bind: Callable[[CheckpointRef], Forward] | None,
     build: Callable[[object, Mapping[str, Forward]], object] | None,
+    code: Mapping[str, Forward],
 ) -> Sequence[object]:
     agents: list[object] = []
     for player in players:
@@ -73,7 +74,9 @@ def build_agents(
             for checkpoint in player_checkpoints(player)
             if bind is not None
         }
-        if isinstance(player, CheckpointPlayer) and not player.config and bind is not None:
+        if isinstance(player, Code) and player.key in code:
+            agents.append(code[player.key])
+        elif isinstance(player, CheckpointPlayer) and not player.config and bind is not None:
             agents.append(leaves[player.checkpoint.key])
         elif build is None:
             agents.append(_restore(player))

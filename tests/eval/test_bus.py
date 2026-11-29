@@ -767,7 +767,7 @@ def test_play_locks_inputs_immediately_on_call_before_barrier_flush(
             # Enqueue a second call sharing `obs` while call 1 is in flight, then
             # let call 1 finish while call 2 is held; `obs` stays locked throughout.
             forwarder.eager = eager_second
-            second = forward([obs])
+            second = forward.batch(obs)
             release_first.set()
             try:
                 assert await first_task == [5.0, 7.0]
@@ -776,7 +776,7 @@ def test_play_locks_inputs_immediately_on_call_before_barrier_flush(
                     obs[0] = 888.0
             finally:
                 release_second.set()
-            assert await second == [5.0]
+            assert await second == 5.0
             obs[0] = 42.0
             assert obs[0] == 42.0
             assert not readonly.flags.writeable
@@ -916,7 +916,7 @@ def test_gc_referents_from_seat_agents_never_reach_loaded_model(transport: _Tran
     async def run() -> None:
         async with _open_bus(transport, load) as bus:
             forwarder = _Forwarder(bus, max_batch=8)
-            seats = build_agents((player,), forwarder.bind, None)
+            seats = build_agents((player,), forwarder.bind, None, {})
             forward = cast(Forward, seats[0])
             assert await forward([0]) == [1]
             assert len(loaded_ids) == 1

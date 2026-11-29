@@ -7,7 +7,6 @@ what play completed. Tournament scheduling lives in eval.tournament.
 
 from __future__ import annotations
 
-import inspect
 import multiprocessing
 import os
 import secrets
@@ -62,12 +61,14 @@ from etude.eval.records import (
     COLUMN_TYPES,
     IDENTIFIER,
     NO_ROWS,
+    Code,
     ColumnType,
     Environment,
     Match,
     MatchRecord,
     Rollup,
     as_config,
+    code_functions,
     outcomes,
     player_checkpoints,
 )
@@ -166,8 +167,7 @@ class EvalRun(Run):
 
     def _play(self, play: Play | PlayMany, agents: Agents | None, *, streaming: bool) -> EvalResult:
         _match_type(play, streaming=streaming)
-        authored = inspect.unwrap(play)
-        function = Function(module=authored.__module__, name=authored.__qualname__)
+        function = Function.named(play)
         definition = agents.plain(None) if agents is not None else AgentLoader()
         tournament = Playing(
             run=self,
@@ -175,6 +175,7 @@ class EvalRun(Run):
             tournament=self.name,
             agent_loader=definition,
             streaming=streaming,
+            code=code_functions(player for match in self.matches for player in match.players),
         )
         (result,) = play_together((tournament,), artifacts=self.files.root / "artifacts" / "agents")
         if isinstance(result, (EtudeError, RetryRequested)):
@@ -532,6 +533,7 @@ class Playing:
     play: Function
     tournament: str
     agent_loader: AgentLoader
+    code: dict[str, Function] = field(default_factory=dict)
     streaming: bool = False
     pending: deque[Match] = field(init=False)
     skipped: int = field(init=False)
@@ -539,7 +541,21 @@ class Playing:
     failure: EtudeError | RetryRequested | None = None
 
     def __post_init__(self) -> None:
-        self.pending = deque(m for m in self.run.matches if m.key not in self.run.done)
+        self.pending = deque()
+        for match in self.run.matches:
+            if match.key in self.run.done:
+                continue
+            if self.code and any(isinstance(p, Code) and p.fn is not None for p in match.players):
+                # Spawned game processes receive function names in Assign, not Python callables.
+                match = match.model_copy(
+                    update={
+                        "players": tuple(
+                            p.model_copy(update={"fn": None}) if isinstance(p, Code) else p
+                            for p in match.players
+                        )
+                    }
+                )
+            self.pending.append(match)
         self.skipped = len(self.run.matches) - len(self.pending)
 
     @cached_property
@@ -873,6 +889,7 @@ def play_together(
                             agents.max_batch, starting=count
                         ),
                         uses_checkpoints=each.uses_checkpoints,
+                        code=each.code,
                     )
                 # Reserve compatible idle children before code-only streams reuse them.
                 for index in sorted(

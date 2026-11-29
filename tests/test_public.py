@@ -10,6 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
+    "etude": tuple(
+        "Agents Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
+        "Code Estimate EvalJob ExperimentState Forward ForwardError Match MatchStream ModelForward "
+        "Record Report Result RetryRequested RoundRobin Score Seating Stopped Tables TrainingJob "
+        "Until checkpoint_player compare compose continue_from environment statsdb track".split()
+    ),
     "etude.jobs": tuple(
         "TrainingJob EvalJob Agents ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()
@@ -70,11 +76,23 @@ def test_supported_names_are_locally_declared() -> None:
         ]
         if not declarations:
             continue
-        module = ".".join(path.relative_to(ROOT / "src").with_suffix("").parts)
+        module = ".".join(path.relative_to(ROOT / "src").with_suffix("").parts).removesuffix(
+            ".__init__"
+        )
         declared_modules.add(module)
         [declaration] = declarations
         assert isinstance(declaration, ast.Tuple), module
         assert ast.literal_eval(declaration) == SURFACE[module], module
+        if module == "etude":
+            exports = next(
+                ast.literal_eval(node.value)
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_EXPORTS" for t in node.targets)
+            )
+            assert tuple(exports) == SURFACE[module]
+            assert all(name in SURFACE[owner] for name, owner in exports.items())
+            continue
         local: set[str] = set()
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
@@ -97,6 +115,11 @@ def test_supported_names_resolve() -> None:
             "-c",
             f"""
 import importlib
+import sys
+import etude
+assert {{name for name in sys.modules if name.startswith("etude")}} == {{"etude"}}
+for name, owner in etude._EXPORTS.items():
+    assert getattr(etude, name) is getattr(importlib.import_module(owner), name)
 for module, names in {SURFACE!r}.items():
     loaded = importlib.import_module(module)
     assert loaded.__all__ == names, module

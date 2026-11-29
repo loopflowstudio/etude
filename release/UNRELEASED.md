@@ -2,6 +2,29 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Short evaluation declarations
+
+`import etude` gives access to the common author API. A benchmark against a
+baseline can now declare its opponent and game count directly.
+
+```python
+import etude
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        agents=etude.Agents(load=load),
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair", fn=fair),
+        games=8,
+        max_hours=0.01,
+    )
+```
+
+Play code can use `await forward.one(observation)` and
+`await forward.batch(array)` to receive a single result directly.
+
 ## One experiment-file model
 
 An experiment file declares its work in three functions with fixed names, and

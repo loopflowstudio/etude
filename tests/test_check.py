@@ -73,7 +73,25 @@ def test_guide_example_checks_at_first_launch(
         "experiment/coin@1",
     ]
     (panel,) = result["evals"]
-    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("prediction", 0, 0)
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("experiment", 0, 0)
+
+
+def test_short_prototype_trains_evaluates_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = Path(__file__).resolve().parents[1] / "examples/prototype.py"
+    monkeypatch.setenv("ETUDE_TRACK_DIR", str(tmp_path))
+    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.resources._detect_accelerator", lambda: "no accelerator")
+    assert len(file.read_text().splitlines()) <= 50
+    assert main(["train", str(file)]) == 0
+    assert (tmp_path / "prototype/run.json").is_file()
+    assert main(["eval", str(file)]) == 0
+    assert "eval prototype: 8 new, 0 running, 0 failed, 8 played" in capsys.readouterr().out
+    assert main(["eval", str(file)]) == 0
+    assert "eval prototype: nothing to play" in capsys.readouterr().out
+    assert main(["report", str(file)]) == 0
+    assert (tmp_path / "reports/prototype.html").is_file()
 
 
 def _experiment(folder: Path, *, module: str, load: str = "checkpoint") -> Path:

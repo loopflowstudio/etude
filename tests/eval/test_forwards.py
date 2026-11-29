@@ -2,16 +2,20 @@
 
 import asyncio
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from random import Random
 
+import numpy as np
 import pytest
 
+from etude.eval.agents import Forward
 from etude.eval.batching import _Batches
 from etude.eval.bus import ForwardOutcome
 from etude.eval.forwards import Forwards
-from etude.eval.records import Code, compose
-from etude.jobs import Agents, hold_group
+from etude.eval.records import Benchmark, CheckpointPlayer, Code, Match, compose
+from etude.eval.result import Tables
+from etude.jobs import Agents, EvalJob, ExperimentState, _group_key, evaluation_group, hold_group
 from tests.eval.arithmetic import checkpoint
 from tests.eval.arithmetic import load as load_adder
 from tests.eval.mirror import Mirror, Search, async_forward, build, load, play
@@ -116,6 +120,67 @@ def test_code_players_build_author_objects_without_an_agent_process(
     assert hold_group(group(selected), directory=tmp_path)[0].played == 1
     assert "agents: shared inference" not in capfd.readouterr().err
     assert not (tmp_path / "grouped/artifacts/agents/batches.json").exists()
+
+
+def echo(inputs: list[object]) -> list[object]:
+    return inputs
+
+
+async def async_echo(inputs: list[object]) -> list[object]:
+    return inputs
+
+
+async def play_inline_code(match: Match, agents: Sequence[Forward]) -> Tables:
+    first, second = agents
+    pending = first.one(7)
+    shaped = np.arange(4).reshape(2, 2)
+    batched = second.batch(shaped)
+    assert await pending == 7
+    assert await batched is shaped
+    assert await first.batch({"opaque": True}, rows=2) == {"opaque": True}
+    with pytest.raises(ValueError, match="rows="):
+        second.batch([1, 2])
+    return {"scores": [{"seat": 0, "score": 7}]}
+
+
+def test_inline_code_is_portable_and_plays_without_an_inference_bus(tmp_path: Path) -> None:
+    inline = Code(name="one", fn=echo)
+    stored = Code.model_validate_json(inline.model_dump_json())
+    assert stored.fn is None
+    assert inline == stored and inline.key == stored.key
+    selected = job("inline", None).model_copy(
+        update={
+            "play": play_inline_code,
+            "enter": (inline, Code(name="two", fn=async_echo)),
+        }
+    )
+    assert hold_group(group(selected), directory=tmp_path)[0].played == 1
+    assert not tuple((tmp_path / "grouped/artifacts/agents").glob("batches-*.json"))
+
+
+def test_short_jobs_seat_checkpoints_and_keep_baselines_out_of_machine_grouping() -> None:
+    ref = checkpoint("rival").checkpoint
+    state = ExperimentState(experiment="coin")
+    first, second = (
+        EvalJob(
+            play=play_inline_code,
+            agents=Agents(load=load_adder),
+            vs=(ref, Code(name=method.__name__, fn=method)),
+            games=2,
+        ).lower(state)
+        for method in (echo, async_echo)
+    )
+    (a,) = evaluation_group(first).evaluations
+    (b,) = evaluation_group(second).evaluations
+    assert _group_key(first, a) == _group_key(second, b)
+    assert tuple(a.code) == ("code:echo",)
+    assert tuple(b.code) == ("code:async_echo",)
+    tournament = a.definition
+    assert isinstance(tournament, Benchmark)
+    assert tournament.name == "coin"
+    rival, baseline = tournament.seatings
+    assert rival.players[1] == CheckpointPlayer(name="rival", checkpoint=ref)
+    assert rival.games == baseline.games == 2
 
 
 def test_warm_cpu_game_reuses_a_loaded_checkpoint_across_tournaments(

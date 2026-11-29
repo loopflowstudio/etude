@@ -1,5 +1,7 @@
 """Arithmetic player trees for composition and batching fixtures."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +19,7 @@ class Shift(Record):
 
 
 class Shifted:
-    def __init__(self, over: Forward, amount: int) -> None:
+    def __init__(self, over: Forward | Shifted, amount: int) -> None:
         self.over = over
         self.amount = amount
 
@@ -25,7 +27,7 @@ class Shifted:
         return [int(str(value)) + self.amount for value in await self.over(inputs, rows=rows)]
 
 
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward:
+def build(player: object, leaves: Mapping[str, Forward]) -> Forward | Shifted:
     if isinstance(player, CheckpointPlayer):
         return leaves[player.checkpoint.key]
     if isinstance(player, Shift):
@@ -33,7 +35,7 @@ def build(player: object, leaves: Mapping[str, Forward]) -> Forward:
     raise TypeError(f"unknown player {type(player).__name__}")
 
 
-async def play(match: Match, agents: Sequence[Forward]) -> Tables:
+async def play(match: Match, agents: Sequence[Forward | Shifted]) -> Tables:
     return {
         "scores": [
             {"seat": seat, "score": int(str((await agents[seat]([match.games]))[0]))}

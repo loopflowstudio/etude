@@ -4,7 +4,7 @@ These arithmetic forwards keep batching, search and author-owned randomness
 observable without a model framework or an expensive workload.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from random import Random
 from typing import Literal, cast
 
@@ -25,7 +25,9 @@ class Mirror(Record):
 
 
 class Search:
-    def __init__(self, player: Mirror, forward: Forward) -> None:
+    def __init__(
+        self, player: Mirror, forward: Callable[[list[object]], Awaitable[list[object]]]
+    ) -> None:
         self.player = player
         self.forward = forward
 

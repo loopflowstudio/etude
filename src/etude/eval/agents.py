@@ -52,11 +52,15 @@ class LoaderImportError(RuntimeError):
 
 
 class Forward(Protocol):
-    """Awaitable game-side handle for one checkpoint's batched forward."""
+    """Game-side forward whose calls return awaitables immediately."""
 
     def __call__(
         self, inputs: list[object], *, rows: int | None = None
     ) -> Awaitable[list[object]]: ...
+
+    def one(self, value: object) -> Awaitable[object]: ...
+
+    def batch(self, value: object, *, rows: int | None = None) -> Awaitable[object]: ...
 
 
 class ForwardError(RuntimeError):

@@ -650,7 +650,7 @@ def test_typed_jobs_refuse_command_overrides(command: str) -> None:
             command=command,
         )
     with pytest.raises(LauncherError, match="typed jobs derive command"):
-        EvalJob(
+        EvalJob(  # type: ignore[call-arg]  # Exercise the runtime diagnostic for command=.
             tournament=Benchmark(name="b", environment=environment("duel")),
             play=play,
             max_hours=1,

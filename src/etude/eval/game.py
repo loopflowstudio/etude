@@ -35,11 +35,12 @@ from dataclasses import dataclass, field
 from functools import cached_property, lru_cache, partial
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
+from operator import index
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Generic, cast
+from typing import TYPE_CHECKING, Generic, SupportsIndex, cast
 
-from pydantic import Field
+from pydantic import BaseModel, Field, TypeAdapter
 
 from etude.call import Function
 from etude.errors import LauncherError, RetryRequested, SourceLocation, explain
@@ -52,7 +53,7 @@ from etude.eval.agents import (
 )
 from etude.eval.bus import BusReport, ForwardBus, ForwardCall, _BusClosed
 from etude.eval.composition import build_agents
-from etude.eval.records import Match, _MatchConfig
+from etude.eval.records import Config, Match, _MatchConfig, as_config
 from etude.eval.resources import Resources, seconds_left
 from etude.eval.result import Result, Tables
 from etude.records import Record
@@ -118,6 +119,7 @@ class Assign:
     streaming: bool
     target_matches: int
     uses_checkpoints: bool
+    code: dict[str, Function] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -184,11 +186,13 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
         build: Callable[[object, Mapping[str, Forward]], object] | None,
         *,
         target_matches: int,
+        code: Mapping[str, Forward] | None = None,
     ) -> None:
         self._request = request
         self._kind = kind
         self._bind = bind
         self._build = build
+        self._code = code or {}
         self._target_matches = target_matches
         self._drained = False
         # A short grant while holding matches means this stream is at its
@@ -225,7 +229,9 @@ class MatchStream(Generic[_MatchConfig]):  # noqa: UP046  # Python 3.12 lacks PE
                 authored = self._kind.model_validate_json(match.model_dump_json())
             # Config validation can fill defaults. Retain the parent's scheduled key.
             self._held[id(authored)] = _TakenMatch(authored, match.key, time.monotonic())
-            seats.append((authored, build_agents(match.players, self._bind, self._build)))
+            seats.append(
+                (authored, build_agents(match.players, self._bind, self._build, self._code))
+            )
         return seats
 
     def _release(self, match: Match) -> _TakenMatch:
@@ -302,6 +308,13 @@ def _match_type(play: Callable[..., object], *, streaming: bool = False) -> type
     return kind
 
 
+def game_config(kind: type[Match], config: BaseModel | Mapping[str, object] | None) -> Config:
+    """Validate and fill the defaults of the game author's config."""
+    field = kind.model_fields["config"]
+    adapter: TypeAdapter[BaseModel | Mapping[str, object]] = TypeAdapter(field.rebuild_annotation())
+    return as_config(adapter.validate_python(as_config(config)))
+
+
 @dataclass(frozen=True)
 class _PendingCall:
     inputs: list[object]
@@ -319,7 +332,9 @@ class _PendingCall:
 class _PendingAnswer:
     """Awaitable returned by `_BoundForward.__call__` without creating an unawaited coroutine."""
 
-    def __init__(self, future: asyncio.Future[list[object]] | None, owner: _Forwarder) -> None:
+    def __init__(
+        self, future: asyncio.Future[list[object]] | None, owner: _Forwarder | None = None
+    ) -> None:
         self._future = future
         self._owner = owner
 
@@ -330,7 +345,8 @@ class _PendingAnswer:
             return await asyncio.wait_for(self._future, timeout=seconds_left())
         except TimeoutError as error:
             failure = RetryRequested("agent response exceeded the evaluation deadline")
-            self._owner.record_retry(failure)
+            if self._owner is not None:
+                self._owner.record_retry(failure)
             raise failure from error
         except ForwardError as error:
             tracker = _match_errors.get()
@@ -342,23 +358,71 @@ class _PendingAnswer:
         return self._resolve().__await__()
 
 
-class _BoundForward:
-    """Shared per-checkpoint awaitable handle inside one game process."""
+class _SingleAnswer:
+    def __init__(self, pending: Awaitable[list[object]]) -> None:
+        self._pending = pending
 
-    def __init__(self, owner: _Forwarder, checkpoint: str) -> None:
-        self._owner = owner
-        self._checkpoint = checkpoint
+    async def _resolve(self) -> object:
+        (answer,) = await self._pending
+        return answer
+
+    def __await__(self) -> Generator[object, None, object]:
+        return self._resolve().__await__()
+
+
+class _BoundForward:
+    """Shared per-player handle inside one game process."""
+
+    def __init__(self, submit: Callable[[list[object], int], _PendingAnswer]) -> None:
+        self._submit = submit
 
     def __call__(self, inputs: list[object], *, rows: int | None = None) -> Awaitable[list[object]]:
         if not inputs:
             if rows:
                 raise ValueError("rows must be 0 or omitted for empty inputs")
-            return _PendingAnswer(None, self._owner)
+            return _PendingAnswer(None)
         count = len(inputs) if rows is None else rows
         if count < 1:
             raise ValueError("rows must be positive for non-empty inputs")
-        future = self._owner.call(self._checkpoint, list(inputs), count)
-        return _PendingAnswer(future, self._owner)
+        return self._submit(list(inputs), count)
+
+    def one(self, value: object) -> Awaitable[object]:
+        return _SingleAnswer(self([value]))
+
+    def batch(self, value: object, *, rows: int | None = None) -> Awaitable[object]:
+        if rows is None:
+            shape: object = getattr(value, "shape", None)
+            if (
+                not isinstance(shape, Sequence)
+                or not shape
+                or not isinstance(shape[0], SupportsIndex)
+            ):
+                raise ValueError("batch input needs a non-empty shape or an explicit rows=")
+            rows = index(shape[0])
+        return _SingleAnswer(self([value], rows=rows))
+
+
+def _bind_code(key: str, function: Callable[..., object]) -> Forward:
+    async def invoke(inputs: list[object]) -> list[object]:
+        try:
+            output = function(inputs)
+            if inspect.isawaitable(output):
+                output = await output
+            if not isinstance(output, list) or len(output) != len(inputs):
+                raise ValueError("baseline must return one output per input in a list")
+            return cast(list[object], output)
+        except RetryRequested:
+            raise
+        except Exception as error:
+            raise ForwardError(key, explain(error)) from error
+
+    def submit(inputs: list[object], rows: int) -> _PendingAnswer:
+        task = asyncio.create_task(invoke(inputs))
+        # An author may drop a pending request without awaiting its result.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return _PendingAnswer(task)
+
+    return _BoundForward(submit)
 
 
 class _Forwarder:
@@ -380,7 +444,11 @@ class _Forwarder:
         handle = self._handles.get(checkpoint.key)
         if handle is None:
             self._bus.bind(checkpoint)
-            handle = _BoundForward(self, checkpoint.key)
+
+            def submit(inputs: list[object], rows: int) -> _PendingAnswer:
+                return _PendingAnswer(self.call(checkpoint.key, inputs, rows), self)
+
+            handle = _BoundForward(submit)
             self._handles[checkpoint.key] = handle
         return handle
 
@@ -741,6 +809,13 @@ async def _serve_streams(
                 try:
                     play = spec.function.load(checkout)
                     kind = _match_type(play, streaming=spec.streaming)
+                    code = {
+                        key: _bind_code(key, function.load(checkout))
+                        for key, function in spec.code.items()
+                    }
+                    modules.update(
+                        dict.fromkeys(function.module for function in spec.code.values())
+                    )
                 except RetryRequested:
                     raise
                 except Exception as load_error:
@@ -787,6 +862,7 @@ async def _serve_streams(
                         forwarder.bind if spec.uses_checkpoints and forwarder is not None else None,
                         build_hook,
                         target_matches=spec.target_matches,
+                        code=code,
                     )
                     stream = (
                         cast(

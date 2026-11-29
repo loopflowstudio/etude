@@ -24,7 +24,7 @@ from fnmatch import fnmatchcase
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import Literal, SupportsIndex, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Literal, SupportsIndex, TypedDict, Unpack, cast, overload
 
 from pydantic import (
     BaseModel,
@@ -48,19 +48,27 @@ from etude.checkpoints import (
     qualified,
 )
 from etude.errors import EtudeError, LauncherError, RetryRequested
-from etude.eval.game import Play, PlayMany, _match_type
+from etude.eval.game import Play, PlayMany, _match_type, game_config
 from etude.eval.loader import AgentLoader, LoaderDeclaration
+from etude.eval.match import environment
 from etude.eval.records import (
     Benchmark,
     CheckpointPlayer,
+    CheckpointSlot,
     Code,
     Composition,
+    Config,
     Line,
     Match,
+    Opponent,
     Player,
     RoundRobin,
+    Seat,
+    Seating,
     TournamentRun,
+    as_seat,
     assemble,
+    code_functions,
     digest,
     folder_name,
     player_checkpoints,
@@ -277,6 +285,10 @@ class ExperimentState:
     eval_runs: tuple[EvalRunSummary, ...] = ()
     committed_usd: Decimal = Decimal(0)
 
+    @property
+    def checkpoints(self) -> Checkpoints:
+        return Checkpoints(checkpoint for run in self.runs for checkpoint in run.checkpoints)
+
     def run(self, name: str) -> TrainingRunSummary:
         """The training run named `name`; raises `EtudeError("run_not_found")` without one."""
         for each in self.runs:
@@ -460,11 +472,11 @@ class Agents(LoaderDeclaration[Callable[..., object]]):
         return self
 
     def plain(self, repo: Path | None) -> AgentLoader:
-        build = None if self.build is None else _function(self.build, repo)
+        build = None if self.build is None else Function.named(self.build, repo)
         if self.load is None:
             return AgentLoader(build=build)
         return AgentLoader(
-            load=_function(self.load, repo),
+            load=Function.named(self.load, repo),
             build=build,
             devices=self.devices,
             max_batch=self.max_batch,
@@ -487,6 +499,7 @@ class Evaluation(Record):
     files: dict[str, str] = {}
     run: str | None = None
     agents: AgentLoader = Field(default_factory=AgentLoader)
+    code: dict[str, Function] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
     @model_validator(mode="before")
     @classmethod
@@ -659,7 +672,7 @@ class TrainingJob[C: BaseModel](Job):
 
 
 class EvalJob(Job):
-    """Declare matches through a generator, with their play, loading and machine needs."""
+    """Declare an explicit tournament or a benchmark with vs=, games= and optional config=."""
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
@@ -671,6 +684,75 @@ class EvalJob(Job):
     agents: Agents = Field(default_factory=Agents, exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
+
+    if TYPE_CHECKING:
+        # The short form is validated into the same tournament field as the explicit form.
+        def __init__(
+            self,
+            *,
+            play: Play | None = None,
+            play_many: PlayMany | None = None,
+            tournament: Benchmark | RoundRobin | None = None,
+            vs: Opponent | Sequence[Opponent] | None = None,
+            games: int | None = None,
+            config: BaseModel | Mapping[str, object] | None = None,
+            base_seed: int = 0,
+            checkpoint: CheckpointRecord | Input | None = None,
+            checkpoints: Sequence[CheckpointRecord] = (),
+            enter: Sequence[Player | CheckpointRecord | CheckpointRef] = (),
+            agents: Agents = ...,
+            extras: tuple[str, ...] = (),
+            **options: Unpack[JobOptions],
+        ) -> None: ...
+
+    @model_validator(mode="before")
+    @classmethod
+    def _short_form(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        short = {"vs", "games", "config", "base_seed", "name"}
+        if value.get("tournament") is not None:
+            if short & value.keys():
+                raise LauncherError(
+                    "tournament= already sets the seatings and their names",
+                    fix="remove vs=, games=, config=, base_seed= and name= when using tournament=",
+                )
+            return value
+        opponents = value.get("vs")
+        games = value.get("games")
+        if not opponents or games is None:
+            raise LauncherError(
+                "an EvalJob needs an opponent and a game count",
+                fix="set vs= and games=, or supply tournament=",
+            )
+        game = _game_function(value.get("play"), value.get("play_many"))
+        kind = _match_type(game, streaming=value.get("play_many") is not None)
+        config = TypeAdapter(BaseModel | Mapping[str, object] | None).validate_python(
+            value.get("config")
+        )
+        function = Function.named(game)
+        name = value.get("name") or ""
+        selected: tuple[Opponent, ...] = (
+            tuple(opponents)
+            if isinstance(opponents, Sequence) and not isinstance(opponents, (str, bytes))
+            else (opponents,)
+        )
+        benchmark = Benchmark(
+            name=name or function.module,
+            environment=environment(function.module),
+            seatings=_seatings(
+                tuple(as_seat(player) for player in selected),
+                config=game_config(kind, config),
+                games=games,
+                base_seed=value.get("base_seed", 0),
+            ),
+        )
+        return {
+            **{key: item for key, item in value.items() if key not in short},
+            "tournament": benchmark,
+            # An unnamed benchmark takes the experiment's name when it is bound.
+            "name": name,
+        }
 
     @field_validator("tournament", mode="before")
     @classmethod
@@ -689,15 +771,12 @@ class EvalJob(Job):
                 "EvalJob belongs to its file's experiment; use experiment= or policy= on a seat",
                 fix="remove experiment= from EvalJob",
             )
-        if self.name and self.name != self.tournament.name:
-            raise LauncherError(
-                "an EvalJob is named by its tournament", fix="remove name= from EvalJob"
-            )
-        object.__setattr__(self, "name", self.tournament.name)
+        if "name" not in self.model_fields_set:
+            object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
-        if isinstance(self.tournament, Benchmark) and self.enter:
+        if not isinstance(self.tournament, RoundRobin) and self.enter:
             raise LauncherError(
-                f"{self.tournament.name} is a benchmark: give it checkpoints, no entrants",
+                "a benchmark takes checkpoints",
                 fix="replace enter= with checkpoints=",
             )
         if self.checkpoint is not None and self.checkpoints:
@@ -713,19 +792,17 @@ class EvalJob(Job):
                 fix="enter=(player_a, player_b)",
             )
         _match_type(self._game(), streaming=self.play_many is not None)
-        players = list(self.enter)
-        if isinstance(self.tournament, Benchmark):
-            players.extend(
-                p
-                for seating in self.tournament.seatings
-                for p in seating.players
-                if isinstance(p, (CheckpointPlayer, Code, Composition))
-            )
+        players = self._players()
+        code_functions(players)
         if (
             self.agents.load is not None
             and self.agents.build is None
             and any(
-                isinstance(p, (Code, Composition)) or isinstance(p, CheckpointPlayer) and p.config
+                isinstance(p, Composition)
+                or isinstance(p, Code)
+                and p.fn is None
+                or isinstance(p, CheckpointPlayer)
+                and p.config
                 for p in players
             )
         ):
@@ -735,26 +812,27 @@ class EvalJob(Job):
             )
         return self
 
-    def _game(self) -> Play | PlayMany:
-        if self.play is not None and self.play_many is None:
-            return self.play
-        if self.play_many is not None and self.play is None:
-            return self.play_many
-        raise LauncherError(
-            "give either async def play or async def play_many",
-            fix="set play=play or play_many=play_many once",
-        )
+    def _players(self) -> tuple[Seat, ...]:
+        if isinstance(self.tournament, Benchmark):
+            return tuple(
+                player for seating in self.tournament.seatings for player in seating.players
+            )
+        return tuple(self.enter)
 
-    def recorded(self) -> TournamentRun:
+    def _game(self) -> Play | PlayMany:
+        return _game_function(self.play, self.play_many)
+
+    def recorded(self, experiment: str = "") -> TournamentRun:
         """The author's selection; no scheduling, source lookup or executable payload."""
         refs = tuple(each.ref for each in self.checkpoints)
         if isinstance(self.checkpoint, CheckpointRecord):
             refs = (self.checkpoint.ref,)
         elif isinstance(self.checkpoint, Input):
             refs = (_input_checkpoint(self.checkpoint),)
-        return TournamentRun(
-            tournament=self.tournament, checkpoints=refs, entrants=tuple(self.enter)
-        )
+        tournament = self.tournament
+        if experiment and not self.name:
+            tournament = tournament.model_copy(update={"name": experiment})
+        return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
     def plain(self) -> Job:
         return self.lower(ExperimentState(experiment=self.experiment or ""))
@@ -774,10 +852,10 @@ class EvalJob(Job):
                 fix='state.run("base@0").checkpoints',
             )
         options = _options(self)
-        options["name"] = self.tournament.name
+        recorded = self.recorded(state.experiment)
+        options["name"] = recorded.tournament.name
         game = self._game()
         repo = _repo(game, options)
-        recorded = self.recorded()
         experiment = state.experiment or None
         bound = recorded.bind(lines, experiment=experiment) if experiment is not None else recorded
         resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
@@ -810,11 +888,12 @@ class EvalJob(Job):
         spec = Evaluation(
             tournament=bound.model_copy(update={"seated": resolved.seated}),
             experiment=experiment,
-            play=_function(game, repo),
+            play=Function.named(game, repo),
             streaming=self.play_many is not None,
             matches=selected,
             files=files,
             agents=self.agents.plain(repo),
+            code=code_functions(self._players(), repo),
         )
         options["inputs"] = tuple(inputs.values())
         return _job(
@@ -825,6 +904,48 @@ class EvalJob(Job):
             experiment=experiment,
             extras=self.extras,
         )
+
+
+def _game_function(play: Play | None, play_many: PlayMany | None) -> Play | PlayMany:
+    if callable(play) and play_many is None:
+        return play
+    if callable(play_many) and play is None:
+        return play_many
+    raise LauncherError(
+        "give either async def play or async def play_many",
+        fix="set play=play or play_many=play_many once",
+    )
+
+
+def _seatings(
+    opponents: Sequence[Seat], *, config: Config, games: int, base_seed: int
+) -> tuple[Seating, ...]:
+    names: set[str] = set()
+    seatings: list[Seating] = []
+    for opponent in opponents:
+        if isinstance(opponent, CheckpointPlayer):
+            label = opponent.checkpoint.key
+        elif isinstance(opponent, (Code, Composition)):
+            label = opponent.name
+        else:
+            label = opponent.kind
+        name = label[:200]
+        suffix = 1
+        while name in names:
+            suffix += 1
+            ending = f" ({suffix})"
+            name = label[: 200 - len(ending)] + ending
+        names.add(name)
+        seatings.append(
+            Seating(
+                name=name,
+                players=(CheckpointSlot(), opponent),
+                config=config,
+                games=games,
+                base_seed=base_seed,
+            )
+        )
+    return tuple(seatings)
 
 
 def _options(job: Job) -> JobOptions:
@@ -842,7 +963,7 @@ def _options(job: Job) -> JobOptions:
 def evaluation_group(job: Job) -> EvalGroup:
     """Read an eval command, including retained single-tournament launcher records."""
     job = job.plain()
-    if job.config is None or _called(_function(_hold, None)) not in job.command:
+    if job.config is None or _called(Function.named(_hold, None)) not in job.command:
         raise EtudeError("not_an_evaluation_job", 422)
     return EvalGroup.model_validate_json(job.config)
 
@@ -933,6 +1054,7 @@ def hold_group(
                     streaming=spec.streaming,
                     tournament=spec.definition.name,
                     agent_loader=spec.agents,
+                    code=spec.code,
                 )
             )
         report = progress or plays[0].run._report
@@ -1290,7 +1412,7 @@ def _job(
     """The job that calls `function(config)`; `origin` is the author's function it brings."""
     text = _config_text(function, config)
     repo = _repo(origin, options)
-    called = _function(function, repo)
+    called = Function.named(function, repo)
     sourced: JobOptions = {**options, "repo": None if repo is None else str(repo)}
     if "prepare" not in options and options.get("runtime") is None and repo is not None:
         derived = _uv_preparation(repo, extras)
@@ -1388,45 +1510,3 @@ def _repo(origin: Callable[..., object], options: JobOptions) -> Path | None:
         parts = origin.__module__.split(".")
         return file.parents[len(parts) if file.name == "__init__.py" else len(parts) - 1]
     return file.parent
-
-
-def _function(function: Callable[..., object], repo: Path | None) -> Function:
-    """Name `function` by import path, from where its module sits in `repo`.
-
-    A module installed in this environment is imported by name alone, as in
-    the job's; one in the checkout is imported from the folder its name starts in.
-    """
-    module, name = function.__module__, function.__qualname__
-    if module == "<run_path>" and "<" not in name:
-        # CLI files are executed by runpy. Their top-level functions are still
-        # importable from the source checkout under the actual file's name.
-        where = Path(inspect.getfile(inspect.unwrap(function))).resolve()
-        if repo is not None and where.is_relative_to(repo) and where.stem.isidentifier():
-            return Function(
-                module=where.stem,
-                name=name,
-                path=where.parent.relative_to(repo).as_posix().removesuffix("."),
-            )
-    if module in ("__main__", "<run_path>") or "<" in name:
-        raise LauncherError(
-            f"{name} must be defined at the top of an importable module, so the job can import it",
-            fix="move the function to the top level of an importable Python module",
-            at=function,
-        )
-    file = getattr(sys.modules.get(module), "__file__", None)
-    if repo is None or file is None:
-        return Function(module=module, name=name)
-    where = Path(file).resolve()
-    if where.is_relative_to(Path(sys.prefix).resolve()) or not where.is_relative_to(repo):
-        return Function(module=module, name=name)
-    relative = where.relative_to(repo).parts
-    named = (*module.split("."), "__init__.py") if where.name == "__init__.py" else None
-    expected = named or (*module.split(".")[:-1], module.split(".")[-1] + ".py")
-    if relative[-len(expected) :] != expected:
-        raise LauncherError(
-            f"{module} is at {'/'.join(relative)} in {repo}, where the job cannot import it"
-            f" as {module}",
-            fix=f"make the module importable as {module} from the job's checkout",
-            at=function,
-        )
-    return Function(module=module, name=name, path="/".join(relative[: -len(expected)]))

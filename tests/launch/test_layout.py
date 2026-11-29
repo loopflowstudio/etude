@@ -16,6 +16,17 @@ def test_folder_rules() -> None:
     for module, path in modules.items():
         tree = ast.parse(path.read_text())
         imports: set[str] = set()
+        if module == "etude":
+            # The facade's TYPE_CHECKING imports are not dependency edges.
+            tree.body = [
+                node
+                for node in tree.body
+                if not (
+                    isinstance(node, ast.If)
+                    and isinstance(node.test, ast.Name)
+                    and node.test.id == "TYPE_CHECKING"
+                )
+            ]
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 imports.update(alias.name for alias in node.names)
@@ -38,9 +49,13 @@ def test_folder_rules() -> None:
                     "etude.train",
                 )
             ), path
+        assert "etude" not in imports, path
         edges[module] = imports
         if path.name == "__init__.py":
-            assert path.read_bytes() == b"", path
+            if module == "etude":
+                assert all(name.split(".")[0] in sys.stdlib_module_names for name in imports), path
+            else:
+                assert path.read_bytes() == b"", path
         if (
             module.startswith("etude.launch.")
             and ".providers." not in module

@@ -34,9 +34,10 @@ since, so its matches stay readable and are never counted as played again.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from hashlib import sha256
 from itertools import combinations, islice, product
 from math import prod
@@ -59,13 +60,15 @@ from pydantic import (
 )
 from typing_extensions import TypeVar
 
+from etude.call import Function
 from etude.checkpoints import (
     CheckpointId,
+    CheckpointRecord,
     CheckpointRef,
     PolicyKey,
     seen_from,
 )
-from etude.errors import EtudeError
+from etude.errors import EtudeError, LauncherError
 from etude.eval.source import digest_files, source_commit
 from etude.records import BUILT_IN_NAMES, Digest, Name, Record
 
@@ -228,8 +231,10 @@ def compose(player: BaseModel) -> Composition:
     return Composition.model_validate(_encode_tree(player))
 
 
-def checkpoint_player(checkpoint: CheckpointRef) -> CheckpointPlayer:
+def checkpoint_player(checkpoint: CheckpointRef | CheckpointRecord) -> CheckpointPlayer:
     """Seat a checkpoint directly, without an inference configuration."""
+    if isinstance(checkpoint, CheckpointRecord):
+        checkpoint = checkpoint.ref
     return CheckpointPlayer(
         name=re.sub(r"\s", "_", (checkpoint.name or checkpoint.key).rstrip("/").rsplit("/", 1)[-1]),
         checkpoint=checkpoint,
@@ -316,6 +321,10 @@ def _tree_name(value: JsonValue) -> str:
 
 
 def _encode_tree(value: object) -> JsonValue:
+    if isinstance(value, Code) and value.fn is not None:
+        raise LauncherError(
+            "Code(fn=) cannot be composed", fix="build the composed baseline with Agents(build=)"
+        )
     if isinstance(value, (CheckpointPlayer, Code, CheckpointSlot, Composition, *_RELATIVE)):
         return _JSON.validate_python(value.model_dump(mode="json"))
     if isinstance(value, BaseModel):
@@ -338,6 +347,9 @@ def _encode_tree(value: object) -> JsonValue:
     return _JSON.validate_json(TypeAdapter(type(value)).dump_json(value))
 
 
+type CodeForward = Callable[[list[object]], list[object] | Awaitable[list[object]]]
+
+
 class Code(Record):
     """Code that plays, such as a heuristic, by its author's `name`, with its config."""
 
@@ -345,6 +357,7 @@ class Code(Record):
     name: Name
     config: _GivenConfig = {}
     version: Version = Version()
+    fn: CodeForward | None = Field(default=None, exclude=True, repr=False)
 
     if TYPE_CHECKING:
         # What a person writes; the validators below make the stored fields of it.
@@ -354,12 +367,39 @@ class Code(Record):
             name: str,
             source: Sequence[Path | str] = (),
             config: Mapping[str, object] | BaseModel | None = None,
+            version: Version = ...,
+            fn: CodeForward | None = None,
         ) -> None: ...
 
     @model_validator(mode="before")
     @classmethod
     def versioned(cls, data: Any) -> Any:
-        return _versioned(data)
+        data = _versioned(data)
+        if not isinstance(data, dict) or (function := data.get("fn")) is None:
+            return data
+        if "config" in data:
+            raise LauncherError(
+                "Code(fn=) cannot take config", fix="use Code(config=...) with Agents(build=)"
+            )
+        authored = inspect.unwrap(function)
+        if not inspect.isfunction(authored) or "." in authored.__qualname__:
+            raise LauncherError(
+                "Code(fn=) requires a top-level function",
+                fix="define the baseline with def or async def in an importable .py file",
+            )
+        Function.named(function)
+        if "version" not in data:
+            # Derive provenance from the named file without spawning Git during check.
+            return {**data, "version": Version(source=digest_files([inspect.getfile(authored)]))}
+        return data
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Code):
+            return NotImplemented
+        return (self.name, self.config, self.version) == (other.name, other.config, other.version)
+
+    def __hash__(self) -> int:
+        return hash(self.key)
 
     @property
     def key(self) -> str:
@@ -375,6 +415,8 @@ def _player(data: Any) -> Any:
     which becomes the checkpoint address or code name `etude-sdk-0.2:DIGEST`,
     equal to no key since, so its matches are never counted as played again.
     """
+    if isinstance(data, (CheckpointRef, CheckpointRecord)):
+        return checkpoint_player(data)
     if isinstance(data, BaseModel) and not isinstance(data, (CheckpointPlayer, Code, Composition)):
         return _encode_tree(data)
     if not isinstance(data, dict) or data.get("kind") == "model":
@@ -1252,9 +1294,27 @@ def _seat_value(value: object) -> object:
 
 
 type Seat = Annotated[Player | CheckpointSlot | Relative, BeforeValidator(_seat_value)]
+type Opponent = Seat | CheckpointRef | CheckpointRecord
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _PLAYER: TypeAdapter[Player] = TypeAdapter(Player)
 _SEAT: TypeAdapter[Seat] = TypeAdapter(Seat)
+
+
+def as_seat(value: Opponent) -> Seat:
+    return _SEAT.validate_python(value)
+
+
+def code_functions(players: Iterable[Seat], repo: Path | None = None) -> dict[str, Function]:
+    """Keep executable code beside the game, outside portable player records."""
+    found: dict[str, Function] = {}
+    for player in players:
+        if isinstance(player, Code) and player.fn is not None:
+            function = Function.named(player.fn, repo)
+            if found.setdefault(player.key, function) != function:
+                raise LauncherError(
+                    f"{player.key} names two functions", fix="give each baseline a distinct name"
+                )
+    return found
 
 
 def _map_fields(
