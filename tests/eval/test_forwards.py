@@ -15,7 +15,7 @@ from etude.jobs import Agents, hold_group
 from tests.eval.arithmetic import checkpoint
 from tests.eval.arithmetic import load as load_adder
 from tests.eval.mirror import Mirror, Search, async_forward, build, load, play
-from tests.eval.playing import identify_outcome
+from tests.eval.playing import identify_outcome, wait_for_games
 from tests.test_eval_groups import group, job
 
 
@@ -29,6 +29,8 @@ def test_mirror_sends_all_branches_once_per_ply_and_builds_author_objects(
         "etude.eval.resources._detect_accelerator",
         lambda: "cuda" if shared else "no accelerator detected",
     )
+    if shared:
+        wait_for_games(monkeypatch, processes=2)
     small = checkpoint("small")
     mirror = Mirror(over=small)
     greedy = mirror.model_copy(update={"choice": "greedy"})
