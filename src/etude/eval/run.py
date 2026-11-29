@@ -154,12 +154,6 @@ class EvalRun(Run):
             raise result
         return result
 
-    def _store_played(self, scheduled: Match, result: Tables | Result, seconds: float) -> None:
-        self.store(scheduled, result, seconds=seconds)
-        self.done.add(scheduled.key)
-        self._report.played()
-        self._seal()
-
     def _stored(self) -> dict[str, MatchRecord]:
         """Each match's standing record (`outcomes`) of the blocks here and at every destination.
 
@@ -280,6 +274,8 @@ class EvalRun(Run):
             seconds=seconds,
         )
         self.staging.stage(record, result.blobs)
+        # The match is recoverable locally even if the next delivery fails.
+        self.done.add(scheduled.key)
         if self.staging.due():
             self._seal()
 
@@ -520,11 +516,9 @@ class Playing:
         ):
             self.failure = error
 
-    def retry_matches(self, matches: Iterable[Match], error: RetryRequested) -> bool:
-        affected = not self.aborted and self.run.fail_pending(error, matches)
-        if affected:
+    def retry_matches(self, matches: Iterable[Match], error: RetryRequested) -> None:
+        if not self.aborted and self.run.fail_pending(error, matches):
             self.remember_failure(error)
-        return affected
 
     def fail_matches(self, matches: Sequence[Match], fault: Fault, *, code: str) -> None:
         if self.aborted:
@@ -553,13 +547,14 @@ class Playing:
             self.fail_matches((match,), outcome.result, code="match_failed")
             return
         try:
-            self.run._store_played(match, outcome.result, outcome.seconds)
+            self.run.store(match, outcome.result, seconds=outcome.seconds)
         except EtudeError as error:
             if error.code != "match_failed":
                 raise
             self.remember_failure(error, terminal=True)
             self.aborted = True
             return
+        self.run._report.played()
         self.played += 1
         print(
             f"etude: {self.run.name}: {self.played}/{len(self.run.matches) - self.skipped} matches played, "
@@ -577,12 +572,16 @@ def play_together(
         with _terminable():
             play_pool(plays, workers=workers, checkout=checkout)
     except RetryRequested as error:
-        affected = [each.retry_matches(each.run.matches, error) for each in plays]
+        for each in plays:
+            try:
+                each.retry_matches(each.run.matches, error)
+            except RetryRequested:
+                # The failures were sealed locally. Continue recording the other tournaments.
+                each.remember_failure(error)
         # Let each tournament close with its own outcome after the pool has drained.
         if (
             not isinstance(error, Terminated)
             and plays
-            and not any(affected)
             and not any(isinstance(each.failure, RetryRequested) for each in plays)
         ):
             plays[0].remember_failure(error)

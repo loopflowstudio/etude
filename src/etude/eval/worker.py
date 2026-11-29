@@ -58,7 +58,7 @@ def _match_type(play: Callable[..., object], *, batch: bool) -> _MatchInput:
     if (
         len(required) != count
         or any(p.kind not in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in required)
-        or any(not batch or p.kind != p.KEYWORD_ONLY or p.default is p.empty for p in optional)
+        or any(p.kind != p.KEYWORD_ONLY or p.default is p.empty for p in optional)
     ):
         message = "play_batch must take matches and emit" if batch else "play must take one match"
         raise LauncherError(message, fix=fix, at=play)

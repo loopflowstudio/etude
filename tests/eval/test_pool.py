@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from etude.call import Function
 from etude.checkpoints import CheckpointRef
 from etude.controller.check import check_file
 from etude.errors import EtudeError, RetryRequested
 from etude.eval import pool
+from etude.eval.block import Block
 from etude.eval.match import environment
 from etude.eval.records import (
     Benchmark,
@@ -27,7 +28,8 @@ from etude.eval.records import (
     Seating,
     checkpoint_player,
 )
-from etude.eval.result import Emit
+from etude.eval.result import Emit, EvalResult, Tables
+from etude.eval.run import Playing, play_together
 from etude.eval.schedule import Batch, Router, Scheduled, bucket_matches
 from etude.eval.tournament import evaluating
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, evaluation_group, hold_group
@@ -159,6 +161,18 @@ def test_router_waits_for_owned_bucket_and_releases_it_after_a_crash() -> None:
     assert router.pending == 0
 
 
+@pytest.mark.parametrize("startup_failed", [False, True])
+def test_router_warms_checkpoints_only_after_play_starts(startup_failed: bool) -> None:
+    matches = _matches([(("a",), 1), (("b",), 1), (("a", "b"), 1)])
+    router = _router(matches, 1, batched=True)
+    first = router.take(0)
+    assert first is not None and first.key.checkpoints == {"a"}
+    router.finish(0, startup_failed=startup_failed)
+    second = router.take(0)
+    assert second is not None
+    assert second.key.checkpoints == ({"b"} if startup_failed else {"a", "b"})
+
+
 def test_same_match_key_in_two_tournaments_gets_separate_batches() -> None:
     a, b = _matches([(("a",), 2)])
     buckets = bucket_matches(
@@ -210,12 +224,15 @@ def test_a_crash_preserves_emitted_matches_and_retries_only_unplayed_ones(
     ) as run:
         with pytest.raises(RetryRequested, match=r"eval worker 0 crashed .*\(a\)"):
             run.play_batch(play_batch, workers=workers)
-        # Read the actual sealed blocks before closing and reopening the run.
+        # The failure seals the crashed worker's completed and remaining matches.
         recorded = run._stored()
-        assert len(recorded) == len(matches)
-        assert sum(record.state == "done" for record in recorded.values()) == completed
-        assert all(record.retry == (record.state == "failed") for record in recorded.values())
         assert recorded[matches[0].key].state == "done"
+        assert all(recorded[match.key].retry for match in matches[1:3])
+    # Any later outcomes from the surviving worker seal at the end of the run.
+    recorded = run._stored()
+    assert len(recorded) == len(matches)
+    assert sum(record.state == "done" for record in recorded.values()) == completed
+    assert all(record.retry == (record.state == "failed") for record in recorded.values())
 
     monkeypatch.delenv("EVAL_TEST_CRASH")
     with evaluating(
@@ -223,7 +240,9 @@ def test_a_crash_preserves_emitted_matches_and_retries_only_unplayed_ones(
     ) as run:
         result = run.play_batch(play_batch, workers=workers)
         assert (result.played, result.skipped) == (len(matches) - completed, completed)
-        assert all(record.state == "done" for record in run._stored().values())
+    assert {key for key, record in run._stored().items() if record.state == "done"} == {
+        match.key for match in matches
+    }
 
 
 @pytest.mark.parametrize("explicit", [True, False])
@@ -248,6 +267,81 @@ def test_worker_overrides_are_honored_despite_a_small_memory_budget(
 
 class Deal(BaseModel):
     score: int = 7
+
+
+def _play_rules(match: Match[Deal], *, bonus: int = 2) -> Tables:
+    return {"scores": [{"seat": 0, "score": match.config.score + bonus}]}
+
+
+@pytest.mark.parametrize(
+    ("detected", "code_matches", "expected"),
+    [
+        (
+            "nvidia-smi failed",
+            2,
+            [
+                "etude: eval: 4 workers on cpu for checkpoint, code "
+                "(default, nvidia-smi failed), 2 buckets, 4 matches"
+            ],
+        ),
+        (
+            "metal",
+            1,
+            [
+                "etude: eval: 2 workers on metal for checkpoint (default), 1 bucket, 2 matches",
+                "etude: eval: 1 worker on cpu for code (default), 1 bucket, 1 match",
+            ],
+        ),
+    ],
+)
+def test_mixed_lanes_report_their_own_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    detected: str,
+    code_matches: int,
+    expected: list[str],
+) -> None:
+    monkeypatch.delenv("ETUDE_EVAL_WORKERS", raising=False)
+    monkeypatch.setattr(pool, "available_cpus", lambda: 8)
+    monkeypatch.setattr(pool, "memory_bytes", lambda: 32 * 1024**3)
+    monkeypatch.setattr(pool, "detect_accelerator", lambda: detected)
+    function = Function(module=__name__, name="_play_rules")
+    with (
+        evaluating(
+            _WORLD,
+            experiment="routed",
+            matches=_matches([(("a",), 2)]),
+            directory=tmp_path,
+            run="checkpoint",
+        ) as checkpoint,
+        evaluating(
+            _WORLD,
+            experiment="routed",
+            matches=_matches([((), code_matches)]),
+            directory=tmp_path,
+            run="code",
+        ) as code,
+    ):
+        results = play_together(
+            (
+                Playing(run=checkpoint, play=function, tournament="checkpoint", batch=False),
+                Playing(run=code, play=function, tournament="code", batch=False),
+            )
+        )
+        assert [result.played for result in results if isinstance(result, EvalResult)] == [
+            2,
+            code_matches,
+        ]
+    assert [
+        line for line in capsys.readouterr().err.splitlines() if line.startswith("etude: eval:")
+    ] == expected
+
+
+def test_play_accepts_a_typed_match_and_optional_keyword(tmp_path: Path) -> None:
+    matches = [Match(players=(_BASELINE,), config={"score": 3})]
+    with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
+        assert run.play(_play_rules, workers=1).played == 1
 
 
 def _batched_rules(matches: Sequence[Match[Deal]], emit: Emit[Deal], *, slots: int = 64) -> None:
@@ -290,7 +384,9 @@ def test_defaulted_configs_keep_distinct_tickets_and_calls(tmp_path: Path) -> No
     matches = [Match(players=(_BASELINE,), config=config) for config in ({}, {"score": 7})]
     with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
         assert run.play_batch(_tuple_deals, workers=1).played == 2
-        assert set(run._stored()) == {match.key for match in matches}
+    (index,) = run.files.root.glob("blocks/*/block.json")
+    kept = Block.model_validate_json(index.read_bytes())
+    assert {record.match.key for record in kept.matches} == {match.key for match in matches}
 
 
 def _refuse_first(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
@@ -333,7 +429,7 @@ def test_stop_after_the_final_outcome_keeps_the_evaluation_finished(
     matches = _matches([((), 1)])
     with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
         assert run.play(_request_stop, workers=1).played == 1
-        assert run._stored()[matches[0].key].state == "done"
+    assert run._stored()[matches[0].key].state == "done"
 
 
 def test_lowered_tournaments_share_a_pool_and_resume(tmp_path: Path) -> None:
@@ -370,6 +466,8 @@ def test_lowered_tournaments_share_a_pool_and_resume(tmp_path: Path) -> None:
     restored = Evaluation.model_validate(snapshot)
     assert restored.matches == specs[0].matches and not restored.batch and restored.workers is None
     assert "batch" not in restored.model_dump() and "workers" not in restored.model_dump()
+    with pytest.raises(ValidationError, match="must agree on workers"):
+        EvalGroup(evaluations=(restored, specs[1]))
 
 
 def test_released_async_play_is_refused_offline_with_its_new_signature(tmp_path: Path) -> None:

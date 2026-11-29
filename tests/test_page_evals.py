@@ -1029,10 +1029,10 @@ def test_a_report_draws_what_eval_runs_recorded_after_the_file_changes(
         "Tournament ladder is drawn as its eval runs recorded it:"
         " eval_jobs(state) now defines it otherwise (tournament_conflict)."
     ]
-    # Two completed matches have separate block indices; their tables stay cached.
-    assert sum(key.endswith("/block.json") for key in storage.got) == 2
+    # Both completed matches share one block index. Their tables stay cached.
+    assert sum(key.endswith("/block.json") for key in storage.got) == 1
     assert not any(key.endswith(".parquet") for key in storage.got)
-    assert (storage.listings, storage.requests) == (1, 10)
+    assert (storage.listings, storage.requests) == (1, 9)
     # Scheduling new games still needs the definition to agree.
     with pytest.raises(EtudeError, match="tournament_conflict"):
         advance(read_experiment(file), source=DirectoryStorage(runs), directory=runs)

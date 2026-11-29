@@ -549,6 +549,12 @@ class EvalGroup(Record):
             return {"evaluations": (value,)}
         return value
 
+    @model_validator(mode="after")
+    def _check_workers(self) -> EvalGroup:
+        if len({evaluation.workers for evaluation in self.evaluations}) > 1:
+            raise ValueError("evaluations in a group must agree on workers")
+        return self
+
 
 class TrainingJob[C: BaseModel](Job):
     """One training function and config, repeated over the declared seeds."""

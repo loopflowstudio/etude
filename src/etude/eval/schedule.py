@@ -132,7 +132,7 @@ class Batch:
 class _Seat:
     used: dict[CheckpointId, None] = field(default_factory=dict)
     last: BucketKey | None = None
-    active: BucketKey | None = None
+    active: Batch | None = None
 
 
 _WAVE = 64
@@ -173,17 +173,20 @@ class Router:
     def buckets(self) -> int:
         return len(self._buckets)
 
+    @property
+    def tournaments(self) -> list[int]:
+        return sorted(
+            {item.tournament for bucket in self._buckets.values() for item in bucket.matches}
+        )
+
     def take(self, worker: int) -> Batch | None:
         seat = self._seats[worker]
         since = _distances(seat.used)
         peers = [peer for index, peer in enumerate(self._seats) if index != worker]
-        peer_active = {peer.active for peer in peers}
+        peer_active = {peer.active.key for peer in peers if peer.active is not None}
+        peer_last = {peer.last for peer in peers if peer.last is not None}
         peer_held = {
-            checkpoint
-            for peer in peers
-            for key in (peer.active, peer.last)
-            if key is not None
-            for checkpoint in key.checkpoints
+            checkpoint for key in peer_active | peer_last for checkpoint in key.checkpoints
         }
 
         def cost(bucket: Bucket) -> tuple[int, bool, int, int, int]:
@@ -215,14 +218,17 @@ class Router:
         bucket.matches.extendleft(reversed(deferred))
         if not bucket.matches:
             del self._buckets[bucket.key]
-        # The last match touches every checkpoint in the homogeneous batch.
-        _remember(seat.used, _find_checkpoints(assigned[-1].match))
-        seat.active = bucket.key
-        return Batch(bucket.key, tuple(assigned))
+        seat.active = Batch(bucket.key, tuple(assigned))
+        return seat.active
 
-    def finish(self, worker: int) -> None:
+    def finish(self, worker: int, *, startup_failed: bool = False) -> None:
         seat = self._seats[worker]
-        seat.last, seat.active = seat.active, None
+        batch, seat.active = seat.active, None
+        assert batch is not None
+        if not startup_failed:
+            # The last match touches every checkpoint in the homogeneous batch.
+            _remember(seat.used, _find_checkpoints(batch.matches[-1].match))
+            seat.last = batch.key
 
     def release(self, worker: int) -> None:
         self._seats[worker] = _Seat()

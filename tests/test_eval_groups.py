@@ -15,7 +15,7 @@ from etude.carriage import put_back, restore_set
 from etude.controller.advance import advance
 from etude.controller.experiment import Experiment, read_experiment
 from etude.errors import EtudeError, RetryRequested
-from etude.eval import pool
+from etude.eval import block, pool
 from etude.eval.match import environment
 from etude.eval.pool import Terminated
 from etude.eval.query import _kept_path, statsdb
@@ -331,7 +331,10 @@ def test_retained_single_eval_records_are_read_and_finished_groups_stop_being_in
     assert state.eval_runs[0].matches == tuple(m.key for m in selected)
 
 
-def test_a_released_queued_stream_fails_at_startup_and_siblings_still_play(tmp_path: Path) -> None:
+def test_a_released_queued_stream_fails_at_startup_and_siblings_still_play(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_EVAL_WORKERS", "1")
     (tmp_path / "released_queued_stream.py").write_text(
         "from collections.abc import AsyncIterator\n"
         "from etude.eval.records import Match\n"
@@ -341,7 +344,7 @@ def test_a_released_queued_stream_fails_at_startup_and_siblings_still_play(tmp_p
         "    for match in matches:\n"
         "        yield match, {}\n"
     )
-    broken, sibling = job("broken", workers=1), job("sibling", workers=1)
+    broken, sibling = job("broken"), job("sibling")
     broken_spec, sibling_spec = group(broken, sibling).evaluations
     released = {
         **broken_spec.model_dump(mode="json", exclude={"workers"}),
@@ -472,25 +475,37 @@ def test_statsdb_rebuilds_the_last_released_schema_with_retry_flags(tmp_path: Pa
         upgraded.close()
 
 
+@pytest.mark.parametrize(
+    ("seal_seconds", "matches"),
+    [
+        (None, [("done", False), ("done", False)]),
+        (0.0, [("done", False), ("failed", True)]),
+    ],
+)
 def test_delivery_failure_preserves_local_results_and_fails_the_run_for_retry(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    seal_seconds: float | None,
+    matches: list[tuple[str, bool]],
 ) -> None:
+    if seal_seconds is not None:
+        monkeypatch.setattr(block, "SEAL_SECONDS", seal_seconds)
     first, second = job("first", workers=1), job("second", workers=1)
+    local = tmp_path / "local"
     with pytest.raises(RetryRequested, match="delivery failed"):
         hold_group(
             group(first, second),
-            directory=tmp_path / "local",
+            directory=local,
             storages=[OfflineStorage(tmp_path / "offline")],
         )
-    db = statsdb("grouped", tmp_path / "local")
-    try:
+    sealed = [
+        (record.state, record.retry)
+        for index in local.glob("grouped/*/blocks/*/block.json")
+        for record in block.Block.model_validate_json(index.read_bytes()).matches
+    ]
+    assert sorted(sealed) == matches
+    with statsdb("grouped", local) as db:
         assert db.sql("select state from runs").fetchall() == [("failed",)] * 2
-        assert db.sql("select state, retry from matches order by state").fetchall() == [
-            ("done", False),
-            ("failed", True),
-        ]
-    finally:
-        db.close()
 
 
 class OfflineStorage(DirectoryStorage):

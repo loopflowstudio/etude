@@ -7,8 +7,6 @@ from collections.abc import Sequence
 from hashlib import sha256
 from pathlib import Path
 
-from pydantic import JsonValue
-
 from etude.checkpoints import CheckpointRef
 from etude.eval.match import environment
 from etude.eval.records import (
@@ -34,9 +32,7 @@ def _load(checkpoint: CheckpointRef) -> int:
     return _MODELS[checkpoint.key]
 
 
-def play_batch(
-    matches: Sequence[Match[dict[str, JsonValue]]], emit: Emit[dict[str, JsonValue]]
-) -> None:
+def play_batch(matches: Sequence[Match], emit: Emit) -> None:
     player = matches[0].players[0]
     assert isinstance(player, CheckpointPlayer)
     strength = _load(player.checkpoint)

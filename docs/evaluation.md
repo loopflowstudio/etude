@@ -176,7 +176,8 @@ def play(match: Match[Rules]) -> Tables:
 
 Per-match games use a plain synchronous `def play(match: Match[Rules]) -> Tables`
 (or `-> Result | Tables`). An `async def play` is refused when the job is
-declared or checked.
+declared or checked. Both `play` and `play_batch` accept extra keyword-only
+parameters with defaults.
 
 - **Checkpoints are local paths.** Every `CheckpointPlayer.checkpoint.path` in
   `match.players` points to verified local bytes. A single-file checkpoint is
@@ -234,8 +235,8 @@ played=0 skipped=96
   checkpoints, with distinct match keys. Load those checkpoints once for the
   batch and run them at full in-process batch size.
 - **Stream outcomes via `emit`.** Call `emit(match, tables)` or
-  `emit(match, Result(...))` as each match finishes. Etude writes and seals
-  results as they arrive without waiting for the rest of the batch to finish.
+  `emit(match, Result(...))` as each match finishes. Etude stages each result
+  on disk as it arrives, without waiting for the rest of the batch.
   Pass the `Match` object from `matches` (or a copy with the same key). Passing
   an unknown or already-emitted match raises inside `emit`.
 - **Per-match errors.** Call `emit(match, exc)` for an ordinary exception to
@@ -265,9 +266,9 @@ code-only worker); an explicit `workers=N` or `ETUDE_EVAL_WORKERS=N` is not.
 Accelerator memory is left to your loader.
 
 **Mixed groups.** When a group contains both checkpoint and code-only matches,
-Etude sizes checkpoint and code-only lanes separately. If both resolve to CPU
-with the same worker count, one pool serves both. Otherwise the checkpoint
-lane runs first, followed by the code-only CPU lane.
+one CPU pool serves all matches on a CPU-only host and uses the checkpoint
+memory budget. When Etude detects an accelerator, the checkpoint lane runs
+first, followed by a separately sized code-only CPU lane.
 
 **Worker environment.** Before importing author modules, Etude sets:
 
@@ -298,7 +299,9 @@ buckets with disjoint checkpoint sets load each checkpoint in one worker when
 there are at least `K` buckets. A worker may idle while the last owned bucket
 finishes. Overlapping sets can require duplicate loads. Each lane prints one
 stderr summary line naming `K`, device, sizing reason (`default`, `workers=`,
-`ETUDE_EVAL_WORKERS`, or `memory`), bucket count and match count.
+`ETUDE_EVAL_WORKERS`, or `memory`), its tournaments, bucket count and match
+count. When a checkpoint lane uses CPU, the line includes the reason the
+accelerator was unavailable.
 
 ## Results and retry
 
@@ -314,8 +317,9 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 ```
 
 A successful match is reused across an experiment's tournaments in the same
-environment. Matches are sealed into blocks as they arrive, on failure, on
-finish and on `SIGTERM`.
+environment. Etude seals and delivers staged matches after five minutes or
+256 MiB of blobs, and on failure, finish or `SIGTERM`. Reopening the run in
+the same directory recovers matches staged before an abrupt exit.
 
 - **Per-match errors (`retry=False`).** An ordinary exception raised by
   `play(match)` or passed to `emit(match, exc)` fails only that match; the eval

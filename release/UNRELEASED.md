@@ -175,6 +175,8 @@ matches and host memory; override with `workers=N` or `ETUDE_EVAL_WORKERS`) and
 routes homogeneous buckets of matches sharing the same function, environment and
 checkpoint set to workers with the fewest cold checkpoint loads. Your code owns
 model loading, device placement, batching and sampling inside each worker.
+Etude stages outcomes as they arrive and delivers packed blocks after five
+minutes or 256 MiB of blobs, and on failure, finish or `SIGTERM`.
 
 Cross-process inference serving (`Agents`, `Forward`, `ModelForward`,
 `ForwardError`, `MatchStream`, `async def play`, `play_many`, the shared agent

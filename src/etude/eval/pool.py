@@ -86,7 +86,9 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
     reason = "ETUDE_EVAL_WORKERS" if override is not None else "workers=" if workers else "default"
     cpus, budget = available_cpus(), memory_bytes() * 4 // 5
 
-    def size(group: Sequence[Bucket], device: Device, cost: int) -> _Lane:
+    def size(
+        group: Sequence[Bucket], device: Device, cost: int, *, fallback: str | None = None
+    ) -> tuple[_Lane, Router]:
         maximum = (
             2 if device == "metal" else max(1, min(4, cpus // 3)) if device == "cuda" else cpus
         )
@@ -96,29 +98,28 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
         limited = workers is None and count > limit
         if limited:
             count = limit
-        return _Lane(
+        sizing = "memory" if limited else reason
+        if fallback is not None:
+            sizing = f"{sizing}, {fallback}"
+        lane = _Lane(
             device,
             count,
             max(1, cpus // count),
             budget // count // 1024**2,
-            "memory" if limited else reason,
+            sizing,
         )
+        return lane, Router(group, count)
 
     checkpoint = tuple(bucket for bucket in buckets if bucket.key.checkpoints)
+    if not checkpoint:
+        return (size(buckets, "cpu", GAME_BYTES),)
+    detected = detect_accelerator()
+    cost = _CHECKPOINT_PROCESS_BYTES + max(bucket.checkpoint_bytes for bucket in checkpoint)
+    if detected != "metal" and detected != "cuda":
+        return (size(buckets, "cpu", cost, fallback=detected),)
+    accelerated = size(checkpoint, detected, cost)
     code = tuple(bucket for bucket in buckets if not bucket.key.checkpoints)
-    groups: list[tuple[_Lane, Sequence[Bucket]]] = []
-    if checkpoint:
-        detected = detect_accelerator()
-        device: Device = detected if detected in ("metal", "cuda") else "cpu"
-        cost = _CHECKPOINT_PROCESS_BYTES + max(bucket.checkpoint_bytes for bucket in checkpoint)
-        groups.append((size(checkpoint, device, cost), checkpoint))
-    if code:
-        cpu = size(code, "cpu", GAME_BYTES)
-        if groups and groups[0][0].device == "cpu" and groups[0][0].workers == cpu.workers:
-            groups[0] = (groups[0][0], buckets)
-        else:
-            groups.append((cpu, code))
-    return tuple((lane, Router(group, lane.workers)) for lane, group in groups)
+    return (accelerated, size(code, "cpu", GAME_BYTES)) if code else (accelerated,)
 
 
 @dataclass
@@ -251,7 +252,7 @@ class _Pool:
             self._failed(child.pending.values(), fault, "match_failed")
         child.pending.clear()
         child.batch = None
-        self.router.finish(child.index)
+        self.router.finish(child.index, startup_failed=message.startup)
         if fault is not None and not message.startup and not stopping:
             self._retire(child)
             self.router.release(child.index)
@@ -381,11 +382,14 @@ def play_pool(plays: Sequence[Playing], *, workers: int | None, checkout: str | 
         for lane, router in lanes:
             if not router.buckets:
                 continue
-            names = ", ".join(playing.tournament for playing in plays)
-            unit = "worker" if lane.workers == 1 else "workers"
+            names = ", ".join(plays[index].tournament for index in router.tournaments)
+            worker_unit = "worker" if lane.workers == 1 else "workers"
+            bucket_unit = "bucket" if router.buckets == 1 else "buckets"
+            pending = router.pending
+            match_unit = "match" if pending == 1 else "matches"
             print(
-                f"etude: eval: {lane.workers} {unit} on {lane.device} for {names} ({lane.reason}), "
-                f"{router.buckets} buckets, {router.pending} matches",
+                f"etude: eval: {lane.workers} {worker_unit} on {lane.device} for {names} "
+                f"({lane.reason}), {router.buckets} {bucket_unit}, {pending} {match_unit}",
                 file=sys.stderr,
                 flush=True,
             )
