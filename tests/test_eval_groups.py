@@ -4066,9 +4066,10 @@ def test_drained_async_queue_releases_process_while_peer_still_holds_games(
             )
         }
     )
+    # Leave enough demand for a third stream while the first two are still starting.
     stream = EvalJob(
         tournament=RoundRobin(
-            name="stream", environment=environment("grouped"), config=VectorRules(), games=8
+            name="stream", environment=environment("grouped"), config=VectorRules(), games=12
         ),
         enter=ordinary.enter,
         play_many=code_only_vector_slots,
@@ -4080,7 +4081,7 @@ def test_drained_async_queue_releases_process_while_peer_still_holds_games(
         result.played for result in hold_group(group(ordinary, stream), directory=tmp_path)
     ] == [
         8,
-        8,
+        12,
     ]
     assert replaced
 
