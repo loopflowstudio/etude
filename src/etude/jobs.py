@@ -58,7 +58,6 @@ from etude.eval.records import (
     Code,
     Composition,
     Config,
-    Environment,
     Line,
     Match,
     Opponent,
@@ -410,7 +409,6 @@ def fetch_checkpoints(
 class _JobOptions(TypedDict, total=False):
     max_hours: float | None
     max_usd: Decimal | None
-    name: str
     seeds: tuple[int, ...]
     until: Until | None
     # A local git repository; None runs in an empty directory. Omitted: the
@@ -430,6 +428,7 @@ class _JobOptions(TypedDict, total=False):
 class JobOptions(_JobOptions, total=False):
     """Launch fields the typed jobs do not derive from their Python declarations."""
 
+    name: str
     environment: tuple[Variable, ...]
 
 
@@ -689,8 +688,9 @@ class EvalJob(Job):
             vs: Opponent | Sequence[Opponent] | None = None,
             games: int | None = None,
             config: BaseModel | Mapping[str, object] | None = None,
-            base_seed: int = 0,
-            environment: Environment | tuple[Variable, ...] | None = None,
+            base_seed: int | None = None,
+            name: str | None = None,
+            environment: tuple[Variable, ...] | None = None,
             checkpoint: CheckpointRecord | Input | None = None,
             checkpoints: Sequence[CheckpointRecord] = (),
             enter: Sequence[Player | CheckpointRecord | CheckpointRef] = (),
@@ -705,12 +705,10 @@ class EvalJob(Job):
         if not isinstance(value, dict):
             return value
         short = {"vs", "games", "config", "base_seed", "name"}
-        game_environment = value.get("environment")
-        # A tuple of launch variables still belongs to Job; an Environment belongs to the game.
-        if "environment" in value and (
-            game_environment is None or isinstance(game_environment, Environment)
-        ):
-            short.add("environment")
+        optional = short | {"environment"}
+        value = {
+            key: item for key, item in value.items() if item is not None or key not in optional
+        }
         if value.get("tournament") is not None:
             if short & value.keys():
                 raise LauncherError(
@@ -739,9 +737,7 @@ class EvalJob(Job):
         )
         benchmark = _Benchmark(
             name=name,
-            environment=game_environment
-            if isinstance(game_environment, Environment)
-            else environment(function.module),
+            environment=environment(function.module),
             seatings=_seatings(
                 tuple(as_seat(player) for player in selected),
                 config=game_config(kind, config),

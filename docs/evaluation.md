@@ -552,8 +552,10 @@ if __name__ == "__main__":
   eval run, and returns `etude.MatchScore(value, interval, matches, played, reused)`
   measuring seat 0 and groups that include it, with a whole-match bootstrap
   interval. Pass `measure=` here or set a default when you create the arena.
-  If the requested score table is missing, the error lists the available
-  tables. Fix the measurement and score again to reuse the completed matches.
+  If the score names a missing table or column, the error lists the available
+  tables or columns. Fix the measurement and score again to reuse the completed
+  matches. Ctrl-C raises `etude.Stopped` after in-flight matches finish.
+  Re-run the script to continue scoring.
   When all matches are delivered, the call returns with `played=0` without
   spawning game processes. It replays retryable failures automatically. For
   other failures, it raises with the failure count and first error. Pass

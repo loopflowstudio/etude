@@ -80,7 +80,7 @@ from etude.eval.result import Row
 from etude.eval.result import Tables as Tables
 from etude.records import RunCounters, RunWriter, Tally
 from etude.run import Declared, Run, StorageDestination, report_progress
-from etude.stopping import Stopped
+from etude.stopping import Stopped, _block_interrupt
 from etude.storage import DirectoryStorage, Storage, run_prefix
 
 if TYPE_CHECKING:
@@ -813,16 +813,17 @@ def play_together(
                         "max_batch": agents.max_batch,
                     },
                 )
-                try:
-                    process.start()
-                except BaseException:
-                    parent.close()
-                    raise
-                finally:
-                    child_pipe.close()
-                return _GameProcess(
-                    process=process, pipe=parent, can_use_checkpoints=can_use_checkpoints
-                )
+                with child_pipe, _block_interrupt():
+                    try:
+                        process.start()
+                    except BaseException:
+                        parent.close()
+                        raise
+                    child = _GameProcess(
+                        process=process, pipe=parent, can_use_checkpoints=can_use_checkpoints
+                    )
+                    live.append(child)
+                return child
 
             def attribute_failure(child: _GameProcess) -> None:
                 nonlocal failed_owner
@@ -915,7 +916,6 @@ def play_together(
                         )
                         child = spawn_one(can_use_checkpoints=can_use_checkpoints)
                         checkpoint_spawns -= can_use_checkpoints
-                        live.append(child)
                     send(child, specs[index])
                     child.stream = _GameStream(playing=queues[index])
                     child.served.append(queues[index])

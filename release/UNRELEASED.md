@@ -25,7 +25,8 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 Play code can use `await forward.one(observation)` and
 `await forward.batch(array)` to receive a single result directly.
 `vs=etude.CheckpointSlot()` creates a seating named `self`. Keep an explicit
-`tournament=` when preserving custom seating names.
+`tournament=` for custom seating names or a custom game environment.
+Use `environment=` on the job to set process variables.
 
 ## Local training and evaluation from Python
 
@@ -51,7 +52,7 @@ if __name__ == "__main__":
 stages at the same identity. Supply the original `start=` checkpoint when
 resuming or reusing a warm-started stage. Use `resume=True` for failed stages
 or to extend a finished stage to a later target. Ctrl-C during an arena score
-inside training stops both runs and preserves completed matches for reuse.
+preserves completed matches and stops the eval run and any enclosing training run.
 `Arena.score` reuses delivered matches in the same environment and replays
 retryable failures. Give `measure=` per call or set a default on the arena.
 `etude.TrainingRunSummary`, `etude.Environment`, `etude.Composition` and

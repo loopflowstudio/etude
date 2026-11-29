@@ -101,6 +101,7 @@ from etude.eval.block import (
 )
 from etude.eval.match import KIND
 from etude.eval.records import (
+    ADDED,
     COLUMN_TYPES,
     IDENTIFIER,
     ROLLUP_ROWS,
@@ -1917,6 +1918,16 @@ def _score_matches(
             422,
             detail=f"missing {table!r}. Available tables are {', '.join(available) or '(none)'}",
         ) from None
+    names = {column.lower() for column in columns}
+    missing = [column for column in (value, per) if column and column.lower() not in names]
+    if missing:
+        available_columns = ", ".join(sorted(columns.difference(ADDED)))
+        raise EtudeError(
+            "match_score_column_not_found",
+            422,
+            detail=f"missing {', '.join(map(repr, missing))} in {table!r}. "
+            f"Available columns are {available_columns or '(none)'}",
+        )
     seat = "r.seat = 0" if "seat" in columns else "false"
     group = (
         'exists (select 1 from "groups" g where g.run = r.run and g.match = r.match'

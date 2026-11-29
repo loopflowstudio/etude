@@ -34,6 +34,7 @@ from etude.eval.bus import (
     arrays,
 )
 from etude.eval.resources import Placement, Resources, seconds_left
+from etude.stopping import _block_interrupt, _ignore_interrupt
 
 __all__ = ("Forward", "ModelForward", "ForwardError")
 
@@ -325,6 +326,7 @@ def _run(
     control: Connection,
     resources: Resources,
 ) -> None:
+    _ignore_interrupt()
     resources.configure(threads)
     try:
         # Process entry point: keep durable records and model loading out of game clients.
@@ -369,10 +371,10 @@ def running_agents(
             resources,
         ),
     )
-    process.start()
-    child.close()
-    agent = AgentProcess(address=address, process=process)
     try:
+        with child, _block_interrupt():
+            process.start()
+        agent = AgentProcess(address=address, process=process)
         ready = wait([parent, process.sentinel], timeout=seconds_left())
         if parent not in ready:
             if ready:
@@ -387,17 +389,19 @@ def running_agents(
         yield agent
     finally:
         failed = sys.exc_info()[0] is not None
-        if process.is_alive():
-            with suppress(OSError, EOFError):
-                parent.send(None)
-        # Let the agent close its batch report even when play failed.
-        remaining = seconds_left()
-        process.join(timeout=2.0 if remaining is None else min(remaining, 2.0))
-        if process.is_alive():
-            process.kill()
-            process.join()
+        exitcode = None
+        if process.pid is not None:
+            if process.is_alive():
+                with suppress(OSError, EOFError):
+                    parent.send(None)
+            # Let the agent close its batch report even when play failed.
+            remaining = seconds_left()
+            process.join(timeout=2.0 if remaining is None else min(remaining, 2.0))
+            if process.is_alive():
+                process.kill()
+                process.join()
+            exitcode = process.exitcode
         parent.close()
-        exitcode = process.exitcode
         process.close()
         if not failed and exitcode != 0:
             raise RetryRequested(f"agent process exited with status {exitcode}")

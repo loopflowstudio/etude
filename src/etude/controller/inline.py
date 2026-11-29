@@ -53,7 +53,7 @@ from etude.records import Record
 from etude.report import Score
 from etude.run import DeclarationCache, RunListing
 from etude.spec import Until, Variable, declared_address
-from etude.stopping import Stopped
+from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root
 
 __all__ = ("Experiment", "Arena", "MatchScore")
@@ -290,7 +290,7 @@ class Arena:
     def _play_matches(self, matches: tuple[Match, ...], code: dict[str, Function]) -> int:
         experiment = self._experiment
         address = f"{experiment.name}/arena-{token_hex(8)}"
-        with TemporaryDirectory(prefix="etude-eval-") as folder:
+        with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:
             here = fetch_checkpoints(matches, None, (), Path(folder))
             try:
                 with _open_play(
@@ -311,6 +311,8 @@ class Arena:
                     )
                     if isinstance(result, (EtudeError, RetryRequested)):
                         raise result
+                    if stop is not None and stop.exists():
+                        raise Stopped("evaluation stopped on request")
                     return result.played
             except Terminated as error:
                 raise Stopped(str(error)) from error

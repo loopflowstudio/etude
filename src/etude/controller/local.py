@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -19,7 +18,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import FrameType
 
 from pydantic import BaseModel
 
@@ -34,7 +32,7 @@ from etude.jobs import load_job_function
 from etude.records import RunRecord
 from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
-from etude.stopping import Stopped
+from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
 from etude.train.read import RunData, read_located
 from etude.train.state import saved_states
@@ -418,27 +416,14 @@ def _attempt(values: dict[str, str]) -> Iterator[None]:
     # Clear inherited launch settings: a local call is its own attempt.
     names = set(values) | {key for key in os.environ if key.startswith("ETUDE_")}
     prior = {key: os.environ[key] for key in names if key in os.environ}
-    signals = (signal.SIGINT, signal.SIGTERM)
-    handlers = {sig: signal.getsignal(sig) for sig in signals}
-    with TemporaryDirectory(prefix="etude-stop-") as folder:
-        stop = Path(folder) / "stop"
-
-        def request_stop(signum: int, frame: FrameType | None) -> None:
-            if signum == signal.SIGINT and stop.exists():
-                raise KeyboardInterrupt()
-            stop.touch()
-
-        try:
-            for key in prior:
-                os.environ.pop(key)
-            os.environ.update(values, ETUDE_STOP_FILE=str(stop))
-            for sig in signals:
-                signal.signal(sig, request_stop)
+    try:
+        for key in prior:
+            os.environ.pop(key)
+        os.environ.update(values)
+        with _stop_on_signal():
             yield
-        finally:
-            for sig, handler in handlers.items():
-                signal.signal(sig, handler)
-            for key in list(os.environ):
-                if key in names or key.startswith("ETUDE_"):
-                    os.environ.pop(key)
-            os.environ.update(prior)
+    finally:
+        for key in list(os.environ):
+            if key in names or key.startswith("ETUDE_"):
+                os.environ.pop(key)
+        os.environ.update(prior)

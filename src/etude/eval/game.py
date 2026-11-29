@@ -57,6 +57,7 @@ from etude.eval.records import Config, Match, _MatchConfig, as_config
 from etude.eval.resources import Resources, seconds_left
 from etude.eval.result import Result, Tables
 from etude.records import Record
+from etude.stopping import _ignore_interrupt
 
 __all__ = ("MatchStream",)
 
@@ -965,6 +966,7 @@ def run_game_process(
     max_batch: int = 32,
 ) -> None:
     """Spawn target for one game process; configures child environment before author imports."""
+    _ignore_interrupt()
     resources.configure(threads)
     try:
         with ImportTracker() as imports:

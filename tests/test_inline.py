@@ -3,7 +3,10 @@
 import os
 import runpy
 import signal
+import subprocess
+import sys
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import cast
 
@@ -61,10 +64,16 @@ async def play_group(match: etude.Match[Rules], agents: Sequence[etude.Forward])
 async def play_with_interrupt(
     match: etude.Match[InterruptRules], agents: Sequence[etude.Forward]
 ) -> etude.Tables:
-    if not match.config.marker.exists():
-        match.config.marker.touch()
-        os.kill(os.getppid(), signal.SIGINT)
+    _interrupt_once(match.config.marker)
     return {"scores": [{"seat": 0, "won": int(str(await agents[0].one(None)))}]}
+
+
+def _interrupt_once(marker: Path) -> None:
+    if not marker.exists():
+        marker.touch()
+        parent = os.getppid()
+        assert os.getpgrp() == parent, "run this fixture in an isolated process group"
+        os.killpg(parent, signal.SIGINT)
 
 
 def unused_loader(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
@@ -218,33 +227,98 @@ def test_experiment_refuses_a_run_without_a_stored_outcome(tmp_path: Path) -> No
     assert experiment.train(train, TrainingConfig(), resume=True).state == "finished"
 
 
-def test_ctrl_c_during_arena_score_stops_and_resumes_training(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
-    experiment = etude.Experiment("nested", directory=tmp_path / "runs")
+@pytest.mark.parametrize("mode", ["standalone", "during-training", "startup", "last-match"])
+def test_ctrl_c_during_arena_score_recovers_on_an_unedited_rerun(tmp_path: Path, mode: str) -> None:
+    script = tmp_path / "recipe.py"
+    script.write_text(
+        """
+import sys
+from multiprocessing import active_children
+from pathlib import Path
+
+import etude
+from etude.eval import resources
+from tests.test_inline import (
+    InterruptRules, MEASURE, ONE, ZERO, TrainingConfig, _interrupt_once, play_with_interrupt
+)
+
+
+if __name__ == "__mp_main__" and sys.argv[2] == "startup":
+    _interrupt_once(Path(sys.argv[1]) / "interrupt-sent")
+
+
+def main() -> None:
+    resources.available_cpus = lambda: 1
+    root = Path(sys.argv[1])
+    experiment = etude.Experiment("interrupted", directory=root)
     arena = experiment.arena(
         play=play_with_interrupt,
-        config=InterruptRules(marker=tmp_path / "interrupt-sent"),
-        games=2,
+        config=InterruptRules(marker=root / "interrupt-sent"),
+        games=1 if sys.argv[2] == "last-match" else 2,
         measure=MEASURE,
     )
-    scores: list[etude.MatchScore] = []
+
+    def score() -> None:
+        result = arena.score(ONE, vs=ZERO)
+        print(f"value={result.value} played={result.played} reused={result.reused}")
 
     def train(config: TrainingConfig) -> None:
         with etude.track(config=config):
-            scores.append(arena.score(ONE, vs=ZERO))
+            score()
 
-    with pytest.raises(etude.Stopped):
-        experiment.train(train, TrainingConfig())
+    try:
+        if sys.argv[2] == "during-training":
+            experiment.train(train, TrainingConfig())
+        else:
+            score()
+    except etude.Stopped:
+        print("stopped")
+    assert not active_children()
+
+
+if __name__ == "__main__":
+    main()
+"""
+    )
+    root = tmp_path / "runs"
+    experiment = etude.Experiment("interrupted", directory=root)
+
+    def run_recipe() -> str:
+        with subprocess.Popen(
+            [sys.executable, str(script), str(root), mode],
+            env=os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=20)
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise
+        assert process.returncode == 0, (stdout, stderr)
+        return stdout
+
+    assert "stopped" in run_recipe()
     partial = experiment.state()
-    assert partial.run("train@0").state == "stopped"
     (stopped,) = partial.eval_runs
     assert stopped.state == "stopped"
+    if mode == "during-training":
+        assert partial.run("train@0").state == "stopped"
 
-    assert experiment.train(train, TrainingConfig()).state == "finished"
-    assert scores == [etude.MatchScore(value=1, interval=(1, 1), matches=2, played=1, reused=1)]
-    assert {run.state for run in experiment.state().eval_runs} == {"stopped", "finished"}
+    expected = {"startup": (2, 0), "last-match": (0, 1)}
+    played, reused = expected.get(mode, (1, 1))
+    assert f"value=1.0 played={played} reused={reused}" in run_recipe()
+    recovered = experiment.state()
+    if mode == "during-training":
+        assert recovered.run("train@0").state == "finished"
+    assert sorted(run.state for run in recovered.eval_runs) == (
+        ["finished", "stopped"] if played else ["stopped"]
+    )
 
 
 def test_arena_refuses_a_missing_code_forward_before_opening_a_run(tmp_path: Path) -> None:
@@ -269,6 +343,27 @@ def test_arena_names_available_score_tables_and_reuses_the_results(tmp_path: Pat
     assert refused.value.status == 422
     assert arena.score(ONE, vs=ZERO, measure=MEASURE) == etude.MatchScore(
         value=1, interval=None, matches=1, played=0, reused=1
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "per", "missing"),
+    [("wno", None, "'wno'"), ("won", "rouds", "'rouds'"), ("wno", "rouds", "'wno', 'rouds'")],
+)
+def test_arena_names_available_score_columns_and_reuses_the_results(
+    tmp_path: Path, value: str, per: str | None, missing: str
+) -> None:
+    arena = etude.Experiment("typo", directory=tmp_path).arena(play=play_group, games=1)
+    with pytest.raises(
+        EtudeError,
+        match=rf"match_score_column_not_found: missing {missing} in 'scores'\. "
+        "Available columns are group, rounds, seat, won",
+    ) as refused:
+        arena.score(ONE, vs=ZERO, measure=etude.Score(table="scores", value=value, per=per))
+    assert refused.value.status == 422
+    measure = etude.Score(table="scores", value="WON", per="rounds")
+    assert arena.score(ONE, vs=ZERO, measure=measure) == etude.MatchScore(
+        value=0.25, interval=None, matches=1, played=0, reused=1
     )
 
 

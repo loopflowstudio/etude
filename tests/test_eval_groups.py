@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from etude.call import Function
 from etude.carriage import put_back, restore_set
 from etude.checkpoints import CheckpointRef
+from etude.cli import main
 from etude.controller.advance import advance
 from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.controller.smoke import Step, smoke_file
@@ -1667,6 +1668,57 @@ def test_sigterm_reaps_agents_and_games_and_records_retry(
         assert RunOutcome.model_validate_json((folder / "outcome.json").read_bytes()).state == (
             "stopped"
         )
+
+
+def _load_during_interrupt(checkpoint: CheckpointRef) -> ModelForward:
+    signal.raise_signal(signal.SIGINT)
+    return load(checkpoint)
+
+
+async def _interrupt_eval_parent(match: Match, agents: Sequence[Forward]) -> Tables:
+    await agents[0].one(1)
+    if match.index == 0:
+        signal.raise_signal(signal.SIGINT)
+        os.kill(os.getppid(), signal.SIGINT)
+    return {"scores": [{"seat": 0, "score": 1}]}
+
+
+@pytest.mark.parametrize("launched", [False, True], ids=["cli", "worker"])
+def test_keyboard_interrupt_reaps_shared_agents_and_games(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    launched: bool,
+) -> None:
+    before = {p.pid for p in active_children()}
+    directory = tmp_path / "runs"
+    if launched:
+        active = job(
+            "interrupt", Agents(load=_load_during_interrupt), _interrupt_eval_parent, games=2
+        )
+        monkeypatch.setenv("ETUDE_RUN_ADDRESS", "grouped/interrupted")
+        with pytest.raises(KeyboardInterrupt):
+            hold_group(group(active), directory=directory)
+    else:
+        file = tmp_path / "interrupt_eval.py"
+        file.write_text(
+            "from etude.jobs import Agents, EvalJob, ExperimentState\n"
+            "from tests.test_eval_groups import _interrupt_eval_parent, _load_during_interrupt, job\n"
+            "\n"
+            "def eval_jobs(state: ExperimentState) -> EvalJob:\n"
+            "    return job('interrupt', Agents(load=_load_during_interrupt), "
+            "_interrupt_eval_parent, games=2)\n"
+        )
+        monkeypatch.setenv("ETUDE_TRACK_DIR", str(directory))
+        assert main(["eval", str(file)]) == 0
+    assert {p.pid for p in active_children()} <= before
+    log = capfd.readouterr().err
+    assert "shared inference" in log and "agents: stopped" in log
+    states = {
+        RunOutcome.model_validate_json(path.read_bytes()).state
+        for path in directory.rglob("outcome.json")
+    }
+    assert states == {"failed"}
 
 
 def test_a_failed_load_is_not_attempted_again_in_the_run() -> None:

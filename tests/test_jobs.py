@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from etude.cache import Content
 from etude.checkpoints import CheckpointRecord
@@ -54,14 +55,16 @@ def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> No
     assert named.recorded("experiment").tournament.name == "comparison"
 
 
-def test_short_eval_job_preserves_the_game_environment_and_names_self_play() -> None:
-    given = environment("duel", files=(Path(__file__),), config={"rules": "second"})
-    authored = EvalJob(play=play, vs=CheckpointSlot(), games=2, environment=given, repo=None)
-    lowered = authored.lower(ExperimentState(experiment="coin"))
+def test_short_eval_job_sets_process_variables_and_names_self_play() -> None:
+    state = ExperimentState(experiment="coin")
+    variables = (Variable(name="SEAT_RULES", value="second"),)
+    authored = EvalJob(play=play, vs=CheckpointSlot(), games=2, environment=variables, repo=None)
+    assert authored.environment == variables
+    lowered = authored.lower(state)
     (spec,) = evaluation_group(lowered).evaluations
     benchmark = spec.definition
     assert isinstance(benchmark, Benchmark)
-    assert benchmark.environment == given
+    assert benchmark.environment == environment(play.__module__)
     (seating,) = benchmark.seatings
     assert seating.name == "self"
     model = checkpoint("model")
@@ -70,17 +73,40 @@ def test_short_eval_job_preserves_the_game_environment_and_names_self_play() -> 
         (model.key, model.key),
         (model.key, model.key),
     ]
-    assert not lowered.environment
+    assert lowered.environment == variables
 
-    with pytest.raises(LauncherError, match="tournament= already sets"):
-        EvalJob(play=play, tournament=benchmark, environment=given)
 
+def test_explicit_eval_job_sets_game_environment_on_the_benchmark() -> None:
+    state = ExperimentState(experiment="coin")
+    short = EvalJob(play=play, vs=CheckpointSlot(), games=1)
+    default = short.recorded("duel").tournament
+    assert isinstance(default, Benchmark)
+    given = environment("duel", files=(Path(__file__),), config={"rules": "second"})
+    benchmark = default.model_copy(update={"environment": given})
     variables = (Variable(name="SEAT_RULES", value="second"),)
-    for job in (
-        EvalJob(play=play, tournament=benchmark, environment=variables, repo=None),
-        EvalJob(play=play, vs=CheckpointSlot(), games=2, environment=variables, repo=None),
-    ):
-        assert job.lower(ExperimentState(experiment="coin")).environment == variables
+    for process_variables in (None, variables):
+        job = EvalJob(
+            play=play,
+            tournament=benchmark,
+            environment=process_variables,
+            config=None,
+            base_seed=None,
+            games=None,
+            name=None,
+            vs=None,
+            repo=None,
+        )
+        lowered = job.lower(state)
+        (spec,) = evaluation_group(lowered).evaluations
+        assert spec.definition.environment == given
+        assert lowered.environment == (process_variables or ())
+    with pytest.raises(LauncherError, match="tournament= already sets"):
+        EvalJob(play=play, tournament=benchmark, base_seed=0)
+
+    with pytest.raises(ValidationError, match="environment"):
+        EvalJob.model_validate(
+            {"play": play, "vs": CheckpointSlot(), "games": 1, "environment": given}
+        )
 
 
 TRAIN = """
