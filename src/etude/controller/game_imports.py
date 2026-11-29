@@ -1,7 +1,7 @@
 """Inspect the import footprint of a game in a fresh interpreter.
 
-The probe loads only the game and its build hook. It reports through a
-temporary file, independent of any console output from imports.
+The probe loads the game, its build hook and code baselines. It reports through
+a temporary file, independent of any console output from imports.
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ from etude.controller.import_probe import ImportProbe
 def check_game_imports(games: Iterable[ImportProbe]) -> Iterator[Issue]:
     seen = set()
     for game in games:
-        modules = game.modules
-        if modules in seen:
+        functions = game.functions
+        if functions in seen:
             continue
-        seen.add(modules)
+        seen.add(functions)
         if (issue := _check_game_imports(game)) is not None:
             yield issue
             if issue.severity == "error":

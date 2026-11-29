@@ -24,10 +24,9 @@ class ImportProbe(Record):
     location: SourceLocation
 
     @property
-    def modules(self) -> tuple[Path, tuple[tuple[str, str], ...]]:
-        """Import cost depends on the modules, irrespective of which functions a job uses."""
-        functions = (self.play, self.build, *self.code)
-        return self.checkout, tuple(sorted({(f.module, f.path) for f in functions if f}))
+    def functions(self) -> tuple[Path, Function, Function | None, tuple[Function, ...]]:
+        """Each callable must resolve, even when its module was checked for another job."""
+        return self.checkout, self.play, self.build, self.code
 
 
 def _check(game: ImportProbe) -> Issue | None:

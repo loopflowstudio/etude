@@ -8,9 +8,7 @@ and resume unfinished work. You own the learning algorithm and game rules.
 uv add 'etude-sdk[eval]'                 # Python 3.12, in your project
 uv run etude check experiment.py         # validate declarations offline
 uv run etude train experiment.py         # your train(config), locally
-uv run etude eval experiment.py          # your play(match, agents), locally
 uv run etude report experiment.py --open
-uv run etude view experiment.py          # serve live runs, reports and machines
 ```
 
 The smallest training file (`experiment.py`) is:
@@ -31,13 +29,14 @@ def train(config: Config) -> None:
             run.log({"example": update})
 ```
 
-Replace the logged example with your learning step. Etude supplies identity,
-checkpoints, deterministic match seeds and storage; your code supplies models
-and games. When you want to own `main()`—for a curriculum, a self-play loop or
-a notebook—use `etude.Experiment` and `Arena` directly from Python.
+Replace the logged example with your learning step. Add `eval_jobs(state)`
+to play matches with `uv run etude eval experiment.py`. Etude supplies run
+identity, checkpoints, deterministic match seeds and storage. Your code
+supplies models and games. When you want to own `main()` for a curriculum,
+a self-play loop or a notebook, use `etude.Experiment` and `Arena` from Python.
 
-Leave the view running in one terminal. In another, `etude train` prints a link
-to the run's curves, config and checkpoints.
+Run `uv run etude view experiment.py` for a live view. In another terminal,
+`etude train` prints a link to the run's curves, config and checkpoints.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),

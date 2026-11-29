@@ -78,9 +78,12 @@ SSH call—and shares the runtime's own validation rules across syntax and
 renamed declarations, `training_jobs()`, `eval_jobs(state)`, `train(config)`,
 and `report()`. In a file without `training_jobs()`, `check` validates a
 `train(config)` recipe's config type and verifies that a fully defaulted
-config survives a JSON round trip.
-For eval jobs with an accelerator-capable loader, a fresh interpreter checks
-the imports of the game module and its optional `build` hook. Run
+config survives a JSON round trip. Both the short `EvalJob(vs=..., games=...)`
+and explicit `tournament=` forms require `max_hours`, even when no
+checkpoints are available yet.
+For eval jobs with an accelerator-capable loader or a `Code(fn=...)` baseline,
+a fresh interpreter imports the game, its optional `build` hook and its
+baseline functions. Run
 `etude check FILE --help` to see the flags defined by `training_jobs()`.
 Pass those flags after `FILE`.
 A plain file defining only `train(config)` checks as a local recipe

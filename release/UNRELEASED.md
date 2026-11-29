@@ -24,6 +24,8 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 
 Play code can use `await forward.one(observation)` and
 `await forward.batch(array)` to receive a single result directly.
+Keep an explicit `tournament=` when preserving an existing benchmark's
+environment or seating names.
 
 ## Local training and evaluation from Python
 
@@ -47,29 +49,28 @@ if __name__ == "__main__":
 
 `Experiment.train` returns a finished run at the same address and config.
 `Arena.score` reuses delivered matches in the same environment and plays
-missing matches. See [examples/curriculum.py](../examples/curriculum.py) for
-a warm-started second stage.
+missing matches. Pass the original `start=` checkpoint when resuming a
+warm-started stage. See [the curriculum example](../examples/curriculum.py).
 
 ## One experiment-file model
 
-An experiment file declares its work in three functions with fixed names, and
-each declaration returns every job that should have been run, or can be run,
-by now:
+An experiment file declares training with `training_jobs()`, evaluation with
+`eval_jobs(state)` and optional report panels with `report()`. Return every
+job that should have run by now. Local training can call `train(config)`
+directly through `etude train FILE`.
 
 ```python
-from etude.jobs import ExperimentState
-from etude.jobs import EvalJob, TrainingJob
+import etude
 
 
-def training_jobs() -> list[TrainingJob]:  # may take state: ExperimentState
-    return [
-        TrainingJob(name="base", train=train, config=TrainConfig(), seeds=(0, 1, 2), max_hours=2)
-    ]
+def training_jobs() -> etude.TrainingJob[TrainConfig]:
+    return etude.TrainingJob(
+        name="base", train=train, config=TrainConfig(), seeds=(0, 1, 2), max_hours=2
+    )
 
 
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
-    saved = [checkpoint for run in state.runs for checkpoint in run.checkpoints]
-    return [EvalJob(play=play, tournament=ladder, checkpoints=saved, max_hours=1)]
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(play=play, tournament=ladder, checkpoints=state.checkpoints, max_hours=1)
 ```
 
 `etude train FILE` and `etude eval FILE` do the work on this computer.
@@ -183,26 +184,31 @@ identity, and everything already stored.
 ## Eval jobs share one run, and Etude runs their agents
 
 ```python
+from collections.abc import Sequence
+
+import etude
+
+
 # game.py: imports no model library
-async def play(match: Match[Deal], agents: Sequence[Forward]) -> Tables:
+async def play(match: etude.Match[Deal], agents: Sequence[etude.Forward]) -> etude.Tables:
     ...
-    [logits] = await agents[seat]([observation])
+    logits = await agents[seat].one(observation)
     action = choose(logits, random)  # game-side randomness seeded from match.seed
 
 
 # models.py: may import Torch
 def load(
-    checkpoint: CheckpointRef,
-) -> ModelForward: ...  # deterministic list of inputs -> list of outputs
+    checkpoint: etude.CheckpointRef,
+) -> etude.ModelForward: ...  # deterministic list of inputs -> list of outputs
 
 
 # capacity.py
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
+def eval_jobs(state: etude.ExperimentState) -> list[etude.EvalJob]:
     ...
-    net = Agents(load=load)
+    net = etude.Agents(load=load)
     return [
-        EvalJob(play=play, tournament=ladder, checkpoints=rated, agents=net, max_hours=1),
-        EvalJob(play=play, tournament=gauntlet, checkpoints=large, agents=net, max_hours=1),
+        etude.EvalJob(play=play, tournament=ladder, checkpoints=rated, agents=net, max_hours=1),
+        etude.EvalJob(play=play, tournament=gauntlet, checkpoints=large, agents=net, max_hours=1),
     ]
 ```
 
@@ -409,15 +415,14 @@ may supply `line=`; policy references derive it. Released records stay readable.
 ## Package levels and supported Python imports
 
 ```python
-from etude.jobs import Agents, EvalJob, ExperimentState, TrainingJob
-from etude.eval.result import Tables
+import etude
 from etude.launch.client import launch, queue
 ```
 
-Experiment declarations keep their defining module, `etude.jobs`. Supported
-modules mark their supported names with `__all__`; names outside those tuples
-are implementation details. The [author guides](../docs/getting-started.md) show defining-module imports. Import `Tables` from
-`etude.eval.result` rather than through `etude.eval.match` or `etude.eval.run`.
+Use `etude.TrainingJob`, `etude.EvalJob` and `etude.Tables` for common
+author code. Defining-module imports such as `etude.jobs` and
+`etude.eval.result` remain supported. Supported modules list their public
+names in `__all__`. See [the author guides](../docs/getting-started.md).
 
 Scripts using moved implementation modules must update their imports directly:
 
@@ -519,10 +524,10 @@ uv run etude guide
 
 `etude check FILE` validates an experiment file offline before launching or
 spending money, running the runtime's own checks across `training_jobs()`,
-`eval_jobs(state)`, `report()`, `train(config)` and game-module
-imports (warning when a shared-inference game module pulls in heavy model
-libraries). It reports errors as `FILE:LINE: error: ...` with inline `fix:`
-lines (exit `1`), or prints the planned runs, budgets and tournaments as a
+`eval_jobs(state)`, `report()`, `train(config)` and game-module imports.
+It resolves declared `Code(fn=...)` baselines in a fresh interpreter and
+warns about heavy game imports. It reports errors as `FILE:LINE: error: ...`
+with inline `fix:` lines (exit `1`), or prints the runs, budgets and tournaments as a
 first launch sees them (exit `0`). Pass `--source DIR` to count remaining
 runs and matches against local results, or `--format json` for machine-readable
 output. JSON issue paths are relative inside the working directory, as in text

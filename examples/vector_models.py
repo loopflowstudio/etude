@@ -4,11 +4,10 @@ from typing import cast
 
 import numpy as np
 
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import ModelForward
+import etude
 
 
-def load(saved: CheckpointRef) -> ModelForward:
+def load(saved: etude.CheckpointRef) -> etude.ModelForward:
     bias = int(saved.path.read_text())
 
     def forward(inputs: list[object]) -> list[object]:

@@ -41,12 +41,11 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-No `Benchmark`, `Seating`, `build`, `training_jobs` or `report` declaration is
-needed to start locally. `etude train` calls `train(config)` under the run
-address `prototype`; `etude eval` reads `state.checkpoints` and plays them
-against `fair`; `etude report` automatically renders the logged metrics and
-numeric eval columns. Run `etude eval` again to skip delivered matches. Increase
-`games` to add seed indices without replaying the prefix.
+`etude train` calls `train(config)` under the run address `prototype`.
+`etude eval` reads `state.checkpoints` and plays them against `fair`.
+`etude report` renders the logged metrics and numeric eval columns. Run
+`etude eval` again to skip delivered matches. Increase `games` to add seed
+indices while keeping the matches you've already played.
 
 `etude.track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable

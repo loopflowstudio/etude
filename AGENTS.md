@@ -260,9 +260,10 @@ queries, and modules imported at start-up. Pin those numbers in tests.
 in bounded directory or mocked-bucket fixtures. A change to a path that reaches
 another machine comes with a counting test.
 
-Experiment declarations import `TrainingJob`, `EvalJob` and `ExperimentState`
-from `etude.jobs`. Both job types may omit `max_hours` for direct local training
-or evaluation. Require it when validating either job for launch, queue, check or smoke.
+Authors use `import etude` for `TrainingJob`, `EvalJob` and `ExperimentState`.
+Implementation imports use their defining module, `etude.jobs`. Both job types
+may omit `max_hours` for direct local training or evaluation. Require it
+when validating either job for launch, queue, check or smoke.
 `etude.experiment` reads state; the worker startup path must not import either
 module. Resolve an authored callable's source through `inspect.unwrap` before
 locating its file: a decorator is
@@ -340,7 +341,8 @@ columns must read sensibly when empty; journal records a previous release's
 worker writes must still decode, so new fields on them take defaults.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
-names. When the public API changes, update its independent inventory in
+names. The author surface in `etude.__all__` lazily re-exports those names.
+When the public API changes, update its independent inventory in
 `tests/test_public.py` and its usage examples, including `release/UNRELEASED.md`.
 Implementation examples in Markdown carry
 `<!-- implementation-reference -->` immediately before their code block.

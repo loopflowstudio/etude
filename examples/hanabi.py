@@ -15,13 +15,7 @@ import pyspiel
 import torch
 from pydantic import BaseModel, Field
 
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward, ModelForward
-from etude.eval.match import environment
-from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
-from etude.eval.result import Tables
-from etude.jobs import Agents, EvalJob, ExperimentState
-from etude.train.tracking import track
+import etude
 
 
 class Rules(BaseModel, frozen=True):
@@ -45,7 +39,7 @@ class Counts(BaseModel):
     transitions: int = 0
 
 
-class ArenaConfig(BaseModel):
+class EvalConfig(BaseModel):
     base_seed: int = 101
     games: int = Field(default=2, ge=1)
 
@@ -117,7 +111,7 @@ async def _episode(
 def train(config: Config) -> None:
     torch.set_num_threads(1)
     game = _game()
-    with track(config=config) as run, asyncio.Runner() as loop:
+    with etude.track(config=config) as run, asyncio.Runner() as loop:
         torch.manual_seed(run.seed)
         policy = _policy(game)
 
@@ -150,22 +144,22 @@ def train(config: Config) -> None:
         run.checkpoint(policy=policy)
 
 
-def arena(config: ArenaConfig) -> Benchmark:
+def benchmark(config: EvalConfig) -> etude.Benchmark:
     # Environment config fixes the public game rules; no game is run or read here.
-    return Benchmark(
+    return etude.Benchmark(
         name="Hanabi team",
-        environment=environment("tiny-hanabi", config=RULES),
+        environment=etude.environment("tiny-hanabi", config=RULES),
         seatings=(
-            Seating(
+            etude.Seating(
                 name="self-play",
-                players=(CheckpointSlot(), CheckpointSlot()),
+                players=(etude.CheckpointSlot(), etude.CheckpointSlot()),
                 config={},
                 base_seed=config.base_seed,
                 games=config.games,
             ),
-            Seating(
+            etude.Seating(
                 name="random teammate",
-                players=(CheckpointSlot(), Code(name="random")),
+                players=(etude.CheckpointSlot(), etude.Code(name="random")),
                 config={},
                 base_seed=config.base_seed,
                 games=config.games,
@@ -174,7 +168,7 @@ def arena(config: ArenaConfig) -> Benchmark:
     )
 
 
-def load(checkpoint: CheckpointRef) -> ModelForward:
+def load(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
     torch.set_num_threads(1)
     policy = _policy(_game())
     policy.load_state_dict(
@@ -189,23 +183,23 @@ def load(checkpoint: CheckpointRef) -> ModelForward:
     return forward
 
 
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward | None:
-    if isinstance(player, Code):
+def build(player: object, leaves: Mapping[str, etude.Forward]) -> etude.Forward | None:
+    if isinstance(player, etude.Code):
         return None  # The game owns its random teammate.
-    if isinstance(player, CheckpointPlayer):
+    if isinstance(player, etude.CheckpointPlayer):
         return leaves[player.checkpoint.key]
     raise TypeError(f"unknown player {type(player).__name__}")
 
 
 class Policy:
-    def __init__(self, forward: Forward) -> None:
+    def __init__(self, forward: etude.Forward) -> None:
         self.forward = forward
 
     async def __call__(self, observation: torch.Tensor) -> torch.Tensor:
-        return torch.tensor((await self.forward([observation.tolist()]))[0])
+        return torch.tensor(await self.forward.one(observation.tolist()))
 
 
-async def play(match: Match, agents: Sequence[Forward | None]) -> Tables:
+async def play(match: etude.Match, agents: Sequence[etude.Forward | None]) -> etude.Tables:
     torch.set_num_threads(1)
     game = _game()
     policies = [Policy(agent) if agent is not None else None for agent in agents]
@@ -213,14 +207,14 @@ async def play(match: Match, agents: Sequence[Forward | None]) -> Tables:
     return {"teams": [{"group": "all", "score": episode.score, "transitions": episode.transitions}]}
 
 
-def eval_jobs(state: ExperimentState) -> EvalJob:
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     checkpoints = tuple(
         c for run in state.runs for c in run.checkpoints if c.ordinal == 1 or c == run.final
     )
-    return EvalJob(
-        tournament=arena(ArenaConfig()),
+    return etude.EvalJob(
+        tournament=benchmark(EvalConfig()),
         play=play,
-        agents=Agents(load=load, build=build),
+        agents=etude.Agents(load=load, build=build),
         checkpoints=checkpoints,
         max_hours=0.01,
     )

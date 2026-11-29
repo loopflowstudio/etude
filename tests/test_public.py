@@ -162,6 +162,15 @@ def test_authored_examples_use_supported_imports() -> None:
                 continue
             sources.append((path, block[1]))
     for path, source in sources:
+        if re.search(r"^import etude$", source, re.MULTILINE):
+            names = {
+                node.attr
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "etude"
+            }
+            assert names <= set(SURFACE["etude"]), (path, names - set(SURFACE["etude"]))
         for node in _authored_imports(source):
             assert node.module in SURFACE, (path, node.module)
             assert {alias.name for alias in node.names} <= set(SURFACE[node.module]), (

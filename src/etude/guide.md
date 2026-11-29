@@ -4,25 +4,11 @@ Offline reference for experiment authors and coding agents.
 
 ## Workflow
 
-Save and commit the example below as `experiment.py` in a uv project with
-`etude-sdk[eval]` installed. For the rental commands, use your configured
-on-demand name in place of `gpu`. Validate the file offline, set the
-experiment's spending limit, quote the pass, launch, then wait for runs to
-finish and rentals to be deleted.
+Save the example below as `experiment.py` in a Git checkout and install
+`etude-sdk[eval]` in its uv project.
 
 ```sh
 uv run etude check experiment.py
-uv run etude limit set 'experiment' --max-usd 5
-uv run etude launch experiment.py --rent gpu --quote
-uv run etude launch experiment.py --rent gpu
-uv run etude wait
-```
-
-For local iteration on this computer:
-
-```sh
-uv run etude check experiment.py
-uv run etude smoke experiment.py
 uv run etude train experiment.py
 uv run etude eval experiment.py
 uv run etude report experiment.py --open
@@ -45,12 +31,10 @@ uv run etude report experiment.py --open
 - **Python 3.12 and uv.** Run commands with `uv run etude ...`. Use
   `import etude` for common author names; import report panels, relative seats,
   storage and launcher helpers from their defining modules (`__all__`).
-- **Experiment files.** Define `training_jobs()` (optionally taking
-  `state: etude.ExperimentState`), `eval_jobs(state: etude.ExperimentState)`
-  and optionally `report() -> etude.Report`. For local iteration, a file with
-  `train(config)` and `eval_jobs(state)` works without `training_jobs()` or
-  `report()`. A plain file with only `train(config)` is a local recipe for
-  `etude train`. A file with only `report()` can be used with `etude report`.
+- **Experiment files.** Define `train(config)` for local training and
+  `eval_jobs(state: etude.ExperimentState)` to select matches.
+  `training_jobs()` declares runs for the launcher and can take
+  `state: etude.ExperimentState`. Use `report() -> etude.Report` to pick panels.
 - **Imperative scripts.** To own `main()` locally (curricula, self-play loops,
   notebooks), hold `experiment = etude.Experiment(name)` and
   `arena = experiment.arena(...)`, calling `experiment.train(...)` and
@@ -86,7 +70,6 @@ uv run etude report experiment.py --open
 
 ```python
 from collections.abc import Sequence
-from decimal import Decimal
 from random import Random
 
 from pydantic import BaseModel, Field
@@ -146,6 +129,27 @@ async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> et
     return {"scores": scores}
 
 
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        agents=etude.Agents(load=load, devices=("cpu",)),
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair", fn=fair),
+        games=8,
+        base_seed=42,
+        max_hours=0.1,
+    )
+```
+
+## Rent a machine
+
+Import `Decimal` at the top of the file, add the training declaration below,
+and set `max_usd=Decimal("0.50")` on the `EvalJob`. Commit before launching.
+
+```python
+from decimal import Decimal
+
+
 def training_jobs() -> etude.TrainingJob[Config]:
     return etude.TrainingJob(
         name="coin",
@@ -156,17 +160,16 @@ def training_jobs() -> etude.TrainingJob[Config]:
         max_hours=0.1,
         max_usd=Decimal("0.50"),
     )
-
-
-def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
-    return etude.EvalJob(
-        play=play,
-        agents=etude.Agents(load=load, devices=("cpu",)),
-        checkpoints=state.checkpoints,
-        vs=etude.Code(name="fair", fn=fair),
-        games=8,
-        base_seed=42,
-        max_hours=0.1,
-        max_usd=Decimal("0.50"),
-    )
 ```
+
+Substitute your configured on-demand name for `gpu`.
+
+```sh
+uv run etude check experiment.py
+uv run etude limit set 'experiment' --max-usd 5
+uv run etude launch experiment.py --rent gpu --quote
+uv run etude launch experiment.py --rent gpu
+uv run etude wait
+```
+
+After training, repeat launch and wait to evaluate the published checkpoints.

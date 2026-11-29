@@ -57,7 +57,7 @@ PANEL = etude.Benchmark(
 checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
 (pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
 as the subject: both sides contribute results, and your report chooses whose
-score to show. Passing `tournament=` together with `vs`, `games`, `config` or
+score to show. Passing `tournament=` together with `vs`, `games`, `config`, `base_seed` or
 `name` is refused.
 
 An `EvalJob` declares the match generator and how to play (`play=` for
@@ -564,11 +564,10 @@ if __name__ == "__main__":
 
 ```python
 import etude
-from etude.storage import default_root
 
-db = etude.statsdb("prototype", default_root())
-print(db.sql("select seat, avg(won::int) from scores group by seat").fetchall())
-print(etude.compare(db, table="scores", value="won"))
+with etude.Experiment("prototype").db() as db:
+    print(db.sql("select seat, avg(won::int) from scores group by seat").fetchall())
+    print(etude.compare(db, table="scores", value="won"))
 ```
 
 The database exposes your tables alongside `matches`, `seats`, `players`,

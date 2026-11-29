@@ -60,11 +60,18 @@ def test_guide_example_checks_at_first_launch(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["guide"]) == 0
-    (example,) = re.findall(r"```python\n(.*?)```", capsys.readouterr().out, re.DOTALL)
+    example, rental = re.findall(r"```python\n(.*?)```", capsys.readouterr().out, re.DOTALL)
     (tmp_path / ".git").mkdir()
     file = tmp_path / "experiment.py"
-    file.write_text(example)
+    file.write_text(example, encoding="utf-8")
 
+    assert main(["check", str(file), "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["issues"] == result["training"] == []
+    (panel,) = result["evals"]
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("experiment", 0, 0)
+
+    file.write_text(example + "\n" + rental, encoding="utf-8")
     assert main(["check", str(file), "--format", "json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["issues"] == []
@@ -86,8 +93,16 @@ def test_short_prototype_trains_evaluates_and_reports(
     assert len(file.read_text().splitlines()) <= 50
     assert main(["train", str(file)]) == 0
     assert (tmp_path / "prototype/run.json").is_file()
+    capsys.readouterr()
+    args = ["check", str(file), "--source", str(tmp_path), "--format", "json"]
+    assert main(args) == 0
+    (panel,) = json.loads(capsys.readouterr().out)["evals"]
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("prototype", 1, 8)
     assert main(["eval", str(file)]) == 0
     assert "eval prototype: 8 new, 0 running, 0 failed, 8 played" in capsys.readouterr().out
+    assert main(args) == 0
+    (panel,) = json.loads(capsys.readouterr().out)["evals"]
+    assert panel["matches"] == 0
     assert main(["eval", str(file)]) == 0
     assert "eval prototype: nothing to play" in capsys.readouterr().out
     assert main(["report", str(file)]) == 0
@@ -814,6 +829,49 @@ def test_check_points_to_play_when_the_probe_cannot_find_it(
     (issue,) = json.loads(capsys.readouterr().out)["issues"]
     assert (issue["file"], issue["line"]) == (str(game), play_line)
     assert "has no attribute 'play'" in issue["message"]
+
+
+def test_check_resolves_each_baseline_from_the_same_module(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "check_baselines.py").write_text(
+        dedent(f"""\
+        import os
+
+        def fair(inputs):
+            raise AssertionError("check must not call baselines")
+
+        if os.getpid() == {os.getpid()}:
+            def missing(inputs):
+                raise AssertionError("check must not call baselines")
+        """)
+    )
+    (tmp_path / "check_baseline_game.py").write_text(
+        'async def play(match, agents):\n    raise AssertionError("check must not play")\n'
+    )
+    file = tmp_path / "experiment.py"
+    file.write_text(
+        dedent("""\
+        from check_baseline_game import play
+        from check_baselines import fair, missing
+        import etude
+
+        def eval_jobs(state):
+            return [
+                etude.EvalJob(
+                    play=play, name=fn.__name__, vs=etude.Code(name=fn.__name__, fn=fn),
+                    games=8, checkpoints=state.checkpoints, max_hours=1, repo=None,
+                )
+                for fn in (fair, missing)
+            ]
+        """)
+    )
+
+    assert main(["check", str(file), "--format", "json"]) == 1
+    checked = json.loads(capsys.readouterr().out)
+    assert [job["name"] for job in checked["evals"]] == ["fair", "missing"]
+    (issue,) = checked["issues"]
+    assert "module 'check_baselines' has no attribute 'missing'" in issue["message"]
 
 
 def _planned_experiment(tmp_path: Path) -> Path:

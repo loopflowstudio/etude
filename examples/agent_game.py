@@ -9,14 +9,12 @@ from typing import cast
 
 from pydantic import Field
 
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward
-from etude.eval.records import CheckpointPlayer, Match, Seat, checkpoint_player
-from etude.eval.result import Tables
-from etude.records import ArtifactRef, Record
+import etude
+from etude.eval.records import Seat
+from etude.records import ArtifactRef
 
 
-class Sampled(Record):
+class Sampled(etude.Record):
     """The declared player: these fields, including temperature, define its identity."""
 
     over: Seat
@@ -26,27 +24,26 @@ class Sampled(Record):
 class Sampler:
     """The built object: play calls choose, and owns its random stream."""
 
-    def __init__(self, forward: Forward, temperature: float | None) -> None:
+    def __init__(self, forward: etude.Forward, temperature: float | None) -> None:
         self.forward = forward
         self.temperature = temperature
 
     async def choose(self, observation: object, random: Random) -> int:
         # This game owns the logits shape returned by its loading module.
-        [output] = await self.forward([observation])
-        logits = cast(list[float], output)
+        logits = cast(list[float], await self.forward.one(observation))
         if self.temperature is None:
             return max(range(len(logits)), key=logits.__getitem__)
         weights = [exp((value - max(logits)) / self.temperature) for value in logits]
         return random.choices(range(len(logits)), weights=weights)[0]
 
 
-def build(player: object, leaves: Mapping[str, Forward]) -> Sampler:
-    if isinstance(player, Sampled) and isinstance(player.over, CheckpointPlayer):
+def build(player: object, leaves: Mapping[str, etude.Forward]) -> Sampler:
+    if isinstance(player, Sampled) and isinstance(player.over, etude.CheckpointPlayer):
         return Sampler(leaves[player.over.checkpoint.key], player.temperature)
     raise TypeError(f"unknown player {type(player).__name__}")
 
 
-async def play(match: Match, agents: Sequence[Forward | Sampler]) -> Tables:
+async def play(match: etude.Match, agents: Sequence[etude.Forward | Sampler]) -> etude.Tables:
     random = Random(match.seed)
     players = [agent if isinstance(agent, Sampler) else Sampler(agent, None) for agent in agents]
     # A two-action bandit: action 1 earns a reward, action 0 does not.
@@ -58,11 +55,11 @@ async def play(match: Match, agents: Sequence[Forward | Sampler]) -> Tables:
     }
 
 
-def checkpoint(name: str) -> CheckpointPlayer:
+def checkpoint(name: str) -> etude.CheckpointPlayer:
     path = Path(__file__).with_name("agent.txt").resolve()
     data = path.read_bytes()
-    return checkpoint_player(
-        CheckpointRef(
+    return etude.checkpoint_player(
+        etude.CheckpointRef(
             address=name,
             artifact=ArtifactRef(
                 uri=path.as_uri(), sha256=sha256(data).hexdigest(), size_bytes=len(data)

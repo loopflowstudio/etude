@@ -6,24 +6,23 @@ from typing import cast
 
 import numpy as np
 
-from etude.eval.agents import Forward, ForwardError
-from etude.eval.game import MatchStream
-from etude.eval.records import Match
-from etude.eval.result import Tables
+import etude
 
-type _Slot = tuple[Match, Forward, int]
+type _Slot = tuple[etude.Match, etude.Forward, int]
 
 
-def _submit_half(half: list[_Slot]) -> Awaitable[list[object]] | None:
+def _submit_half(half: list[_Slot]) -> Awaitable[object] | None:
     if not half:
         return None
     # This panel seats the same checkpoint in every match; submit eagerly.
     forward = half[0][1]
     batch = np.array([left for _, _, left in half], dtype=np.int64)
-    return forward([batch], rows=len(half))
+    return forward.batch(batch)
 
 
-async def play_many(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables | Exception]]:
+async def play_many(
+    matches: etude.MatchStream,
+) -> AsyncIterator[tuple[etude.Match, etude.Tables | Exception]]:
     halves: list[list[_Slot]] = [[], []]
     capacity = min(4, matches.target_matches)
     capacities = ((capacity + 1) // 2, capacity // 2)
@@ -32,7 +31,7 @@ async def play_many(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables |
         granted = iter(await matches.take(free))
         for half, half_capacity in zip(halves, capacities, strict=True):
             for match, agents in islice(granted, half_capacity - len(half)):
-                half.append((match, cast(Forward, agents[0]), 1 + match.seed % 3))
+                half.append((match, cast(etude.Forward, agents[0]), 1 + match.seed % 3))
         if not any(halves):
             return
         # Submit half A eagerly so inference runs while half B prepares and submits.
@@ -43,8 +42,8 @@ async def play_many(matches: MatchStream) -> AsyncIterator[tuple[Match, Tables |
             ready = halves[index]
             halves[index] = []
             try:
-                [output] = await awaitable
-            except ForwardError as error:
+                output = await awaitable
+            except etude.ForwardError as error:
                 for match, _, _ in ready:
                     yield match, error
                 continue

@@ -76,16 +76,18 @@ used in declarations. [Evaluation](evaluation.md#querying) owns match SQL.
 ## Reports
 
 ```python
-from etude.report import Curve, Report, Score, Series
+import etude
+from etude.report import Curve, Series
 
 
-def report() -> Report:
-    return Report(
-        score=Score(table="scores", value="won", reference=0.5),
+def report() -> etude.Report:
+    return etude.Report(
+        score=etude.Score(table="scores", value="won", reference=0.5),
         evals=(
             Curve(title="Win rate"),
             Curve(
-                title="Actions taken", score=Score(table="actions", value="taken", per="offered")
+                title="Actions taken",
+                score=etude.Score(table="actions", value="taken", per="offered"),
             ),
         ),
         ml=(Series(title="Loss", keys=("loss",)),),

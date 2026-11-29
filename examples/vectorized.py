@@ -7,22 +7,18 @@ from agent_game import checkpoint
 from vector_game import play_many
 from vector_models import load
 
-from etude.eval.match import environment
-from etude.eval.records import Benchmark, Seating
-from etude.jobs import Agents, EvalJob, ExperimentState
+import etude
 
 
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     model = checkpoint("small")
-    return [
-        EvalJob(
-            tournament=Benchmark(
-                name="vector",
-                environment=environment("vectorized"),
-                seatings=(Seating(name="self play", players=(model, model), games=8),),
-            ),
-            play_many=play_many,
-            agents=Agents(load=load, devices=("cpu",), max_batch=4),
-            max_hours=0.1,
-        )
-    ]
+    return etude.EvalJob(
+        tournament=etude.Benchmark(
+            name="vector",
+            environment=etude.environment("vectorized"),
+            seatings=(etude.Seating(name="self play", players=(model, model), games=8),),
+        ),
+        play_many=play_many,
+        agents=etude.Agents(load=load, devices=("cpu",), max_batch=4),
+        max_hours=0.1,
+    )
