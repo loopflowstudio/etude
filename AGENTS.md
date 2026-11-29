@@ -222,9 +222,9 @@ module never loads the rest.
 model. Do not keep a second kind of record beside them.
 
 **Command line.** Use Typer. A command's one required input may be positional
-(`etude storage add NAME`); the rest are `--flag`s. Do not add conventions a
-person has to remember, such as a bare `--` or `name=value`. Keep output plain,
-because agents and logs read it.
+(`etude storage add NAME`). Use `--flag`s for the rest. Avoid a bare `--` or
+`name=value`. Keep output plain. Text and JSON diagnostics use the same file
+path, relative to the working directory for files beneath it and absolute elsewhere.
 
 **Python is the interface.** Work is described in Python, not in a config
 format. A command-line command is a thin way to call the same functions.
@@ -260,9 +260,11 @@ in bounded directory or mocked-bucket fixtures. A change to a path that reaches
 another machine comes with a counting test.
 
 Experiment declarations import `TrainingJob`, `EvalJob` and `ExperimentState`
-from `etude.jobs`, where they are defined. `etude.experiment` reads state; the
-worker startup path must not import either module. Resolve an authored callable's
-source through `inspect.unwrap` before locating its file: a decorator is
+from `etude.jobs`. Both job types may omit `max_hours` for direct local training
+or evaluation. Require it when validating either job for launch, queue, check or smoke.
+`etude.experiment` reads state; the worker startup path must not import either
+module. Resolve an authored callable's source through `inspect.unwrap` before
+locating its file: a decorator is
 implemented in its own library, while the wrapped function belongs to the
 author's module.
 

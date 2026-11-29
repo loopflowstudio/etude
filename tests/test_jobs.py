@@ -451,16 +451,13 @@ def test_an_evaluation_holds_what_its_tournament_takes() -> None:
             repo=None,
         )
     weights = Input(name="w", key="w", sha256="0" * 64, size_bytes=1)
+    local = EvalJob(tournament=progress, play=noop, checkpoint=weights, repo=None)
+    assert local.max_hours is None
     with pytest.raises(
         LauncherError, match="needs max_hours: the most hours it may hold a machine"
-    ):
-        # The omission under test.
-        EvalJob(
-            tournament=progress,
-            play=noop,
-            checkpoint=weights,
-            repo=None,
-        )
+    ) as missing:
+        local.require_hours()
+    assert missing.value.fix == "max_hours=1"
     league: RoundRobin = RoundRobin(
         name="league", environment=environment("duel"), configs=({},), games=1
     )
@@ -479,7 +476,7 @@ def test_the_job_command_starts_by_importing_no_other_part_of_etude() -> None:
         capture_output=True,
         text=True,
     ).stdout
-    assert loaded.strip() == "['etude', 'etude.call', 'etude.stopping']"
+    assert loaded.strip() == "['etude', 'etude.call', 'etude.errors', 'etude.stopping']"
 
 
 def test_job_seeds_expand_to_named_requests_without_changing_job_identity(tmp_path: Path) -> None:

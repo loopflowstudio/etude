@@ -29,9 +29,11 @@ Neither designates a player as the subject: both sides contribute results, and
 your report chooses whose score to show.
 
 An `EvalJob(tournament=PANEL, play=play, agents=Agents(load=load, build=build),
-checkpoints=saved, max_hours=...)` declares the match generator and how to play
+checkpoints=saved)` declares the match generator and how to play
 (`play=` for `async def play(match, agents)`, or `play_many=` for a vectorized
 engine). For a round robin, pass `enter=(a, b, c)` instead of checkpoints.
+Local `etude eval` can run with `max_hours` omitted. Set a positive, finite
+`max_hours` for `etude check`, `etude launch`, `etude queue` and `etude smoke`.
 Compatible jobs share compute automatically. The launcher prints one run address
 for the group. Its directory holds the launch declaration, writer and outcome,
 with the tournaments’ result directories beneath it. A retry can reuse their
