@@ -1,12 +1,13 @@
 """Process environment for game and agent processes.
 
-`plan_execution` chooses shared or direct inference and returns process, thread
-and per-owner checkpoint-byte budgets for startup and dispatch. `resources`
-owns temporary fast scratch; `Resources.configure` sets child-only environment
-before author imports, leaving the calling process untouched. Observations are
-kept in the run's durable artifact folder by the group owner.
+`place` returns `Placement`, choosing the inference bus, game processes and
+inference thread budget. `resources` owns temporary fast scratch;
+`Resources.configure` sets child-only environment before author imports,
+leaving the calling process untouched. Observations are kept in the run's
+durable artifact folder by the group owner.
 """
 
+import math
 import os
 import platform
 import shutil
@@ -14,10 +15,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -147,26 +149,106 @@ def _detect_accelerator() -> Accelerator | _Unavailable:
 
 
 @dataclass(frozen=True)
-class ExecutionPlan:
-    """Process topology and total checkpoint memory for one eval group.
+class TournamentQueue:
+    """Pending match demand and active processes for one tournament."""
 
-    `threads` is each inference owner's thread budget: the shared agent process's
-    in shared mode, and each game process's (always one) in direct mode.
-    `inference` names the shared accelerator or explains direct play.
-    """
+    matches: int
+    streaming: bool = False
+    uses_checkpoints: bool = False
+    held: tuple[int, ...] = ()  # Granted matches per process serving this tournament.
 
+    def process_demand(self, streaming_batch: int) -> int:
+        if self.streaming and self.uses_checkpoints:
+            return math.ceil(self.matches / streaming_batch)
+        return self.matches
+
+    def available_share(self, max_batch: int, *, starting: int = 1, held: int = 0) -> int:
+        """Free slots for a process given its own holdings and those of its peers."""
+        share = math.ceil((self.matches + held + sum(self.held)) / (len(self.held) + starting))
+        if not held:
+            # Each empty process can take a share of the remaining queue.
+            share = min(share, math.ceil(self.matches / (self.held.count(0) + starting)))
+        if self.uses_checkpoints:
+            share = min(share, max_batch)
+        elif not self.streaming:
+            share = min(share, 1)
+        return min(self.matches, max(0, share - held))
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Game process budget, its checkpoint-capable subset and inference resources."""
+
+    bus: Literal["local", "socket"] | None
     processes: int
-    inference: Inference
-    cpus: int
-    checkpoint_memory: int
+    checkpoint_processes: int
+    code_threads: int
+    inference_threads: int
+    checkpoint_bytes: int
+    reason: Inference | Literal["no pending matches"]
 
-    @property
-    def shared(self) -> bool:
-        return self.inference in ("cuda", "metal")
+    def assignments(
+        self,
+        queues: Sequence[TournamentQueue],
+        max_batch: int,
+        *,
+        available: int,
+        checkpoint_slots: int,
+    ) -> tuple[int, ...]:
+        """Queue indices in allocation order, limited by compatible free slots."""
+        streaming_batch = _streaming_batch(self.reason, max_batch)
+        demand = [
+            max(0, queue.process_demand(streaming_batch) - queue.held.count(0)) for queue in queues
+        ]
+        assigned: list[int] = []
+        eligible = [(len(queue.held), index) for index, queue in enumerate(queues) if demand[index]]
+        heapify(eligible)
+        while eligible and len(assigned) < available:
+            serving, index = heappop(eligible)
+            if queues[index].uses_checkpoints:
+                if not checkpoint_slots:
+                    continue
+                checkpoint_slots -= 1
+            assigned.append(index)
+            demand[index] -= 1
+            if demand[index]:
+                heappush(eligible, (serving + 1, index))
+        return tuple(assigned)
 
-    @property
-    def threads(self) -> int:
-        return max(1, self.cpus - self.processes) if self.shared else 1
+    def describe(
+        self, tournaments: Sequence[str], *, play_targets: set[int], stream_targets: set[int]
+    ) -> str | None:
+        """Describe the placement of one evaluation group."""
+        if not self.processes or (self.bus is None and not stream_targets):
+            return None
+        process = "game process" if self.processes == 1 else "game processes"
+        capacity = []
+        if play_targets:
+            low, high = min(play_targets), max(play_targets)
+            if low != high:
+                capacity.append(f"{low}–{high} matches each")
+            elif high == 1:
+                capacity.append("1 match each")
+            else:
+                capacity.append(f"up to {high} matches each")
+        if stream_targets:
+            low, high = min(stream_targets), max(stream_targets)
+            hint = str(low) if low == high else f"{low}–{high}"
+            capacity.append(f"slots requested by play_many (initial target_matches={hint})")
+        processes = f"{self.processes} {process}"
+        if self.bus is not None and self.checkpoint_processes < self.processes:
+            processes += f" ({self.checkpoint_processes} with checkpoints)"
+        games = ", ".join((processes, *capacity))
+        if self.bus is None:
+            return f"etude: {games}"
+        mode = "shared" if self.bus == "socket" else "direct"
+        threads = self.inference_threads
+        unit = "thread" if threads == 1 else "threads"
+        each = " each" if self.bus == "local" and self.checkpoint_processes > 1 else ""
+        return (
+            f"etude: agents: {mode} inference for {', '.join(tournaments)} ({self.reason}); "
+            f"{games}; {threads} inference {unit}{each}"
+        )
 
 
 def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:
@@ -185,34 +267,84 @@ def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:
             return unavailable
 
 
-def plan_execution(
-    pending: int,
-    loader: "AgentLoader",
+def _streaming_batch(inference: Inference | Literal["no pending matches"], max_batch: int) -> int:
+    if inference in ("no loader", "no checkpoints", "no pending matches"):
+        return 1
+    if inference in ("cuda", "metal"):
+        # Keep enough matches together for vectorized stepping and batched forwards.
+        return min(4, max_batch)
+    return max_batch
+
+
+def place(
+    queues: Sequence[TournamentQueue],
     *,
-    checkpoints: bool,
-) -> ExecutionPlan:
-    """Choose shared or direct inference and budget processes, threads and checkpoint bytes.
+    loader: "AgentLoader",
+    match_bytes: int = 0,
+) -> Placement:
+    """Allocate one host to the pending async and streaming match queues.
 
-    Shared inference leaves a core for the agent process when possible.
+    `match_bytes` is the largest known total of distinct checkpoints seated in
+    a pending match.
     """
-    if pending < 1:
-        raise ValueError("an execution plan needs pending matches")
-    inference = _select_inference(loader, checkpoints)
+    total = sum(queue.matches for queue in queues)
+    if not total:
+        return Placement(
+            bus=None,
+            processes=0,
+            checkpoint_processes=0,
+            code_threads=0,
+            inference_threads=0,
+            checkpoint_bytes=0,
+            reason="no pending matches",
+        )
+    checkpoint_matches = sum(queue.matches for queue in queues if queue.uses_checkpoints)
+    inference = _select_inference(loader, checkpoint_matches > 0)
     cpus = available_cpus()
-    total_memory = memory_bytes()
-    loading = loader.load is not None and checkpoints
-    held = 0
-    if loading:
-        held = total_memory // 2 if loader.memory_gb is None else int(loader.memory_gb * 1024**3)
+    host_bytes = memory_bytes()
+    if inference in ("no loader", "no checkpoints"):
+        processes = min(cpus, max(1, host_bytes // GAME_BYTES), total)
+        return Placement(
+            bus=None,
+            processes=processes,
+            checkpoint_processes=0,
+            code_threads=max(1, cpus // processes),
+            inference_threads=0,
+            checkpoint_bytes=0,
+            reason=inference,
+        )
+    # One reservation covers the shared cache or all direct caches combined.
+    memory_gb = loader.memory_gb
+    held = int(memory_gb * 1024**3) if memory_gb is not None else host_bytes // 2
+    accelerator = inference in ("cuda", "metal")
+    memory_processes = max(1, (host_bytes - held) // GAME_BYTES)
+    checkpoint_cap = min(cpus, memory_processes)
+    if accelerator:
+        checkpoint_cap = min(checkpoint_cap, max(1, cpus - 1), loader.max_batch)
+    elif match_bytes > 0:
+        # Each direct process needs room for a match in its own checkpoint cache.
+        checkpoint_cap = min(checkpoint_cap, max(1, held // match_bytes))
 
-    shared = inference in ("cuda", "metal")
-    capacity = max(1, cpus - 1) if shared else cpus
-    processes = min(pending, capacity, max(1, (total_memory - held) // GAME_BYTES))
-    return ExecutionPlan(
-        inference=inference,
+    streaming_batch = _streaming_batch(inference, loader.max_batch)
+    checkpoint_processes = min(
+        checkpoint_cap,
+        sum(queue.process_demand(streaming_batch) for queue in queues if queue.uses_checkpoints),
+    )
+    shared = accelerator and checkpoint_processes > 1
+    processes = min(
+        cpus - int(shared), memory_processes, checkpoint_processes + total - checkpoint_matches
+    )
+    code_threads = max(1, cpus // processes)
+    game_cores = checkpoint_processes + (processes - checkpoint_processes) * code_threads
+    owners = 1 if shared else checkpoint_processes
+    return Placement(
+        bus="socket" if shared else "local",
         processes=processes,
-        cpus=cpus,
-        checkpoint_memory=held,
+        checkpoint_processes=checkpoint_processes,
+        code_threads=code_threads,
+        inference_threads=max(1, (cpus - game_cores) // owners),
+        checkpoint_bytes=held // owners,
+        reason=inference,
     )
 
 

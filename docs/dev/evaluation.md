@@ -13,11 +13,10 @@ provenance and tables remain readable without reinterpreting stored results.
 an explicit match list; `run.play(play)` plays its unstored matches with an
 `async def play(match, agents)`, and `run.play_many(play_many)` drives a
 streaming async generator over `MatchStream`. Outside a launch, give `experiment=`.
-`run.should_stop` stops granting new matches; a planned stop seals completed
-tables and raises `Stopped`. Use the evaluating context and its play methods;
-one-call adapters have been removed. Games play in fresh `multiprocessing` spawn
-processes, which import the calling script again: a script keeps `run.play` and
-`run.play_many` under `if __name__ == "__main__":`.
+When `run.should_stop` is true, the runner stops granting matches. On a stop
+request or SIGTERM it seals staged results and raises `Terminated`. Games play
+in fresh `multiprocessing` spawn processes, which import the calling script
+again. Keep `run.play` and `run.play_many` under `if __name__ == "__main__":`.
 
 <!-- implementation-reference -->
 ```python
@@ -134,33 +133,60 @@ with evaluating(
   `games`: the unit Etude schedules, resumes and resamples. A tournament's
   `Seating` makes one match per config. Seat swaps belong
   inside `play`. Group `all` holds every seat; a player may sit in two seats.
-- **Game processes.** Each game process runs one `asyncio` event loop consuming
-  one tournament stream (Etude's task driver for `async def play`, or the
-  author's `play_many` async generator); a grouped run with differing play
-  functions or rule types binds each game process to one tournament while
-  sharing one GPU agent process. Process count is bounded by pending matches,
-  CPUs (leaving one core for the shared agent process when present) and memory.
-  Both play modes cap each process's share at `max_batch` matches in checkpoint
-  tournaments. Code-only `play` uses one match at a time per process and bypasses
-  the shared agent.
-  Pending forwards flush on a zero-delay loop barrier.
-  Inference threads use the count of processes started for the panel. Direct
-  checkpoint memory is shared by the processes that load checkpoints. A new
-  group of direct caches can divide that memory again after the previous
-  caches exit. The startup line gives the matches each `play` process may
-  hold and the initial `target_matches` for `play_many`. `play` refills to its current share as peers finish.
-  Both play modes request grants after loading and setting up the callback.
-  Grants share unfinished matches across processes, accounting for matches
-  already held and pending work for empty processes. An empty process that
-  asks for work receives at least one while grants are open and work remains.
-  A grant closes the stream to further requests when pending work is exhausted
-  or the run stops. The process can still finish held matches.
-  Per-process diagnostics are written to
-  `game-{pid}.json`, and shared agent runs record batch row counts and stage
-  timings in `batches.json`. The agent closes the batch array on SIGTERM.
-  Game reports count outcomes sent to the parent in `matches`, including
-  failed and refused outcomes. Direct game reports count rows in `local_rows`.
-  `evaluating` has no setting for process count.
+- **Game processes and placement.** `Placement` owns the group's process
+  layout, checkpoint process count, bytes per cache and startup line. The
+  checkpoint reservation is `Agents.memory_gb` or half of host memory.
+  - Shared inference (`bus="socket"`) requires a declared, detected CUDA or
+    Metal accelerator and more than one checkpoint game process. Each
+    checkpoint game process gets one thread. The agent process gets the
+    remaining cores and the full checkpoint reservation. `max_batch` caps the
+    number of checkpoint game processes.
+  - In direct inference (`bus="local"`), checkpoint-capable processes keep
+    their caches across streams and share the checkpoint reservation. Their
+    count is capped so each cache can fit the largest pending match's known
+    checkpoint bytes, with a one-process floor. They divide the remaining
+    cores for inference, with at least one thread per process.
+  - Dedicated code-only processes use `max(1, cpus // processes)` threads.
+    A group with no checkpoint work (`bus=None`) skips the accelerator probe.
+
+  Each game process runs one tournament stream at a time on one event loop.
+  `play` batches calls at the end of the loop turn. `play_many` submits on
+  each call. Code-only `play` runs one match per process.
+
+  Each pending match can use a process, except for checkpoint `play_many`.
+  Its process demand is the number of pending matches divided by `max_batch`
+  on CPU or `min(4, max_batch)` on an accelerator, rounded up. Empty active
+  streams already cover part of that demand. Etude assigns compatible idle
+  processes before spawning more, reserving checkpoint-capable slots for
+  checkpoint work first. The tournament with unmet demand and the fewest
+  active processes gets the next compatible slot.
+
+  After setup, each stream requests matches from its tournament. Its initial
+  target and subsequent grants share one calculation over pending and held
+  matches, capped at `max_batch` for checkpoint streams. Empty processes,
+  including those starting, split pending matches and receive at least one
+  per positive request while grants are open and work remains. A process at
+  its share can request more after finishing a held match. The final grant
+  closes requests while held matches finish. Startup logs show initial
+  matches per process for `play` and `target_matches` for `play_many`.
+
+  Each game process sends one final report with any process error.
+  `artifacts/agents/game-{pid}.json` lists assigned tournaments, counts all
+  sent outcomes (including failures and refusals), and embeds a `BusReport`.
+  Compare `calls` and `answers` for completed requests. `arrays` counts
+  inputs passed by pointer, and `arrays_copied` and `copied_bytes` count
+  input copies. `pickled` and `pickled_bytes` measure game-side serialization.
+  `wire_bytes` counts socket traffic in both directions. `handoff_seconds`
+  and `round_trip_seconds` measure transfer work and elapsed request time.
+  A game-thread import hook covers wrapper loading
+  and play. Heavy imports (Torch, JAX, TensorFlow or MLX) warn once per group
+  with checkpoint work. Socket `play` also warns above `MAX_GAME_IMPORTS`.
+
+  The direct thread and shared agent record batch rows and stage timings in
+  `artifacts/agents/batches-{pid}.json` and `artifacts/agents/batches.json`,
+  respectively. Both retain the last complete append after an interrupted
+  write. The shared agent closes its report on SIGTERM and gets up to two
+  seconds within the run deadline for shutdown. Etude chooses the process count.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
   loading the fewest checkpoints not yet used, then those reusing the most
@@ -221,25 +247,23 @@ with evaluating(
   `seat` and `group`, a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused
   or raising match is recorded as failed with its error, nothing else of it
-  is stored. A raised `play` error fails that match alone. A refused table or
-  invalid outcome type fails its match, stops new grants for the tournament,
-  and lets held matches finish. In `play_many`, yield
-  `(match, error)` to fail one slot and keep taking pending matches. A raised
-  error or an unknown or duplicate yield fails every held match. Returning with
-  held matches unyielded fails each unyielded match. Errors importing or
-  setting up authored game code fail that tournament and leave ungranted
-  matches pending. A loader import error fails its tournament in direct mode
-  and the checkpoint tournaments in shared mode. A process that fails before
-  receiving its first match reports `eval_startup_failed`.
-  Stream errors with no match failure to record use `eval_stream_failed`.
-  An ordinary checkpoint load failure can end a stream while leaving grants
-  open for matches that seat healthy checkpoints.
+  is stored. Ordinary `play` errors fail one match. In `play_many`, yield
+  `(match, error)` for an ordinary error and keep taking pending matches.
+  Refused tables and invalid outcome types stop new grants while held matches
+  finish. Broken streams fail their held matches.
+  Errors importing or setting up authored game code fail the tournament with
+  `eval_startup_failed` and leave ungranted matches available on resume.
+  A loader import error fails tournaments with unfinished checkpoint work and
+  recalculates placement for code-only siblings. A stream error with no match
+  failure to record uses `eval_stream_failed`. An escaped checkpoint load
+  error fails the stream's held matches and leaves healthy pending matches
+  available to the group.
   A game process that exits without reporting, an inference retry or an
-  escaping `RetryRequested` interrupts the group and leaves unfinished
-  matches eligible for retry. Game processes report inference retries and
-  checkpoint load failures with the next outcome or at stream exit, including
-  errors caught by the game.
-  A run with failed matches ends failed.
+  escaping `RetryRequested` interrupts the group and keeps unfinished matches
+  eligible for retry. Game processes report inference retries and checkpoint
+  load failures with the next outcome or at stream exit, including errors
+  caught by the game.
+  Completed outcomes remain available for resumption.
 - **Environments are never pooled.** An eval run has one environment;
   resuming with another is refused, and a report shows each drawn value from the
   environment whose latest match is newest, noting only overlaps on values
@@ -249,6 +273,13 @@ with evaluating(
   `run.play_many(play_many)` to carry on.
   A launched retry resumes automatically. Matches already delivered to any
   of `storages` are skipped, even on a machine with an empty disk.
+  A retryable error is returned for each tournament with queued or in-flight
+  matches. Matches dropped from the queue after a permanent failure remain
+  unplayed. The group raises `Terminated` after closing its members when a stop
+  interrupted them. A game process failure belongs to its current assignment.
+  A failure after all streams end applies to successful tournaments that
+  process served. Permanent failures keep their original errors. Already stored
+  matches are reused on retry.
 - **Progress.** Each stored match prints one line to stderr:
   `etude: RUN: 12/36 matches played, 220s elapsed`.
 - **Storage.** Stored matches are sealed into blocks every five minutes (or
@@ -272,6 +303,74 @@ with evaluating(
   deletes exactly the files delivered blocks replace, and deletes nothing
   while any old file there is unconverted. Convert where the run is written,
   deliver, then delete in each store.
+
+## Forward bus
+
+`etude.eval.bus` defines the single transport boundary between game code and
+loaded checkpoints (`ForwardBus` and `ForwardCall`). It imports no
+batching or loader code; NumPy is imported when an array is first seen, and
+Etude never imports a model library.
+
+<!-- implementation-reference -->
+```python
+@dataclass(frozen=True)
+class ForwardCall:
+    checkpoint: str  # Key registered by bind().
+    inputs: list[object]
+    rows: int
+
+
+class ForwardBus(Protocol):
+    @property
+    def flight(self) -> Flight: ...
+
+    def bind(self, checkpoint: CheckpointRef) -> None: ...
+    def submit(self, calls: Sequence[ForwardCall]) -> list[asyncio.Future[list[object]]]: ...
+    async def close(self) -> BusReport: ...
+```
+
+A seat's `Forward` handle holds a checkpoint key and the game process's
+`_Forwarder`. In `play_many`, a call submits immediately. In `play`, the
+forwarder locks inputs and groups calls from the same event-loop turn by
+checkpoint and row budget. Both paths resolve each caller's future with its
+slice of the reply. The forwarder records loading failures even when a match
+abandons its awaitable.
+
+Both transports use `_FlightBook` to bind checkpoint keys, lock inputs and
+resolve each submitted call. Each transport packs the normalized inputs and
+reports the bytes it moved. The ledger sends the batch of successfully packed
+calls and returns encoding errors to their callers. The barrier holds a reference in the same lock ledger
+until submission acquires its own. A writable NumPy input stays locked
+through the last reply using it, including after cancellation. Batching uses
+`_Batches` to merge ready requests up to `max_batch` and `Forwards` to load
+and evict checkpoints. It encodes each reply independently so a serialization
+failure applies only to its caller.
+
+**Direct inference.** `LocalForwardBus` queues requests to a non-daemon
+inference thread. Only that thread holds the loaded models. Plain
+C-contiguous, non-object NumPy inputs travel as read-only views. Pickle
+protocol 5 carries containers with eligible array buffers sent out of band.
+The thread copies NumPy outputs before replying, so the model can reuse its
+buffers. It posts replies to the game loop with `call_soon_threadsafe`.
+Closing the bus signals the thread and joins within the evaluation deadline.
+If the join expires, outstanding calls keep their inputs locked. An unexpected
+thread exit fails pending and later calls with `RetryRequested`.
+
+**Shared inference.** `SocketForwardBus` sends length-prefixed frames to the
+agent process over a private Unix socket. Serialization copies the NumPy
+outputs. Each request and reply carries its call ID and checkpoint key in
+the header. An undecodable body fails that call with a permanent
+`ForwardError`. The reserved ID zero carries a peer-wide framing error.
+An unexpected disconnect or truncated frame requests a retry.
+
+On both transports, the array codec walks lists, tuples, dictionary values and
+dataclass fields. It retains containers with unchanged leaves and reconstructs
+containers that need a conversion, preserving cycles.
+It tries the buffer protocol before CPU DLPack so lazy MLX outputs materialize
+on the inference thread. It copies the resulting arrays and releases buffer
+views on the producing thread. A device array that cannot export CPU data
+fails its call with `ForwardError`. The shared contract suite in
+`tests/eval/test_bus.py` exercises both transports.
 
 ## Tournaments
 
@@ -465,6 +564,35 @@ fell from 30.3 to 5.6 seconds. The 64-slot arm also ran with `max_batch=64`
 and delivered 9,441 games/hour at the same mean rows per forward. Capping
 that 64-slot callback at four processes with `max_batch=32` delivered
 9,403 games/hour. Two processes received matches in both runs.
+
+On Manabot `655e9daa2f` with seven CPUs available to Etude, all five of
+these float32 `w384l8` runs completed and replay-verified the 128-game panel.
+Each placement ran once with the same loader and 64-slot engine.
+
+| Pending matches per process target | Placement | Game processes | Games/hour |
+| ---: | --- | ---: | ---: |
+| 2 | Shared | 6 | 9,506 |
+| 4 | Shared | 6 | 9,529 |
+| 8 | Shared | 4 | 8,290 |
+| 16 | Shared | 2 | 4,958 |
+| 32 | Direct | 1 | 2,873 |
+
+The CPU quota gave both the two- and four-match targets six processes on
+the full panel. On a 64-game subset, the four-match target used four
+processes and reached 5,941 games/hour. The two-match target used six and
+reached 6,551 games/hour. The four-match target reduces fragmentation on
+larger hosts and retains more host parallelism than the eight-match target.
+
+On the same panel with trained `w160l8`, the four-match socket run delivered
+8,423 games/hour at 6.47 mean rows per forward. Direct inference delivered
+2,539 games/hour at 16.61 mean rows per forward. The paired runs matched all
+128 replay traces for each checkpoint.
+
+In separate profiler runs, CUDA host-to-device DMA used 1.5–1.9% of forward
+time. Collating requests used 2.0–2.1% in the four-match socket placement.
+With `w160l8`, Manabot's read-only input conversion and its existing pinned
+staging copies used 6.3% of direct forward time and 3.1% of socket forward
+time. Output readback and copies together used less than 0.7% in both modes.
 
 ## Querying
 

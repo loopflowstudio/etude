@@ -176,31 +176,36 @@ as identity and `Sampler.choose` as the action method.
 by the runnable [`agents.py`](../examples/agents.py) experiment.
 
 Each game process runs its `play` tasks on one `asyncio` event loop. Calls
-queued in the same loop turn flush together. Avoid blocking the event loop between `await`s.
+queued in the same loop turn flush together. Avoid blocking the event loop
+between `await`s.
 
-`Agents(load=load, devices=("cuda", "metal"))` shares inference on a visible
-NVIDIA GPU or an Apple Silicon Mac running native arm64 Python. This is the
-default. Use `("cuda",)` for a CUDA-only loader, `("metal",)` for an Apple GPU
-loader, or `("cpu",)` for direct inference without a probe. Etude drops
-`"cpu"` from mixed declarations.
+`Agents(load=load, devices=("cuda", "metal"))` can share inference on a visible
+NVIDIA GPU or an Apple Silicon Mac running native arm64 Python. These are the
+default devices. Use `("cuda",)` for a CUDA-only loader,
+`("metal",)` for an Apple GPU loader, or `("cpu",)` for direct inference
+without a probe. Etude drops `"cpu"` from mixed declarations.
 
-With a matching accelerator, game processes send their pending calls in one
-message to a shared agent process, which merges ready requests by checkpoint
-up to `max_batch` rows and writes observations to `artifacts/agents/batches.json`.
-Without a matching accelerator, each checkpoint-using game process caches its
-own checkpoints, uses one model-library thread, and gets a share of the
-checkpoint allowance (half of host memory by default). Both modes split
-oversized requests with one input per row and return one ordered reply.
+Grouped `play` and `play_many` tournaments share their process budget and
+checkpoint allowance (`Agents.memory_gb`, half of host memory by default).
+
+| Checkpoint workload | Inference and cache | Batch report under `artifacts/agents/` |
+| --- | --- | --- |
+| Matching accelerator and multiple checkpoint game processes | One shared agent process serves all checkpoint tournaments over a private Unix socket. | `batches.json` |
+| One checkpoint game process or no matching accelerator | Each checkpoint game process has a direct inference thread and a share of the cache budget. Its cache survives tournament changes. | `batches-{pid}.json` |
+| No loader or no checkpoints | Only game processes run. | None |
+
+Both inference modes merge ready calls by checkpoint up to `max_batch` rows.
+They split oversized calls with one input per row and return one ordered reply.
 
 Pending matches, CPUs and available host memory bound the game process count.
-An async `play` panel can start a process per available game core even when
-its pending matches fit into one inference batch.
-In both play modes, a checkpoint tournament gives each process its current
-share of matches, capped at `max_batch` in either inference mode. Shared
-inference leaves a core for the agent process when possible.
-The startup line shows the process and thread counts, the inference mode and
-its reason, how many matches each `play` process may hold, and the initial
-`target_matches` for `play_many`.
+An async `play` panel can use multiple game processes even when its pending
+matches fit in one inference batch. In both play modes, a checkpoint tournament
+gives each process its current match share, capped at `max_batch`.
+Shared inference caps the number of checkpoint game processes at `max_batch`
+and leaves a core for the agent process when possible. Code-only tournaments
+can fill the remaining game process slots. The startup line shows the
+inference mode and its reason, process and thread counts, initial matches
+per process for `play`, and initial `target_matches` for `play_many`.
 
 Choose tensor placement in `load` and honor Etude's thread environment there.
 Keep model imports in the loading module so shared game processes stay light.
@@ -208,8 +213,28 @@ Keep model imports in the loading module so shared game processes stay light.
 
 ## Vectorized engines
 
-Run the [vectorized example](../examples/vectorized.py) with
-`uv run etude eval examples/vectorized.py --source /tmp/vectorized`.
+Run the [vectorized example](../examples/vectorized.py):
+
+```sh
+ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
+```
+
+Etude can run several copies of `play_many` in separate game processes. Each
+generator asks for matches from the same tournament queue. Etude plans one
+process per pending code-only match. For checkpoint tournaments it plans one
+process per `max_batch` pending matches on CPU or per `min(4, max_batch)` matches
+on a matching accelerator, rounded up. For example, with 128 pending matches
+and `max_batch=64`, an accelerator tournament starts at most 32 game processes
+even on a 64-core host. The host budget can reduce that count. Tournaments can
+use compatible processes freed by siblings as their queues finish.
+Etude counts active processes awaiting matches toward
+pending demand before starting more. A freed dedicated slot goes to the
+tournament with unmet demand and the fewest active processes.
+
+Etude sets thread environment variables such as `OMP_NUM_THREADS` and
+`OPENBLAS_NUM_THREADS` before importing author modules. Dedicated code-only
+processes divide the host CPU count by the planned game process count, rounded
+down with a floor of one thread.
 
 For engines that step many games together and collate observations themselves,
 write an async generator `play_many(matches)` instead of `play(match, agents)`:
@@ -223,16 +248,15 @@ from etude.eval.records import Match
 from etude.eval.result import Tables
 from etude.jobs import Agents, EvalJob
 
-ENGINE_MAX_SLOTS = 128  # Size for the engine's arena memory budget.
-
 
 async def play_many(
     matches: MatchStream[Rules],
 ) -> AsyncIterator[tuple[Match[Rules], Tables | Exception]]:
-    pool = RolloutPool(slots=min(ENGINE_MAX_SLOTS, matches.target_matches))
+    pool = RolloutPool(slots=min(256, matches.target_matches))
     while True:
-        for match, agents in await matches.take(pool.free):
-            pool.load(match, agents)
+        if pool.free:
+            for match, agents in await matches.take(pool.free):
+                pool.load(match, agents)
         if not pool.active:
             return
         for forward, batch, rows, slots in pool.ready_batches():
@@ -258,37 +282,95 @@ job = EvalJob(
 Etude schedules the matches, caches checkpoints and stores each outcome as
 the generator yields it.
 
-- `matches.target_matches` suggests how many matches this process should hold
-  at once, from its initial share of the tournament, capped at `max_batch`
-  when the tournament uses checkpoints. Size an engine with several games per
-  match accordingly.
-  Call `await matches.take(n)` with the number of free slots to get up to `n`
-  pending `(match, agents)` pairs. In both play modes, processes take their first
-  matches after loading and setting up the game code. Etude shares pending
-  matches among empty processes. Refills count held matches against the
-  process's current share and checkpoint match limit. After an empty grant,
-  keep stepping held matches, yield finished outcomes, and request more
-  matches when slots free up. An empty grant for `n > 0` ends the stream
-  when you hold no matches. A grant that exhausts pending work lets subsequent
-  requests return immediately while you finish held matches.
+- Size the engine's pool using `matches.target_matches` and the number of games
+  per match. The hint is this process's estimated first grant, capped at
+  `max_batch` for checkpoint tournaments.
+- Call `await matches.take(n)` for your `n` free slots. It returns up to `n`
+  pending `(match, agents)` pairs after game setup. Empty processes share pending
+  matches, including peers still starting. After a short grant, keep stepping
+  the matches you hold. Further takes return locally until you yield one of
+  those matches. An empty grant for a positive request ends the stream when
+  you hold no matches. Once the final grant arrives, all further takes return
+  immediately.
 - `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
-  `rows=` for a pre-collated batch so the agent process never merges calls past
-  `max_batch` rows and reports real row counts. A single pre-collated call
-  above `max_batch` rows runs alone. An engine can choose smaller batches
-  when its model needs a hard limit. Group ready rows by their shared `Forward`
-  object to batch calls for the same checkpoint. When Etude merges requests,
-  the `ModelForward` returned by `load` can receive several pre-collated inputs
-  in one list. Return one output per input, in the same order.
-- Grouped `play` and `play_many` tournaments using the same `Agents(load=...)`
-  share one agent process in shared inference, so their input elements must be
-  compatible with the same `ModelForward`.
-- Yield `(match, tables)` or `(match, Result(...))` with the match from `take` or
-  a copy whose key identifies exactly one held match. Yield as each slot
+  `rows=` for a pre-collated batch so batching never merges calls past
+  `max_batch` rows and reports real row counts. An oversized pre-collated call
+  runs alone. Engines that need a hard limit should collate fewer rows per
+  call. Because every match in the process shares one `Forward`
+  object per checkpoint, engines can group ready rows by forward identity.
+  A merged call can pass several pre-collated inputs to `ModelForward`, which
+  returns one output per input in the same order. Grouped `play` and
+  `play_many` tournaments use the same loader and must pass compatible inputs.
+- Yield `(match, tables)` or `(match, Result(...))` with the match from `take`
+  or a copy whose key identifies exactly one held match. Yield as each slot
   finishes so it can backfill without waiting for stragglers.
-- Yield `(match, error)` for an ordinary game error and the remaining slots
-  can keep stepping and take pending matches. An uncaught exception, an
-  invalid match in a yield, or returning with held or pending matches fails
-  the generator and its held matches.
+- Yield `(match, error)` for an ordinary game error and keep stepping the other
+  slots. Uncaught generator errors, yielding an unknown or duplicate match,
+  and returning with held or pending matches fail the stream and its held
+  matches.
+
+## How a forward travels
+
+In `play_many`, calling `forward(...)` submits immediately without waiting for
+an event-loop barrier, so a vectorized engine can split its pool in two and
+overlap stepping one half with the other half's forward:
+
+```python
+import numpy as np
+
+from etude.eval.agents import Forward
+
+
+async def advance_halves(
+    forward: Forward,
+    half_a: np.ndarray,
+    half_b: np.ndarray,
+    rows: int,
+) -> tuple[object, object]:
+    # half_a stays read-only until its reply arrives.
+    pending_a = forward([half_a], rows=rows)
+    step_half(half_b)  # overlaps inference on the local thread or shared agent
+    [out_a] = await pending_a  # half_a is writable again; out_a holds NumPy leaves
+    pending_b = forward([half_b], rows=rows)
+    step_half(half_a)
+    [out_b] = await pending_b
+    return out_a, out_b
+```
+
+Calls queued during inference can merge up to `max_batch` rows per checkpoint.
+In `play`, Etude locks inputs on the call and batches concurrent matches at
+the end of the event-loop turn.
+
+- **NumPy boundary.** Across both direct and shared-process transports, array
+  leaves inside tuples, lists, dictionary values and dataclass fields reach
+  `load`'s forward as `numpy.ndarray` and return to game code as owned writable
+  `numpy.ndarray`. Non-NumPy or lazy outputs (such as MLX, Torch or JAX arrays)
+  exporting the buffer protocol or CPU `__dlpack__` are materialized into owned
+  `numpy.ndarray` by the direct inference thread or shared agent before leaving
+  (with their backing views released there). Non-NumPy input leaves are
+  converted before submit. Non-CPU device tensors (CUDA/MPS) in inputs or outputs fail
+  with `ForwardError` asking `load` or game code to move them to CPU/NumPy.
+  Etude imports no model library.
+- **Zero-copy inputs on direct inference.** A top-level C-contiguous non-object
+  `numpy.ndarray` passes to the inference thread by pointer with no copy and no
+  pickle; nested C-contiguous NumPy leaves inside lists, tuples, dicts and
+  dataclass instances also move without copying their payload bytes.
+  Non-C-contiguous arrays, non-NumPy array leaves, mutable `bytearray`s and
+  plain Python containers are copied. Unpicklable inputs raise `ForwardError`.
+- **Read-only in flight.** In both `play` and `play_many`, Etude locks a writable
+  NumPy input on the call and restores it after its last reply. If its base
+  array is still in flight, the view stays locked until the base unlocks.
+  Arrays that start read-only keep that flag. A writable array whose flag
+  NumPy cannot restore is copied at submission.
+  Cancelling the await does not unlock the array early: it unlocks once the
+  inference thread finishes that forward. The model receives a read-only view,
+  so an in-place mutation such as `x /= 255` inside `load`'s forward raises
+  `ValueError` (delivered to the game as `ForwardError`) without modifying the
+  game's array. A loader calling `torch.from_numpy(x)` on CPU sees PyTorch's
+  one-time read-only warning; copying to a device or calling `torch.tensor(x)`
+  avoids it. Model outputs are copied into owned writable arrays before crossing
+  back to the game loop, so outputs never alias an in-flight input array or a
+  reused buffer inside `load`.
 
 ## Results and retry
 
@@ -304,33 +386,39 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 ```
 
 A successful match is reused across an experiment's tournaments in the same
-environment. An ordinary `play` error fails its match and other matches keep
-playing. A refused table or an invalid outcome type in either play mode fails
-its match and stops grants for the tournament while held matches finish.
-Errors importing or setting up authored game code fail its tournament while
-sibling tournaments continue. A loader import error fails its tournament in
-direct mode and the checkpoint tournaments in shared mode. Completed results
-are retained, and matches that were never granted remain pending. Etude reports
-`eval_startup_failed` when a game process fails before receiving its first match.
-A stream error with no match failure to record reports `eval_stream_failed`.
-Infrastructure failures retry, and ordinary failed matches require
-`--retry-failed`. A lost agent connection, an inference deadline or a retry
-from `load` or the model forward interrupts the group and leaves unfinished
-matches eligible for retry. This also happens when game code catches the
-inference retry and returns fallback rows, or lets an authored
-`RetryRequested` escape. An ordinary forward failure raises `ForwardError`
-(with `.checkpoint` naming the checkpoint key) at the awaiting call. In shared
-inference, a game process sends each checkpoint's calls from one event-loop
-turn as one request. A serialization error in one input or output raises a
-non-retryable `ForwardError` at every call in that request. Other checkpoints,
-turns and processes continue.
-Etude records a failed match even when `play` catches `ForwardError`.
-A cancelled `play` task leaves the match eligible for retry.
-In `play_many`, catch `ForwardError`, drop affected slots and yield `(match,
-error)` while unrelated matches complete. An ordinary checkpoint load failure
-fails unfinished matches seating that checkpoint, including matches that yield
-fallback tables. If the load error escapes, the stream's other held matches
-also fail and healthy pending matches can still play.
+environment. If a game process exits unexpectedly or a wait for results expires,
+queued and in-flight matches can retry. A process failure is attributed to
+its current tournament. A failure during teardown makes successful tournaments
+the process served eligible for retry. Permanent failures keep their original
+errors, and stored results are reused.
+A stop that interrupts work records `stopped` for the group and the affected
+tournaments.
+Tournaments that already finished or failed keep their status. An ordinary
+`play` error fails one match. A refused table or an invalid outcome type
+fails its match and stops grants for the tournament while held matches finish.
+Ordinary failed matches require `--retry-failed`. Errors importing or setting
+up authored game code fail the tournament while siblings continue. An error
+importing the loader fails tournaments that still need it. Etude releases the
+checkpoint budget and allocates the available slots to code-only siblings.
+Etude reports `eval_startup_failed` for setup errors and `eval_stream_failed`
+for stream errors with no match failure to record. Ungranted matches remain
+available on resume.
+
+A lost agent connection, an inference deadline, or a `RetryRequested` from
+`load` or the model forward interrupts the group and leaves unfinished matches
+eligible for retry, even if game code catches the inference retry. A
+`RetryRequested` that escapes game code also interrupts the group.
+
+An ordinary forward failure raises `ForwardError` at the awaiting call, with
+the checkpoint key on `.checkpoint`. On either transport, a serialization
+error in a request or reply raises a non-retryable `ForwardError` at each call
+batched into that request. Other requests in the same message or merged forward
+continue. Etude records a failed match even when `play` catches `ForwardError`.
+In `play_many`, catch it to drop affected slots and yield `(match, error)`
+while unrelated matches complete. An ordinary checkpoint load failure fails
+unfinished matches seating that checkpoint, including matches that yield
+fallback tables. If the load error escapes, it also fails the stream's other
+held matches and healthy pending matches can still play.
 [Limits](limits.md) covers process, event-loop and API side effects.
 
 ## Querying

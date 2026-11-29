@@ -258,7 +258,9 @@ tournament drawn as `Curve(matches=tuple(Matches(seating=...) ...))` for the
 caption. Put `time.sleep(float(os.environ.get("QA_PAUSE", "0")))` in `play`, and
 interrupt `etude eval` from a Python driver that reads output on a thread. Serve
 `home/track/reports` with `uv run python -m http.server PORT`, since the browse
-extension does not open `file://`. Hover the columns between points: a stub
+extension does not open `file://`. When the extension is not connected, headless Chrome
+(`--headless=new --user-data-dir=TMP --virtual-time-budget=4000 --screenshot=FILE URL`)
+runs the charts. Hover the columns between points: a stub
 toward a break, or `not in these matches` drawn as a line end, is a defect.
 To compare with main, `git archive main | tar -x -C DIR`, copy the lab and point
 its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
@@ -266,7 +268,7 @@ its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
 ## Etude: evaluation recovery and placement
 
 Copy `examples/{agents.py,agent_game.py,agent_models.py,agent.txt}` into another
-committed lab to exercise wrappers and shared checkpoint leaves. Keep one
+committed lab (`vectorized.py` also needs `vector_game.py` and `vector_models.py`) to exercise wrappers and shared checkpoint leaves. Keep one
 `config={"lane": name}` per seating and indexed matches. Increasing `games`
 keeps the completed prefix; changing config or base seed changes match keys.
 
@@ -288,29 +290,37 @@ keeps the completed prefix; changing config or base seed changes match keys.
   under `if __name__ == "__main__":`; play, load and build are importable
   module-level functions. Use `async def play(match, agents)` or the streaming
   form `run.play_many(play_many, agents=...)` with an async generator.
-  For explicit matches, set `index` to vary the computed `match.seed` or use
-  `config={"i": n}` to vary the game configuration. Rerunning the script
-  without `resume=True` opens a new run and plays everything again.
-- Match keys do not include the environment. Two tournaments in one pass whose
-  seatings coincide under different environments: the second reports its
-  matches `running` and plays them on the next pass (`controller/advance.py`).
-  Give each tournament its own `config` when a scenario needs both in one pass.
-- To interrupt eval after N progress lines, read the child's stderr on a
-  thread and count `matches played` lines; send SIGINT from the main thread.
+  Set `index` to vary the computed `match.seed` or use `config={"i": n}`
+  to vary the game configuration. Outside a launch each `evaluating` call
+  opens a new run; pass `resume=True, run=NAME` to continue one.
+- Match keys exclude the environment. Give tournaments distinct configs
+  when their seatings coincide and both need to play in one pass.
+- Interrupting `etude eval` with SIGINT exits 0 with no summary line; the
+  next plain `etude eval` plays only the unfinished matches. Drive it with a
+  Python driver that reads output on a thread and sends SIGINT after N
+  `matches played` lines. A fixed sleep in async `play` finishes every match
+  together (all are in flight at once), so the signal lands after the last;
+  sleep `Random(match.seed).uniform(1, 25)` so results trickle in.
+  Read results with `statsdb(EXPERIMENT).sql(...)`;
+  `matches` has `run, match, state, retry, error`, `scores` has
+  `seat, score, run, match`.
+- Verify zero-copy claims with the game's actual nested payload. For Manabot,
+  run `uv run --no-sync python -I` in its checkout with this branch's `src`
+  first on `sys.path`. Submit a `Prepared` from `prepare(...)` with its row
+  count to a bound `LocalForwardBus` checkpoint. After the reply, check
+  `await bus.close()` for a positive `arrays` count, zero `arrays_copied`
+  and only metadata in `pickled_bytes` for eligible inputs.
 
-CPU games load forwards directly and keep one model-library thread per game.
-On visible NVIDIA hardware or native arm64 macOS, when `Agents.devices` declares
-it, a shared agent process batches checkpoint forwards; only that path keeps
-model loading out of game imports. This Mac exercises the Metal path directly:
-the example labs print `shared inference … (metal)` and write
-`home/track/<experiment>/artifacts/agents/batches.json`. For the direct path on
-the same Mac, pin `cpython-3.12.12-macos-x86_64-none` in a lab's
-`.python-version` (Rosetta), or declare `devices=("cpu",)`. Code-only builds start
-no loading process and perform no hardware probe. Check controlled CPU/memory
-capacity, cross-tournament batching, multiple leaves, eviction and partial-batch
-drain with bounded fixtures; never create resource pressure. Keep complete
-results and protocol counts separate from timing observations. Hardware capacity
-does not select the author's model device. Do not rent just to refresh QA notes.
+On arm64 macOS, use enough checkpoint matches to exercise shared Metal inference.
+Check the placement line and `artifacts/agents/batches.json`. Declare
+`devices=("cpu",)` for direct inference. Use bounded fixtures for host capacity,
+cross-tournament batching, multiple leaves, eviction and partial-batch drain.
+
+For accelerator placement changes, replay the same seeded panel and checkpoint
+under each placement on the target hardware. Verify replay parity and report
+game process count, games/hour and rows per forward together. For staging
+changes, profile collation, host copies, device transfer and output copies
+separately from the throughput run. Rent only within an explicit allowance.
 
 Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from etude.call import Function
 from etude.errors import SourceLocation
-from etude.eval.game import GAME_IMPORT_FIX, measure_imports
+from etude.eval.game import GAME_IMPORT_FIX, ImportTracker
 from etude.eval.resources import Resources
 from etude.records import Record
 
@@ -30,12 +30,13 @@ class ImportProbe(Record):
 
 
 def _check(game: ImportProbe) -> Issue | None:
-    with measure_imports(game.play.module) as observe:
+    with ImportTracker() as imports:
         game.play.load(game.checkout)
         if game.build is not None:
             game.build.load(game.checkout)
-        measured = observe()
-    if (warning := measured.warning) is None:
+        imports.capture_loaded()
+        measured = imports.report(game.play.module)
+    if (warning := measured.warning()) is None:
         return None
     # Load diagnostics only after measuring the author's modules.
     from etude.controller.diagnostics import Issue  # noqa: PLC0415
