@@ -111,6 +111,7 @@ class FetchRequest(Record):
 class SubmissionRequest(Record):
     operation: Literal["launch", "prepare_launch", "quote", "missing_sources"]
     submission: LaunchInput
+    refresh: bool = True  # a quote may use only retained machine state
 
 
 class FailLaunchRequest(Record):
@@ -477,10 +478,13 @@ class PythonClient:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        refresh: bool = True,
     ) -> Quote:
         submission = LaunchInput(runs=tuple(runs), pool=pool, rent=rent)
         return Quote.model_validate_json(
-            self._request(SubmissionRequest(operation="quote", submission=submission))
+            self._request(
+                SubmissionRequest(operation="quote", submission=submission, refresh=refresh)
+            )
         )
 
     def standing(
@@ -589,8 +593,13 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 queued=submission.queued,
                 retain_source=submission.retain_sources,
             )
-        case SubmissionRequest(operation="quote", submission=submission):
-            response = scheduler.quote(submission.runs, submission.pool, rent=submission.rent)
+        case SubmissionRequest(operation="quote", submission=submission, refresh=refresh):
+            response = scheduler.quote(
+                submission.runs,
+                submission.pool,
+                rent=submission.rent,
+                refresh=refresh,
+            )
         case FailLaunchRequest():
             scheduler.fail_launch(request.launch, request.message)
             response = "failed; no run admitted"

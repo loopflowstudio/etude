@@ -22,6 +22,7 @@ from etude.controller.declarations import (
 )
 from etude.controller.diagnostics import declaration
 from etude.controller.experiment import Experiment
+from etude.controller.rent import AutomaticRental
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import digest, find_line_experiments
@@ -126,6 +127,7 @@ def advance(
     retry_failed: bool = False,
     mode: Literal["local", "launch", "queue"] = "local",
     quote: bool = False,
+    refresh_quote: bool = True,
     smoke_file_first: bool = False,
     given: Sequence[str] = (),
     job: str | None = None,
@@ -134,6 +136,7 @@ def advance(
     until: Until | None = None,
     scoped: bool = False,
     retained: tuple[Standing, ...] | None = None,
+    automatic: AutomaticRental | None = None,
 ) -> Pass:
     """One pass. Existing addresses stay put; explicit retries preserve delivered matches.
 
@@ -143,7 +146,9 @@ def advance(
     listing = RunListing.read(source, experiments=(experiment.name,) if scoped else None)
     state = observe(listing, experiment.name, retained=retained)
     limit = None
-    if mode != "local" and (rent is not None or pool is None):
+    if automatic is not None:
+        limit = automatic.limit(experiment.name)
+    elif mode != "local" and (rent is not None or pool is None):
         limit = read_limit(experiment.name, for_default_target=rent is None)
     committed = limit.committed_usd if limit is not None else Decimal(0)
 
@@ -330,7 +335,11 @@ def advance(
     submitted: tuple[str, ...] = ()
     if planned:
         if quote:
-            quoted = client.quote(planned, pool, rent=rent)
+            quoted = (
+                automatic.preview(planned)
+                if automatic is not None
+                else client.quote(planned, pool, rent=rent, refresh=refresh_quote)
+            )
             # A run outside the first wave would wait in the queue, as launch places it.
             wave = {machine.run for machine in quoted.machines}
             for request in new:
@@ -340,8 +349,11 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            submit = client.queue if mode == "queue" else client.launch
-            submitted = submit(planned, pool, rent=rent)
+            if automatic is not None:
+                submitted = automatic.submit(planned, experiment.name, queued=mode == "queue")
+            else:
+                submit = client.queue if mode == "queue" else client.launch
+                submitted = submit(planned, pool, rent=rent)
             placed: dict[str | None, Literal["queued", "running"]] = {
                 item.record.id: item.placement for item in client.standing(experiment.name)
             }

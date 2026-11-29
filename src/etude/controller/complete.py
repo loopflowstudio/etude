@@ -16,6 +16,7 @@ import time
 import webbrowser
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import FrameType
 
@@ -25,14 +26,17 @@ from etude.controller.advance import Pass, advance, source_for
 from etude.controller.declarations import require_training_options
 from etude.controller.experiment import Experiment, read_experiment, require_jobs
 from etude.controller.local import train
+from etude.controller.rent import AutomaticRental
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, explain
 from etude.launch import client
+from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import Standing
 from etude.launch.scheduler.loop import Pacer, _pace_state
+from etude.launch.server import selected
 from etude.page import Page, Pages, render, target, write
 from etude.storage import Storage, default_root, storage_from_uri
 from etude.storage_timeout import StorageUnavailable
@@ -53,27 +57,58 @@ def complete(
     timeout: float | None,
     open_: bool,
     retry_failed: bool,
+    gpu: str | None,
+    provider: ProviderKind | None,
+    spot: bool,
+    max_usd: str | None,
+    quote: bool,
 ) -> int:
     """Run all declared work and wait for its paid machines to be deleted."""
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise BadParameter("must be positive and finite", param_hint="--timeout")
-    launched = pool is not None or rent is not None
+    configured = pool is not None or rent is not None
+    launched = configured or gpu is not None
+    if gpu is not None and configured:
+        raise BadParameter("--gpu cannot be combined with --pool or --rent")
+    if gpu is None and (provider is not None or spot or max_usd is not None):
+        raise BadParameter("--provider, --spot and --max-usd require --gpu")
+    if provider == "colab":
+        raise BadParameter("configure Colab as an on-demand and use --rent NAME")
+    if quote and not launched:
+        raise BadParameter("--quote needs --gpu, --rent or --pool")
+    if gpu is not None and selected():
+        raise LauncherError(
+            "--gpu uses this computer's launcher; configure an on-demand on the server "
+            "and use --rent NAME"
+        )
+    ceiling = _ceiling(max_usd)
     if source is None and launched:
         source = os.environ.get("ETUDE_SOURCE")
-    flags = [
-        flag
-        for name, value in (
-            ("--pool", pool),
-            ("--rent", rent),
-            ("--source", source),
-            ("--experiment", experiment),
-        )
-        if value is not None
-        for flag in (name, value)
-    ]
-    if retry_failed:
-        flags.append("--retry-failed")
-    reattach = shlex.join(["etude", "run", str(file), *flags, *given])
+
+    def reattach() -> str:
+        flags = [
+            flag
+            for name, value in (
+                ("--pool", pool),
+                ("--rent", rent),
+                ("--gpu", gpu),
+                ("--provider", provider),
+                ("--source", source),
+                ("--experiment", experiment),
+            )
+            if value is not None
+            for flag in (name, value)
+        ]
+        if spot:
+            flags.append("--spot")
+        if max_usd is not None and not submitted:
+            flags.extend(("--max-usd", max_usd))
+        if retry_failed:
+            flags.append("--retry-failed")
+        if quote:
+            flags.append("--quote")
+        return shlex.join(["etude", "run", str(file), *flags, *given])
+
     submitted: list[str] = []
     unfinished: list[str] = []
     label = experiment or file.stem
@@ -87,7 +122,40 @@ def complete(
                 return _complete_here(definition, given, source, experiment, open_, retry_failed)
             require_jobs(definition)
             seen = client.standing(label)
-            storage = storage_from_uri(source_for(pool, rent, source))
+            automatic = None
+            scoped = source is None or gpu is not None
+            if gpu is None:
+                if not quote and not selected():
+                    client.writable()
+                storage = storage_from_uri(source_for(pool, rent, source))
+            else:
+                automatic = AutomaticRental(
+                    gpu,
+                    provider=provider,
+                    spot=spot,
+                    source=source,
+                    max_usd=ceiling,
+                    seen=seen,
+                )
+                source = automatic.storage.uri
+                storage = storage_from_uri(source, region=automatic.storage.region)
+            if quote:
+                result = advance(
+                    definition,
+                    source=storage,
+                    given=given,
+                    pool=pool,
+                    rent=rent,
+                    mode="launch",
+                    retry_failed=retry_failed,
+                    scoped=scoped,
+                    retained=seen,
+                    quote=True,
+                    refresh_quote=False,
+                    automatic=automatic,
+                )
+                remaining()
+                return int(bool(result.refused))
             report = _Report(definition, storage, open_=open_)
             return _follow(
                 definition,
@@ -100,7 +168,8 @@ def complete(
                 pool=pool,
                 rent=rent,
                 retry_failed=retry_failed,
-                scoped=source is None,
+                scoped=scoped,
+                automatic=automatic,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         if timeout is None:
@@ -108,10 +177,22 @@ def complete(
         print(f"{label}: {explain(error)}; work was left in place", flush=True)
         if unfinished:
             print(f"unfinished: {', '.join(unfinished)}", flush=True)
-        print(f"continue with {reattach}", flush=True)
+        print(f"continue with {reattach()}", flush=True)
         return _UNFINISHED
     except KeyboardInterrupt:
-        return _interrupt(label, submitted, reattach, launched=launched)
+        return _interrupt(label, submitted, reattach(), launched=launched and not quote)
+
+
+def _ceiling(max_usd: str | None) -> Decimal | None:
+    if max_usd is None:
+        return None
+    try:
+        amount = Decimal(max_usd)
+    except InvalidOperation:
+        raise BadParameter("must be a dollar amount", param_hint="--max-usd") from None
+    if not amount.is_finite() or amount < 0:
+        raise BadParameter("must be nonnegative and finite", param_hint="--max-usd")
+    return amount
 
 
 def _complete_here(
@@ -163,6 +244,7 @@ def _follow(
     rent: str | None,
     retry_failed: bool,
     scoped: bool,
+    automatic: AutomaticRental | None,
 ) -> int:
     pacer = Pacer()
     stream = _RunStream()
@@ -176,7 +258,12 @@ def _follow(
         remaining()
         stream.show(seen)
         submitted_now = False
-        if result is None or (time.monotonic() >= pass_at and not result.refused):
+        if automatic is not None:
+            rent = automatic.rent
+        follow_only = bool(active and automatic is not None and rent is None)
+        if not follow_only and (
+            result is None or (time.monotonic() >= pass_at and not result.refused)
+        ):
             # A finishing rental can still occupy the target's final slot.
             busy = active or any(
                 item.status.rental_ended is False and item.record.launch.rent == rent
@@ -193,6 +280,7 @@ def _follow(
                     retry_failed=retry_failed,
                     scoped=scoped,
                     retained=seen,
+                    automatic=automatic,
                 )
                 submitted.extend(result.submitted)
                 unfinished.extend(result.submitted)
@@ -202,6 +290,7 @@ def _follow(
             if (active or submitted_now) and result.has_results:
                 report.show(seen, final=False)
         if not (active or submitted_now):
+            assert result is not None
             ids = tuple(item.record.id for item in seen)
             if ids:
                 client.wait(*ids, timeout=remaining())
@@ -248,7 +337,7 @@ def _follow(
         if submitted_now and not next_active:
             pass_at = time.monotonic()
         seen, active = fresh, next_active
-        if active and time.monotonic() < pass_at:
+        if active and (follow_only or time.monotonic() < pass_at):
             _pause(pacer, active)
 
 

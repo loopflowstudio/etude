@@ -25,6 +25,12 @@ def default() -> Scheduler:
     return open_scheduler()
 
 
+def _writable() -> Scheduler:
+    from etude.launch.client import writable
+
+    return writable()
+
+
 def _app(*, help: str | None = None, invoke_without_command: bool = False) -> typer.Typer:
     return typer.Typer(
         rich_markup_mode=None,
@@ -279,7 +285,7 @@ def rent(
     """Rent a machine for a window of time. It takes queued runs. This costs money."""
     from etude.launch.listing import show_machines
 
-    scheduler = default()
+    scheduler = _writable()
     scheduler.rent(ondemand, hours, Decimal(max_usd) if max_usd else None)
     show_machines(scheduler, ended=False)
 
@@ -292,7 +298,7 @@ def terminate(
     """End a rented machine's window now. Refused while a run is on it."""
     from etude.launch.listing import show_machines
 
-    scheduler = default()
+    scheduler = _writable()
     scheduler.terminate(machine)
     show_machines(scheduler, ended=False)
 
@@ -340,7 +346,7 @@ def limit_set(
         amount = Decimal(max_usd)
     except InvalidOperation:
         raise LauncherError("--max-usd must be a dollar amount") from None
-    limit = default().set_limit(experiment, amount)
+    limit = _writable().set_limit(experiment, amount)
     print(f"{experiment}  limited to {limit.format_usd(limit.max_usd)}; {limit.format_committed()}")
 
 
@@ -348,7 +354,7 @@ def limit_set(
 @kind(Kind.ask)
 def limit_unset(experiment: Annotated[str, typer.Argument(help="the experiment label")]) -> None:
     """Remove the stored spending limit for an experiment label."""
-    default().unset_limit(experiment)
+    _writable().unset_limit(experiment)
     print(f"{experiment}  no spending limit")
 
 
@@ -375,7 +381,7 @@ def choose_default(
     ] = None,
 ) -> None:
     """Choose where runs go when a launch names neither --pool nor --rent."""
-    scheduler = default()
+    scheduler = _writable()
     scheduler.set_default(pool, rent=rent)
     chosen = scheduler.default_target()
     print("default:", f"pool {chosen.pool or 'none'},", f"rent {chosen.rent or 'none'}")
@@ -439,7 +445,7 @@ def provider_set(
         )
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    default().set_provider(account)
+    _writable().set_provider(account)
     providers()
 
 
@@ -472,7 +478,7 @@ def storage_add(
         place = Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    default().add_storage(place)
+    _writable().add_storage(place)
     storages()
 
 
@@ -498,7 +504,7 @@ def pool_add(
     """Add a pool: a named set of machines you own that runs are sent to."""
     from etude.launch.records import Pool
 
-    default().add_pool(
+    _writable().add_pool(
         Pool(
             name=name,
             startup_seconds=startup_seconds or None,
@@ -514,7 +520,7 @@ def pool_add(
 @kind(Kind.ask)
 def pool_startup(name: str, seconds: StartupSeconds = 0) -> None:
     """Change the startup allowance for a pool's future sessions."""
-    default().set_startup(name, seconds or None)
+    _writable().set_startup(name, seconds or None)
     pools()
 
 
@@ -555,7 +561,7 @@ def ondemand_add(
     """Add an on-demand: a machine template to rent and a budget for renting it."""
     from etude.launch.records import Image, MachineTemplate, OnDemand
 
-    default().add_ondemand(
+    _writable().add_ondemand(
         OnDemand(
             name=name,
             template=MachineTemplate(
@@ -585,7 +591,7 @@ def ondemand_add(
 @kind(Kind.ask)
 def ondemand_max(name: str, maximum: int) -> None:
     """Change how many machines an on-demand may rent at once. Zero means only by hand."""
-    default().set_ondemand_max(name, maximum)
+    _writable().set_ondemand_max(name, maximum)
     ondemands()
 
 
@@ -593,7 +599,7 @@ def ondemand_max(name: str, maximum: int) -> None:
 @kind(Kind.ask)
 def ondemand_startup(name: str, seconds: StartupSeconds = 0) -> None:
     """Change the startup allowance for an on-demand's future machines."""
-    default().set_startup(name, seconds or None)
+    _writable().set_startup(name, seconds or None)
     ondemands()
 
 
@@ -615,7 +621,7 @@ def ondemand_image(
         if "@sha256:" in image
         else resolve_image(image, timeout=timeout or None)
     )
-    default().set_ondemand_image(name, selected)
+    _writable().set_ondemand_image(name, selected)
     print(selected.model_dump_json())
 
 
@@ -623,7 +629,7 @@ def ondemand_image(
 @kind(Kind.ask)
 def pool_off(name: str) -> None:
     """Stop sending new runs to a pool. What it holds finishes."""
-    default().turn_pool(name, off=True)
+    _writable().turn_pool(name, off=True)
     pools()
 
 
@@ -631,7 +637,7 @@ def pool_off(name: str) -> None:
 @kind(Kind.ask)
 def pool_on(name: str) -> None:
     """Send new runs to a pool again."""
-    default().turn_pool(name, off=False)
+    _writable().turn_pool(name, off=False)
     pools()
 
 
@@ -654,7 +660,7 @@ def machine_add(
     ] = None,
 ) -> None:
     """Add a machine you own, reached by SSH."""
-    default().add_machine(
+    _writable().add_machine(
         name,
         address,
         pool=pool,
@@ -706,7 +712,7 @@ def server_run() -> None:
     """Keep matching waiting runs to machines until stopped. Run this on the server."""
     from etude.launch.server import loop
 
-    loop(default())
+    loop(_writable())
 
 
 @app.command()

@@ -20,7 +20,7 @@ from typer.exceptions import TyperException
 
 from etude.errors import EtudeError, LauncherError, RetryRequested, sanitize
 from etude.launch import cli as launch_cli
-from etude.launch.commands import Kind, kind
+from etude.launch.commands import Kind, ProviderKind, kind
 from etude.train.cli import checkpoints, sync
 
 app = launch_cli.app
@@ -186,6 +186,8 @@ def _submit(
     from etude.controller.advance import advance, source_for
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
+    from etude.launch import client
+    from etude.launch.server import selected
     from etude.spec import Until
     from etude.storage import storage_from_uri
 
@@ -198,6 +200,8 @@ def _submit(
         raise LauncherError("--resume cannot be combined with --quote")
     if resume and watch is not None:
         raise LauncherError("--resume cannot be combined with --watch")
+    if not quote and not selected():
+        client.writable()
     storage = storage_from_uri(source_for(pool, rent, source))
     try:
         while True:
@@ -268,13 +272,24 @@ def run_experiment(
     pool: PoolOption = None,
     rent: RentOption = None,
     source: SourceOption = None,
+    gpu: Annotated[str | None, typer.Option(help="rent a GPU of this model")] = None,
+    spot: Annotated[bool, typer.Option(help="rent interruptible capacity")] = False,
+    provider: Annotated[
+        ProviderKind | None, typer.Option(help="only consider this rental provider")
+    ] = None,
+    quote: Annotated[
+        bool, typer.Option(help="show placement and planned cost without renting")
+    ] = False,
+    max_usd: Annotated[
+        str | None, typer.Option(help="set this experiment's first spending limit in dollars")
+    ] = None,
     experiment: ExperimentOption = None,
     retry_failed: RetryFailedOption = False,
     timeout: Annotated[float | None, typer.Option(help="stop waiting after SECONDS")] = None,
     open_: Annotated[bool, typer.Option("--open", help="show the report in the browser")] = False,
     help: FileHelp = False,
 ) -> None:
-    """Train, evaluate and write the report here or on a configured target."""
+    """Train, evaluate and write the report here or on another machine."""
     file = _experiment_file(ctx, file, help)
     # Entry points load only the command being run.
     if help:
@@ -295,6 +310,11 @@ def run_experiment(
             timeout=timeout,
             open_=open_,
             retry_failed=retry_failed,
+            gpu=gpu,
+            spot=spot,
+            provider=provider,
+            quote=quote,
+            max_usd=max_usd,
         )
     )
 

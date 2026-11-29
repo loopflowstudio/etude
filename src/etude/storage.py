@@ -271,8 +271,9 @@ class S3Storage:
         client: Any = None,
         cache: Cache | None = None,
         provider: Literal["s3", "r2"] = "s3",
+        region: str | None = None,
     ) -> None:
-        self.client = client or _client(provider)
+        self.client = client or _client(provider, region=region)
         self.bucket, self.provider = bucket, provider
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
         self.name = f"{provider}-{bucket}-{self.prefix.strip('/').replace('/', '-')}".rstrip("-")
@@ -612,7 +613,7 @@ class _Object:
             raise
 
 
-def _client(provider: Literal["s3", "r2"]) -> Any:
+def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
     try:
         # This cloud entry point loads its SDK; local tracking does not need it.
         import boto3  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
@@ -624,7 +625,7 @@ def _client(provider: Literal["s3", "r2"]) -> Any:
     timeout = socket_timeout()
     config = Config(connect_timeout=timeout, read_timeout=timeout, max_pool_connections=64)
     if provider == "s3":
-        return boto3.client("s3", config=config)
+        return boto3.client("s3", config=config, region_name=region)
     try:
         account, access, secret = (
             os.environ[name]
@@ -708,7 +709,7 @@ def run_directory(directory: Path | str | None, experiment: str, run: str) -> tu
     return base, root
 
 
-def storage_from_uri(uri: str | Path) -> Storage:
+def storage_from_uri(uri: str | Path, *, region: str | None = None) -> Storage:
     """`s3://bucket/prefix` or `r2://bucket/prefix` is a bucket; anything else is a directory.
 
     A directory may be a path or the `file://` URI that `DirectoryStorage.uri` prints.
@@ -718,7 +719,7 @@ def storage_from_uri(uri: str | Path) -> Storage:
     for provider in providers:
         if text.startswith(f"{provider}://"):
             bucket, _, prefix = text.removeprefix(f"{provider}://").partition("/")
-            return S3Storage(bucket, prefix, provider=provider)
+            return S3Storage(bucket, prefix, provider=provider, region=region)
     if text.startswith("file://"):
         parsed = urlsplit(text)
         if parsed.netloc not in ("", "localhost"):

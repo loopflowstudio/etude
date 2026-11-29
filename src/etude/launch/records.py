@@ -691,6 +691,25 @@ class ExperimentCeiling(Record):
         return ask == 0 or committed + ask <= self.max_usd
 
 
+def initial_ceiling(
+    experiment: str, requested: Decimal | None, stored: ExperimentCeiling | None
+) -> Decimal:
+    """The ceiling for automatic rentals. Only explicit limit commands may change it."""
+    command = f"etude limit set {experiment} --max-usd D"
+    if stored is not None:
+        if requested is not None and requested != stored.max_usd:
+            raise LauncherError(
+                f"{experiment}: --max-usd differs from the stored spending limit; run {command}"
+            )
+        return stored.max_usd
+    if requested is None:
+        raise LauncherError(
+            f"{experiment}: renting with --gpu requires a spending limit\n"
+            f"fix: pass --max-usd D or run {command}"
+        )
+    return requested
+
+
 class ExperimentLimit(ExperimentCeiling):
     """A spending ceiling with the commitments measured at read time."""
 

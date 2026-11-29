@@ -61,6 +61,7 @@ from etude.launch.records import (
     Storage,
     Supply,
     Target,
+    initial_ceiling,
 )
 from etude.launch.usage import Transfer
 from etude.records import RunRecord, RunWriter, Tally
@@ -887,6 +888,29 @@ class Database:
         return tuple(
             Storage.model_validate(dict(row)) for row in self._db.execute("SELECT * FROM storages")
         )
+
+    @contextmanager
+    def configuring_rental(
+        self,
+        storage: Storage,
+        account: Provider,
+        ondemand: OnDemand,
+        ceiling: ExperimentCeiling,
+    ) -> Iterator[None]:
+        """Store a chosen rental when its launch reserves funds, preserving concurrent edits."""
+        with self._together():
+            stored = self.limit(ceiling.experiment)
+            initial_ceiling(ceiling.experiment, ceiling.max_usd, stored)
+            self.add_storage(storage)
+            provider = self.find_provider(account.name)
+            if provider is None:
+                self.set_provider(account)
+            elif provider.kind != account.kind:
+                raise LauncherError(f"provider {account.name!r} has kind {provider.kind}")
+            self.add_ondemand(ondemand)
+            if stored is None:
+                self.set_limit(ceiling)
+            yield
 
     def _unnamed(self, name: str) -> None:
         """Pools and on-demands share one namespace, so a name refers to one supply."""
@@ -1845,27 +1869,34 @@ def _authorize_upgrade(state: Schema, development: bool, catalog: dict[str, str]
         )
 
 
-def upgrade(home: Path, *, timeout: float | None = None, development: bool = False) -> Upgrade:
+def upgrade(
+    home: Path,
+    *,
+    timeout: float | None = None,
+    development: bool = False,
+    initialize_only: bool = False,
+) -> Upgrade:
     """Explicitly initialize or advance local state; never schedule or contact a worker.
 
     Development permits unmerged SQL only in an empty fixture home. Existing
-    operational state requires packaged merged-frontier evidence.
+    operational state requires packaged merged-frontier evidence. An
+    initialize-only write leaves any existing schema for an explicit upgrade.
     """
     with limit_time(timeout):
         home = home.resolve()
         state = inspect(home)
         if state.problem:
             raise LauncherError(state.problem)
-        if not state.pending:
+        if not state.pending or (initialize_only and state.path.exists()):
             return Upgrade(path=state.path, backups=(), applied=(), floor=None)
         from_catalog = {} if development else _merged()
         _authorize_upgrade(state, development, from_catalog)
         home.mkdir(parents=True, exist_ok=True)
         with _upgrade_lock(home):
             state = inspect(home)
-            _authorize_upgrade(state, development, from_catalog)
-            if not state.pending:
+            if not state.pending or (initialize_only and state.path.exists()):
                 return Upgrade(path=state.path, backups=(), applied=(), floor=None)
+            _authorize_upgrade(state, development, from_catalog)
             backups: tuple[Path, ...] = ()
             exports: list[Path] = []
             path = state.path
