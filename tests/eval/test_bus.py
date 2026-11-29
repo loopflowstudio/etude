@@ -1670,25 +1670,45 @@ def test_play_barrier_runs_other_match_and_accepts_second_call_while_first_is_he
     assert calls_seen == 2
 
 
-def test_vectorized_example_uses_two_half_numpy_arrays_zero_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("tournament", "mode"), [("vector", "direct"), ("vector_shared", "shared")]
+)
+def test_vectorized_example_records_both_transports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tournament: str, mode: _Transport
 ) -> None:
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 16)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 8 * 1024**3)
+    monkeypatch.setattr("etude.eval.resources._detect_accelerator", lambda: "metal")
     wait_for_games(monkeypatch, processes=2)
-    eval_group = _load_example_group(Path("examples/vectorized.py"))
-    assert [result.played for result in hold_group(eval_group, directory=tmp_path)] == [8]
+    direct, shared = _load_example_group(Path("examples/vectorized.py")).evaluations
+    assert {match.key for match in direct.matches}.isdisjoint(match.key for match in shared.matches)
+    selected = direct if mode == "direct" else shared
+    (result,) = hold_group(EvalGroup(evaluations=(selected,)), directory=tmp_path)
+    assert result.played == 8
     artifacts = tmp_path / "vectorized/artifacts/agents"
     reports = [
         GameReport.model_validate_json(path.read_bytes()) for path in artifacts.glob("game-*.json")
     ]
     assert [report.matches for report in reports] == [4, 4]
+    batch_files = {path.name for path in artifacts.glob("batches*.json")}
+    assert batch_files == (
+        {f"batches-{report.pid}.json" for report in reports}
+        if mode == "direct"
+        else {"batches.json"}
+    )
     for report in reports:
-        assert report.tournaments == ("vector",)
+        assert report.tournaments == (tournament,)
+        assert report.inference == mode
         assert report.imports.heavy == ()
-        assert report.bus.arrays >= 2
+        assert report.bus.calls == report.bus.answers >= 2
         assert report.bus.arrays_copied == report.bus.copied_bytes == 0
-        assert report.bus.pickled == report.bus.wire_bytes == 0
+        assert report.bus.pickled == report.bus.fallback_calls == 0
+        if mode == "direct":
+            assert report.bus.arrays == report.bus.calls
+            assert report.bus.shared_bytes == report.bus.wire_bytes == 0
+        else:
+            assert report.bus.shared_bytes > 0
+            assert report.bus.wire_bytes > 0
 
 
 def test_unawaited_play_many_future_on_early_exit_emits_no_warning_and_unlocks(

@@ -39,11 +39,12 @@ failure recovery requires.
   process's held matches on each retry until the attempt limit.
   Tournaments that already finished or failed keep their status.
 - Under shared inference, each game process's anonymous shared-memory arena
-  counts against the container's RAM limit. Linux memfd segments use the
-  kernel's shared-memory mount, independent of Docker's `/dev/shm` size.
-  Allocation errors such as `ENOSPC` fall back to socket transport and count
-  toward `fallback_calls` in `artifacts/agents/game-{pid}.json`. The kernel may
-  kill a process when the container runs out of memory.
+  counts against the container's RAM limit. Linux memfd segments use no
+  space on Docker's `/dev/shm` mount. The game reuses free spans and keeps
+  the allocated segments until its agent connection closes. Allocation errors
+  such as `ENOSPC` fall back to socket transport and count toward
+  `fallback_calls` in `artifacts/agents/game-{pid}.json`. The kernel may kill
+  a process when the container runs out of memory.
 - Direct inference isolates loaded models on the inference thread, but a game
   module that defines `load` (or imports the same stateful module) still shares
   Python module globals with it inside one interpreter. The in-flight read-only
@@ -51,10 +52,10 @@ failure recovery requires.
   taken earlier from the same buffer or native pointers. In `play`, call-time
   locking covers `numpy.ndarray` objects immediately while mutable containers
   (`dict`, `list`, `bytearray`) snapshot when the zero-delay barrier flushes
-  (versus on call in `play_many`). In either mode, a model that retains an
-  input view past its reply keeps a read-only view that may see later calls'
-  bytes once its buffer or shared span is reused. Finish asynchronous reads
-  of borrowed inputs before returning from the forward, or take an owned copy.
+  (versus on call in `play_many`). Read-only model inputs are borrowed until
+  the forward returns. Finish asynchronous reads before returning, or take
+  an owned copy. A retained view may see later calls' bytes when its
+  buffer or shared span is reused.
 - A match must return rows to count as done. In `play`, caught `ForwardError`s
   still fail the match; in `play_many`, yield `(match, error)` for failed slots
   or let the error escape to fail held matches. An escaped checkpoint load

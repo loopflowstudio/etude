@@ -289,6 +289,11 @@ loading module. Direct game processes load through the same cache/eviction owner
 as shared inference and report failures to the parent even when play catches
 them. Loaders must honor their inference budget when configuring the library.
 Game processes that call shared inference keep one thread each.
+Both placements lend read-only input views until the forward returns.
+Finish asynchronous reads before returning or take an owned copy.
+Shared inference uses per-game-process arenas and private Unix control
+sockets. Linux memfd allocation counts against container RAM. Only the
+shared agent prints the `etude: agents: stopped` summary.
 `Agents.devices` declares loader capabilities in hardware terms (default
 `("cuda", "metal")`). Derive shared or direct inference from that declaration,
 detected hardware and the number of checkpoint game processes. Probe without

@@ -182,8 +182,10 @@ with evaluating(
   serialization. `wire_bytes` counts socket traffic and `shared_bytes` counts
   shared-memory payload, both across requests and replies. `fallback_calls`
   counts calls that used the socket for payloads after allocation refusal or
-  when a reply exceeded a learned reservation. `handoff_seconds` and
-  `round_trip_seconds` measure transfer work and elapsed request time.
+  when a reply exceeded a learned reservation. Cold replies that teach the
+  game a reservation size are routine socket traffic. `handoff_seconds`
+  measures game-side packing, submission and reply decode.
+  `round_trip_seconds` measures elapsed request time.
   Earlier reports load with defaults for the new fields. Reading newer reports
   requires a version that recognizes those fields.
   A game-thread import hook covers module load, wrapper loading and play
@@ -196,8 +198,7 @@ with evaluating(
   `artifacts/agents/batches.json`, respectively. Both retain the last complete
   append after an interrupted write. The shared agent closes its report on
   SIGTERM and gets up to two seconds within the run deadline for shutdown.
-  Both modes print `etude: agents: stopped` on shutdown. Etude chooses the
-  process count.
+  The shared agent prints `etude: agents: stopped` on shutdown.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
   loading the fewest checkpoints not yet used, then those reusing the most
@@ -403,15 +404,17 @@ later calls with `RetryRequested`.
 **Shared inference.** Each game process opens a `ShmForwardBus` on its first
 checkpoint assignment. The bus sends control frames over a non-blocking Unix
 socket and places array bytes in an anonymous arena. Linux preallocates
-sealed memfd segments with `posix_fallocate`. macOS unlinks POSIX shared
-memory immediately after opening it. The game announces each segment once
-with one `SCM_RIGHTS` descriptor attached to the first frame byte. The agent
-uses `recvmsg` for every read and keeps the mapping after closing the received
-descriptor.
+memfd segments with `posix_fallocate` and seals them against resizing. They
+count against the container's RAM and use no space on Docker's `/dev/shm`
+mount. macOS unlinks POSIX shared memory immediately after opening it.
+The game announces each segment once with one `SCM_RIGHTS` descriptor
+attached to the first frame byte. The agent uses `recvmsg` for every read
+and keeps the mapping after closing the received descriptor.
 
 Each call takes a span from a coalescing free list. New segments have a 2 MiB
 minimum and grow to the next power of two at or above twice the live and
-requested bytes. A span holds 64-byte-aligned inputs and a reply reservation
+requested bytes. The arena keeps allocated segments for the connection's
+lifetime. A span holds 64-byte-aligned inputs and a reply reservation
 learned from previous replies to the checkpoint, capped at 8 MiB per row and
 64 MiB per call. The game releases it after a matching reply, a failed
 submission or bus shutdown. Cancelling an await leaves the span in flight.
@@ -603,10 +606,11 @@ fails its call with `ForwardError`. The shared contract suite in
 ## Measuring CUDA evaluation
 
 Read `game-*.json` for inference mode, outcomes sent and shared-memory/fallback
-counts per game process, and `batches.json` for rows per forward and time spent
-waiting for requests.
+counts per game process. Read `batches.json` for shared inference or
+`batches-{pid}.json` for direct inference to count rows and forwards and
+inspect stage timings. CUDA copy time requires device-side measurement.
 `max_batch` defaults to 32 rows and bounds how much the agent process merges.
-An oversized pre-collated request runs alone.
+An oversized pre-collated request with opaque rows runs alone.
 
 Before fair-share grants, Manabot played the same 128-game float32 panel on
 one RTX 4090 through Etude's synchronous API and through `play_many` with

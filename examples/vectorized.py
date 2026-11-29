@@ -1,4 +1,4 @@
-"""Play variable-length matches with a pre-collated forward per step.
+"""Play variable-length matches with pre-collated forwards in both placements.
 
 ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 """
@@ -24,5 +24,15 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
             play_many=play_many,
             agents=Agents(load=load, devices=("cpu",), max_batch=4),
             max_hours=0.1,
-        )
+        ),
+        EvalJob(
+            tournament=Benchmark(
+                name="vector_shared",
+                environment=environment("vectorized"),
+                seatings=(Seating(name="self play", players=(model, model), games=8, base_seed=1),),
+            ),
+            play_many=play_many,
+            agents=Agents(load=load, max_batch=4),
+            max_hours=0.1,
+        ),
     ]

@@ -222,13 +222,27 @@ ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 ```text
 etude: agents: direct inference for vector (cpu-only loader); 2 game processes, slots requested by play_many (initial target_matches=4); ...
 etude: agents: shared inference for vector_shared (metal); 2 game processes, slots requested by play_many (initial target_matches=4); ...
-etude: agents: stopped; 1 checkpoints loaded, ...
+etude: agents: stopped; 1 checkpoints loaded, 19 rows in 8 batches, 0 segments still mapped
+eval vector: 8 new, 0 running, 0 failed, 8 played
+eval vector_shared: 8 new, 0 running, 0 failed, 8 played
 ```
 
-On an Apple Silicon Mac or a host with a visible NVIDIA GPU, the example's
-default-`devices` job uses shared inference with arrays in shared memory;
-inspect `artifacts/agents/game-*.json` for each process's `inference` mode and
-`bus` byte counts (`shared_bytes`, `wire_bytes`, `fallback_calls`).
+These lines came from a fresh run on an Apple M4 Max with native arm64
+Python. Each job retained eight match blocks and two game process reports.
+The command above writes the game and batch reports under
+`/tmp/vectorized/vectorized/artifacts/agents/`.
+
+| Tournament | Batch reports | `shared_bytes` | `wire_bytes` | `fallback_calls` |
+| --- | --- | ---: | ---: | ---: |
+| `vector` | Two `batches-{pid}.json` | 0 | 0 | 0 |
+| `vector_shared` | One `batches.json` | 240 | 2,813 | 0 |
+
+Each `game-{pid}.json` records that process's placement and byte counts.
+The example's loader computes with NumPy on the CPU. The default-device
+job exercises shared transport when a declared accelerator is detected and
+the host has room for multiple checkpoint game processes. Both jobs use
+direct inference on a CPU-only host. The jobs use distinct base seeds so
+both panels play. Use a fresh runs directory to replay them.
 
 Etude can run several copies of `play_many` in separate game processes. Each
 generator asks for matches from the same tournament queue. Etude plans one
@@ -371,15 +385,15 @@ the end of the event-loop turn.
 - **Shared-memory arrays on shared inference.** Each game process allocates an
   anonymous shared-memory arena (`memfd_create` on Linux, unlinked POSIX shared
   memory on macOS) and sends control messages over its private Unix socket.
-  Each call copies its input arrays once into the arena. Plain C-contiguous
-  arrays use typed descriptors and nested containers use pickle protocol 5
-  control bytes. The agent reads read-only views of the arena and writes replies
-  into a per-call reservation. The game copies those replies into owned writable
-  arrays. Segments grow geometrically and idle undersized segments retire,
-  keeping host memory proportional to in-flight calls. If allocation fails
-  with `ENOSPC`, the call travels in band over the socket.
-  Replies travel in band when they exceed their reservation or when a game
-  process receives its first reply for a checkpoint and learns the size.
+  Each call copies its input arrays into the arena. Plain numeric NumPy arrays,
+  including strided arrays, can use typed descriptors. Containers use pickle
+  protocol 5 with eligible array buffers in the arena. The agent borrows
+  read-only views until the forward returns and writes replies into per-call
+  reservations. The game copies those replies into owned writable arrays.
+  The arena reuses free spans and keeps its segments until the connection
+  closes. Allocation errors such as `ENOSPC` send the payload over the socket.
+  Replies also travel over the socket while the game learns their size, or
+  when they exceed a learned reservation.
 - **Read-only in flight.** In both `play` and `play_many`, Etude locks a writable
   NumPy input on the call and restores it after its last reply. If its base
   array is still in flight, the view stays locked until the base unlocks.
@@ -396,13 +410,12 @@ the end of the event-loop turn.
   buffer inside `load`.
 
 Each game process writes `artifacts/agents/game-{pid}.json` with its
-`inference` mode (`"direct"` or `"shared"`) and `bus` counts: `shared_bytes`
-(bidirectional shared-memory payload bytes), `wire_bytes` (bidirectional socket
-bytes), `fallback_calls` (calls whose inputs or reply went in band when shared
-memory or a reply reservation was unavailable), and `arrays_copied` (avoidable
-layout/conversion copies on direct inference, or the input copy into shared
-memory on shared inference). Both modes print an `etude: agents: stopped`
-summary to stderr on shutdown.
+`inference` mode (`"direct"` or `"shared"`) and its `bus` counts.
+`shared_bytes` measures arena payloads and `wire_bytes` measures socket
+traffic, both across requests and replies. `fallback_calls` counts allocation
+refusals and learned reservation overflows. `arrays_copied` measures game-side
+input layout or conversion copies. The shared agent prints
+an `etude: agents: stopped` summary to stderr on shutdown.
 
 ## Results and retry
 

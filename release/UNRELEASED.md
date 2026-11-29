@@ -174,9 +174,10 @@ Etude shares checkpoint inference across multiple checkpoint game processes
 on declared, detected NVIDIA or Apple Silicon hardware (native arm64 Python).
 Shared inference carries array payloads in per-process anonymous shared memory
 (`memfd_create` on Linux, unlinked POSIX shared memory on macOS) with a private
-Unix socket for control descriptors, copying each input once instead of
-pickling arrays across the socket and falling back in band on `ENOSPC` or
-oversized replies. Direct game processes cache their forwards on dedicated
+Unix socket for control descriptors. The agent borrows read-only input views
+until the forward returns. Allocation refusals and replies that exceed their
+reservation use the socket for payloads. Linux memfd allocations count toward
+container RAM. Direct game processes cache their forwards on dedicated
 inference threads and pass C-contiguous NumPy input arrays without copying.
 The forward returns one output per input, in order, independently of batch
 composition. Your game owns sampling, seeded from `match.seed`; player-record
@@ -235,13 +236,14 @@ match duration. Without a rental target, the run waits in the pool's queue
   pending while code-only tournaments continue. A checkpoint load or forward
   raising `RetryRequested` interrupts the group and marks its unfinished
   matches `retry=True`.
-- **A crashed game process fails only its held matches.** If a game process
+- **Sibling tournaments keep playing after a game process crash.** If a process
   dies during play, its held matches are recorded as `retry=True` while sibling
   game processes keep playing and the shared agent keeps its loaded checkpoints
-  warm. A crash with no held matches, or a second crash for a tournament without
-  a completed match since the previous crash, stops assigning that tournament
-  and marks its remaining pending matches `retry=True`. An agent process exit
-  still interrupts the group.
+  warm. An exit before the first match grant, or an exit of a replacement
+  before the tournament accepts another outcome, stops grants for that
+  tournament and marks its remaining pending matches `retry=True`.
+  Completed outcomes survive process loss. An agent process exit still
+  interrupts the group.
 - **Some failed matches are replayed without `--retry-failed`.** A match the
   machine failed rather than the game (unfinished at the run's time limit or
   SIGTERM, a failed delivery, a crashed game or agent process, or code that
@@ -254,11 +256,12 @@ Match records retain execution seconds for reports. Completed matches are
 sealed and offered to storage individually. Game processes write
 `artifacts/agents/game-{pid}.json` with `inference` (`"direct"` or `"shared"`),
 imports, matches and transport counts (including bidirectional `shared_bytes`
-and `fallback_calls`). Both direct and shared inference print an
-`etude: agents: stopped` summary on shutdown, and shared inference records batch
-rows, request counts and stage timings in `artifacts/agents/batches.json`. The
-loader selects its device, and `ETUDE_SCRATCH_DIR` supplies temporary fast
-scratch.
+and `wire_bytes`). `fallback_calls` counts allocation refusals and learned
+reservation overflows. Shared inference prints an `etude: agents: stopped`
+summary on shutdown. Batch rows, request counts and stage timings appear in
+`artifacts/agents/batches.json` for shared inference and `batches-{pid}.json`
+for each direct inference thread. The loader selects its device, and
+`ETUDE_SCRATCH_DIR` supplies temporary fast scratch.
 The CPU placement choice follows a frozen 64-game Small-checkpoint comparison
 on one 32-vCPU host. Direct Etude loading took 46.36 s (4,970 games/hour),
 shared loading with 2/4/7 agent processes took 89.00/72.70/66.67 s, and the raw
