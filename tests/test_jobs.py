@@ -37,6 +37,15 @@ from tests.launch.test_runpod_machines import cloud
 from tests.launch.test_worker_attempts import local
 from tests.train.tracking import open_run
 
+
+def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> None:
+    unnamed = EvalJob(play=play, vs=Code(name="fair"), games=1)
+    assert unnamed.tournament.name is None
+    assert unnamed.recorded("experiment").tournament.name == "experiment"
+    named = EvalJob(play=play, vs=Code(name="fair"), games=1, name="comparison")
+    assert named.recorded("experiment").tournament.name == "comparison"
+
+
 TRAIN = """
 from pydantic import BaseModel
 

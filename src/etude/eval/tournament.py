@@ -207,6 +207,7 @@ def _open_evaluation(
     storages: Sequence[Storage] = (),
     rollups: Sequence[Rollup] = (),
     resume: bool = False,
+    assigned: bool = True,
     progress: _Report | None = None,
 ) -> Iterator[EvalRun]:
     """Open the run once. A tournament also records the definition it will resume."""
@@ -227,6 +228,7 @@ def _open_evaluation(
         kind=KIND,
         directory=directory,
         resume=resume,
+        assigned=assigned,
     )
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
@@ -247,6 +249,7 @@ def _open_evaluation(
         experiment=experiment,
         environment=environment,
         matches=list(ordered(matches)),
+        assigned=assigned,
         progress=progress,
     )
     try:
@@ -287,6 +290,7 @@ def _open_play(
         storages=storages,
         progress=progress,
         resume=True,
+        assigned=progress is not None,
     ) as active:
         yield Playing(
             run=active,

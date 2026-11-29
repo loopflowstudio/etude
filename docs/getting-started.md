@@ -79,16 +79,17 @@ win_rate=0.484375 interval=(0.359375, 0.609375) played=64 reused=0
 win_rate=0.484375 interval=(0.359375, 0.609375) played=0 reused=64
 ```
 
-`experiment.train` assigns run addresses locally and skips finished runs with
-the same config. `arena.score` plays only missing matches in the game's
-environment and returns a `MatchScore`. See
+`experiment.train` resumes stopped stages on re-run and reuses finished
+stages. `arena.score` reuses delivered matches in the game's environment and
+returns a `MatchScore`. See
 [Owning the loop with Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena).
 
 ## Put the same file on one rental
 
 To run training and evaluation on a rented machine, add `training_jobs()` (with
 explicit seeds and time/dollar caps) and `max_usd` on `eval_jobs` to your
-`experiment.py`:
+`experiment.py`. Use the file stem as the job name so seed 0 can reuse the
+compact run from local training.
 
 ```python
 from decimal import Decimal
@@ -98,7 +99,7 @@ import etude
 
 def training_jobs() -> etude.TrainingJob[Config]:
     return etude.TrainingJob(
-        name="coin",
+        name="experiment",
         train=train,
         config=Config(),
         smoke=Config(updates=1),
@@ -119,27 +120,40 @@ uv run etude provider set runpod --kind runpod --storage demo
 uv run etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 \
     --max 1 --max-usd-per-hour 0.40
 uv run etude limit set experiment --max-usd 0.20
+```
+
+To reuse a local run, train this file before adding `training_jobs()`, then
+sync its runs directory to the configured bucket. Use a directory containing
+the runs you intend to upload.
+
+```sh
+uv run etude sync --directory "${ETUDE_TRACK_DIR:-$HOME/.etude/track}" --to s3://YOUR_BUCKET/etude/demo
+```
+
+Launch matches the compact `experiment` run by job name and seed. If it has
+no matching run in the source, it schedules `experiment/experiment@0`.
+
+```sh
 uv run etude launch experiment.py --rent demo-cpu --quote
 uv run etude launch experiment.py --rent demo-cpu
 uv run etude wait
 ```
 
 `limit set` stores the spending limit for the `experiment` label in the launcher
-database so it holds across both launches. Launch reconciles the declarations
-with retained results: it starts training when no checkpoint exists, then a
-later pass discovers the eval matches. Keep using the same experiment file and
-storage:
+database so it holds across both launches. A synced checkpoint lets the first
+launch schedule its eval matches. If the first launch trains a fresh run,
+launch again after that run finishes.
 
 ```sh
 uv run etude launch experiment.py --rent demo-cpu
 uv run etude wait
 uv run etude report experiment.py --source s3://YOUR_BUCKET/etude/demo --open
-uv run etude fetch experiment/coin@0 coin.json fetched
 ```
 
 Each `wait` returns once its runs are done and the machine rented for them is
-deleted, so the next launch can rent again under `--max 1`. `fetch` copies the
-checkpoint the training run published to `fetched/coin.json`.
+deleted, so the next launch can rent again under `--max 1`. If the rental
+trained the model, `uv run etude fetch experiment/experiment@0 coin.json fetched`
+copies its checkpoint to `fetched/coin.json`.
 
 A quote rents nothing: check offline first (`etude check`), quote before
 spending (`--quote`), then launch and wait. Dollar and time caps bound

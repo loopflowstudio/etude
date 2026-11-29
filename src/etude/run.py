@@ -383,6 +383,7 @@ def declare(
     inherited_clocks: Sequence[Clock] = (),
     directory: Path | str | None = None,
     resume: bool = False,
+    assigned: bool = True,
 ) -> Declared:
     """Claim a new run's `run.json`, or validate an explicitly resumed one.
 
@@ -392,8 +393,9 @@ def declare(
     is refused unless `resume`; its identity must match the first declaration.
     `config` given as text is kept byte for byte; a mapping is written as JSON.
     Inherited clocks seed a new child's axes without closing its resumed set.
+    A standalone run inside another attempt uses `assigned=False`.
     """
-    handed = os.environ
+    handed = os.environ if assigned else {}
     name = (run or handed.get("ETUDE_RUN") or secrets.token_hex(8)).removeprefix(experiment + "/")
     seed = int(handed["ETUDE_SEED"]) if "ETUDE_SEED" in handed else None
     address = run or handed.get("ETUDE_RUN_ADDRESS") or name
@@ -786,14 +788,17 @@ def _owning_folder(key: str, roots: Container[str]) -> str | None:
 
 
 def report_progress(
-    *, writer: RunWriter, clocks: dict[str, float], tally: Tally | None = None
+    *,
+    outputs: str | None,
+    writer: RunWriter,
+    clocks: dict[str, float],
+    tally: Tally | None = None,
 ) -> None:
     """Merge this writer into its allocation's report, also when it has no rows.
 
     The output directory belongs to one allocation. Locking it serializes
     concurrent contexts without adding another persistent file or store.
     """
-    outputs = os.environ.get("ETUDE_OUTPUT_DIR")
     if outputs is None:
         return
     descriptor = os.open(outputs, os.O_RDONLY)

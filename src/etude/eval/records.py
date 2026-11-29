@@ -1479,16 +1479,10 @@ def _trained(checkpoint: CheckpointRef) -> bool:
     return any(value > 0 for value in declared or checkpoint.at.values())
 
 
-class Benchmark(Record):
-    """Seatings a model's checkpoints are each held for, to follow it through training.
+class _Benchmark(Record):
+    """A benchmark declaration that may still need its experiment's name."""
 
-    Its seatings are every seating any of its eval runs was held with. A
-    seating of fixed players is held once, such as one checkpoint against an
-    earlier one, so an experiment can name the pairs it wants as checkpoints
-    appear and a batch hold plays those not yet played.
-    """
-
-    name: str = Field(min_length=1, max_length=200)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
     environment: Environment
     rollups: tuple[Rollup, ...] = Field(default=(), exclude_if=lambda rollups: not rollups)
     seatings: tuple[Seating, ...] = ()
@@ -1518,6 +1512,18 @@ class Benchmark(Record):
         if len({each.name for each in self.seatings}) != len(self.seatings):
             raise ValueError("duplicate_seating_name")
         return self
+
+
+class Benchmark(_Benchmark):
+    """Seatings a model's checkpoints are each held for, to follow it through training.
+
+    Its seatings are every seating any of its eval runs was held with. A
+    seating of fixed players is held once, such as one checkpoint against an
+    earlier one, so an experiment can name the pairs it wants as checkpoints
+    appear and a batch hold plays those not yet played.
+    """
+
+    name: str = Field(min_length=1, max_length=200)
 
 
 class RoundRobin(Record, Generic[_SeatingConfig]):

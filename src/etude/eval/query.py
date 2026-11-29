@@ -1903,6 +1903,14 @@ def _score_matches(
     """Seat zero's estimate for the exact rows chosen by environment discovery."""
     _score_columns(table, value, per)
     per_expr = f'r."{per}"' if per else "1"
+    columns = {name for name, *_ in db.execute(f'describe "{table}"').fetchall()}
+    seat = "r.seat = 0" if "seat" in columns else "false"
+    group = (
+        'exists (select 1 from "groups" g where g.run = r.run and g.match = r.match'
+        ' and g."group" = r."group" and g.seat = 0)'
+        if "group" in columns
+        else "false"
+    )
     totals = db.execute(
         f"""
         with selected as (
@@ -1911,7 +1919,7 @@ def _score_matches(
         select r.match, sum(cast(r."{value}" as DOUBLE)),
             coalesce(sum(cast({per_expr} as DOUBLE)), 0)
         from "{table}" r join selected using (run, match)
-        where r.seat = 0 and r."{value}" is not null
+        where ({seat} or {group}) and r."{value}" is not null
         group by r.match
         """,
         [list(matches), list(matches.values())],

@@ -12,8 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
         "Agents Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
-        "Code Estimate EvalJob Experiment ExperimentState Forward ForwardError Match MatchScore MatchStream ModelForward "
-        "Record Report Result RetryRequested RoundRobin Score Seating Stopped Tables TrainingJob "
+        "Code Composition Environment Estimate EvalJob Experiment ExperimentState Forward ForwardError "
+        "Match MatchScore MatchStream ModelForward Record Report Result RetryRequested RoundRobin "
+        "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
         "Until checkpoint_player compare compose continue_from environment statsdb track".split()
     ),
     "etude.controller.inline": ("Experiment", "Arena", "MatchScore"),

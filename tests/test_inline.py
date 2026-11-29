@@ -1,6 +1,8 @@
 """Local experiment recipes, explicit games, and reuse of delivered matches."""
 
-from collections.abc import Sequence
+import runpy
+import signal
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -11,7 +13,9 @@ import etude
 from etude.errors import EtudeError, LauncherError
 from etude.eval.game import Play
 from etude.eval.tournament import evaluating
+from etude.records import RunRecord
 from etude.storage import DirectoryStorage
+from etude.train.tracking import TrainingRun
 from tests.run.storage import MeasuredStorage
 
 
@@ -25,6 +29,7 @@ class Updates(BaseModel):
 
 class Rules(BaseModel, frozen=True):
     fail_if_present: str = ""
+    retryable: bool = False
 
 
 def one(inputs: list[object]) -> list[object]:
@@ -37,9 +42,15 @@ def zero(inputs: list[object]) -> list[object]:
 
 async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
     if match.config.fail_if_present and Path(match.config.fail_if_present).is_file():
+        if match.config.retryable:
+            raise etude.RetryRequested("deliberate game error")
         raise ValueError("deliberate game error")
     left, right = [int(str(await agent.one(None))) for agent in agents]
     return {"scores": [{"seat": 0, "won": left > right}, {"seat": 1, "won": right > left}]}
+
+
+async def play_group(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
+    return {"scores": [{"group": "all", "won": 1, "rounds": 4}]}
 
 
 MEASURE = etude.Score(table="scores", value="won")
@@ -73,6 +84,9 @@ def test_experiment_trains_in_process_and_reuses_finished_runs(tmp_path: Path) -
     assert second.final.ref.path.read_text() == "7"
     assert second.stored is not None
     assert second.stored.file is not None and second.stored.file.start == first.final.key
+    assert experiment.train(next_stage, TrainingConfig(value=5), start=first.final) == second
+    with pytest.raises(EtudeError, match="give start= with the original checkpoint"):
+        experiment.train(next_stage, TrainingConfig(value=5))
 
     assert experiment.train(train, TrainingConfig(), seed=3).final == first.final
     assert called == [2]
@@ -84,23 +98,63 @@ def test_experiment_trains_in_process_and_reuses_finished_runs(tmp_path: Path) -
         experiment.train(train, TrainingConfig(value=8), seed=3)
 
 
-def test_experiment_requires_explicit_resume_after_stopping(tmp_path: Path) -> None:
-    experiment = etude.Experiment("stops", directory=tmp_path)
-    stopped = False
+def test_curriculum_resumes_after_ctrl_c_and_starts_its_second_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    monkeypatch.syspath_prepend(str(examples))
+    monkeypatch.setenv("ETUDE_TRACK_DIR", str(tmp_path))
+    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
+    original_save = TrainingRun.save
+    stage1_steps: list[float] = []
+
+    def save(
+        run: TrainingRun,
+        export: Callable[[Path], None] | None = None,
+        *,
+        name: str | None = None,
+    ) -> None:
+        original_save(run, export, name=name)
+        if run.name == "stage1@0":
+            step = run.at("updates")
+            stage1_steps.append(step)
+            if step == 2:
+                signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(TrainingRun, "save", save)
+    script = str(examples / "curriculum.py")
+    with pytest.raises(etude.Stopped):
+        runpy.run_path(script, run_name="__main__")
+    (first,) = etude.Experiment("coin", directory=tmp_path).state().runs
+    assert first.address == "coin/stage1@0" and first.state == "stopped"
+
+    runpy.run_path(script, run_name="__main__")
+    assert "played=64 reused=0" in capsys.readouterr().out
+    stage1, stage2 = etude.Experiment("coin", directory=tmp_path).state().runs
+    assert stage1.state == stage2.state == "finished"
+    assert stage1.final is not None and stage2.final is not None
+    assert stage1.final.at["updates"] == 20 and stage2.final.at["updates"] == 40
+    assert stage1_steps == list(range(1, 21))
+
+
+def test_experiment_resume_can_start_a_new_run_and_recover_a_failed_run(tmp_path: Path) -> None:
+    experiment = etude.Experiment("failed", directory=tmp_path)
+    failed = False
 
     def train(config: TrainingConfig) -> None:
-        nonlocal stopped
+        nonlocal failed
         with etude.track(config=config):
-            if not stopped:
-                stopped = True
-                raise etude.Stopped()
+            if not failed:
+                failed = True
+                raise ValueError("recipe error")
 
-    with pytest.raises(etude.Stopped):
+    with pytest.raises(ValueError, match="recipe error"):
         experiment.train(train, TrainingConfig())
-    assert experiment.state().run("train@0").state == "stopped"
+    assert experiment.state().run("train@0").state == "failed"
     with pytest.raises(EtudeError, match="resume=True"):
         experiment.train(train, TrainingConfig())
     assert experiment.train(train, TrainingConfig(), resume=True).state == "finished"
+    assert experiment.train(train, TrainingConfig(), seed=1, resume=True).state == "finished"
 
 
 def test_experiment_resumes_a_finished_run_to_a_later_absolute_target(tmp_path: Path) -> None:
@@ -147,14 +201,29 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
     )
 
     # A score inside a training attempt must write an independent eval run.
+    outputs = tmp_path / "results"
+    outputs.mkdir()
+
     def train(config: TrainingConfig) -> None:
-        with etude.track(config=config):
-            assert arena.score(ONE, vs=(ZERO, ONE)) == etude.MatchScore(
-                value=0.5, interval=(0, 1), matches=2, played=1, reused=1
-            )
+        with monkeypatch.context() as env:
+            env.setenv("ETUDE_OUTPUT_DIR", str(outputs))
+            env.setenv("ETUDE_ATTEMPT", "training-attempt")
+            env.setenv("ETUDE_JOB", "training-job")
+            env.setenv("ETUDE_START", "training-checkpoint")
+            with etude.track(config=config) as run:
+                declaration = run.files.root / "run.json"
+                progress = outputs / "etude-result.json"
+                stored = declaration.read_bytes(), progress.read_bytes()
+                assert arena.score(ONE, vs=(ZERO, ONE)) == etude.MatchScore(
+                    value=0.5, interval=(0, 1), matches=2, played=1, reused=1
+                )
+                assert (declaration.read_bytes(), progress.read_bytes()) == stored
 
     training = experiment.train(train, TrainingConfig(), seed=4)
     assert training.state == "finished"
+    (eval_file,) = (tmp_path / "pairs").glob("arena-*/run.json")
+    record = RunRecord.model_validate_json(eval_file.read_bytes())
+    assert record.job is record.job_name is record.seed is record.start is None
     game_reports = set((tmp_path / "pairs" / "artifacts" / "agents").glob("game-*.json"))
     assert len(game_reports) == 1
     assert arena.score(ONE, vs=ONE) == etude.MatchScore(
@@ -168,23 +237,40 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
         assert db.sql("select count(*) from runs where tournament is null").fetchone() == (1,)
 
 
-def test_arena_retains_and_retries_a_game_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retryable", [False, True])
+def test_arena_retains_and_retries_a_game_failure(tmp_path: Path, retryable: bool) -> None:
     gate = tmp_path / "fail"
     gate.touch()
-    config = Rules(fail_if_present=str(gate))
+    config = Rules(fail_if_present=str(gate), retryable=retryable)
 
     experiment = etude.Experiment("broken", directory=tmp_path / "runs")
     arena = experiment.arena(play=play, config=config, measure=MEASURE, games=1)
-    with pytest.raises(EtudeError, match="1 failed: .*deliberate game error"):
+    with pytest.raises(
+        etude.RetryRequested if retryable else EtudeError, match="deliberate game error"
+    ):
         arena.score(ONE, vs=ZERO)
     gate.unlink()
 
     reopened = etude.Experiment("broken", directory=experiment.directory)
     arena = reopened.arena(play=play, config=config, measure=MEASURE, games=1)
-    with pytest.raises(EtudeError, match="1 failed: .*deliberate game error"):
-        arena.score(ONE, vs=ZERO)
-    assert arena.score(ONE, vs=ZERO, retry_failed=True).played == 1
+    if not retryable:
+        with pytest.raises(EtudeError, match="1 failed: .*deliberate game error"):
+            arena.score(ONE, vs=ZERO)
+    assert arena.score(ONE, vs=ZERO, retry_failed=not retryable).played == 1
     assert arena.score(ONE, vs=ZERO).reused == 1
+
+
+def test_arena_accepts_a_per_call_measure_for_group_rows(tmp_path: Path) -> None:
+    experiment = etude.Experiment("groups", directory=tmp_path)
+    arena = experiment.arena(play=play_group, games=2)
+    with pytest.raises(ValueError, match="give measure="):
+        arena.score(ONE, vs=ZERO)
+    assert not list(tmp_path.iterdir())
+    measure = etude.Score(table="scores", value="won", per="rounds")
+    assert arena.score(ONE, vs=ZERO, measure=measure) == etude.MatchScore(
+        value=0.25, interval=(0.25, 0.25), matches=2, played=2, reused=0
+    )
+    assert arena.score(ONE, vs=ZERO, measure=MEASURE).value == 1
 
 
 def test_arena_refuses_a_notebook_cell_before_playing(tmp_path: Path) -> None:

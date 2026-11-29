@@ -1103,7 +1103,11 @@ class TrainingRun(Run):
         logged on each clock. It is progress only: checkpoints are this
         run's records, never the launcher's.
         """
-        report_progress(writer=self._writer_record, clocks=dict(self._high))
+        report_progress(
+            outputs=os.environ.get("ETUDE_OUTPUT_DIR"),
+            writer=self._writer_record,
+            clocks=dict(self._high),
+        )
 
     def _stored(self, row: _Row, columns: tuple[str, ...]) -> LoggedRow:
         """A logged row as its clock values and everything else, ready to store."""

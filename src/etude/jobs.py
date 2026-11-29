@@ -66,6 +66,7 @@ from etude.eval.records import (
     Seat,
     Seating,
     TournamentRun,
+    _Benchmark,
     as_seat,
     assemble,
     code_functions,
@@ -670,7 +671,7 @@ class EvalJob(Job):
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
     play_many: PlayMany | None = Field(default=None, exclude=True)
-    tournament: Benchmark | RoundRobin = Field(exclude=True)
+    tournament: Benchmark | RoundRobin | _Benchmark = Field(exclude=True)
     checkpoint: CheckpointRecord | Input | None = Field(default=None, exclude=True)
     checkpoints: Sequence[CheckpointRecord] = Field(default=(), exclude=True)
     enter: Sequence[Player] = Field(default=(), exclude=True)
@@ -724,14 +725,14 @@ class EvalJob(Job):
             value.get("config")
         )
         function = Function.named(game)
-        name = value.get("name") or ""
+        name = value.get("name")
         selected: tuple[Opponent, ...] = (
             tuple(opponents)
             if isinstance(opponents, Sequence) and not isinstance(opponents, (str, bytes))
             else (opponents,)
         )
-        benchmark = Benchmark(
-            name=name or function.module,
+        benchmark = _Benchmark(
+            name=name,
             environment=environment(function.module),
             seatings=_seatings(
                 tuple(as_seat(player) for player in selected),
@@ -743,8 +744,6 @@ class EvalJob(Job):
         return {
             **{key: item for key, item in value.items() if key not in short},
             "tournament": benchmark,
-            # An unnamed benchmark takes the experiment's name when it is bound.
-            "name": name,
         }
 
     @field_validator("tournament", mode="before")
@@ -764,7 +763,7 @@ class EvalJob(Job):
                 "EvalJob belongs to its file's experiment; use experiment= or policy= on a seat",
                 fix="remove experiment= from EvalJob",
             )
-        if "name" not in self.model_fields_set:
+        if self.tournament.name is not None:
             object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
         if not isinstance(self.tournament, RoundRobin) and self.enter:
@@ -806,7 +805,7 @@ class EvalJob(Job):
         return self
 
     def _players(self) -> tuple[Seat, ...]:
-        if isinstance(self.tournament, Benchmark):
+        if isinstance(self.tournament, _Benchmark):
             return tuple(
                 player for seating in self.tournament.seatings for player in seating.players
             )
@@ -823,8 +822,18 @@ class EvalJob(Job):
         elif isinstance(self.checkpoint, Input):
             refs = (_input_checkpoint(self.checkpoint),)
         tournament = self.tournament
-        if experiment and not self.name:
-            tournament = tournament.model_copy(update={"name": experiment})
+        if not isinstance(tournament, (Benchmark, RoundRobin)):
+            name = tournament.name or experiment
+            if not name:
+                raise LauncherError(
+                    "an unnamed EvalJob needs an experiment", fix='give name="eval"'
+                )
+            tournament = Benchmark(
+                name=name,
+                environment=tournament.environment,
+                seatings=tournament.seatings,
+                rollups=tournament.rollups,
+            )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
     def plain(self) -> Job:

@@ -62,8 +62,12 @@ reconciles every declaration with retained results and allocates machines; see
 script or notebook, call `etude.Experiment("experiment").train(train, Config(),
 job="base", seed=0)` (see
 [Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena)).
-Config and seed must agree when resuming a run. Changing the target with
-`--until` (or `until=`) preserves absolute coordinates.
+Re-run the script after Ctrl-C to pick up the stopped stage and proceed to the
+next one. For a failed stage pass `resume=True`. Config, seed and any
+`start=` checkpoint identify a script stage, including when it has already
+finished. Config and seed must also agree when resuming through
+`etude train --resume`. Changing the target with `--until` (or `until=`)
+preserves absolute coordinates.
 
 ## Carrying on
 

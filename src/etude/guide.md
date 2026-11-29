@@ -38,7 +38,9 @@ uv run etude report experiment.py --open
 - **Imperative scripts.** To own `main()` locally (curricula, self-play loops,
   notebooks), hold `experiment = etude.Experiment(name)` and
   `arena = experiment.arena(...)`, calling `experiment.train(...)` and
-  `arena.score(player, vs=...)` under `if __name__ == "__main__":`.
+  `arena.score(player, vs=...)` under `if __name__ == "__main__":`. Re-run
+  after Ctrl-C to resume the stopped stage. Pass `measure=` to the score or
+  set a default on the arena.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an
@@ -152,7 +154,7 @@ from decimal import Decimal
 
 def training_jobs() -> etude.TrainingJob[Config]:
     return etude.TrainingJob(
-        name="coin",
+        name="experiment",
         train=train,
         config=Config(),
         smoke=Config(updates=1),
@@ -172,4 +174,6 @@ uv run etude launch experiment.py --rent gpu
 uv run etude wait
 ```
 
-After training, repeat launch and wait to evaluate the published checkpoints.
+Launch can reuse seed 0 from the compact local `experiment` run once that
+run is in the launch source. Seed 1 trains independently. Repeat launch and
+wait to evaluate newly published checkpoints.

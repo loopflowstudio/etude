@@ -22,8 +22,11 @@ if TYPE_CHECKING:
     from etude.eval.records import CheckpointPlayer as CheckpointPlayer
     from etude.eval.records import CheckpointSlot as CheckpointSlot
     from etude.eval.records import Code as Code
+    from etude.eval.records import Composition as Composition
+    from etude.eval.records import Environment as Environment
     from etude.eval.records import Match as Match
     from etude.eval.records import RoundRobin as RoundRobin
+    from etude.eval.records import Seat as Seat
     from etude.eval.records import Seating as Seating
     from etude.eval.records import checkpoint_player as checkpoint_player
     from etude.eval.records import compose as compose
@@ -33,6 +36,7 @@ if TYPE_CHECKING:
     from etude.jobs import EvalJob as EvalJob
     from etude.jobs import ExperimentState as ExperimentState
     from etude.jobs import TrainingJob as TrainingJob
+    from etude.jobs import TrainingRunSummary as TrainingRunSummary
     from etude.jobs import continue_from as continue_from
     from etude.records import Record as Record
     from etude.report import Report as Report
@@ -50,6 +54,8 @@ __all__ = (
     "CheckpointRef",
     "CheckpointSlot",
     "Code",
+    "Composition",
+    "Environment",
     "Estimate",
     "EvalJob",
     "Experiment",
@@ -66,10 +72,12 @@ __all__ = (
     "RetryRequested",
     "RoundRobin",
     "Score",
+    "Seat",
     "Seating",
     "Stopped",
     "Tables",
     "TrainingJob",
+    "TrainingRunSummary",
     "Until",
     "checkpoint_player",
     "compare",
@@ -89,6 +97,8 @@ _EXPORTS = {
     "CheckpointRef": "etude.checkpoints",
     "CheckpointSlot": "etude.eval.records",
     "Code": "etude.eval.records",
+    "Composition": "etude.eval.records",
+    "Environment": "etude.eval.records",
     "Estimate": "etude.eval.query",
     "EvalJob": "etude.jobs",
     "Experiment": "etude.controller.inline",
@@ -105,10 +115,12 @@ _EXPORTS = {
     "RetryRequested": "etude.errors",
     "RoundRobin": "etude.eval.records",
     "Score": "etude.report",
+    "Seat": "etude.eval.records",
     "Seating": "etude.eval.records",
     "Stopped": "etude.stopping",
     "Tables": "etude.eval.result",
     "TrainingJob": "etude.jobs",
+    "TrainingRunSummary": "etude.jobs",
     "Until": "etude.spec",
     "checkpoint_player": "etude.eval.records",
     "compare": "etude.eval.query",

@@ -36,7 +36,7 @@ from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
-from etude.train.read import read_located
+from etude.train.read import RunData, read_located
 from etude.train.state import saved_states
 from etude.view_link import print_view
 
@@ -156,7 +156,7 @@ def _prepare(
     until: Until | None,
     seconds: float | None,
     directory: Path | None = None,
-    finished_ok: bool = False,
+    script: bool = False,
     known: bool = False,
     environment: tuple[Variable, ...] = (),
     inputs_directory: Path | None = None,
@@ -165,13 +165,14 @@ def _prepare(
 
     A known run that stored nothing here (a launch cancelled or lost before its
     first save) has no attempt to resume, so `resume` starts its first one.
+    Scripts also start absent runs, resume saved stops and reuse finished runs.
     """
     base, root = run_directory(directory, label, identity)
     address = run_address(identity, label)
     prior = RunFiles(root).run_file()
     kind = config_type(recipe)
     if resume and prior is None:
-        if not known:
+        if not (known or script):
             raise EtudeError("run_not_found", 404, detail=address)
         resume = False
     # Given fields change the declared config; an omitted config resumes the stored one.
@@ -188,30 +189,39 @@ def _prepare(
         try:
             validate_resume(prior, config=text, seed=seed)
         except EtudeError:
-            if finished_ok:
+            if script:
                 raise EtudeError(
                     "run_name_taken", detail=address, fix="choose a new job= or seed="
                 ) from None
             raise
         start = next((v.value for v in environment if v.name == "ETUDE_START"), None)
-        if finished_ok and start is not None and prior.start != start:
+        if script and prior.start != start:
+            if start is None:
+                raise EtudeError(
+                    "training_start_required",
+                    detail=f"{address}; give start= with the original checkpoint {prior.start}",
+                )
             raise EtudeError("run_name_taken", detail=address, fix="choose a new job= or seed=")
-        if resume or finished_ok:
-            target = _resume_target(base, root, prior, until=until)
+        if resume or script:
+            storage = DirectoryStorage(base)
+            prefix = root.relative_to(base).as_posix() + "/"
+            data = read_located(
+                storage,
+                LocatedRun(name=root.name, file=prior, folders=(prefix,)),
+                storage.keys(prefix),
+            )
+            target = _resume_target(data, root, prior, until=until)
             if isinstance(target, _Finished):
                 return target
             until = target
+            if script and data.stored_state == "stopped":
+                resume = True
         if not resume:
-            if finished_ok:
+            if script:
                 raise EtudeError(
                     "run_name_taken", detail=f"{address}; give resume=True to train it further"
                 )
             raise run_name_taken(address)
-        if finished_ok and prior.start is not None and start is None:
-            raise EtudeError(
-                "training_start_required",
-                detail=f"{address}; give start= with the original checkpoint {prior.start}",
-            )
     values = {
         **{v.name: v.value for v in environment},
         "ETUDE_EXPERIMENT": label,
@@ -364,7 +374,7 @@ def _print_outcome(address: str, experiment: str, *, stopped: bool) -> None:
 
 
 def _resume_target(
-    base: Path,
+    data: RunData,
     root: Path,
     prior: RunRecord,
     *,
@@ -375,13 +385,6 @@ def _resume_target(
     An omitted target is the stored one. A finished run resumes only
     towards a target beyond everything it has logged, saved or published.
     """
-    storage = DirectoryStorage(base)
-    prefix = root.relative_to(base).as_posix() + "/"
-    data = read_located(
-        storage,
-        LocatedRun(name=root.name, file=prior, folders=(prefix,)),
-        storage.keys(prefix),
-    )
     if until is None and data.writers and data.writers[-1].until is not None:
         until = Until.model_validate(data.writers[-1].until)
     if until is not None and until.clock not in {clock.name for clock in prior.clocks}:

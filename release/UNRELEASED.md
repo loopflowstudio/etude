@@ -47,10 +47,14 @@ if __name__ == "__main__":
     print(scored.value, scored.interval, scored.played, scored.reused)
 ```
 
-`Experiment.train` returns a finished run at the same address and config.
-`Arena.score` reuses delivered matches in the same environment and plays
-missing matches. Pass the original `start=` checkpoint when resuming a
-warm-started stage. See [the curriculum example](../examples/curriculum.py).
+`Experiment.train` resumes stopped stages on re-run and returns finished
+stages at the same identity. Supply the original `start=` checkpoint when
+resuming or reusing a warm-started stage. Use `resume=True` for failed stages.
+`Arena.score` reuses delivered matches in the same environment and replays
+retryable failures. Give `measure=` per call or set a default on the arena.
+`etude.TrainingRunSummary`, `etude.Environment`, `etude.Composition` and
+`etude.Seat` are available from the author import.
+See [the curriculum example](../examples/curriculum.py).
 
 ## One experiment-file model
 

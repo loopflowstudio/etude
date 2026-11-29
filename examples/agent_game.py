@@ -10,14 +10,13 @@ from typing import cast
 from pydantic import Field
 
 import etude
-from etude.eval.records import Seat
 from etude.records import ArtifactRef
 
 
 class Sampled(etude.Record):
     """The declared player: these fields, including temperature, define its identity."""
 
-    over: Seat
+    over: etude.Seat
     temperature: float = Field(default=1.0, gt=0, allow_inf_nan=False)
 
 

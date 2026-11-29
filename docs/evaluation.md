@@ -30,7 +30,8 @@ opponents), `games=`, optional `config=` (defaulting to the default instance of
 `name=` (defaulting to the experiment's name). It builds a `Benchmark` in
 `environment(<play's module>)` with one `(CheckpointSlot(), opponent)` seating
 per opponent. `state.checkpoints` lists every training run's checkpoints in run
-order.
+order. Give each short job a distinct `name=` when one declaration returns
+several tournaments. One job can take the experiment's name by default.
 
 Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
 custom seat orders, seating tags, a custom environment name, or a round robin:
@@ -113,11 +114,10 @@ new declarations use `config`.
 
 ```python
 import etude
-from etude.eval.records import Seat
 
 
 class Sampled(etude.Record):
-    over: Seat
+    over: etude.Seat
     temperature: float = 1.0
 
 
@@ -520,18 +520,18 @@ if __name__ == "__main__":
   or `etude.launch.client` for remote runs.
 - **`experiment.train(fn, config, *, seed=0, job=None, start=None, resume=False, until=None)`**
   assigns run address `NAME/JOB@SEED` (`job` defaults to `fn.__name__`) and
-  returns a `TrainingRunSummary`. A finished run with the same config is
-  returned without training again; a different config raises `run_name_taken`.
-  A stopped or failed run requires explicit `resume=True`, and Ctrl-C
-  propagates `etude.Stopped`. Pass `start=checkpoint` to hand a previous
-  checkpoint in as the `"start"` input (`run.input("start")`). Supply the
-  same checkpoint when resuming that stage.
+  returns an `etude.TrainingRunSummary`. Re-running the script resumes a
+  stopped run and reuses a finished run at the same address and config.
+  Ctrl-C propagates `etude.Stopped`. A failed run requires `resume=True`,
+  which also works when a stage starts for the first time. Pass
+  `start=checkpoint` to supply `run.input("start")`. Keep the same
+  checkpoint when resuming or reusing a warm-started stage.
 - **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
   **`experiment.db()`** opens the DuckDB match database reusing the
   experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
   installed by default for `.df()`.
-- **`experiment.arena(*, play=... | play_many=..., agents=..., measure=..., config=..., games=..., base_seed=0, environment=None)`**
-  binds the game and an `Environment` (default `etude.environment(<play's module>)`)
+- **`experiment.arena(*, play=... | play_many=..., agents=..., measure=None, config=..., games=..., base_seed=0, environment=None)`**
+  binds the game and an `etude.Environment` (default `etude.environment(<play's module>)`)
   to the experiment. `config` defaults to the default instance of `play`'s
   `Match[Rules]` annotation. The arena lists storage once and updates its
   in-memory index as it plays, so repeated calls do not re-list storage.
@@ -542,16 +542,17 @@ if __name__ == "__main__":
   delivered in that environment (including matches played by `Benchmark` or
   `RoundRobin` tournaments), plays only the missing matches in a standalone
   eval run, and returns `etude.MatchScore(value, interval, matches, played, reused)`
-  measuring seat 0 with a whole-match bootstrap interval. When nothing is new,
-  it returns with `played=0` without spawning game processes. If any requested
-  match failed, it raises with the failure count and first error; pass
-  `retry_failed=True` to replay failed matches. Because no tournament is
-  written, changing `vs` across iterations schedules only the exact pairings
-  requested and never causes a `seating_conflict`; results appear in
-  `etude report` under matches outside tournaments.
+  measuring seat 0 and groups that include it, with a whole-match bootstrap
+  interval. Pass `measure=` here or set a default when you create the arena.
+  When all matches are delivered, the call returns with `played=0` without
+  spawning game processes. It replays retryable failures automatically. For
+  other failures, it raises with the failure count and first error. Pass
+  `retry_failed=True` to replay those too. Changing `vs` across iterations
+  schedules the exact pairings requested. Results appear in `etude report`
+  under matches outside tournaments.
 - **Inside `with etude.track()`:** calling `arena.score` during a local training
-  run writes its own eval run rather than colliding with the training run's
-  `ETUDE_RUN`. Eval runs created inside a *launched* remote training job are
+  run writes a standalone eval run with its own identity and progress.
+  Eval runs created inside a *launched* remote training job are
   not delivered by the worker courier; see [limits](limits.md).
 - **Scripts and notebooks:** games run in fresh spawned processes, so guard
   `arena.score` under `if __name__ == "__main__":`. In a notebook or

@@ -144,7 +144,7 @@ class Experiment:
                 until=until,
                 seconds=None,
                 directory=self.directory,
-                finished_ok=True,
+                script=True,
                 environment=environment,
                 inputs_directory=inputs if start is not None else None,
             )
@@ -167,7 +167,7 @@ class Experiment:
         play: Play | None = None,
         play_many: PlayMany | None = None,
         agents: Agents | None = None,
-        measure: Score,
+        measure: Score | None = None,
         config: BaseModel | Mapping[str, object] | None = None,
         games: int,
         base_seed: int = 0,
@@ -200,7 +200,7 @@ class Arena:
         play: Function,
         streaming: bool,
         agents: AgentLoader,
-        measure: Score,
+        measure: Score | None,
         config: Config,
         games: int,
         base_seed: int,
@@ -228,6 +228,8 @@ class Arena:
         """Measure seat zero over exactly these opponents and seed indices."""
         count = self._games if games is None else _game_count(games)
         measurement = self._measure if measure is None else measure
+        if measurement is None:
+            raise ValueError("give measure= on arena.score() or experiment.arena()")
         _score_columns(measurement.table, measurement.value, measurement.per)
         subject = self._player(player)
         opponents = tuple(
@@ -245,9 +247,11 @@ class Arena:
         )
         results = self._experiment._evals.environment_results(self.environment.identity)
         plan = results.plan(matches)
-        if plan.failed and not retry_failed:
-            _raise_failed(results, plan.failed)
-        pending = tuple({match.key: match for match in (*plan.new, *plan.failed)}.values())
+        retry = {match.key for match in plan.retry}
+        failed = tuple(match for match in plan.failed if match.key not in retry)
+        if failed and not retry_failed:
+            _raise_failed(results, failed)
+        pending = (*plan.new, *failed)
         played = 0
         if pending:
             try:

@@ -167,7 +167,7 @@ def _evaluate(
     path = definition.file
     assert path is not None
     for job in runnable:
-        tournament = _tiny_tournament(job.tournament)
+        tournament = _tiny_tournament(job.recorded(experiment).tournament)
         tiny = job.model_copy(update={"tournament": tournament})
         recorded = tiny.recorded(experiment)
         pending = played(
