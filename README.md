@@ -5,12 +5,11 @@ Python on local, SSH or rented machines, keep results in your own storage,
 and resume unfinished work. You own the learning algorithm and game rules.
 
 ```sh
-uv add 'etude-sdk[eval]'                 # Python 3.12, in your project
-uv run etude check experiment.py         # validate declarations offline
-uv run etude train experiment.py         # your train(config), locally
-uv run etude eval experiment.py          # your play(match, agents), locally
-uv run etude report experiment.py --open
-uv run etude view experiment.py          # serve live runs, reports and machines
+uv add 'etude-sdk[eval]'                              # Python 3.12, in your project
+uv run etude check experiment.py                      # validate declarations offline
+uv run etude run experiment.py --open                 # train, eval and report locally
+uv run etude run experiment.py --gpu L4 --max-usd 2   # same file on a rented GPU
+uv run etude view experiment.py                       # serve live runs, reports and machines
 ```
 
 The smallest training file (`experiment.py`) is:
@@ -34,8 +33,8 @@ Replace the logged example with your learning step. Etude supplies identity,
 checkpoints, deterministic match seeds and storage; your code supplies models
 and games.
 
-Leave the view running in one terminal. In another, `etude train` prints a link
-to the run's curves, config and checkpoints.
+Leave the view running in one terminal. In another, `etude run` (or `etude train`)
+prints a link to the run's curves, config and checkpoints.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),

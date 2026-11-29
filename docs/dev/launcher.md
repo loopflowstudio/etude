@@ -282,10 +282,13 @@ etude database upgrade
 etude status
 ```
 
-Package installation and database upgrade are separate actions. Reads and ordinary
-library opens never initialize, migrate or select a different database. All
-compatible clients and experiments share `$ETUDE_HOME/launcher.sqlite` (default
-`~/.etude`). Workers and their deadline guardians keep running during an upgrade.
+Package installation and database upgrade are separate actions. Reads never
+create a database; ordinary opens never migrate or select a different database;
+a write command (`run` with a launched target, `limit set`, `storage add`,
+`provider set`, `ondemand add`, `pool add`, `launch`, `queue`) may create an
+absent `launcher.sqlite`. All compatible clients and experiments share
+`$ETUDE_HOME/launcher.sqlite` (default `~/.etude`). Workers and their deadline
+guardians keep running during an upgrade.
 
 `database status` reads local schema evidence without credentials, network or
 record changes. SQLite provides a consistent snapshot of committed data, including
@@ -1056,7 +1059,7 @@ loop's last pass and prints when that was (`last loop: ...`); run `etude wait` o
 | --- | --- | --- | --- |
 | Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `server`, `usage`, `limits` | database only | immediate answer with freshness |
 | Ask | `queue`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `limit set`, `limit unset`, `default`, `machine add`, `provider set`, `storage add` | database only | recorded intent and an id where applicable |
-| Wait | `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
+| Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
 
 Server selection mutations are asks. `worker` and `server run` are waits
 because they deliberately execute long-lived loops; they retain their existing
@@ -1077,7 +1080,11 @@ directory, and needs no provider key, launcher database or network; `--seconds`
 is its optional limit. `queue --smoke` and
 `launch --smoke` run it first, on this computer. `view` is a wait because it
 reads buckets and serves HTTP until interrupted; it advances nothing, rents
-nothing, never migrates the database and needs no provider key.
+nothing, never migrates the database and needs no provider key. `run` is a wait
+that runs in process on this computer with no target flags (needing no database,
+key, git or network), or observes, probes when renting, advances passes, streams
+retained logs and waits for rented machines to be deleted on `--gpu`, `--rent`
+or `--pool` (bounded by `--timeout`).
 
 The full expectation also gives external work to the scheduler loop, makes asks
 safe to repeat with caller-chosen identities, restricts waits to watching, bounds

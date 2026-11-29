@@ -2,6 +2,50 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## One streaming command: `etude run`
+
+```sh
+uv run etude run examples/prototype.py --open
+
+export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+uv run etude run experiment.py --gpu L4 --quote
+uv run etude run experiment.py --gpu L4 --max-usd 2
+```
+
+`etude run FILE.py` trains, evaluates and writes the experiment report in one
+command. With no target flags it runs in process on this computer with no
+database, keys, git or network. With `--gpu NAME` it probes providers whose
+credentials are in the environment (`T4`, `L4`, `A10`, `3090`, `4090`, `5090`,
+`L40S`, `A100`, `H100`, with optional `--spot` and `--provider KIND`), picks
+the cheapest rentable offer, persists only the winning storage/provider/on-demand
+configuration (`max_machines=1`), streams `ADDRESS | line` job output and status
+changes, queues eval passes as checkpoints land, rewrites the report and waits
+until every rented machine reads `deleted`. `--rent NAME` and `--pool NAME` run
+the same loop against hand-configured targets.
+
+- **Observe first.** Re-running a finished experiment writes the report and
+  exits `0` without calling any provider; re-running while runs are standing
+  re-attaches without probing or renting.
+- **Stopping and exit codes.** Ctrl-C cancels only runs submitted by the
+  current invocation and waits for their machines to be deleted; standing work
+  is left running with the re-attach command. `--detach` returns after the
+  first pass; `--timeout SECONDS` bounds the whole invocation without
+  cancelling. Exit status `75` marks work still remaining (local saved stop,
+  `--timeout`, `--detach`, or Ctrl-C on re-attached work).
+- **Initial spending limit on `run`.** `--gpu` requires an experiment spending
+  limit. When none is stored, `etude run --max-usd D` stores that initial
+  limit; when one is stored, an equal value is accepted and a different value
+  is refused with the `etude limit set` message. Shell permission rules gating
+  `etude limit set` must gate `etude run --max-usd` too. `launch` and `queue`
+  still refuse `--max-usd`.
+- **Automatic initial database creation.** Any write command (`run` with a
+  launched target, `limit set`, `storage add`, `provider set`, `ondemand add`,
+  `pool add`, `launch`, `queue`) creates a missing `launcher.sqlite`
+  automatically. Reads never create a database, and existing databases still
+  require an explicit `etude database upgrade`.
+- **`examples/prototype.py` job budgets.** Each job's `max_usd` is raised from
+  `$0.10` to `$0.50` so it covers setup on a rented L4.
+
 ## One experiment-file model
 
 An experiment file declares its work in three functions with fixed names, and

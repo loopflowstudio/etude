@@ -5,12 +5,14 @@ experiment on one rented machine.
 
 From this repository checkout, run:
 
-```sh
-uv sync
-uv run etude check examples/prototype.py
-uv run etude train examples/prototype.py
-uv run etude eval examples/prototype.py
-uv run etude report examples/prototype.py --open
+```text
+$ uv sync
+$ uv run etude check examples/prototype.py
+$ uv run etude run examples/prototype.py --open
+prototype/coin@0
+... training output ...
+eval prediction: 8 new, 0 running, 0 failed, 8 played
+report: ~/.etude/track/reports/prototype.html
 ```
 
 [`examples/prototype.py`](../examples/prototype.py) is the complete experiment.
@@ -29,9 +31,11 @@ The file defines `training_jobs()` (training config and independent run seeds),
 (the displayed score). The actual work lives in `train(config)`,
 `play(match, agents)`, `load(checkpoint)` and `build(player, leaves)`.
 
-`etude train` calls training; `etude eval` reads its saved checkpoints and
-calls play. Run eval again to skip delivered matches. Increase the seating's
-`games` to add seed indices without replaying its prefix.
+`etude run` calls training, reads its saved checkpoints to call play, and
+writes the report (or run `etude train`, `etude eval` and `etude report` one
+at a time). Run it again to skip completed runs and delivered matches.
+Increase the seating's `games` to add seed indices without replaying its
+prefix.
 
 `track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable
@@ -46,45 +50,55 @@ baseline. See [evaluation](evaluation.md) for wrappers and model libraries.
 
 ## Put the same file on one rental
 
-First configure your own bucket and inject provider/bucket credentials through
+Export your bucket URI in `ETUDE_SOURCE` and inject a provider key (for example
+`RUNPOD_API_KEY`, `VAST_API_KEY`, or `AWS_*`) and bucket credentials through
 your secret store. Substitute your bucket name below; the prototype already
-caps each job at $0.10 and 0.01 hours. These commands can spend money.
+caps each job at $0.50 and 0.01 hours. Quotes rent nothing; the second command
+can spend money.
 
-```sh
-uv run etude database upgrade
-uv run etude storage add demo --bucket YOUR_BUCKET --prefix etude/demo --provider s3 --region us-west-2
-uv run etude provider set runpod --kind runpod --storage demo
-uv run etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 \
-    --max 1 --max-usd-per-hour 0.40
-uv run etude limit set prototype --max-usd 0.20
-uv run etude launch examples/prototype.py --rent demo-cpu --quote
-uv run etude launch examples/prototype.py --rent demo-cpu
-uv run etude wait
+```text
+$ export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+$ uv run etude run examples/prototype.py --gpu L4 --quote
+$ uv run etude run examples/prototype.py --gpu L4 --max-usd 2 --open
+gpu L4
+  runpod  NVIDIA L4  $0.43/hour  rentable now
+  ec2     L4         $0.8226/hour  rentable now
+  vast    no key: VAST_API_KEY is not set
+renting from runpod at $0.43/hour; records in s3://YOUR_BUCKET/etude/demo
+prototype: limited to $2.00; $0.00 committed
+prototype/coin@0  new, running
+prototype/coin@0 | ... job output as it arrives ...
+prototype/coin@0  running, steps 20, ~$0.04, machine runpod-l4-41840a01c3b1
+prototype/coin@0  finished
+eval prediction: 8 new, 0 running, 0 failed, queued prototype/evals-a1b2c3d4e5f6
+...
+report: reports/prototype.html
+prototype: done; $0.14 of $2.00 committed; machines deleted
 ```
 
-`limit set` stores the spending limit for the `prototype` experiment label in
-the launcher database so it holds across both launches. Launch reconciles the
-declarations with retained results: it starts training when no checkpoint
-exists, then a later pass discovers the eval matches. Keep using the same
-experiment file and storage:
+`etude run --gpu L4` checks each provider whose key is in the environment,
+picks the cheapest rentable offer, and creates the local launcher database,
+storage, provider and one-machine on-demand configuration for the winner.
+`--max-usd` sets the `prototype` experiment's initial spending limit when none
+is stored; to change a stored limit later, use `etude limit set`.
+
+While attached, `etude run` streams job output, queues eval matches as
+checkpoints land, rewrites the report, and waits until every machine rented
+for its runs reads `deleted`. Press Ctrl-C to cancel runs this invocation
+started and wait for their machines to be deleted, or pass `--detach` to submit
+the first pass and come back later with the printed command. Running the same
+command again after completion does nothing new, calls no provider, writes the
+report and exits `0`.
+
+Fetch the published checkpoint to inspect it locally:
 
 ```sh
-uv run etude launch examples/prototype.py --rent demo-cpu
-uv run etude wait
-uv run etude report examples/prototype.py --source s3://YOUR_BUCKET/etude/demo --open
 uv run etude fetch prototype/coin@0 coin.json fetched
 ```
 
-Each `wait` returns once its runs are done and the machine rented for them is
-deleted, so the next launch can rent again under `--max 1`. `fetch` copies the
-checkpoint the training run published to `fetched/coin.json`.
-
-A quote rents nothing: check offline first (`etude check`), quote before
-spending (`--quote`), then launch and wait. Dollar and time caps bound
-admission, not the provider's final bill. [The launcher guide](launcher.md)
-explains `check`, storage, credentials, owned machines and cancellation;
-[limits](limits.md) lists the sharp edges.
-
-For a bounded wait from Python, call `etude.launch.client.wait(timeout=120)`;
-the CLI `etude wait` waits until its selected runs finish and their rented
-machines are deleted.
+Check offline first (`etude check`), quote before spending (`--quote`), then
+run with a spending limit. Dollar and time caps bound admission, not the
+provider's final bill. [The launcher guide](launcher.md) explains canonical GPU
+names, `--spot`, `--timeout`, configuring pools and on-demands by hand,
+explicit `launch`/`queue`/`wait`, and cancellation; [limits](limits.md) lists
+the sharp edges.

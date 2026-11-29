@@ -12,8 +12,10 @@ failure recovery requires.
   delivered save. Etude cannot recover files that never left a destroyed disk.
 - A spot machine can be taken back at any moment and gives no time to save.
   Each loss is retried without counting toward `max_attempts`; only the run's
-  hours and dollars end a spot run that never reaches a save. Etude does not
-  fall back from spot to the standard price or to another provider.
+  hours and dollars end a spot run that never reaches a save. `etude run --gpu`
+  picks the cheapest rentable provider once before renting; Etude does not fall
+  back from spot to the standard price or fail over to another provider after a
+  create refusal or spot loss.
 - Successful matches are reused by identity within one experiment and
   environment. A game/API call can execute again after process loss before
   its result was retained. External side effects need your own idempotency;
@@ -61,14 +63,18 @@ failure recovery requires.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2
   bucket) pays AWS for that transfer, outside the quote.
-  An experiment spending limit (`etude limit set`) bounds paid runs under that
+  An experiment spending limit (`etude limit set`, or initial
+  `etude run --max-usd`) bounds paid runs under that
   label within one launcher database (this computer, or clients sharing one
   `etude server`). Owned-pool launches add no commitment. Unlabelled runs,
   idle time on hand-rented machines (`etude rent`), and runs in other databases
   fall outside the limit. A limit spanning separate launcher databases, or one
-  an agent sharing the same shell cannot raise, requires a hosted service.
+  an agent sharing the same shell cannot raise, requires a hosted service; shell
+  permission rules gating `etude limit set` must gate `etude run --max-usd` too.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). Queues require a scheduling loop to keep advancing.
+  on S3). Queues and detached or interrupted `etude run` invocations require a
+  scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
+  advancing; otherwise a rented machine runs to its deadline guardian.
 - `etude launch` targeting an on-demand renews its five-minute reservation
   before each source archive upload. If one upload outlasts the lease, the
   launch fails before renting, even for a label with no spending limit.

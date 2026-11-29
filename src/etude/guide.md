@@ -5,37 +5,52 @@ Offline reference for experiment authors and coding agents.
 ## Workflow
 
 Save and commit the example below as `experiment.py` in a uv project with
-`etude-sdk[eval]` installed. For the rental commands, use your configured
-on-demand name in place of `gpu`. Validate the file offline, set the
-experiment's spending limit, quote the pass, launch, then wait for runs to
-finish and rentals to be deleted.
-
-```sh
-uv run etude check experiment.py
-uv run etude limit set 'experiment' --max-usd 5
-uv run etude launch experiment.py --rent gpu --quote
-uv run etude launch experiment.py --rent gpu
-uv run etude wait
-```
+`etude-sdk[eval]` installed. Validate offline, run locally to iterate, then
+run the same file on a rented GPU with your bucket URI (`ETUDE_SOURCE`),
+bucket credentials and a provider key in the environment.
 
 For local iteration on this computer:
 
 ```sh
 uv run etude check experiment.py
 uv run etude smoke experiment.py
-uv run etude train experiment.py
-uv run etude eval experiment.py
-uv run etude report experiment.py --open
+uv run etude run experiment.py --open
+```
+
+To run the same file on a rented GPU (quote first, then run with a spending
+limit):
+
+```sh
+export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+uv run etude run experiment.py --gpu L4 --quote
+uv run etude run experiment.py --gpu L4 --max-usd 5
+```
+
+To drive configured pools, on-demands or separate passes explicitly:
+
+```sh
+uv run etude limit set 'experiment' --max-usd 5
+uv run etude launch experiment.py --rent gpu --quote
+uv run etude launch experiment.py --rent gpu
+uv run etude wait
 ```
 
 - `etude check` executes the declarations locally and prints planned runs
   and matches. Errors name the source line and include a fix when available.
   Pass `--source DIR` to count remaining work from local results.
-- `etude launch --quote` reads storage and provider availability to price the
-  pass without submitting or renting.
-- `etude launch` starts what fits and queues the rest; `etude queue` records
-  intent without waiting for a provider. Running either again submits only
-  missing work.
+- `etude run` trains, evaluates and writes the report in one command. With no
+  target flags it runs in process on this computer (with no database, keys,
+  git or network). With `--gpu NAME` it probes providers whose keys are set,
+  rents the cheapest available, streams job output, queues eval as checkpoints
+  land and waits for rented machines to be deleted. Add `--quote` to check
+  prices without writing or renting, `--spot` for spot instances, `--provider
+  KIND` to pin a provider, `--detach` to submit the first pass and exit, or
+  `--timeout SECONDS` to bound the wait.
+- `etude train`, `etude eval` and `etude report` run those local steps
+  individually.
+- `etude launch` starts what fits and queues the rest (`--quote` prices the
+  pass without submitting or renting); `etude queue` records intent without
+  waiting for a provider. Running either again submits only missing work.
 - Every command is one of three kinds: **read** (answers locally, never waits
   on another machine), **ask** (records intent and returns ids) or **wait**
   (contacts another machine and accepts an optional time limit).
