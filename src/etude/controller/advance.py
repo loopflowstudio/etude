@@ -22,7 +22,6 @@ from etude.controller.declarations import (
 )
 from etude.controller.diagnostics import declaration
 from etude.controller.experiment import Experiment
-from etude.controller.rent import AutomaticRental
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import digest, find_line_experiments
@@ -43,10 +42,10 @@ from etude.jobs import (
 from etude.launch import client
 from etude.launch.listing import show_quote
 from etude.launch.records import Standing
-from etude.launch.server import read_limit, selected
+from etude.launch.target import LaunchTarget
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, Smoke, Until
-from etude.storage import Storage, default_root
+from etude.storage import Storage
 from etude.view_link import print_view
 
 
@@ -88,46 +87,15 @@ class _PendingEvaluation:
     decision: TournamentDecision
 
 
-def source_for(pool: str | None, rent: str | None, source: str | None = None) -> str:
-    """The target's delivery storage; ambiguous targets need an explicit source."""
-    if source is not None:
-        return source
-    if selected():
-        raise LauncherError("a server launch needs --source")
-    scheduler = client.default()
-    target = scheduler.default_target() if pool is None and rent is None else None
-    pool = pool if target is None else target.pool
-    rent = rent if target is None else target.rent
-    names: set[str | None] = set()
-    if pool is not None:
-        names.update(m.storage for m in scheduler.machines(pool))
-    if rent is not None:
-        ondemand = next((r for r in scheduler.ondemands() if r.name == rent), None)
-        if ondemand is None:
-            raise LauncherError(f"no on-demand {rent!r}")
-        names.add(ondemand.storage)
-    uris = {
-        default_root()
-        if name is None
-        else next(r for r in scheduler.storages() if r.name == name).uri
-        for name in names
-    }
-    if len(uris) > 1:
-        raise LauncherError("target has several storages; give --source")
-    return str(next(iter(uris), default_root()))
-
-
 def advance(
     experiment: Experiment,
     *,
     source: Storage,
-    pool: str | None = None,
-    rent: str | None = None,
+    target: LaunchTarget | None = None,
     directory: Path | str | None = None,
     retry_failed: bool = False,
-    mode: Literal["local", "launch", "queue"] = "local",
+    queued: bool = False,
     quote: bool = False,
-    refresh_quote: bool = True,
     smoke_file_first: bool = False,
     given: Sequence[str] = (),
     job: str | None = None,
@@ -136,7 +104,6 @@ def advance(
     until: Until | None = None,
     scoped: bool = False,
     retained: tuple[Standing, ...] | None = None,
-    automatic: AutomaticRental | None = None,
 ) -> Pass:
     """One pass. Existing addresses stay put; explicit retries preserve delivered matches.
 
@@ -145,11 +112,7 @@ def advance(
     """
     listing = RunListing.read(source, experiments=(experiment.name,) if scoped else None)
     state = observe(listing, experiment.name, retained=retained)
-    limit = None
-    if automatic is not None:
-        limit = automatic.limit(experiment.name)
-    elif mode != "local" and (rent is not None or pool is None):
-        limit = read_limit(experiment.name, for_default_target=rent is None)
+    limit = target.limit(experiment.name) if target is not None else None
     committed = limit.committed_usd if limit is not None else Decimal(0)
 
     def plan_spend(job: Job) -> str | None:
@@ -179,7 +142,7 @@ def advance(
     failed_training: list[RunRequest] = []
     # One line per declared run, keyed by address; a new run's line waits for its placement.
     lines: dict[str | None, tuple[str, str | None]] = {}
-    if mode != "local" and callable(experiment.training):
+    if target is not None and callable(experiment.training):
         assert experiment.file is not None
         requests = read_training_jobs(
             experiment.file,
@@ -209,7 +172,7 @@ def advance(
                 if prior.state in {"failed", "stopped"} or (
                     prior.state == "running" and prior.standing is None
                 ):
-                    failed_training.append(request)
+                    failed_training.append(request.model_copy(update={"id": prior.address}))
                 continue
             if reason := plan_spend(request.job):
                 lines[request.id] = f"{request.id}  new, not queued: {reason}", None
@@ -221,7 +184,7 @@ def advance(
     jobs: list[EvalJob] = []
     if experiment.eval is not None and evaluate:
         try:
-            jobs = asked(experiment.eval, with_queued_runs(state, new), local=mode == "local")
+            jobs = asked(experiment.eval, with_queued_runs(state, new), local=target is None)
         except EtudeError:
             # A policy of a run left out by the spending limit may be missing.
             for line, _ in lines.values():
@@ -233,7 +196,7 @@ def advance(
         RunListing.read(source, experiments=others) if scoped and others else listing,
         state,
         tournaments,
-        include_standing=mode != "local" or retained is None,
+        include_standing=target is not None or retained is None,
     )
     smoke = Smoke()
     if smoke_file_first and not quote:
@@ -292,7 +255,7 @@ def advance(
                 else nullcontext()
             ):
                 executable = evaluation.lower(state, pending, policy_lines)
-                if mode != "local":
+                if target is not None:
                     require_checkout(executable, function)
             spec = evaluation_group(executable).evaluations[0]
             groups.setdefault(_group_key(executable, spec), []).append(
@@ -307,7 +270,7 @@ def advance(
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]
-        if mode == "local":
+        if target is None:
             held = _play_here(members, executables[0], state, source, directory)
             for each, result in zip(group, held, strict=True):
                 each.decision.played = result.played
@@ -334,12 +297,9 @@ def advance(
     quoted = None
     submitted: tuple[str, ...] = ()
     if planned:
+        assert target is not None
         if quote:
-            quoted = (
-                automatic.preview(planned)
-                if automatic is not None
-                else client.quote(planned, pool, rent=rent, refresh=refresh_quote)
-            )
+            quoted = target.preview(planned)
             # A run outside the first wave would wait in the queue, as launch places it.
             wave = {machine.run for machine in quoted.machines}
             for request in new:
@@ -349,11 +309,7 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            if automatic is not None:
-                submitted = automatic.submit(planned, experiment.name, queued=mode == "queue")
-            else:
-                submit = client.queue if mode == "queue" else client.launch
-                submitted = submit(planned, pool, rent=rent)
+            submitted = target.submit(planned, experiment.name, queued=queued)
             placed: dict[str | None, Literal["queued", "running"]] = {
                 item.record.id: item.placement for item in client.standing(experiment.name)
             }

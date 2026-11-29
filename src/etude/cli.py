@@ -183,11 +183,10 @@ def _submit(
         return
     import time
 
-    from etude.controller.advance import advance, source_for
+    from etude.controller.advance import advance
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
-    from etude.launch import client
-    from etude.launch.server import selected
+    from etude.launch.target import ConfiguredTarget, source_for
     from etude.spec import Until
     from etude.storage import storage_from_uri
 
@@ -200,17 +199,15 @@ def _submit(
         raise LauncherError("--resume cannot be combined with --quote")
     if resume and watch is not None:
         raise LauncherError("--resume cannot be combined with --watch")
-    if not quote and not selected():
-        client.writable()
-    storage = storage_from_uri(source_for(pool, rent, source))
+    target = ConfiguredTarget(pool=pool, rent=rent)
+    storage = storage_from_uri(source_for(target, source))
     try:
         while True:
             result = advance(
                 definition,
                 source=storage,
-                pool=pool,
-                rent=rent,
-                mode="queue" if queued else "launch",
+                target=target,
+                queued=queued,
                 quote=quote,
                 smoke_file_first=smoke,
                 given=ctx.args,

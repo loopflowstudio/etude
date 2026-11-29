@@ -1,4 +1,4 @@
-"""Resolve one experiment's automatic rental and keep its target across passes.
+"""Select an automatic rental from current offers or follow a live submission.
 
 Observation uses the delivery bucket and retained launcher facts. Only a pass
 with new work probes providers, and only the chosen target can be recorded.
@@ -32,7 +32,8 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.server import retained_scheduler
-from etude.launch.storage.s3 import _send, longest_grant, open_bucket
+from etude.launch.source import freeze
+from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
 
@@ -74,30 +75,32 @@ class AutomaticRental:
         spot: bool,
         source: str | None,
         max_usd: Decimal | None,
-        seen: Sequence[Standing],
     ) -> None:
         self.gpu = canonical_gpu(gpu)
         self.provider, self.spot, self.max_usd = provider, spot, max_usd
         with retained_scheduler() as reader:
             self.storage = _storage(source, reader.storages() if reader else ())
-            self._accounts = {item.name: item for item in reader.providers()} if reader else {}
-            self._ondemands = reader.ondemands() if reader else ()
-            pools = reader.pools() if reader else ()
-        self._supply_names = {item.name for item in pools} | {item.name for item in self._ondemands}
         self._bound: _RentalSetup | None = None
-        by_name = {item.name: item for item in self._ondemands}
-        # Re-attaching to a run should use its target, including for the evals
-        # that land after training. Prefer the most recently submitted work.
-        for standing in reversed(seen):
+
+    def follow(self, seen: Sequence[Standing]) -> None:
+        """Use the latest live run's target while active work shares that supply."""
+        self._bound = None
+        active = [item for item in seen if not item.status.done and item.record.launch.rent]
+        if not active:
+            return
+        with retained_scheduler() as reader:
+            accounts = {item.name: item for item in reader.providers()} if reader else {}
+            by_name = {item.name: item for item in reader.ondemands()} if reader else {}
+        for standing in reversed(active):
             name = standing.record.launch.rent
             if name is None or name not in by_name:
                 continue
             ondemand = by_name[name]
-            account = self._accounts.get(ondemand.template.provider)
+            account = accounts.get(ondemand.template.provider)
             if (
                 account is not None
                 and account.kind != "colab"
-                and (provider is None or account.kind == provider)
+                and (self.provider is None or account.kind == self.provider)
                 and self._matches(ondemand, account, account.kind)
             ):
                 self._bound = _RentalSetup(account, ondemand, stored=True)
@@ -123,7 +126,7 @@ class AutomaticRental:
             )
         return stored
 
-    def preview(self, runs: Sequence[RunRequest]) -> Quote:
+    def preview(self, runs: list[RunRequest]) -> Quote:
         if self._bound is not None:
             return client.default().quote(runs, rent=self.rent, refresh=False)
         chosen = self._choose()
@@ -131,13 +134,14 @@ class AutomaticRental:
 
     def submit(
         self,
-        runs: Sequence[RunRequest],
+        runs: list[RunRequest],
         experiment: str,
         *,
         queued: bool,
     ) -> tuple[str, ...]:
         remaining()
         initial_ceiling(experiment, self.max_usd, client.limit(experiment))
+        require_grant_credentials(self.storage)
         if self._bound is not None:
             rental = self._bound
             offer = None
@@ -146,6 +150,7 @@ class AutomaticRental:
             assert chosen.rental is not None and chosen.offer is not None
             self._quote(runs, chosen)
             rental, offer = chosen.rental, chosen.offer
+        prepared = tuple(freeze(run) for run in runs)
         remaining()
         scheduler = client.writable()
         if offer is not None:
@@ -154,8 +159,8 @@ class AutomaticRental:
                 f"records in {self.storage.uri}",
                 flush=True,
             )
-        submitted = scheduler.submit_rental(
-            runs,
+        return scheduler.submit_rental(
+            prepared,
             self.storage,
             rental.account,
             rental.ondemand,
@@ -163,24 +168,42 @@ class AutomaticRental:
             max_usd=self.max_usd,
             queued=queued,
         )
-        self._bound = _RentalSetup(rental.account, rental.ondemand, stored=True)
-        return submitted
 
     def _matches(self, ondemand: OnDemand, account: Provider, kind: ProviderKind) -> bool:
-        template = ondemand.template
         gpu = gpu_for(self.gpu, kind)
         return (
             gpu is not None
             and account.kind == kind
-            and template.gpu == gpu
-            and template.spot == self.spot
-            and ondemand.storage == self.storage.name
+            and ondemand.max_machines > 0
+            and ondemand
+            == OnDemand(
+                name=ondemand.name,
+                template=self._template(account, gpu),
+                max_machines=ondemand.max_machines,
+                storage=self.storage.name,
+            )
         )
 
-    def _rental(self, kind: ProviderKind, gpu: str) -> _RentalSetup:
+    def _template(self, account: Provider, gpu: str) -> MachineTemplate:
+        return MachineTemplate(
+            provider=account.name,
+            gpu=gpu,
+            spot=self.spot,
+            data_center=_aws_region()
+            if account.kind == "ec2" and self.storage.region is None
+            else None,
+        )
+
+    def _rental(
+        self,
+        kind: ProviderKind,
+        gpu: str,
+        accounts: dict[str, Provider],
+        ondemands: Sequence[OnDemand],
+        names: set[str],
+    ) -> _RentalSetup:
         stem = f"{kind}-{self.gpu.lower()}" + ("-spot" if self.spot else "")
-        accounts = self._accounts
-        for ondemand in sorted(self._ondemands, key=lambda item: (item.name != stem, item.name)):
+        for ondemand in sorted(ondemands, key=lambda item: (item.name != stem, item.name)):
             account = accounts.get(ondemand.template.provider)
             if account is not None and self._matches(ondemand, account, kind):
                 return _RentalSetup(account, ondemand, stored=True)
@@ -189,21 +212,14 @@ class AutomaticRental:
             account = Provider(name=kind, kind=kind, registry="", storage=self.storage.name)
         if account.kind != kind:
             raise LauncherError(f"provider name {kind!r} already belongs to {account.kind}")
-        name = f"{stem}-{self.storage.name}" if stem in self._supply_names else stem
-        if name in self._supply_names:
+        name = f"{stem}-{self.storage.name}" if stem in names else stem
+        if name in names:
             raise LauncherError(f"on-demand name {name!r} is taken; use --rent NAME")
         return _RentalSetup(
             account,
             OnDemand(
                 name=name,
-                template=MachineTemplate(
-                    provider=account.name,
-                    gpu=gpu,
-                    spot=self.spot,
-                    data_center=_aws_region()
-                    if kind == "ec2" and self.storage.region is None
-                    else None,
-                ),
+                template=self._template(account, gpu),
                 storage=self.storage.name,
             ),
             stored=False,
@@ -224,7 +240,11 @@ class AutomaticRental:
         # Read occupancy before any remote call so a slow catalogue cannot hold a
         # database snapshot open, and admission can recheck the count under its lock.
         with retained_scheduler() as reader:
+            accounts = {item.name: item for item in reader.providers()} if reader else {}
+            ondemands = reader.ondemands() if reader else ()
+            pools = reader.pools() if reader else ()
             occupied = reader.rental_counts() if reader else {}
+        names = {item.name for item in pools} | {item.name for item in ondemands}
         for kind, service in client.RENTAL_PROVIDERS.items():
             if kind == "colab" or (self.provider is not None and kind != self.provider):
                 continue
@@ -240,10 +260,15 @@ class AutomaticRental:
                 choices.append(Candidate(kind, gpu, reason=f"no key: {name} is not set"))
                 continue
             try:
-                rental = self._rental(kind, gpu)
+                rental = self._rental(kind, gpu, accounts, ondemands, names)
                 ondemand = rental.ondemand
                 count = occupied.get(ondemand.name, 0)
                 reason = refusal(ondemand, count, None)
+                if reason == "at its machine limit":
+                    reason += (
+                        f" ({ondemand.name}, {count}/{ondemand.max_machines} in use); "
+                        "see etude ondemand --help"
+                    )
                 if reason:
                     choices.append(Candidate(kind, gpu, rental=rental, reason=reason))
                     continue

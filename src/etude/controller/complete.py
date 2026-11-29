@@ -22,21 +22,22 @@ from types import FrameType
 
 from typer import BadParameter
 
-from etude.controller.advance import Pass, advance, source_for
+from etude.controller.advance import Pass, advance
 from etude.controller.declarations import require_training_options
 from etude.controller.experiment import Experiment, read_experiment, require_jobs
 from etude.controller.local import train
-from etude.controller.rent import AutomaticRental
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError, RetryRequested, explain
+from etude.errors import LauncherError, RetryRequested, explain, sanitize
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import Standing
+from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, _pace_state
 from etude.launch.server import selected
+from etude.launch.target import ConfiguredTarget, source_for
 from etude.page import Page, Pages, render, target, write
 from etude.storage import Storage, default_root, storage_from_uri
 from etude.storage_timeout import StorageUnavailable
@@ -127,12 +128,11 @@ def complete(
                 return _complete_here(definition, given, source, experiment, open_, retry_failed)
             require_jobs(definition)
             seen = client.standing(label)
-            automatic = None
             scoped = source is None or gpu is not None
+            launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
-                if not quote and not selected():
-                    client.writable()
-                storage = storage_from_uri(source_for(pool, rent, source))
+                launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
+                storage = storage_from_uri(source_for(launch_target, source))
             else:
                 automatic = AutomaticRental(
                     gpu,
@@ -140,24 +140,22 @@ def complete(
                     spot=spot,
                     source=source,
                     max_usd=ceiling,
-                    seen=seen,
                 )
+                launch_target = automatic
                 source = automatic.storage.uri
                 storage = storage_from_uri(source, region=automatic.storage.region)
             if quote:
+                if isinstance(launch_target, AutomaticRental):
+                    launch_target.follow(seen)
                 result = advance(
                     definition,
                     source=storage,
                     given=given,
-                    pool=pool,
-                    rent=rent,
-                    mode="launch",
+                    target=launch_target,
                     retry_failed=retry_failed,
                     scoped=scoped,
                     retained=seen,
                     quote=True,
-                    refresh_quote=False,
-                    automatic=automatic,
                 )
                 remaining()
                 return int(bool(result.refused))
@@ -170,11 +168,9 @@ def complete(
                 seen,
                 submitted,
                 unfinished,
-                pool=pool,
-                rent=rent,
+                target=launch_target,
                 retry_failed=retry_failed,
                 scoped=scoped,
-                automatic=automatic,
                 reattach_after_pass=reattach if detach else None,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
@@ -246,11 +242,9 @@ def _follow(
     submitted: list[str],
     unfinished: list[str],
     *,
-    pool: str | None,
-    rent: str | None,
+    target: ConfiguredTarget | AutomaticRental,
     retry_failed: bool,
     scoped: bool,
-    automatic: AutomaticRental | None,
     reattach_after_pass: Callable[[], str] | None,
 ) -> int:
     pacer = Pacer()
@@ -265,30 +259,23 @@ def _follow(
         remaining()
         stream.show(seen)
         submitted_now = False
-        if automatic is not None:
-            rent = automatic.rent
-        follow_only = bool(active and automatic is not None and rent is None)
-        passed = not follow_only and (
-            result is None or (time.monotonic() >= pass_at and not result.refused)
-        )
+        finishing = any(item.status.rental_ended is False for item in seen)
+        passed = (bool(active) or not finishing) and time.monotonic() >= pass_at
+        passed = passed and (result is None or not result.refused)
+        if passed and isinstance(target, AutomaticRental):
+            target.follow(seen)
+            passed = not active or target.rent is not None
         if passed:
-            # A finishing rental can still occupy the target's final slot.
-            busy = active or any(
-                item.status.rental_ended is False and item.record.launch.rent == rent
-                for item in seen
-            )
             with _defer_interrupt():
                 result = advance(
                     definition,
                     source=source,
                     given=given,
-                    pool=pool,
-                    rent=rent,
-                    mode="queue" if busy else "launch",
+                    target=target,
+                    queued=bool(active),
                     retry_failed=retry_failed,
                     scoped=scoped,
                     retained=seen,
-                    automatic=automatic,
                 )
                 submitted.extend(result.submitted)
                 unfinished.extend(result.submitted)
@@ -296,9 +283,7 @@ def _follow(
                 submitted_now = bool(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
         running = bool(active or submitted_now)
-        if reattach_after_pass is not None and (
-            running or any(item.status.rental_ended is False for item in seen)
-        ):
+        if reattach_after_pass is not None and (running or finishing):
             print(f"{definition.name}: detached", flush=True)
             print(f"continue with {reattach_after_pass()}", flush=True)
             wait = shlex.join(["etude", "wait", "--experiment", definition.name])
@@ -312,13 +297,17 @@ def _follow(
                 if result.refused or result.failed_training:
                     return 1
             return _UNFINISHED
-        if not running:
+        if not running and not finishing:
             assert result is not None
             ids = tuple(item.record.id for item in seen)
             if ids:
                 client.wait(*ids, timeout=remaining())
                 stream.show(seen, final=True)
+            records = {item.record.id: item.record.launch for item in seen}
             for request in result.failed_training:
+                launch = records.get(request.id) if request.id is not None else None
+                pool = launch.pool if launch is not None else None
+                rent = launch.rent if launch is not None else None
                 flags = (
                     *(("--pool", pool) if pool is not None else ()),
                     *(("--rent", rent) if rent is not None else ()),
@@ -357,12 +346,30 @@ def _follow(
                 error = None
                 break
         next_active = _active(fresh)
+        next_finishing = any(item.status.rental_ended is False for item in fresh)
+        # A tick plans before it confirms deletions. Give queued work a tick
+        # with the slot already free before deciding it cannot move.
+        if (
+            next_active
+            and not finishing
+            and not next_finishing
+            and all(item.status.phase == "queued" for item in (*active, *next_active))
+            and [item.record.id for item in active] == [item.record.id for item in next_active]
+        ):
+            for item in next_active:
+                print(
+                    sanitize(f"{item.record.id}: {item.status.phase_and_clock()}"), file=sys.stderr
+                )
+            report.show(fresh, final=True)
+            return 1
         if set(item.record.id for item in active) - {item.record.id for item in next_active}:
             pass_at = time.monotonic()
         if submitted_now and not next_active:
             pass_at = time.monotonic()
+        if finishing and not next_active and not next_finishing:
+            pass_at = time.monotonic()
         seen, active = fresh, next_active
-        if active and (follow_only or time.monotonic() < pass_at):
+        if active or next_finishing:
             _pause(pacer, active)
 
 

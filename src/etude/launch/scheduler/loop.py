@@ -1927,6 +1927,7 @@ class Scheduler:
                 plan_price = offer.usd_per_hour or Decimal(0)
                 batch = self._batch(waiting, plan_price, now, supply.slots)
                 if not batch:
+                    self._trouble[supply.name] = "job dollars do not cover the hours"
                     return
                 try:
                     self._stage(supply, [planned.run for planned in batch])
@@ -2060,7 +2061,7 @@ class Scheduler:
                 offer = offer if offer is not None else self._offer(ondemand)
             except Exception as trouble:  # noqa: BLE001
                 # No price, no rental: the runs stay queued, and status says why.
-                self._trouble[ondemand.name] = str(trouble) or type(trouble).__name__
+                self._trouble[ondemand.name] = explain(trouble)
                 return None
             problem = refusal(ondemand, in_use, offer, manual=manual)
         if problem == "at its machine limit":

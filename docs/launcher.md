@@ -57,7 +57,11 @@ file's own training flags.
   starts, it prints the tail of the bootstrap and worker logs. It queues eval
   matches as checkpoints land (every 60 seconds during training and whenever a
   run finishes), rewrites the report as results arrive (`--open` opens it), and
-  waits until every machine rented for its runs reads `deleted`.
+  waits until every machine rented for its runs reads `deleted`. After training
+  ends, it waits for deletion before trying to launch a new eval pass. If the
+  pass cannot start, the command exits with the admission error. If queued work
+  cannot start once the last rental is deleted, the command prints why and exits
+  with status `1`. The queued runs stay in the launcher.
 - **Stop, detach or bound time.** Ctrl-C cancels only runs *this invocation
   submitted* and waits for their machines to be deleted; runs it found already
   standing keep running, with the re-attach command (including its target flags)
@@ -266,15 +270,20 @@ uv run etude run experiment.py --gpu L4 --max-usd 2
   queries every provider that carries that GPU, has credentials set in the
   environment, and supports spot when `--spot` is given. It prints one line per
   provider (rate or why it was skipped) and picks the cheapest rentable now.
-  Add `--provider KIND` to pin one provider. Selection runs once before
-  renting; there is no cross-provider failover if a create is refused or a spot
-  machine is lost. Colab is excluded from `--gpu` auto-discovery because it
-  bills in compute units and needs `--usd-per-unit`.
+  Add `--provider KIND` to pin one provider. Active work keeps its target.
+  After it finishes and its rentals are deleted, the next pass with new work
+  probes providers again. A refused create or a lost spot machine follows the
+  selected on-demand's rules. Colab bills in compute units and needs
+  `--usd-per-unit`, so use `--rent NAME`.
 - **Zero-config persistence.** `--quote` and unrentable probes write nothing to
   the database. When a provider wins and work is admitted, `etude run` creates
   `launcher.sqlite` if absent and reuses or creates the storage, provider row
   and a `max_machines=1` on-demand named `KIND-GPU[-spot]` (or
   `KIND-GPU[-spot]-STORAGE` when that name is already taken by other settings).
+  Reusable on-demands must match the default single-GPU template with one
+  slot per machine, default setup and polling allowances, and no hourly
+  ceiling. The probe names a matching on-demand when all its machines are
+  in use.
 
 | Provider | `--kind` | Launcher environment | `ondemand add --gpu` example | Spot |
 | --- | --- | --- | --- | --- |
