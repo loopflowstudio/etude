@@ -225,6 +225,11 @@ Run the [vectorized example](../examples/vectorized.py):
 ```text
 $ uv run python examples/vectorized.py
 etude: eval: 2 workers on metal for PANEL (default), 3 buckets, 96 matches
+loaded demo/strength-5
+loaded demo/strength-3
+etude: PANEL: 1/96 matches played, 0s elapsed
+...
+etude: PANEL: 96/96 matches played, 0s elapsed
 played=96 skipped=0
 $ uv run python examples/vectorized.py
 played=0 skipped=96

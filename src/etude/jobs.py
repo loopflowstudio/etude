@@ -623,9 +623,16 @@ class EvalJob(Job):
     @model_validator(mode="before")
     @classmethod
     def _synchronous(cls, value: object) -> object:
-        if isinstance(value, dict) and ("agents" in value or "play_many" in value):
-            fix = _BATCH_FIX if "play_many" in value else _PLAY_FIX
-            raise LauncherError("EvalJob takes a synchronous play or play_batch function", fix=fix)
+        if isinstance(value, dict) and "play_many" in value:
+            raise LauncherError(
+                "EvalJob no longer takes play_many=; pass a synchronous play_batch=",
+                fix=_BATCH_FIX,
+            )
+        if isinstance(value, dict) and "agents" in value:
+            raise LauncherError(
+                "EvalJob no longer takes agents=; load checkpoints inside a synchronous play",
+                fix=_PLAY_FIX,
+            )
         return value
 
     @field_validator("tournament", mode="before")
