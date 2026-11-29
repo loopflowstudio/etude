@@ -33,10 +33,9 @@ from etude.eval.records import (
     Opponent,
     Player,
     as_seat,
-    code_functions,
     resolve_player,
 )
-from etude.eval.run import play_together
+from etude.eval.run import Terminated, play_together
 from etude.eval.tournament import StoredRuns, _EnvironmentResults, _open_play
 from etude.experiment import stored_state
 from etude.identity import SAFE_NAME
@@ -45,6 +44,7 @@ from etude.jobs import (
     ExperimentState,
     TrainingRunSummary,
     _config_text,
+    _eval_code,
     _game_function,
     checkpoint_inputs_for,
     fetch_checkpoints,
@@ -53,6 +53,7 @@ from etude.records import Record
 from etude.report import Score
 from etude.run import DeclarationCache, RunListing
 from etude.spec import Until, Variable, declared_address
+from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, default_root
 
 __all__ = ("Experiment", "Arena", "MatchScore")
@@ -237,7 +238,7 @@ class Arena:
         )
         if not opponents:
             raise ValueError("vs= needs at least one opponent")
-        code = code_functions((subject, *opponents))
+        code = _eval_code((subject, *opponents), self._agents)
         matches = tuple(
             Match(
                 players=(subject, opponent), config=self._config, index=i, base_seed=self._base_seed
@@ -311,6 +312,8 @@ class Arena:
                     if isinstance(result, (EtudeError, RetryRequested)):
                         raise result
                     return result.played
+            except Terminated as error:
+                raise Stopped(str(error)) from error
             finally:
                 experiment._evals.add_standalone(
                     experiment._remember(experiment.directory / address)

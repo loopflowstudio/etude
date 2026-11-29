@@ -58,6 +58,7 @@ from etude.eval.records import (
     Code,
     Composition,
     Config,
+    Environment,
     Line,
     Match,
     Opponent,
@@ -406,14 +407,7 @@ def fetch_checkpoints(
     return here
 
 
-class JobOptions(TypedDict, total=False):
-    """How a typed job is launched: every `Job` field except those it derives.
-
-    It derives the command and config, the experiment (an evaluation's own,
-    else the one `etude launch` reads from the experiment file's name) and the
-    smoke form: a training job's `smoke` config; an evaluation's is Etude's.
-    """
-
+class _JobOptions(TypedDict, total=False):
     max_hours: float | None
     max_usd: Decimal | None
     name: str
@@ -424,7 +418,6 @@ class JobOptions(TypedDict, total=False):
     repo: str | None
     revision: str | None
     inputs: tuple[Input, ...]
-    environment: tuple[Variable, ...]
     runtime: Runtime | None
     prepare: Preparation | None
     setup: str | None
@@ -432,6 +425,12 @@ class JobOptions(TypedDict, total=False):
     stop_seconds: float | None
     cleanup_seconds: float | None
     max_attempts: int
+
+
+class JobOptions(_JobOptions, total=False):
+    """Launch fields the typed jobs do not derive from their Python declarations."""
+
+    environment: tuple[Variable, ...]
 
 
 # The job input that carries a benchmark's `CheckpointRecord`, before a member's suffix.
@@ -666,7 +665,7 @@ class TrainingJob[C: BaseModel](Job):
 
 
 class EvalJob(Job):
-    """Declare an explicit tournament or a benchmark with vs=, games= and optional config=."""
+    """Declare a tournament or a benchmark with vs= and games=."""
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
@@ -691,12 +690,13 @@ class EvalJob(Job):
             games: int | None = None,
             config: BaseModel | Mapping[str, object] | None = None,
             base_seed: int = 0,
+            environment: Environment | tuple[Variable, ...] | None = None,
             checkpoint: CheckpointRecord | Input | None = None,
             checkpoints: Sequence[CheckpointRecord] = (),
             enter: Sequence[Player | CheckpointRecord | CheckpointRef] = (),
             agents: Agents = ...,
             extras: tuple[str, ...] = (),
-            **options: Unpack[JobOptions],
+            **options: Unpack[_JobOptions],
         ) -> None: ...
 
     @model_validator(mode="before")
@@ -705,11 +705,17 @@ class EvalJob(Job):
         if not isinstance(value, dict):
             return value
         short = {"vs", "games", "config", "base_seed", "name"}
+        game_environment = value.get("environment")
+        # A tuple of launch variables still belongs to Job; an Environment belongs to the game.
+        if "environment" in value and (
+            game_environment is None or isinstance(game_environment, Environment)
+        ):
+            short.add("environment")
         if value.get("tournament") is not None:
             if short & value.keys():
                 raise LauncherError(
-                    "tournament= already sets the seatings and their names",
-                    fix="remove vs=, games=, config=, base_seed= and name= when using tournament=",
+                    "tournament= already sets the game environment and seatings",
+                    fix="put the game environment and seating options on the tournament",
                 )
             return value
         opponents = value.get("vs")
@@ -733,7 +739,9 @@ class EvalJob(Job):
         )
         benchmark = _Benchmark(
             name=name,
-            environment=environment(function.module),
+            environment=game_environment
+            if isinstance(game_environment, Environment)
+            else environment(function.module),
             seatings=_seatings(
                 tuple(as_seat(player) for player in selected),
                 config=game_config(kind, config),
@@ -784,24 +792,7 @@ class EvalJob(Job):
                 fix="enter=(player_a, player_b)",
             )
         _match_type(self._game(), streaming=self.play_many is not None)
-        players = self._players()
-        code_functions(players)
-        if (
-            self.agents.load is not None
-            and self.agents.build is None
-            and any(
-                isinstance(p, Composition)
-                or isinstance(p, Code)
-                and p.fn is None
-                or isinstance(p, CheckpointPlayer)
-                and p.config
-                for p in players
-            )
-        ):
-            raise LauncherError(
-                "composed and code players need Agents(build=)",
-                fix="Agents(load=load, build=build)",
-            )
+        _eval_code(self._players(), self.agents)
         return self
 
     def _players(self) -> tuple[Seat, ...]:
@@ -919,6 +910,26 @@ def _game_function(play: Play | None, play_many: PlayMany | None) -> Play | Play
     )
 
 
+def _eval_code(players: Sequence[Seat], agents: Agents | AgentLoader) -> dict[str, Function]:
+    """Bind inline forwards and check which seats need game-side construction."""
+    code = code_functions(players)
+    if agents.load is not None and agents.build is None:
+        for player in players:
+            if isinstance(player, Code) and player.key not in code:
+                raise LauncherError(
+                    f"code player {player.name!r} needs fn= or Agents(build=)",
+                    fix="give Code(fn=...) or set Agents(load=load, build=build)",
+                )
+            if isinstance(player, Composition) or (
+                isinstance(player, CheckpointPlayer) and player.config
+            ):
+                raise LauncherError(
+                    f"player {player.name!r} needs Agents(build=)",
+                    fix="Agents(load=load, build=build)",
+                )
+    return code
+
+
 def _seatings(
     opponents: Sequence[Seat], *, config: Config, games: int, base_seed: int
 ) -> tuple[Seating, ...]:
@@ -929,6 +940,8 @@ def _seatings(
             label = opponent.checkpoint.key
         elif isinstance(opponent, (Code, Composition)):
             label = opponent.name
+        elif isinstance(opponent, CheckpointSlot):
+            label = "self"
         else:
             label = opponent.kind
         name = label[:200]

@@ -214,13 +214,19 @@ def _prepare(
             if isinstance(target, _Finished):
                 return target
             until = target
-            if script and data.stored_state == "stopped":
+            if script and not resume:
+                state = data.stored_state
+                if state != "stopped":
+                    action = {
+                        "failed": "give resume=True to retry it",
+                        "finished": "give resume=True to extend it to the later target",
+                        "running": "give resume=True once the previous process has exited",
+                    }[state]
+                    raise EtudeError(
+                        "run_name_taken", detail=f"{address} is recorded as {state}. {action}"
+                    )
                 resume = True
         if not resume:
-            if script:
-                raise EtudeError(
-                    "run_name_taken", detail=f"{address}; give resume=True to train it further"
-                )
             raise run_name_taken(address)
     values = {
         **{v.name: v.value for v in environment},

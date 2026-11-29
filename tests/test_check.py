@@ -916,6 +916,33 @@ def test_check_resolves_each_baseline_from_the_same_module(
     assert "module 'check_baselines' has no attribute 'missing'" in issue["message"]
 
 
+def test_check_names_the_missing_forward_for_a_code_opponent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = tmp_path / "missing_forward.py"
+    file.write_text(
+        dedent("""\
+        import etude
+
+        async def play(match, agents):
+            raise AssertionError("check must not play")
+
+        def load(checkpoint):
+            raise AssertionError("check must not load")
+
+        def eval_jobs(state):
+            return etude.EvalJob(
+                play=play, agents=etude.Agents(load=load), vs=etude.Code(name="fair"),
+                games=1, checkpoints=state.checkpoints, max_hours=1, repo=None,
+            )
+        """)
+    )
+    assert main(["check", str(file), "--format", "json"]) == 1
+    (issue,) = json.loads(capsys.readouterr().out)["issues"]
+    assert "code player 'fair' needs fn= or Agents(build=)" in issue["message"]
+    assert "Code(fn=...)" in issue["fix"]
+
+
 def _planned_experiment(tmp_path: Path) -> Path:
     (tmp_path / "check_planned_game.py").write_text(
         dedent("""\

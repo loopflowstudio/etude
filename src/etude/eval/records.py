@@ -388,9 +388,6 @@ class Code(Record):
                 fix="define the baseline with def or async def in an importable .py file",
             )
         Function.named(function)
-        if "version" not in data:
-            # Derive provenance from the named file without spawning Git during check.
-            return {**data, "version": Version(source=digest_files([inspect.getfile(authored)]))}
         return data
 
     def __eq__(self, other: object) -> bool:

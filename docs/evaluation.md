@@ -25,16 +25,19 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 
 A **match** is the unit: players in, tables out, counted once by its key.
 The short `EvalJob` form above takes `vs=` (one opponent or a sequence of
-opponents), `games=`, optional `config=` (defaulting to the default instance of
-`play`'s `Match[Rules]` annotation), `base_seed=` (default `0`) and optional
-`name=` (defaulting to the experiment's name). It builds a `Benchmark` in
-`environment(<play's module>)` with one `(CheckpointSlot(), opponent)` seating
-per opponent. `state.checkpoints` lists every training run's checkpoints in run
+opponents) and `games=`. `config=` defaults to the default instance of `play`'s
+`Match[Rules]` annotation, `base_seed=` to `0`, `name=` to the experiment's name
+and `environment=` to `etude.environment(<play's module>)`. Pass
+`environment=etude.environment("coin-prediction", files=[...])` to include game
+files in the environment's identity. The short form builds one
+`(CheckpointSlot(), opponent)` seating per opponent. `vs=etude.CheckpointSlot()`
+seats the same checkpoint on both sides and names the seating `self`.
+`state.checkpoints` lists every training run's checkpoints in run
 order. Give each short job a distinct `name=` when one declaration returns
 several tournaments. One job can take the experiment's name by default.
 
 Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
-custom seat orders, seating tags, a custom environment name, or a round robin:
+custom seat orders, seating names or tags, or a round robin:
 
 ```python
 import etude
@@ -58,8 +61,9 @@ PANEL = etude.Benchmark(
 checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
 (pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
 as the subject: both sides contribute results, and your report chooses whose
-score to show. Passing `tournament=` together with `vs`, `games`, `config`, `base_seed` or
-`name` is refused.
+score to show. With `tournament=`, set the game environment and seating options
+on the tournament. A tuple of launch variables passed as `environment=` still
+sets process variables on the job.
 
 An `EvalJob` declares the match generator and how to play (`play=` for
 `async def play(match, agents)`, or `play_many=` for a vectorized engine).
@@ -134,7 +138,8 @@ explicitly.
 writing a `build` hook. `fn` is an importable top-level `def` or `async def`
 with `ModelForward`'s contract (a list of inputs in, a list of outputs of the
 same length and order out). `fn` is excluded from serialization, identity and
-equality, so `Code(name="fair", fn=fair) == Code(name="fair")`. Matches are
+equality, so `Code(name="fair", fn=fair) == Code(name="fair")`. Supply `source=`
+or `version=` to record provenance. Matches are
 keyed by the baseline's name and config: rename it when `fn` changes what it
 answers, or its stored matches are reused. Passing
 `Code(config=..., fn=...)`, putting `Code(fn=...)` inside `compose()`, or
@@ -216,8 +221,9 @@ when the job is declared.
 - Bare checkpoints and `Code(name=..., fn=...)` seats receive a `Forward`
   directly without a `build` hook. A `Code(fn=...)` seat runs locally in the
   game process with no agent bus; keep synchronous `fn` cheap or use `async def`
-  so it does not block other matches on the event loop. `Code` without `fn`,
-  API players and composed wrappers use `Agents(build=...)`. A `play` tournament
+  so it does not block other matches on the event loop. With a checkpoint loader,
+  supply `Agents(build=...)` for composed players, configured checkpoints and
+  code players without an inline `fn`. A `play` tournament
   with no checkpoint leaves runs one match at a time per game process and
   bypasses the shared agent. A group with no checkpoint leaves skips GPU
   detection. Your build hook owns API credentials and clients.
@@ -525,7 +531,8 @@ if __name__ == "__main__":
   returns an `etude.TrainingRunSummary`. Re-running the script resumes a
   stopped run and reuses a finished run at the same address and config.
   Ctrl-C propagates `etude.Stopped`. A failed run requires `resume=True`,
-  which also works when a stage starts for the first time. Pass
+  as does extending a finished run with a later `until=`. `resume=True`
+  also works when a stage starts for the first time. Pass
   `start=checkpoint` to supply `run.input("start")`. Keep the same
   checkpoint when resuming or reusing a warm-started stage.
 - **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
@@ -546,6 +553,8 @@ if __name__ == "__main__":
   eval run, and returns `etude.MatchScore(value, interval, matches, played, reused)`
   measuring seat 0 and groups that include it, with a whole-match bootstrap
   interval. Pass `measure=` here or set a default when you create the arena.
+  If the requested score table is missing, the error lists the available
+  tables. Fix the measurement and score again to reuse the completed matches.
   When all matches are delivered, the call returns with `played=0` without
   spawning game processes. It replays retryable failures automatically. For
   other failures, it raises with the failure count and first error. Pass
@@ -553,7 +562,9 @@ if __name__ == "__main__":
   schedules the exact pairings requested. Results appear in `etude report`
   under matches outside tournaments.
 - **Inside `with etude.track()`:** calling `arena.score` during a local training
-  run writes a standalone eval run with its own identity and progress.
+  run writes a standalone eval run with its own identity and progress. A
+  Ctrl-C that interrupts scoring stops both runs. Re-running the script
+  resumes training and reuses any matches that finished before the stop.
   Eval runs created inside a *launched* remote training job are
   not delivered by the worker courier; see [limits](limits.md).
 - **Scripts and notebooks:** games run in fresh spawned processes, so guard

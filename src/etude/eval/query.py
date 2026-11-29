@@ -1901,9 +1901,22 @@ def _score_matches(
     per: str | None,
 ) -> Estimate:
     """Seat zero's estimate for the exact rows chosen by environment discovery."""
+    # DuckDB is optional for training and imported only on the query path.
+    from duckdb import CatalogException  # noqa: PLC0415
+
     _score_columns(table, value, per)
     per_expr = f'r."{per}"' if per else "1"
-    columns = {name for name, *_ in db.execute(f'describe "{table}"').fetchall()}
+    try:
+        columns = {name for name, *_ in db.execute(f'describe "{table}"').fetchall()}
+    except CatalogException:
+        available = sorted(
+            name for (name,) in db.execute("show tables").fetchall() if name not in ETUDE_TABLES
+        )
+        raise EtudeError(
+            "match_score_table_not_found",
+            422,
+            detail=f"missing {table!r}. Available tables are {', '.join(available) or '(none)'}",
+        ) from None
     seat = "r.seat = 0" if "seat" in columns else "false"
     group = (
         'exists (select 1 from "groups" g where g.run = r.run and g.match = r.match'

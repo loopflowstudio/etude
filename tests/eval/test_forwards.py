@@ -13,7 +13,7 @@ from etude.eval.agents import Forward
 from etude.eval.batching import _Batches
 from etude.eval.bus import ForwardOutcome
 from etude.eval.forwards import Forwards
-from etude.eval.records import Benchmark, CheckpointPlayer, Code, Match, compose
+from etude.eval.records import Benchmark, CheckpointPlayer, Code, Match, Version, compose
 from etude.eval.result import Tables
 from etude.jobs import Agents, EvalJob, ExperimentState, _group_key, evaluation_group, hold_group
 from tests.eval.arithmetic import checkpoint
@@ -147,7 +147,10 @@ def test_inline_code_is_portable_and_plays_without_an_inference_bus(tmp_path: Pa
     inline = Code(name="one", fn=echo)
     stored = Code.model_validate_json(inline.model_dump_json())
     assert stored.fn is None
-    assert inline == stored and inline.key == stored.key
+    assert inline == stored == Code(name="one") and inline.key == stored.key
+    assert inline.version == Version()
+    version = Version(commit="authored-commit")
+    assert Code(name="one", fn=echo, version=version).version == version
     selected = job("inline", None).model_copy(
         update={
             "play": play_inline_code,

@@ -63,7 +63,8 @@ script or notebook, call `etude.Experiment("experiment").train(train, Config(),
 job="base", seed=0)` (see
 [Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena)).
 Re-run the script after Ctrl-C to pick up the stopped stage and proceed to the
-next one. For a failed stage pass `resume=True`. Config, seed and any
+next one. Pass `resume=True` to retry a failed stage or extend a finished stage
+to a later `until=`. Config, seed and any
 `start=` checkpoint identify a script stage, including when it has already
 finished. Config and seed must also agree when resuming through
 `etude train --resume`. Changing the target with `--until` (or `until=`)

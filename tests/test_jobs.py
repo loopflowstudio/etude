@@ -20,15 +20,23 @@ from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.eval.match import environment
 from etude.eval.query import statsdb
-from etude.eval.records import Benchmark, Code, Match, RoundRobin, checkpoint_player
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Match, RoundRobin, checkpoint_player
 from etude.eval.result import Tables
 from etude.experiment import observe
-from etude.jobs import EvalJob, ExperimentState, JobOptions, TrainingJob, checkpoint_inputs
+from etude.jobs import (
+    EvalJob,
+    ExperimentState,
+    JobOptions,
+    TrainingJob,
+    checkpoint_inputs,
+    evaluation_group,
+)
 from etude.launch.smoke import tiny
 from etude.records import ArtifactRef
-from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, job_id
+from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, Variable, job_id
 from etude.storage import DirectoryStorage
 from etude.train.read import read
+from tests.eval.arithmetic import checkpoint
 from tests.eval.games import play
 from tests.experiments import authored
 from tests.launch.counting import job_text
@@ -44,6 +52,35 @@ def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> No
     assert unnamed.recorded("experiment").tournament.name == "experiment"
     named = EvalJob(play=play, vs=Code(name="fair"), games=1, name="comparison")
     assert named.recorded("experiment").tournament.name == "comparison"
+
+
+def test_short_eval_job_preserves_the_game_environment_and_names_self_play() -> None:
+    given = environment("duel", files=(Path(__file__),), config={"rules": "second"})
+    authored = EvalJob(play=play, vs=CheckpointSlot(), games=2, environment=given, repo=None)
+    lowered = authored.lower(ExperimentState(experiment="coin"))
+    (spec,) = evaluation_group(lowered).evaluations
+    benchmark = spec.definition
+    assert isinstance(benchmark, Benchmark)
+    assert benchmark.environment == given
+    (seating,) = benchmark.seatings
+    assert seating.name == "self"
+    model = checkpoint("model")
+    matches = seating.matches(model.checkpoint)
+    assert [tuple(player.key for player in match.players) for match in matches] == [
+        (model.key, model.key),
+        (model.key, model.key),
+    ]
+    assert not lowered.environment
+
+    with pytest.raises(LauncherError, match="tournament= already sets"):
+        EvalJob(play=play, tournament=benchmark, environment=given)
+
+    variables = (Variable(name="SEAT_RULES", value="second"),)
+    for job in (
+        EvalJob(play=play, tournament=benchmark, environment=variables, repo=None),
+        EvalJob(play=play, vs=CheckpointSlot(), games=2, environment=variables, repo=None),
+    ):
+        assert job.lower(ExperimentState(experiment="coin")).environment == variables
 
 
 TRAIN = """

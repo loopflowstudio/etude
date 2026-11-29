@@ -1,5 +1,6 @@
 """Local experiment recipes, explicit games, and reuse of delivered matches."""
 
+import os
 import runpy
 import signal
 from collections.abc import Callable, Sequence
@@ -32,6 +33,10 @@ class Rules(BaseModel, frozen=True):
     retryable: bool = False
 
 
+class InterruptRules(BaseModel, frozen=True):
+    marker: Path
+
+
 def one(inputs: list[object]) -> list[object]:
     return [1] * len(inputs)
 
@@ -51,6 +56,19 @@ async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> et
 
 async def play_group(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
     return {"scores": [{"group": "all", "won": 1, "rounds": 4}]}
+
+
+async def play_with_interrupt(
+    match: etude.Match[InterruptRules], agents: Sequence[etude.Forward]
+) -> etude.Tables:
+    if not match.config.marker.exists():
+        match.config.marker.touch()
+        os.kill(os.getppid(), signal.SIGINT)
+    return {"scores": [{"seat": 0, "won": int(str(await agents[0].one(None)))}]}
+
+
+def unused_loader(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
+    raise AssertionError("a code-only match has no checkpoints to load")
 
 
 MEASURE = etude.Score(table="scores", value="won")
@@ -151,7 +169,9 @@ def test_experiment_resume_can_start_a_new_run_and_recover_a_failed_run(tmp_path
     with pytest.raises(ValueError, match="recipe error"):
         experiment.train(train, TrainingConfig())
     assert experiment.state().run("train@0").state == "failed"
-    with pytest.raises(EtudeError, match="resume=True"):
+    with pytest.raises(
+        EtudeError, match=r"failed/train@0 is recorded as failed\. .*resume=True to retry"
+    ):
         experiment.train(train, TrainingConfig())
     assert experiment.train(train, TrainingConfig(), resume=True).state == "finished"
     assert experiment.train(train, TrainingConfig(), seed=1, resume=True).state == "finished"
@@ -172,12 +192,84 @@ def test_experiment_resumes_a_finished_run_to_a_later_absolute_target(tmp_path: 
 
     first = experiment.train(train, TrainingConfig())
     later = etude.Until(clock="updates", value=3)
-    with pytest.raises(EtudeError, match="resume=True"):
+    with pytest.raises(
+        EtudeError, match=r"target/train@0 is recorded as finished\. .*resume=True to extend"
+    ):
         experiment.train(train, TrainingConfig(), until=later)
     resumed = experiment.train(train, TrainingConfig(), resume=True, until=later)
     assert reached == [1, 2, 3]
     assert resumed.state == "finished"
     assert resumed.address == first.address
+
+
+def test_experiment_refuses_a_run_without_a_stored_outcome(tmp_path: Path) -> None:
+    experiment = etude.Experiment("unsealed", directory=tmp_path)
+
+    def train(config: TrainingConfig) -> None:
+        with etude.track(config=config):
+            pass
+
+    experiment.train(train, TrainingConfig())
+    (tmp_path / "unsealed/train@0/outcome.json").unlink()
+    with pytest.raises(
+        EtudeError, match=r"unsealed/train@0 is recorded as running\. .*previous process has exited"
+    ):
+        experiment.train(train, TrainingConfig())
+    assert experiment.train(train, TrainingConfig(), resume=True).state == "finished"
+
+
+def test_ctrl_c_during_arena_score_stops_and_resumes_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    experiment = etude.Experiment("nested", directory=tmp_path / "runs")
+    arena = experiment.arena(
+        play=play_with_interrupt,
+        config=InterruptRules(marker=tmp_path / "interrupt-sent"),
+        games=2,
+        measure=MEASURE,
+    )
+    scores: list[etude.MatchScore] = []
+
+    def train(config: TrainingConfig) -> None:
+        with etude.track(config=config):
+            scores.append(arena.score(ONE, vs=ZERO))
+
+    with pytest.raises(etude.Stopped):
+        experiment.train(train, TrainingConfig())
+    partial = experiment.state()
+    assert partial.run("train@0").state == "stopped"
+    (stopped,) = partial.eval_runs
+    assert stopped.state == "stopped"
+
+    assert experiment.train(train, TrainingConfig()).state == "finished"
+    assert scores == [etude.MatchScore(value=1, interval=(1, 1), matches=2, played=1, reused=1)]
+    assert {run.state for run in experiment.state().eval_runs} == {"stopped", "finished"}
+
+
+def test_arena_refuses_a_missing_code_forward_before_opening_a_run(tmp_path: Path) -> None:
+    experiment = etude.Experiment("guarded", directory=tmp_path / "runs")
+    arena = experiment.arena(
+        play=play, agents=etude.Agents(load=unused_loader), games=1, measure=MEASURE
+    )
+    with pytest.raises(LauncherError, match="code player 'zero' needs fn= or Agents"):
+        arena.score(ONE, vs=etude.Code(name="zero"))
+    assert not experiment.directory.exists()
+    assert arena.score(ONE, vs=ZERO).played == 1
+
+
+def test_arena_names_available_score_tables_and_reuses_the_results(tmp_path: Path) -> None:
+    experiment = etude.Experiment("typo", directory=tmp_path)
+    arena = experiment.arena(play=play, games=1)
+    with pytest.raises(
+        EtudeError,
+        match=r"match_score_table_not_found: missing 'scroes'\. Available tables are scores",
+    ) as refused:
+        arena.score(ONE, vs=ZERO, measure=etude.Score(table="scroes", value="won"))
+    assert refused.value.status == 422
+    assert arena.score(ONE, vs=ZERO, measure=MEASURE) == etude.MatchScore(
+        value=1, interval=None, matches=1, played=0, reused=1
+    )
 
 
 def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
@@ -223,7 +315,8 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
     assert training.state == "finished"
     (eval_file,) = (tmp_path / "pairs").glob("arena-*/run.json")
     record = RunRecord.model_validate_json(eval_file.read_bytes())
-    assert record.job is record.job_name is record.seed is record.start is None
+    assert record.job is record.job_name is record.start is None
+    assert record.seed is None
     game_reports = set((tmp_path / "pairs" / "artifacts" / "agents").glob("game-*.json"))
     assert len(game_reports) == 1
     assert arena.score(ONE, vs=ONE) == etude.MatchScore(
