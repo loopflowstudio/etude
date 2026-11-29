@@ -201,7 +201,7 @@ def _submit(
     storage = storage_from_uri(source_for(pool, rent, source))
     try:
         while True:
-            advance(
+            result = advance(
                 definition,
                 source=storage,
                 pool=pool,
@@ -217,6 +217,8 @@ def _submit(
                 retry_failed=retry_failed,
                 scoped=source is None,
             )
+            if not quote:
+                result.require_eval_delivery()
             if watch is None:
                 break
             time.sleep(watch)
@@ -252,6 +254,49 @@ RetryFailedOption = Annotated[bool, typer.Option(help="retry failed eval matches
 WatchOption = Annotated[
     float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
 ]
+
+
+@app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    add_help_option=False,
+)
+@kind(Kind.wait)
+def run_experiment(
+    ctx: typer.Context,
+    file: FileArgument = None,
+    pool: PoolOption = None,
+    rent: RentOption = None,
+    source: SourceOption = None,
+    experiment: ExperimentOption = None,
+    retry_failed: RetryFailedOption = False,
+    timeout: Annotated[float | None, typer.Option(help="stop waiting after SECONDS")] = None,
+    open_: Annotated[bool, typer.Option("--open", help="show the report in the browser")] = False,
+    help: FileHelp = False,
+) -> None:
+    """Train, evaluate and write the report here or on a configured target."""
+    file = _experiment_file(ctx, file, help)
+    # Entry points load only the command being run.
+    if help:
+        from etude.controller.declarations import show_training_options
+
+        show_training_options(file)
+        return
+    from etude.controller.complete import complete
+
+    raise typer.Exit(
+        complete(
+            file,
+            ctx.args,
+            experiment=experiment,
+            pool=pool,
+            rent=rent,
+            source=source,
+            timeout=timeout,
+            open_=open_,
+            retry_failed=retry_failed,
+        )
+    )
 
 
 @app.command(
@@ -548,7 +593,7 @@ def eval_experiment(
                 source=storage,
                 retry_failed=retry_failed,
                 scoped=source is None,
-            )
+            ).require_eval_delivery()
             if watch is None:
                 break
             time.sleep(watch)
@@ -662,7 +707,7 @@ app.command()(kind(Kind.wait)(checkpoints))
 app.command()(kind(Kind.wait)(sync))
 
 
-_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "smoke", "train", "eval")
+_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
 
 # Commands that run on this computer even when a server is chosen: they read
 # local files or a bucket, run a machine's worker, or submit through the server

@@ -62,7 +62,8 @@ file's own training flags.
   pass and returns; eval passes and cleanup happen when the printed re-attach
   command (or `etude wait`) runs, and until then a machine idles to its own
   deadline. `--timeout SECONDS` bounds the whole invocation (observation,
-  probing, passes and final wait) without cancelling work on expiry.
+  probing, passes and final wait) without cancelling launched work on expiry.
+  An in-process training recipe observes the allowance at Etude's stop points.
 - **Exit codes.** `0` everything declared is finished and delivered; `1` a run
   or match failed, or admission was refused; `2` unusable file or options; `75`
   stopped with work left (a local saved stop, `--timeout`, `--detach`, or

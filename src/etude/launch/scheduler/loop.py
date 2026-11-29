@@ -1365,9 +1365,11 @@ class Scheduler:
         return self.read(run)
 
     def standing(
-        self, experiment: str | None = None, *, job: str | None = None
+        self, experiment: str | None = None, *, job: str | None = None, refresh: bool = False
     ) -> tuple[Standing, ...]:
-        """Read all runs labelled with this experiment, including completed runs."""
+        """Read all runs labelled with this experiment, optionally after a scheduling pass."""
+        if refresh:
+            self.tick()
         now = self._clock()
         return tuple(
             Standing(record=r, status=self._read(r, now))
@@ -1409,7 +1411,12 @@ class Scheduler:
         """
         pacer = Pacer(every)
         give_up = None if timeout is None else self._clock() + timedelta(seconds=timeout)
+        if runs:
+            existing = [self.read(run) for run in runs]
+            if all(status.done for status in existing) and not self._store.finishing_sessions(runs):
+                return existing
         while True:
+            remaining()
             self.tick()
             statuses = [self.read(run) for run in runs]
             active = statuses if runs else self._unfinished_statuses()
@@ -1426,7 +1433,7 @@ class Scheduler:
             delay = pacer.delay(_pace_state(active, ending) if every is None else None)
             if give_up is not None:
                 delay = min(delay, max(0.0, (give_up - self._clock()).total_seconds()))
-            self._sleep(delay)
+            self._sleep(remaining(delay) or 0.0)
 
     def cancel(self, run: str) -> Status:
         record = self._store.run(run)
@@ -1740,6 +1747,7 @@ class Scheduler:
         self._store.check_schema()
         supplies: tuple[Supply, ...] = (*self._store.pools(), *self._store.ondemands())
         for supply in supplies:
+            remaining()
             with self._store.lock(supply.name, self._clock) as acquired:
                 if acquired:
                     try:

@@ -298,6 +298,11 @@ def standing(
         return reader.standing(experiment, job=job) if reader is not None else ()
 
 
+def refresh_standing(experiment: str) -> tuple[Standing, ...]:
+    """Advance execution once, then read the experiment's retained standings."""
+    return _client().standing(experiment, refresh=True)
+
+
 def limit(experiment: str) -> ExperimentLimit | None:
     """Read a label's spending ceiling and commitments from the launcher database."""
     return read_limit(experiment)

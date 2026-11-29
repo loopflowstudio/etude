@@ -29,6 +29,7 @@ EVAL_READERS = tuple(
     [
         (["view", "--help"], 8, ("numpy", "pydantic")),
         (["report", "--help"], 8, ("numpy", "pydantic")),
+        (["run", "--help"], 8, ("numpy", "pydantic")),
         # No eval run and no eval_jobs(state), so nothing that reads or plays evaluations
         # loads: only `etude.eval.records`, whose `Gap` a page's points carry. The report
         # recognises experiment files as `etude launch` does (`etude.experiment_file`).

@@ -134,6 +134,7 @@ class StandingRequest(Record):
     operation: Literal["standing"] = "standing"
     experiment: str | None = None
     job: str | None = None
+    refresh: bool = False
 
 
 class LimitsRequest(Record):
@@ -483,10 +484,10 @@ class PythonClient:
         )
 
     def standing(
-        self, experiment: str | None = None, *, job: str | None = None
+        self, experiment: str | None = None, *, job: str | None = None, refresh: bool = False
     ) -> tuple[Standing, ...]:
         return TypeAdapter(tuple[Standing, ...]).validate_json(
-            self._request(StandingRequest(experiment=experiment, job=job))
+            self._request(StandingRequest(experiment=experiment, job=job, refresh=refresh))
         )
 
     def observation(self, consoles: tuple[str, ...]) -> LauncherObservation:
@@ -607,7 +608,9 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
         case RunOperation(operation="cancel"):
             response = scheduler.cancel(request.run)
         case StandingRequest():
-            response = scheduler.standing(request.experiment, job=request.job)
+            response = scheduler.standing(
+                request.experiment, job=request.job, refresh=request.refresh
+            )
         case WaitRequest():
             response = scheduler.wait(*request.runs, every=request.every, timeout=request.timeout)
         case EvidenceRequest():

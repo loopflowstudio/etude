@@ -23,6 +23,7 @@ from heapq import heapify, heappop, heappush
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from etude.deadline import remaining
 from etude.errors import RetryRequested
 
 if TYPE_CHECKING:
@@ -100,11 +101,15 @@ def memory_bytes() -> int:
 
 
 def seconds_left() -> float | None:
-    """Seconds before the run's `ETUDE_DEADLINE`, never negative; None without one."""
+    """Seconds before the run or caller's deadline, never negative."""
     deadline = os.environ.get("ETUDE_DEADLINE")
-    if not deadline:
-        return None
-    return max(0.0, datetime.fromisoformat(deadline).timestamp() - time.time())
+    left = (
+        max(0.0, datetime.fromisoformat(deadline).timestamp() - time.time()) if deadline else None
+    )
+    try:
+        return remaining(left)
+    except TimeoutError:
+        return 0.0
 
 
 type Accelerator = Literal["cuda", "metal"]

@@ -1,8 +1,6 @@
 """Fit a coin's bias, compare predictions and render a report without a model library.
 
-uv run etude train examples/prototype.py
-uv run etude eval examples/prototype.py
-uv run etude report examples/prototype.py
+uv run etude run examples/prototype.py
 """
 
 from collections.abc import Mapping, Sequence
@@ -105,7 +103,7 @@ def training_jobs() -> list[TrainingJob[Config]]:
             smoke=Config(updates=1),
             seeds=(0,),
             max_hours=0.01,
-            max_usd=Decimal("0.10"),
+            max_usd=Decimal("0.50"),
         )
     ]
 
@@ -118,7 +116,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
             agents=Agents(load=load, build=build),
             checkpoints=[c for run in state.runs for c in run.checkpoints],
             max_hours=0.01,
-            max_usd=Decimal("0.10"),
+            max_usd=Decimal("0.50"),
         )
     ]
 

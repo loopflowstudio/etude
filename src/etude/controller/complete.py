@@ -1,0 +1,398 @@
+"""Drive one experiment from its declarations to delivered results and a report.
+
+The attached loop observes before admitting work. It uses the scheduler's
+retained evidence and owns cancellation only for runs it submitted.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import webbrowser
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from types import FrameType
+
+from typer import BadParameter
+
+from etude.controller.advance import Pass, advance, source_for
+from etude.controller.declarations import require_training_options
+from etude.controller.experiment import Experiment, read_experiment, require_jobs
+from etude.controller.local import train
+from etude.deadline import limit_time, remaining
+from etude.errors import LauncherError, RetryRequested, explain
+from etude.launch import client
+from etude.launch.errors import SchemaAdvanced
+from etude.launch.listing import describe_status
+from etude.launch.logs import LogCursor
+from etude.launch.records import Standing
+from etude.launch.scheduler.loop import Pacer, _pace_state
+from etude.page import Page, Pages, render, target, write
+from etude.storage import Storage, default_root, storage_from_uri
+from etude.storage_timeout import StorageUnavailable
+
+_PASS_SECONDS = 60.0
+_SETUP_LINES = 20
+_UNFINISHED = 75
+
+
+def complete(
+    file: Path,
+    given: Sequence[str],
+    *,
+    experiment: str | None,
+    pool: str | None,
+    rent: str | None,
+    source: str | None,
+    timeout: float | None,
+    open_: bool,
+    retry_failed: bool,
+) -> int:
+    """Run all declared work and wait for its paid machines to be deleted."""
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise BadParameter("must be positive and finite", param_hint="--timeout")
+    launched = pool is not None or rent is not None
+    if source is None and launched:
+        source = os.environ.get("ETUDE_SOURCE")
+    flags = [
+        flag
+        for name, value in (
+            ("--pool", pool),
+            ("--rent", rent),
+            ("--source", source),
+            ("--experiment", experiment),
+        )
+        if value is not None
+        for flag in (name, value)
+    ]
+    if retry_failed:
+        flags.append("--retry-failed")
+    reattach = shlex.join(["etude", "run", str(file), *flags, *given])
+    submitted: list[str] = []
+    unfinished: list[str] = []
+    label = experiment or file.stem
+    try:
+        with limit_time(timeout):
+            definition = read_experiment(file.resolve(), experiment=experiment)
+            require_training_options(given, definition)
+            if not launched:
+                if definition.train is None:
+                    require_jobs(definition)
+                return _complete_here(definition, given, source, experiment, open_, retry_failed)
+            require_jobs(definition)
+            seen = client.standing(label)
+            storage = storage_from_uri(source_for(pool, rent, source))
+            report = _Report(definition, storage, open_=open_)
+            return _follow(
+                definition,
+                given,
+                storage,
+                report,
+                seen,
+                submitted,
+                unfinished,
+                pool=pool,
+                rent=rent,
+                retry_failed=retry_failed,
+                scoped=source is None,
+            )
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        if timeout is None:
+            raise LauncherError(explain(error)) from error
+        print(f"{label}: {explain(error)}; work was left in place", flush=True)
+        if unfinished:
+            print(f"unfinished: {', '.join(unfinished)}", flush=True)
+        print(f"continue with {reattach}", flush=True)
+        return _UNFINISHED
+    except KeyboardInterrupt:
+        return _interrupt(label, submitted, reattach, launched=launched)
+
+
+def _complete_here(
+    definition: Experiment,
+    given: Sequence[str],
+    source: str | None,
+    experiment: str | None,
+    open_: bool,
+    retry_failed: bool,
+) -> int:
+    storage = storage_from_uri(source or default_root())
+    report = _Report(definition, storage, open_=open_)
+    if definition.training is not None or definition.train is not None:
+        status = train(definition, given=given, experiment=experiment, complete=True)
+        if status:
+            report.show((), final=True)
+            return status
+    if definition.eval is not None:
+        try:
+            result = advance(
+                definition,
+                source=storage,
+                retry_failed=retry_failed,
+                scoped=source is None,
+                retained=(),
+            )
+        except RetryRequested:
+            remaining()  # A local eval can report a retry when the caller's deadline stops it.
+            raise
+        result.require_eval_delivery()
+        failed = any(each.failed for each in result.tournaments)
+    else:
+        failed = False
+    remaining()
+    report.show((), final=True)
+    return int(failed)
+
+
+def _follow(
+    definition: Experiment,
+    given: Sequence[str],
+    source: Storage,
+    report: _Report,
+    seen: tuple[Standing, ...],
+    submitted: list[str],
+    unfinished: list[str],
+    *,
+    pool: str | None,
+    rent: str | None,
+    retry_failed: bool,
+    scoped: bool,
+) -> int:
+    pacer = Pacer()
+    stream = _RunStream()
+    result: Pass | None = None
+    pass_at = time.monotonic()
+    error: str | None = None
+    active = _active(seen)
+    stream.watch.update(item.record.id for item in active)
+    while True:
+        unfinished[:] = [item.record.id for item in active]
+        remaining()
+        stream.show(seen)
+        submitted_now = False
+        if result is None or (time.monotonic() >= pass_at and not result.refused):
+            # A finishing rental can still occupy the target's final slot.
+            busy = active or any(
+                item.status.rental_ended is False and item.record.launch.rent == rent
+                for item in seen
+            )
+            with _defer_interrupt():
+                result = advance(
+                    definition,
+                    source=source,
+                    given=given,
+                    pool=pool,
+                    rent=rent,
+                    mode="queue" if busy else "launch",
+                    retry_failed=retry_failed,
+                    scoped=scoped,
+                    retained=seen,
+                )
+                submitted.extend(result.submitted)
+                unfinished.extend(result.submitted)
+                stream.watch.update(result.submitted)
+                submitted_now = bool(result.submitted)
+            pass_at = time.monotonic() + _PASS_SECONDS
+            if (active or submitted_now) and result.has_results:
+                report.show(seen, final=False)
+        if not (active or submitted_now):
+            ids = tuple(item.record.id for item in seen)
+            if ids:
+                client.wait(*ids, timeout=remaining())
+                stream.show(seen, final=True)
+            for request in result.failed_training:
+                flags = (
+                    *(("--pool", pool) if pool is not None else ()),
+                    *(("--rent", rent) if rent is not None else ()),
+                    "--job",
+                    request.job.name,
+                    "--seed",
+                    str(request.seed),
+                    "--resume",
+                )
+                print(shlex.join(["etude", "launch", str(definition.file), *flags, *given]))
+            report.show(seen, final=True)
+            if limit := client.limit(definition.name):
+                print(f"{definition.name}: {limit.format_committed(show_limit=True)}", flush=True)
+            result.require_eval_delivery()
+            return int(
+                bool(
+                    result.refused
+                    or result.failed_training
+                    or any(each.new or each.running or each.failed for each in result.tournaments)
+                )
+            )
+        while True:
+            try:
+                fresh = client.refresh_standing(definition.name)
+            except (OSError, StorageUnavailable, LauncherError) as failure:
+                if isinstance(failure, (TimeoutError, SchemaAdvanced)):
+                    raise
+                message = explain(failure)
+                if error != message:
+                    print(f"{definition.name}: {message}", file=sys.stderr, flush=True)
+                error = message
+                _pause(pacer, active)
+            else:
+                error = None
+                break
+        next_active = _active(fresh)
+        if set(item.record.id for item in active) - {item.record.id for item in next_active}:
+            pass_at = time.monotonic()
+        if submitted_now and not next_active:
+            pass_at = time.monotonic()
+        seen, active = fresh, next_active
+        if active and time.monotonic() < pass_at:
+            _pause(pacer, active)
+
+
+def _active(seen: Sequence[Standing]) -> tuple[Standing, ...]:
+    return tuple(item for item in seen if not item.status.done)
+
+
+def _pause(pacer: Pacer, active: Sequence[Standing]) -> None:
+    delay = pacer.delay(_pace_state([item.status for item in active], ()))
+    time.sleep(remaining(delay) or 0.0)
+
+
+@contextmanager
+def _defer_interrupt() -> Iterator[None]:
+    """Let an admission return its run IDs before handling the first Ctrl-C."""
+    interrupted = False
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        if interrupted:
+            raise KeyboardInterrupt()
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt()
+
+
+def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched: bool) -> int:
+    try:
+        if submitted:
+            print(f"{label}: cancelling {', '.join(submitted)} and waiting for cleanup", flush=True)
+            for run in submitted:
+                if not client.cancel(run).done:
+                    print(f"{run}: cancellation requested", flush=True)
+            client.wait(*submitted)
+        if launched and any(not row.status.done for row in client.standing(label)):
+            print(f"continue with {reattach}", flush=True)
+            print(shlex.join(["etude", "cancel", "--experiment", label]), flush=True)
+            return _UNFINISHED
+        if submitted:
+            return 1
+        print(f"continue with {reattach}", flush=True)
+        return _UNFINISHED
+    except (KeyboardInterrupt, LauncherError, OSError, StorageUnavailable) as error:
+        if not isinstance(error, KeyboardInterrupt):
+            print(explain(error), file=sys.stderr, flush=True)
+        print(shlex.join(["etude", "wait", "--experiment", label]), flush=True)
+        return _UNFINISHED
+
+
+class _Report:
+    def __init__(self, definition: Experiment, source: Storage, *, open_: bool) -> None:
+        self.definition = definition
+        self.pages = Pages(source)
+        self.path = target(source, definition.name)
+        self.open = open_
+        self.page: Page | None = None
+
+    def show(self, seen: tuple[Standing, ...], *, final: bool) -> None:
+        page = self.pages.build(self.definition, retained=seen, allow_empty=True)
+        if page == self.page and not final:
+            return
+        write(render(page, refresh=None if final else _PASS_SECONDS), self.path)
+        if self.page is None:
+            print(f"report: {self.path}", flush=True)
+            if self.open:
+                webbrowser.open(self.path.resolve().as_uri())
+        self.page = page
+
+
+class _RunStream:
+    def __init__(self) -> None:
+        self.watch: set[str] = set()
+        self.cursor = LogCursor()
+        self.status: dict[str, str] = {}
+        self.partial: dict[str, str] = {}
+        self.errors: dict[str, str] = {}
+        self.setup: set[str] = set()
+
+    def show(self, seen: tuple[Standing, ...], *, final: bool = False) -> None:
+        for item in seen:
+            status = item.status
+            run = status.run
+            if run not in self.watch:
+                continue
+            line = describe_status(
+                status.model_copy(update={"delivery_age_seconds": None}), item.record
+            )
+            if self.status.get(run) != line:
+                print(f"{run}  {line}", flush=True)
+                self.status[run] = line
+            try:
+                snapshot = client.logs(run=run)
+            except (LauncherError, StorageUnavailable, OSError) as error:
+                if isinstance(error, TimeoutError):
+                    raise
+                self._error(run, run, explain(error))
+                continue
+            self.errors.pop(run, None)
+            jobs = {
+                stream.session
+                for stream in snapshot.streams
+                if stream.producer == "job" and stream.received
+            }
+            ended = {
+                stream.session
+                for stream in snapshot.streams
+                if stream.producer == "job"
+                and (status.phase in {"queued", "done"} or stream.attempt != status.attempt)
+            }
+            for stream in snapshot.streams:
+                if stream.producer == "job":
+                    body = self.partial.pop(stream.id, "") + "".join(self.cursor.changes(stream))
+                    if not (
+                        stream.complete
+                        or (status.done and snapshot.settled)
+                        or final
+                        or body.endswith("\n")
+                    ):
+                        whole, newline, self.partial[stream.id] = body.rpartition("\n")
+                        body = whole + newline
+                    for row in body.splitlines():
+                        print(f"{run} | {row}", flush=True)
+                elif (
+                    stream.session in ended
+                    and stream.session not in jobs
+                    and stream.id not in self.setup
+                    and stream.text
+                ):
+                    for row in stream.text.splitlines()[-_SETUP_LINES:]:
+                        print(f"{run} | {stream.producer} | {row}", flush=True)
+                    self.setup.add(stream.id)
+                self._error(run, stream.id, stream.retrieval_error)
+            if status.done and (snapshot.settled or final):
+                self.watch.remove(run)
+
+    def _error(self, run: str, key: str, error: str | None) -> None:
+        if error is None:
+            self.errors.pop(key, None)
+        elif self.errors.get(key) != error:
+            print(f"{run} | log retrieval failed: {error}", file=sys.stderr, flush=True)
+            self.errors[key] = error

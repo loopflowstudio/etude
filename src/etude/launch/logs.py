@@ -1,5 +1,6 @@
 """Log snapshots and plain-text views, independent of execution decisions."""
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import ClassVar, Self, cast
 
@@ -144,6 +145,18 @@ class LogCursor:
         self._launches: dict[str, str] = {}
         self._states: dict[str, tuple[bool, bool, bool, str | None]] = {}
 
+    def changes(self, stream: LogStream) -> Iterator[str]:
+        """New retained text, with a marker for skipped output."""
+        cursor = self._positions.get(stream.id, 0)
+        for chunk in stream.chunks:
+            if chunk.offset + len(chunk.text) <= cursor:
+                continue
+            if stream.truncated and chunk.offset > cursor:
+                yield "\n[retention truncated; some output not received]\n"
+            yield chunk.text[max(0, cursor - chunk.offset) :]
+            cursor = chunk.offset + len(chunk.text)
+        self._positions[stream.id] = max(cursor, stream.position)
+
     def render(self, snapshot: LogSnapshot, *, job_only: bool = False) -> str:
         output: list[str] = []
         if not job_only:
@@ -163,15 +176,8 @@ class LogCursor:
             state = (stream.received, stream.complete, stream.truncated, stream.retrieval_error)
             if end > cursor or self._states.get(stream.id) != state:
                 output.append(_render_stream_header(stream))
-                for chunk in stream.chunks:
-                    if chunk.offset + len(chunk.text) <= cursor:
-                        continue
-                    if stream.truncated and chunk.offset > cursor:
-                        output.append("\n[retention truncated; some output not received]\n")
-                    output.append(chunk.text[max(0, cursor - chunk.offset) :])
-                    cursor = chunk.offset + len(chunk.text)
+                output.extend(self.changes(stream))
                 if stream.retrieval_error:
                     output.append(f"retrieval failed: {stream.retrieval_error}\n")
-            self._positions[stream.id] = max(cursor, end)
             self._states[stream.id] = state
         return "".join(output)

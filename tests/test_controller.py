@@ -999,11 +999,11 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     return [EvalJob(tournament=tournament, checkpoints=mine, play=play, repo=None, max_hours=1)]
 """)
     definition = read_experiment(file)
-    first = advance(definition, source=source, pool="waiting", mode="queue")
+    first = advance(definition, source=source, pool="waiting", mode="queue").tournaments
     assert [(decision.new, decision.running) for decision in first] == [(0, 0)]
     assert [run.id for run in b.scheduler.runs()] == ["fresh_policy/small@0"]
     # A queued run exists before its first checkpoint; another pass stays safe.
-    queued = advance(definition, source=source, pool="waiting", mode="queue")
+    queued = advance(definition, source=source, pool="waiting", mode="queue").tournaments
     assert [(decision.new, decision.running) for decision in queued] == [(0, 0)]
     assert len(b.scheduler.runs()) == 1
     with open_run(
@@ -1018,7 +1018,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
         path = run.out / "weights.pt"
         path.write_bytes(b"first checkpoint")
         run.checkpoint(path, updates=1)
-    decisions = advance(definition, source=source, directory=tmp_path / "evals")
+    decisions = advance(definition, source=source, directory=tmp_path / "evals").tournaments
     assert [(decision.new, decision.played) for decision in decisions] == [(1, 1)]
     stored = StoredRuns.read("fresh_policy", RunListing.read(source))
     assert sum(len(stored.records(folder)) for folder in stored.folders) == 1
@@ -1047,7 +1047,10 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
                         repo=None, max_hours=1) for name in NAMES]
 """
     file.write_text(jobs + 'NAMES = ["small"]\n')
-    assert advance(read_experiment(file), source=source, pool="waiting", mode="queue") == []
+    assert (
+        advance(read_experiment(file), source=source, pool="waiting", mode="queue").tournaments
+        == ()
+    )
     file.write_text(
         jobs
         + """NAMES = ["small", "large"]
@@ -1060,7 +1063,9 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     return [EvalJob(tournament=tournament, checkpoints=large, play=play, repo=None, max_hours=1)]
 """
     )
-    decisions = advance(read_experiment(file), source=source, pool="waiting", mode="queue")
+    decisions = advance(
+        read_experiment(file), source=source, pool="waiting", mode="queue"
+    ).tournaments
     assert [(decision.new, decision.running) for decision in decisions] == [(0, 0)]
     assert sorted(run.id for run in b.scheduler.runs()) == [
         "grown_policy/large@0",
@@ -1144,7 +1149,9 @@ def eval_jobs(state):
                    play=play, repo=None, max_hours=1)
 """)
     measured = MeasuredStorage(source)
-    decisions = advance(read_experiment(file), source=measured, directory=tmp_path / "evals")
+    decisions = advance(
+        read_experiment(file), source=measured, directory=tmp_path / "evals"
+    ).tournaments
     assert [(d.new, d.played) for d in decisions] == [(2, 2)]
     assert measured.listings == 2  # one discovery, one check of the eval run's own output prefix
     assert measured.requests == 12  # three declarations, writers, checkpoints and outcomes

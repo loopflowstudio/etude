@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -26,9 +27,11 @@ from pydantic import BaseModel
 from etude.cache import Artifact, Content, ContentMismatch, Corrupt
 from etude.call import changed_config, config_type
 from etude.controller.declarations import format_known_run, read_training_jobs, select_runs
-from etude.controller.experiment import read_experiment
+from etude.controller.experiment import Experiment, read_experiment
+from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation
 from etude.experiment import TrainingRuns, observe
+from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import load_job_function
 from etude.records import RunRecord
@@ -42,7 +45,7 @@ from etude.view_link import print_view
 
 
 def train(
-    file: Path,
+    path: Path | Experiment,
     *,
     config: str | None = None,
     seed: int | None = None,
@@ -52,6 +55,8 @@ def train(
     until: Until | None = None,
     seconds: float | None = None,
     json_output: bool = False,
+    given: Sequence[str] = (),
+    complete: bool = False,
 ) -> int:
     """Train the selected jobs' seeds here, stopping the selection after a saved stop.
 
@@ -60,13 +65,23 @@ def train(
     """
     if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
         raise ValueError("--seconds must be finite and positive")
-    file = file.resolve()
-    definition = read_experiment(file, experiment=experiment)
+    definition = (
+        path
+        if isinstance(path, Experiment)
+        else read_experiment(path.resolve(), experiment=experiment)
+    )
+    file = definition.file
+    assert file is not None
     label = definition.name
     if definition.training is not None:
-        state = observe(default_root(), label)
+        state = observe(default_root(), label, retained=() if complete else None)
         requests = read_training_jobs(
-            file, experiment=experiment, local=True, state=state, function=definition.training
+            file,
+            given,
+            experiment=experiment,
+            local=True,
+            state=state,
+            function=definition.training,
         )
         known = TrainingRuns(state.runs, requested=(r.id for r in requests))
         requests = select_runs(requests, job=job, seed=seed)
@@ -83,6 +98,8 @@ def train(
                             file=sys.stderr if json_output else sys.stdout,
                         )
                         print_view(prior.address, file=sys.stderr if json_output else sys.stdout)
+                        if complete and prior.state != "finished":
+                            return 75 if prior.state in {"running", "stopped"} else 1
                         continue
                     identity = (prior.stored_address if prior else None) or request.id
                     directory = Path(folder) / "runs" / request.id
@@ -122,6 +139,14 @@ def train(
             fix="def train(config: Config) -> None:",
             at=SourceLocation(file, 1),
         )
+    if complete:
+        prior_recipe = observe(default_root(), label, retained=())
+        for prior_run in prior_recipe.runs:
+            if prior_run.address == label:
+                print(f"{label}  {prior_run.state}", flush=True)
+                if prior_run.state != "finished":
+                    return 75 if prior_run.state in {"running", "stopped"} else 1
+                return 0
     return _train_each(
         [
             _prepare(
@@ -186,12 +211,6 @@ def _prepare(
     elif prior is not None:
         validate_resume(prior, config=text, seed=seed)
         raise run_name_taken(run_address(identity, label))
-    commit = subprocess.run(
-        ["git", "-C", str(file.parent), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     values = {
         **{v.name: v.value for v in environment},
         "ETUDE_EXPERIMENT": label,
@@ -208,8 +227,16 @@ def _prepare(
         values["ETUDE_INPUTS_DIR"] = str(inputs_directory)
     if seed is not None:  # a historical run may have declared none
         values["ETUDE_SEED"] = str(seed)
-    if commit.returncode == 0:
-        values["ETUDE_COMMIT"] = commit.stdout.strip()
+    if git_checkout(file.parent) is not None and shutil.which("git") is not None:
+        commit = subprocess.run(
+            ["git", "-C", str(file.parent), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=remaining(),
+        )
+        if commit.returncode == 0:
+            values["ETUDE_COMMIT"] = commit.stdout.strip()
     if until is not None:
         values.update(ETUDE_UNTIL_CLOCK=until.clock, ETUDE_UNTIL_VALUE=str(until.value))
     return _Training(
@@ -263,10 +290,8 @@ def _train_each(attempts: list[_Training | _Finished], *, json_output: bool) -> 
 def _train(attempt: _Training, *, json_output: bool) -> bool:
     """Call the recipe as one attempt; true when it stopped after saving."""
     values = dict(attempt.values)
-    if attempt.seconds is not None:
-        values["ETUDE_DEADLINE"] = datetime.fromtimestamp(
-            time.time() + attempt.seconds, UTC
-        ).isoformat()
+    if (seconds := remaining(attempt.seconds)) is not None:
+        values["ETUDE_DEADLINE"] = datetime.fromtimestamp(time.time() + seconds, UTC).isoformat()
     stopped = False
     with _attempt(values):
         if not json_output:
