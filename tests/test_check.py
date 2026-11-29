@@ -893,7 +893,8 @@ def test_check_summarizes_a_first_launch_with_job_flags(
     assert "lab/compare@3  max_hours 1  no max_usd: owned pools only" in output
     assert "ladder  round robin  3 entrants  6 matches  6 games" in output
     assert "panel  benchmark  0 checkpoints  0 matches  (none stored yet)" in output
-    assert f"next: etude launch {file} --quote --hours 1.5 --experiment lab" in output
+    assert f"next: etude run {file} --hours 1.5 --experiment lab" in output
+    assert f"GPU quote: etude run {file} --gpu NAME --quote --hours 1.5 --experiment lab" in output
 
 
 def test_check_and_launch_name_the_job_missing_max_hours(

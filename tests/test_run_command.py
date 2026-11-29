@@ -17,12 +17,13 @@ from etude.launch.database import Database, launcher_file
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
-from etude.launch.records import GPU, LogStream, MachineTemplate, Offer
+from etude.launch.records import GPU, LogStream, MachineTemplate, Offer, OnDemand
 from etude.launch.scheduler.loop import Reach, Scheduler
 from etude.launch.schemas import Observation
+from etude.spec import Job
 from etude.storage import DirectoryStorage
 from tests.launch.counting import Counting
-from tests.launch.fake import Bench, Clock, FakeService, bench
+from tests.launch.fake import L4, Bench, Clock, FakeService, bench
 from tests.train.tracking import open_run
 
 FILE = """from decimal import Decimal
@@ -146,26 +147,96 @@ def test_local_training_rejects_a_bucket_source(
     assert "local training needs a directory" in capsys.readouterr().err
 
 
-def test_local_saved_stop_leaves_later_seeds_and_eval_unstarted(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("declared", [False, True], ids=["recipe", "declared-seeds"])
+def test_local_saved_stop_resumes_at_its_saved_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], declared: bool
 ) -> None:
     prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
     file = tmp_path / "local_stop.py"
+    text = prototype.read_text()
+    if not declared:
+        text = text.partition("\ndef training_jobs")[0]
     file.write_text(
-        prototype.read_text()
-        .replace("seeds=(0,)", "seeds=(0, 1)")
-        .replace(
-            "        counts = run.resume",
-            "        from etude.stopping import Stopped\n"
-            "        raise Stopped()\n"
-            "        counts = run.resume",
+        "import os\nimport signal\n"
+        + text.replace("seeds=(0,)", "seeds=(0, 1)").replace(
+            "            run.save()",
+            """            run.save()
+            print(f"step {run.seed}:{update}")
+            if run.seed == 0 and update == 2 and os.environ["ETUDE_RESUME"] == "0":
+                signal.raise_signal(signal.SIGINT)""",
         )
     )
-    assert main(["run", str(file)]) == 75
+    records = tmp_path / "records with spaces"
+    args = ["run", str(file), "--source", str(records)]
+    assert main(args) == 75
     out = capsys.readouterr().out
-    assert "local_stop/coin@0" in out
+    assert "step 0:2" in out
+    assert "step 0:3" not in out
     assert "local_stop/coin@1" not in out
     assert "eval prediction:" not in out
+    (resume,) = [line for line in out.splitlines() if line.startswith("continue with ")]
+    assert shlex.split(resume)[3:] == args
+
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "step 0:3" in out and "step 0:1\n" not in out
+    if declared:
+        assert "step 1:1" in out and "8 played" in out
+    assert (records / "reports/local_stop.html").is_file()
+
+
+def test_local_failed_seed_hint_resumes_from_its_records_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
+    file = tmp_path / "local_retry.py"
+    file.write_text(
+        "import os\n"
+        + prototype.read_text()
+        .replace("def training_jobs()", "def training_jobs(*, config: int)")
+        .replace("seeds=(0,)", "seeds=tuple(range(config))")
+        .replace(
+            "            run.save()",
+            """            run.save()
+            if run.seed == 0 and update == 2 and os.environ["ETUDE_RESUME"] == "0":
+                raise RuntimeError("fixture training failed")""",
+        )
+    )
+    records = tmp_path / "records with spaces"
+    args = ["run", str(file), "--source", str(records), "--config", "2"]
+    assert main(args) == 1
+    first = capsys.readouterr()
+    assert "fixture training failed" in first.err and "4 played" in first.out
+    assert main(args) == 1
+    out = capsys.readouterr().out
+    assert "local_retry/coin@0  failed" in out
+    (resume,) = [line for line in out.splitlines() if line.startswith("etude train ")]
+    assert main(shlex.split(resume)[1:]) == 0
+    assert main(args) == 0
+    assert "4 played" in capsys.readouterr().out
+
+
+def test_local_run_gives_a_resume_hint_without_entering_a_possibly_live_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = tmp_path / "live_recipe.py"
+    file.write_text(
+        "from pydantic import BaseModel\n"
+        "def train(config: BaseModel) -> None:\n"
+        "    raise RuntimeError('called a possibly live run')\n"
+    )
+    records = tmp_path / "records with spaces"
+    with open_run(experiment="live_recipe", run="live_recipe", directory=records):
+        assert main(["run", str(file), "--source", str(records)]) == 75
+        out = capsys.readouterr()
+        assert "live_recipe  running" in out.out
+        assert "resume only after the previous training process exits" in out.out
+        (resume,) = [
+            shlex.split(line) for line in out.out.splitlines() if line.startswith("etude train ")
+        ]
+        assert resume[:5] == ["etude", "train", str(file), "--source", str(records)]
+        assert "--resume" in resume
+        assert "called a possibly live run" not in out.err
 
 
 def test_local_run_cannot_detach(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -355,6 +426,80 @@ def test_run_reports_an_underfunded_eval_after_training_cleanup(
         assert f"etude cancel {rows[1].record.id}" in output.err
     else:
         assert len(rows) == 1
+
+
+def test_run_waits_for_a_rental_occupied_by_another_experiment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    b.service.seconds = 15
+    (other,) = b.scheduler.launch(
+        Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)), rent="l4"
+    )
+    assert main(["queue", *args]) == 0
+    capsys.readouterr()
+    assert main(["run", *args, "--timeout", "90"]) == 0
+    assert b.scheduler.read(other).outcome == "succeeded"
+    (row,) = b.scheduler.standing("attached")
+    assert row.status.outcome == "succeeded" and row.status.rental_ended
+    out = capsys.readouterr()
+    assert out.out.count("queued (waiting for l4: at its machine limit)") == 1
+    assert "cancel with" not in out.err
+
+
+def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    b.scheduler.add_machine("shared", "owned")
+    b.scheduler.set_ondemand_max("l4", 0)
+    b.scheduler.launch(Job(command="true", experiment="other", max_hours=1), pool="shared")
+    args.extend(("--pool", "shared"))
+    assert main(["queue", *args]) == 0
+    capsys.readouterr()
+    assert main(["run", *args, "--timeout", "1300"]) == 0
+    (row,) = b.scheduler.standing("attached")
+    assert row.status.outcome == "succeeded" and row.status.machine == "shared"
+    assert b.service.creates == 0
+    out = capsys.readouterr()
+    assert out.out.count("waiting for shared: no free machine; l4: at its machine limit") == 1
+    assert "cancel with" not in out.err
+
+
+def test_run_waits_through_a_spot_capacity_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    b.scheduler.add_ondemand(
+        OnDemand(name="spot", template=L4.model_copy(update={"spot": True}), setup_seconds=0)
+    )
+    args[2] = "spot"
+    assert main(["queue", *args]) == 0
+    b.service.refuse = 1
+    b.scheduler.tick()
+    assert main(["run", *args, "--timeout", "120"]) == 0
+    (row,) = b.scheduler.standing("attached")
+    assert row.status.outcome == "succeeded" and row.status.rental_ended
+    assert len(b.scheduler.attempts(row.record.id)) == 2
+    out = capsys.readouterr()
+    assert out.out.count("queued (provider refused: no capacity)") == 1
+    assert "cancel with" not in out.err
+
+
+def test_run_exits_when_its_queued_rental_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    assert main(["queue", *args]) == 0
+    b.scheduler.set_ondemand_max("l4", 0)
+    assert main(["run", *args, "--timeout", "90"]) == 1
+    assert b.service.creates == 0
+    out = capsys.readouterr()
+    assert "at its machine limit" in out.err
+    assert "cancel with etude cancel attached/base@0" in out.err
 
 
 def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
@@ -575,6 +720,8 @@ def _save_bucket() -> None:
         ("report",),
         ("view",),
         ("eval",),
+        ("train",),
+        ("check",),
     ],
 )
 def test_source_rejects_a_name_shared_by_local_path_and_stored_bucket(
@@ -622,6 +769,28 @@ def test_eval_and_report_open_a_named_bucket_using_its_region(
     assert "1 played" in capsys.readouterr().out
     assert main(["report", str(file), "--source", "saved"]) == 0
     assert (tmp_path / "delivery/reports/named_source.html").is_file()
+    assert main(["smoke", str(file), "--step", "eval", "--source", "saved"]) == 0
+    assert "smoke eval duel: passed" in capsys.readouterr().err
+
+    with open_run(
+        experiment="named_source", run="training", directory=tmp_path / "delivery"
+    ) as run:
+        weights = tmp_path / "model.pt"
+        weights.write_bytes(b"weights")
+        run.checkpoint(weights)
+    assert main(["checkpoints", "--source", "saved"]) == 0
+    assert "named_source/training\t" in capsys.readouterr().out
+
+
+def test_local_training_explains_a_stored_storage_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    file = tmp_path / "local.py"
+    file.write_text(FILE)
+    _save_bucket()
+    assert main(["run", str(file), "--source", "saved"]) == 2
+    assert "'saved' names a stored bucket. For a local path, use ./saved" in capsys.readouterr().err
 
 
 def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
@@ -891,6 +1060,42 @@ def test_detach_reports_a_spending_refusal_when_some_work_was_submitted(
     assert not item.status.done
 
 
+def test_run_exits_successfully_if_a_refused_seed_is_admitted_on_a_later_pass(
+    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_limit("automatic", "1.1")
+    assert main([*automatic.args, "--seeds", "2"]) == 0
+    assert "automatic/base@1  new, not queued: limit" in capsys.readouterr().out
+    assert [row.status.outcome for row in client.standing("automatic")] == [
+        "succeeded",
+        "succeeded",
+    ]
+
+
+@pytest.mark.parametrize("use_environment", [False, True], ids=["implicit", "environment-uri"])
+def test_gpu_resume_hint_preserves_target_storage(
+    automatic: _Automatic,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    use_environment: bool,
+) -> None:
+    _save_bucket()
+    _set_limit("automatic")
+    if not use_environment:
+        monkeypatch.delenv("ETUDE_STORAGE")
+    automatic.service.outcome = lambda work: "failed"
+    assert main(automatic.args) == 1
+    out = capsys.readouterr().out
+    (resume,) = [
+        shlex.split(line)[1:] for line in out.splitlines() if line.startswith("etude launch ")
+    ]
+    assert "--rent" in resume and "--source" not in resume
+    automatic.service.outcome = lambda work: "succeeded"
+    assert main(resume) == 0
+    (row,) = client.standing("automatic")
+    assert client.default().wait(row.record.id, timeout=90)[0].outcome == "succeeded"
+
+
 def test_a_first_limit_command_initializes_but_a_read_does_not(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
@@ -954,9 +1159,14 @@ def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
     file.write_text(
         FILE.partition("def eval_jobs")[0].replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")')
     )
+    args = ["run", str(file), "--gpu", "L4"]
+    assert main([*args, "--quote"]) == 1
+    assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err
+    assert not launcher_file(automatic.home).exists()
+    automatic.offers.clear()
     _set_limit("underfunded")
-    assert main(["run", str(file), "--gpu", "L4"]) == 1
-    assert "job dollars do not cover the hours" in capsys.readouterr().err
+    assert main(args) == 1
+    assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert automatic.service.creates == 0
     scheduler = client.default()

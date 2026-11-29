@@ -54,8 +54,11 @@ file's own training flags.
   standing, it re-attaches and follows them without probing or renting.
 - **Choose a records directory for local work.** `--source DIR` puts training,
   eval and the report in that directory. If one seed fails, the command
-  finishes the other seeds and runs the evals it can, then exits `1`. A saved
-  stop ends the pass before the next seed.
+  finishes the other seeds and runs the evals it can, then exits `1`.
+  A saved stop ends the pass before the next seed. Repeat the command to
+  resume the stopped seed and finish the pass. A failed or possibly live
+  seed prints an explicit `etude train FILE --resume --source DIR` command
+  for use after the previous process has exited.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
   retained job output as `ADDRESS | line`. When an attempt ends before its job
@@ -64,11 +67,12 @@ file's own training flags.
   run finishes), rewrites the report as results arrive (`--open` opens it), and
   waits until every machine rented for its runs reads `deleted`. After training
   ends, it waits for deletion before trying to launch a new eval pass. If the
-  pass cannot start, the command exits with the admission error. If queued work
-  cannot start once the last rental is deleted, the command prints why and
-  gives an `etude cancel RUN` command for each queued run, then exits `1`.
-  A seed refused by the spending ceiling leaves other runs and eligible
-  eval passes active. The command exits `1` after they finish.
+  pass cannot start, the command exits with the admission error. Queued work
+  waits for busy targets, rental cleanup and capacity retries. If every
+  remaining run is blocked by funding or target settings, the command prints
+  why, gives an `etude cancel RUN` command for each queued run and exits `1`.
+  A seed refused by the spending ceiling leaves other runs and eligible eval
+  passes active. The command exits `1` if the final pass still refuses work.
 - **Stop, detach or bound time.** Ctrl-C cancels only runs *this invocation
   submitted* and waits for their machines to be deleted; runs it found already
   standing keep running, with the re-attach command (including its target flags)
@@ -82,10 +86,11 @@ file's own training flags.
   An in-process training recipe observes the allowance at Etude's stop points.
 - **Exit codes.** `0` everything declared is finished and delivered; `1` a run
   or match failed, or admission was refused; `2` unusable file or options; `75`
-  stopped with work left (a local saved stop, `--timeout`, `--detach`, or
-  Ctrl-C on re-attached work). A failed training run prints `etude launch`'s
-  `--job/--seed/--resume` hint for a launched run, with its target and
-  experiment label. The command includes the source when one was supplied.
+  stopped with work left (a local saved stop, a possibly live local run,
+  `--timeout`, `--detach`, or Ctrl-C on re-attached work). A failed launched
+  training run prints `etude launch`'s `--job/--seed/--resume` hint with its
+  target and experiment label. Automatic rentals recover from the recorded
+  target's bucket and region.
   A failed eval pass prints `--retry-failed`.
 
 ## Typed jobs
@@ -102,7 +107,9 @@ Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
 (`attempt`), machine, clocks and cost. Its `allocation_phase` gives a more
 specific phase when known, including setup and a confirmed stop while the
-launcher still holds the slot. Its `last_write` gives the latest UTC
+launcher still holds the slot. A placement tick sets `status.blocked` on a
+queued run when each of its targets needs a funding or configuration change.
+Its `last_write` gives the latest UTC
 modification time among its stored files, including copies. Evaluation runs
 in `state.eval_runs` carry the same fields. A file-only run has `status=None`.
 A queued run with no files has `last_write=None`, as does a listing without
@@ -141,7 +148,8 @@ training  3 runs, up to 3 machine-hours, $15.00
 eval
   ladder  round robin  3 entrants  3 matches  3 games  max_hours 1  max_usd 5.00
   panel  benchmark  0 checkpoints  0 matches  (none stored yet)  max_hours 1  max_usd 5.00
-next: etude launch exp.py --quote
+next: etude run exp.py
+GPU quote: etude run exp.py --gpu NAME --quote
 ```
 
 `etude check FILE [--experiment NAME] [--source DIR] [--format text|json]`
@@ -164,8 +172,8 @@ file for `etude report FILE`.
   `--source DIR` to read an existing local runs directory. Training lists
   runs that are missing from the source. Evaluation counts remaining matches
   for the available checkpoints and entrants, taking delivered results into
-  account. If the plan has work, `check` suggests `etude launch FILE --quote`
-  for bucket storage and prices.
+  account. If the plan has work, `check` shows how to run it locally and
+  quote a GPU rental.
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
   renting refuses them). Heavy game imports produce a warning and keep exit
@@ -534,11 +542,12 @@ They differ only in whether capacity is required right away (`launch`, plus
 with `--watch` or `--quote`. `--watch SECONDS` repeats passes until Ctrl-C so
 newly landed checkpoints queue or launch their eval matches automatically.
 
-`run`, `launch`, `queue`, `report`, `view` and `eval` accept a URI, a storage
-name from this computer’s launcher, or a local directory for `--source`. A
-stored name keeps its configured region. If the same argument names a stored
-bucket and an existing path, give the bucket URI or an explicit path such as
-`./results`.
+`--source` takes a bucket URI, a stored storage name or a path to a runs
+directory. The storage name keeps its configured region. Source names are
+looked up where the command runs, including on the selected server for
+`continue`. If the same argument names a stored bucket and an existing path,
+give the bucket URI or an explicit path such as `./results`. Local training
+and offline `check` require a directory.
 
 When `--source` is omitted on `launch` or `queue`, Etude derives
 the target's delivery storage and lists only this experiment's prefixes (plus

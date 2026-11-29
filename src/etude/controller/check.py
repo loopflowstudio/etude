@@ -15,7 +15,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-import typer
 from pydantic import computed_field, field_serializer
 
 from etude.call import changed_config, config_type
@@ -250,24 +249,11 @@ def show_check(
     given: Sequence[str],
     *,
     experiment: str | None,
-    source: str | None,
+    source: Path | None,
     format: Literal["text", "json"],
 ) -> int:
-    directory = None
-    if source is not None:
-        if "://" in source:
-            raise typer.BadParameter(
-                f"expected a local directory. Use etude launch {shlex.quote(str(file))} --quote "
-                "for bucket storage.",
-                param_hint="--source",
-            )
-        directory = Path(source)
-        if not directory.is_dir():
-            raise typer.BadParameter(
-                f"{directory}: expected an existing directory", param_hint="--source"
-            )
     with redirect_stdout(sys.stderr) if format == "json" else nullcontext():
-        checked = check_file(file, given, experiment=experiment, source=directory)
+        checked = check_file(file, given, experiment=experiment, source=source)
     if format == "json":
         print(checked.model_dump_json())
     else:
@@ -294,7 +280,7 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
     if not checked.ok:
         return
     if checked.kind == "local_recipe":
-        print(f"{file}: ok, local recipe: {_command(checked, 'train')}; nothing to launch")
+        print(f"{file}: ok, local recipe: {_command(checked, 'run')}; nothing to launch")
         return
     if checked.kind == "report_only":
         print(f"{file}: ok, report only: {_command(checked, 'report')}; nothing to launch")
@@ -333,7 +319,9 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
                 f"  {_budget(tournament.max_hours, tournament.max_usd)}"
             )
     if checked.training or any(tournament.matches for tournament in checked.evals):
-        print(f"next: {_command(checked, 'launch', '--quote', *given)}")
+        source = ("--source", str(checked.source)) if checked.source is not None else ()
+        print(f"next: {_command(checked, 'run', *source, *given)}")
+        print(f"GPU quote: {_command(checked, 'run', '--gpu', 'NAME', '--quote', *given)}")
     else:
         print("nothing to launch" if checked.source is None else "nothing left to launch")
 

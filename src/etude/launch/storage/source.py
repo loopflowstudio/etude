@@ -8,7 +8,7 @@ from etude.errors import LauncherError
 from etude.home import home
 from etude.launch.database import launcher_file, open_home
 from etude.launch.records import Storage as BucketLocation
-from etude.storage import Storage, default_root
+from etude.storage import DirectoryStorage, Storage, default_root
 
 type Source = str | Path | BucketLocation
 
@@ -39,3 +39,12 @@ def open_source(source: Source) -> Storage:
     if isinstance(source, BucketLocation):
         return etude.storage.storage_from_uri(source.uri, region=source.region)
     return etude.storage.storage_from_uri(source)
+
+
+def open_directory(source: Source) -> DirectoryStorage | None:
+    """Open only local sources without constructing a bucket client."""
+    if isinstance(source, BucketLocation) or str(source).startswith(("s3://", "r2://")):
+        return None
+    storage = open_source(source)
+    assert isinstance(storage, DirectoryStorage)
+    return storage

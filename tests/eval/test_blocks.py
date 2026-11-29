@@ -13,6 +13,7 @@ import pytest
 from moto import mock_aws
 
 from etude.cache import Cache
+from etude.cli import main
 from etude.errors import EtudeError
 from etude.eval import block
 from etude.eval.block import Block, Staging, quote
@@ -154,7 +155,9 @@ def per_file(
     return DirectoryStorage(root), expected
 
 
-def test_a_per_file_run_converts_to_blocks_with_the_same_rows_and_blobs(tmp_path: Path) -> None:
+def test_a_per_file_run_converts_to_blocks_with_the_same_rows_and_blobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     players = pair(tmp_path)
     old, expected = per_file(tmp_path, players)
     evidence = old.root / "a/artifacts/evidence"
@@ -187,9 +190,37 @@ def test_a_per_file_run_converts_to_blocks_with_the_same_rows_and_blobs(tmp_path
         delete_files("a", old)
     assert unconverted.value.code == "eval_files_not_converted"
     assert old.keys("a/") == old_keys
-    # Once delivered, exactly the files they replace go.
-    shutil.copytree(local.root / "a" / "blocks", old.root / "a" / "blocks")
-    assert delete_files("a", old) == len(old_keys) - 3
+    # A stored bucket name opens the same region for conversion and deletion.
+    monkeypatch.chdir(tmp_path)
+    assert (
+        main(
+            [
+                "storage",
+                "add",
+                "legacy",
+                "--provider",
+                "s3",
+                "--bucket",
+                "fixtures",
+                "--prefix",
+                "legacy",
+                "--region",
+                "us-west-2",
+            ]
+        )
+        == 0
+    )
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    stores = {("s3://fixtures/legacy", "us-west-2"): old}
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
+    )
+    assert main(["convert-eval", "a", "--source", "legacy"]) == 0
+    output = capsys.readouterr().out
+    assert "a: 1 blocks, 6 matches, 12 blobs" in output
+    assert set(old_keys) <= set(old.keys("a/"))
+    assert main(["delete-eval-files", "a", "--source", "legacy"]) == 0
+    assert f"a: deleted {len(old_keys) - 3} files" in capsys.readouterr().out
     assert {key.split("/")[1] for key in old.keys("a/")} == {
         "run.json",
         "environment.json",

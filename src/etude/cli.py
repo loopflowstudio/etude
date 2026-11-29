@@ -29,6 +29,9 @@ app = launch_cli.app
 ExperimentOption = Annotated[
     str | None, typer.Option(help="experiment label, defaulting to the file stem")
 ]
+SourceOption = Annotated[
+    str | None, typer.Option(help="a bucket URI, stored storage name or runs directory")
+]
 FileHelp = Annotated[
     bool, typer.Option("--help", "-h", help="show these options, then the file's own parameters")
 ]
@@ -72,8 +75,26 @@ def check_experiment(
         return
     from etude.controller.check import show_check
 
+    directory = None
+    if source is not None:
+        import shlex
+
+        from etude.launch.storage.source import open_directory, resolve_source
+
+        storage = open_directory(resolve_source(source))
+        if storage is None:
+            command = shlex.join(["etude", "run", str(file), "--gpu", "NAME", "--quote"])
+            raise typer.BadParameter(
+                f"expected a local directory. Use {command} for bucket storage.",
+                param_hint="--source",
+            )
+        if not storage.root.is_dir():
+            raise typer.BadParameter(
+                f"{source}: expected an existing directory", param_hint="--source"
+            )
+        directory = storage.root
     raise typer.Exit(
-        show_check(file, ctx.args, experiment=experiment, source=source, format=format)
+        show_check(file, ctx.args, experiment=experiment, source=directory, format=format)
     )
 
 
@@ -106,7 +127,7 @@ def _guide_commands(group: TyperGroup, prefix: str) -> Iterator[str]:
             yield from _guide_commands(subgroup, path)
 
 
-@app.command("train")
+@app.command("train", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 @kind(Kind.wait)
 def train_recipe(
     ctx: typer.Context,
@@ -119,6 +140,7 @@ def train_recipe(
     seed: Annotated[int | None, typer.Option(help="the run's seed")] = None,
     job: Annotated[str | None, typer.Option(help="select a job defined in training_jobs()")] = None,
     experiment: ExperimentOption = None,
+    source: Annotated[str | None, typer.Option(help="the local runs directory")] = None,
     resume: Annotated[
         bool, typer.Option(help="resume the selected runs on current source")
     ] = False,
@@ -131,7 +153,8 @@ def train_recipe(
     """Train a recipe on this computer; 0 finished, 75 stopped, other failed."""
     file = _experiment_file(ctx, file)
     # Entry points load only the command being run.
-    from etude.controller.local import train
+    from etude.controller.local import train, training_source
+    from etude.launch.storage.source import resolve_source
     from etude.spec import Until
 
     target = Until.model_validate(until) if until is not None else None
@@ -146,6 +169,8 @@ def train_recipe(
             until=target,
             seconds=seconds,
             json_output=json_output,
+            given=ctx.args,
+            directory=training_source(resolve_source(source)).root if source is not None else None,
         )
     )
 
@@ -254,9 +279,6 @@ JobOption = Annotated[str | None, typer.Option(help="select a declared job")]
 SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
 UntilOption = Annotated[str | None, typer.Option(help="absolute target for the resumed run")]
-SourceOption = Annotated[
-    str | None, typer.Option(help="a bucket URI, stored storage name or runs directory")
-]
 RetryFailedOption = Annotated[bool, typer.Option(help="retry failed eval matches")]
 WatchOption = Annotated[
     float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
@@ -423,7 +445,7 @@ def smoke_experiment(
     source: Annotated[
         str | None,
         typer.Option(
-            help="without --step train: the s3://bucket/prefix or runs directory whose "
+            help="without --step train: the bucket URI, stored storage name or runs directory whose "
             "checkpoints eval and report read; nothing is delivered there"
         ),
     ] = None,
@@ -438,7 +460,7 @@ def smoke_experiment(
 
     from etude.controller.declarations import show_training_options
     from etude.controller.smoke import STEPS, Step, smoke_file
-    from etude.storage import storage_from_uri
+    from etude.launch.storage.source import open_source, resolve_source
 
     steps = step or list(STEPS)
     unknown = sorted(set(steps) - set(STEPS))
@@ -451,7 +473,7 @@ def smoke_experiment(
         file,
         given=ctx.args,
         steps=[cast(Step, each) for each in steps],
-        source=storage_from_uri(source) if source else None,
+        source=open_source(resolve_source(source)) if source is not None else None,
         keep=keep,
     )
 
@@ -613,14 +635,16 @@ def eval_experiment(
 @kind(Kind.wait)
 def convert_eval(
     run: Annotated[str, typer.Argument(help="the eval run, by name")],
-    source: Annotated[str, typer.Option(help="s3://bucket/prefix or a runs directory")],
+    source: Annotated[
+        str, typer.Option(help="a bucket URI, stored storage name or runs directory")
+    ],
     experiment: ExperimentOption = None,
 ) -> None:
     """Write blocks holding an eval run's per-file records, beside them; nothing is deleted."""
     from etude.eval.convert import convert
-    from etude.storage import storage_from_uri
+    from etude.launch.storage.source import open_source, resolve_source
 
-    done = convert(run, storage_from_uri(source), experiment=experiment)
+    done = convert(run, open_source(resolve_source(source)), experiment=experiment)
     print(
         f"{run}: {done.blocks} blocks, {done.matches} matches, {done.blobs} blobs,"
         f" replacing {done.replaced} files"
@@ -631,16 +655,17 @@ def convert_eval(
 @kind(Kind.wait)
 def delete_eval_files(
     run: Annotated[str, typer.Argument(help="the eval run, by name")],
-    source: Annotated[str, typer.Option(help="s3://bucket/prefix or a runs directory")],
+    source: Annotated[
+        str, typer.Option(help="a bucket URI, stored storage name or runs directory")
+    ],
     experiment: ExperimentOption = None,
 ) -> None:
     """Delete an eval run's per-file records that its blocks in SOURCE replace; refuses before."""
     from etude.eval.convert import delete_files
-    from etude.storage import storage_from_uri
+    from etude.launch.storage.source import open_source, resolve_source
 
-    print(
-        f"{run}: deleted {delete_files(run, storage_from_uri(source), experiment=experiment)} files"
-    )
+    removed = delete_files(run, open_source(resolve_source(source)), experiment=experiment)
+    print(f"{run}: deleted {removed} files")
 
 
 @app.command("continue")
@@ -651,8 +676,8 @@ def continue_run(
     source: Annotated[
         str | None,
         typer.Option(
-            help="where the parents' tracked folders are: s3://bucket/prefix, or a runs "
-            "directory; default: where runs are written on this computer, else the "
+            help="where the parents' tracked folders are: a bucket URI, stored storage name or "
+            "runs directory; default: where runs are written on this computer, else the "
             "machine that last ran the parent"
         ),
     ] = None,
@@ -680,8 +705,9 @@ def continue_run(
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
+    from etude.launch.storage.source import open_source, resolve_source
     from etude.run import RunListing
-    from etude.storage import DirectoryStorage, default_root, storage_from_uri
+    from etude.storage import DirectoryStorage
     from etude.view_link import print_view
 
     scheduler = launch_cli.default()
@@ -690,7 +716,7 @@ def continue_run(
     except LauncherError as error:
         raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
     name = parent.id.rsplit("/", 1)[-1]
-    listing = RunListing.read(storage_from_uri(source or default_root()), run=name)
+    listing = RunListing.read(open_source(resolve_source(source)), run=name)
     with ExitStack() as relay:
         if source is None and not any(item.file.id == parent.id for item in listing.declarations):
             # A parent on another owned host can supply its own records.

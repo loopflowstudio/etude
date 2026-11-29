@@ -38,6 +38,11 @@ Increase the seating's `games` to add seed indices without replaying its
 prefix. To keep the local training records, eval results and report together
 in a directory you choose, pass `--source DIR`.
 
+After a saved stop, repeat the same `etude run` command to resume training
+and finish the remaining seeds and evals. For a failed seed, use the printed
+`etude train --resume` command, then repeat `etude run`. Both commands accept
+`--source DIR` so they can use the same records.
+
 `track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable
 state; `run.checkpoint(path)` publishes the model for other runs. A save and a
@@ -85,7 +90,9 @@ ceiling for the experiment and creates the launcher database on first use.
 
 While attached, `etude run` streams job output, queues eval matches as
 checkpoints land and rewrites the report. After training, it waits for the
-rental to be deleted before admitting a new eval pass. It leaves every
+rental to be deleted before admitting a new eval pass. Queued work waits for
+busy targets and spot retries. If it is blocked by funding or target settings,
+Etude prints the reason and a cancellation command. It leaves every
 rental deleted on completion. Press Ctrl-C to cancel runs this invocation
 started and wait for their machines to be deleted, or pass `--detach` to submit
 the first pass and come back later with the printed command. Running the same

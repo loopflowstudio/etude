@@ -19,6 +19,7 @@ from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet, Work
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
+from etude.storage import DirectoryStorage
 from etude.train.records import ParentRun
 from etude.view_link import advertise
 from tests.experiments import authored
@@ -222,8 +223,12 @@ def test_launch_cannot_count_one_machine_twice(tmp_path: Path) -> None:
     assert b.service.creates == 1
 
 
+@pytest.mark.parametrize("named_source", [False, True], ids=["path", "named-bucket"])
 def test_cli_continue_waits_without_capacity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    named_source: bool,
 ) -> None:
     b = bench(tmp_path)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
@@ -260,7 +265,16 @@ def test_cli_continue_waits_without_capacity(
     tracked.checkpoint(weights, steps=3)
     tracked.finish()
     b.scheduler.set_ondemand_max("l4", 0)
-    argv = ["continue", "--run", parent, "--until", "steps=7", "--source", str(tmp_path)]
+    source = str(tmp_path)
+    if named_source:
+        monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        stores = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path)}
+        monkeypatch.setattr(
+            "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
+        )
+        source = "test"
+    argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
     with advertise("http://127.0.0.1:8765"):
         monkeypatch.setenv("ETUDE_SERVER_LOCAL", "1")  # The receiving end of a forwarded command.
         b.scheduler.set_limit("capacity", Decimal(1))

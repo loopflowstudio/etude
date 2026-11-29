@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -23,10 +24,16 @@ from tempfile import TemporaryDirectory
 from types import FrameType
 
 from pydantic import BaseModel
+from typer import BadParameter
 
 from etude.cache import Artifact, Content, ContentMismatch, Corrupt
 from etude.call import changed_config, config_type
-from etude.controller.declarations import format_known_run, read_training_jobs, select_runs
+from etude.controller.declarations import (
+    format_known_run,
+    read_training_jobs,
+    require_training_options,
+    select_runs,
+)
 from etude.controller.experiment import Experiment, read_experiment
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
@@ -34,6 +41,8 @@ from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import load_job_function
+from etude.launch.records import Storage as BucketLocation
+from etude.launch.storage.source import Source, open_directory
 from etude.records import RunRecord
 from etude.run import RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
@@ -42,6 +51,16 @@ from etude.storage import DirectoryStorage, default_root, place_artifact, run_di
 from etude.train.read import read
 from etude.train.state import saved_states
 from etude.view_link import print_view
+
+
+def training_source(source: Source) -> DirectoryStorage:
+    """Local training writes to a directory, which can be given explicitly."""
+    if (directory := open_directory(source)) is not None:
+        return DirectoryStorage(directory.root.resolve())
+    detail = "local training needs a directory"
+    if isinstance(source, BucketLocation):
+        detail += f"; {source.name!r} names a stored bucket. For a local path, use ./{source.name}"
+    raise BadParameter(detail, param_hint="--source")
 
 
 def train(
@@ -73,6 +92,7 @@ def train(
     )
     file = definition.file
     assert file is not None
+    require_training_options(given, definition)
     label = definition.name
     base = directory if directory is not None else default_root()
     if definition.training is not None:
@@ -95,14 +115,34 @@ def train(
                 assert request.id is not None  # read_training_jobs addresses every run
                 try:
                     prior = known.find(request.id, request.job, request.seed)
-                    if prior is not None and job is None and seed is None and not resume:
+                    resume_stopped = complete and prior is not None and prior.state == "stopped"
+                    if (
+                        prior is not None
+                        and job is None
+                        and seed is None
+                        and not resume
+                        and not resume_stopped
+                    ):
                         print(
-                            format_known_run(request, prior),
+                            f"{request.id}  {prior.state}"
+                            if complete
+                            else format_known_run(request, prior),
                             file=sys.stderr if json_output else sys.stdout,
                         )
                         print_view(prior.address, file=sys.stderr if json_output else sys.stdout)
                         if complete:
-                            if prior.state in {"running", "stopped"}:
+                            if prior.state in {"running", "failed"}:
+                                if prior.state == "running":
+                                    print("resume only after the previous training process exits")
+                                _show_resume(
+                                    file,
+                                    base,
+                                    label,
+                                    given,
+                                    job=request.job.name,
+                                    seed=request.seed,
+                                )
+                            if prior.state == "running":
                                 return 75
                             failed |= prior.state != "finished"
                         continue
@@ -118,7 +158,7 @@ def train(
                         initial=request.job.config,
                         config=config,
                         seed=request.seed,
-                        resume=resume,
+                        resume=resume or resume_stopped,
                         until=until or request.job.until,
                         seconds=seconds,
                         known=prior is not None,
@@ -134,7 +174,9 @@ def train(
                     refusals.append(f"{request.id}: {error}")
             if refusals:
                 raise EtudeError("selection_refused", detail="\n".join(refusals))
-            return _train_each(prepared, json_output=json_output, complete=complete) or int(failed)
+            return _train_each(
+                prepared, given=given, json_output=json_output, complete=complete
+            ) or int(failed)
     if job not in (None, file.stem) or seed not in (None, 0):
         raise ValueError(
             "select the file's sole job and seed 0; define training_jobs() for other jobs or seeds"
@@ -146,13 +188,18 @@ def train(
             at=SourceLocation(file, 1),
         )
     if complete:
-        prior_recipe = observe(base, label, retained=())
-        for prior_run in prior_recipe.runs:
-            if prior_run.address == label:
-                print(f"{label}  {prior_run.state}", flush=True)
-                if prior_run.state != "finished":
-                    return 75 if prior_run.state in {"running", "stopped"} else 1
-                return 0
+        for prior in observe(base, label, retained=()).runs:
+            if prior.address != label:
+                continue
+            if prior.state == "stopped":
+                resume = True
+                break
+            print(f"{label}  {prior.state}", flush=True)
+            if prior.state in {"running", "failed"}:
+                if prior.state == "running":
+                    print("resume only after the previous training process exits")
+                _show_resume(file, base, label, given)
+            return 75 if prior.state == "running" else int(prior.state != "finished")
     return _train_each(
         [
             _prepare(
@@ -170,9 +217,39 @@ def train(
                 seconds=seconds,
             )
         ],
+        given=given,
         json_output=json_output,
         complete=complete,
     )
+
+
+def _show_resume(
+    file: Path,
+    directory: Path,
+    experiment: str,
+    given: Sequence[str],
+    *,
+    job: str | None = None,
+    seed: int | str | None = None,
+) -> None:
+    command = [
+        "etude",
+        "train",
+        str(file),
+        "--source",
+        str(directory.resolve()),
+        "--experiment",
+        experiment,
+        "--resume",
+    ]
+    if job is not None:
+        command.extend(("--job", job))
+    if seed is not None:
+        command.extend(("--seed", str(seed)))
+    if given:
+        # Preserve authored flags even when their names overlap train's own options.
+        command.extend(("--", *given))
+    print(sanitize(shlex.join(command)), flush=True)
 
 
 def _prepare(
@@ -248,6 +325,7 @@ def _prepare(
     if until is not None:
         values.update(ETUDE_UNTIL_CLOCK=until.clock, ETUDE_UNTIL_VALUE=str(until.value))
     return _Training(
+        file=file,
         recipe=recipe,
         settings=settings,
         values=values,
@@ -268,6 +346,7 @@ class _Finished:
 
 @dataclass(frozen=True)
 class _Training:
+    file: Path
     recipe: Callable[..., object]
     settings: BaseModel
     values: dict[str, str]
@@ -276,7 +355,13 @@ class _Training:
     seconds: float | None
 
 
-def _train_each(attempts: list[_Training | _Finished], *, json_output: bool, complete: bool) -> int:
+def _train_each(
+    attempts: list[_Training | _Finished],
+    *,
+    given: Sequence[str],
+    json_output: bool,
+    complete: bool,
+) -> int:
     """End at a saved stop; an experiment run can continue after a recipe fails."""
     failed = False
     for attempt in attempts:
@@ -284,6 +369,15 @@ def _train_each(attempts: list[_Training | _Finished], *, json_output: bool, com
             status = _train(attempt, json_output=json_output, complete=complete)
             if status == 75:
                 return 75
+            if status != 0 and complete:
+                _show_resume(
+                    attempt.file,
+                    Path(attempt.values["ETUDE_TRACK_DIR"]),
+                    attempt.experiment,
+                    given,
+                    job=attempt.values["ETUDE_JOB_NAME"],
+                    seed=attempt.values.get("ETUDE_SEED"),
+                )
             failed |= status != 0
             continue
         finished = f"finished at {attempt.position}"

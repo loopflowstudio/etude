@@ -18,6 +18,7 @@ Every time is timezone-aware UTC.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
 from typing import Literal, Self
@@ -332,9 +333,17 @@ class OnDemand(Record):
 Supply = Pool | OnDemand
 
 
+@dataclass(frozen=True)
+class PlacementWait:
+    """Why placement did not proceed and whether it needs a change to proceed."""
+
+    message: str
+    blocked: bool = False
+
+
 def refusal(
     ondemand: OnDemand, in_use: int, offer: Offer | None, *, manual: bool = False
-) -> str | None:
+) -> PlacementWait | None:
     """Why the on-demand may not rent one more machine now; None when it may.
 
     `in_use` counts its machines renting or rented. Without an offer only its
@@ -342,16 +351,16 @@ def refusal(
     A machine rented by hand (`manual`) is allowed under a zero machine limit.
     """
     if in_use >= ondemand.max_machines and not (manual and ondemand.max_machines == 0):
-        return "at its machine limit"
+        return PlacementWait("at its machine limit", blocked=ondemand.max_machines == 0)
     if ondemand.storage is None:
-        return "a rented machine needs a storage"
+        return PlacementWait("a rented machine needs a storage", blocked=True)
     if offer is None:
         return None
     if not offer.available:
-        return offer.reason or "provider reports no available machines"
+        return PlacementWait(offer.reason or "provider reports no available machines")
     ceiling = ondemand.max_usd_per_hour
     if ceiling is not None and offer.usd_per_hour is not None and offer.usd_per_hour > ceiling:
-        return "price is above its ceiling"
+        return PlacementWait("price is above its ceiling", blocked=True)
     return None
 
 
@@ -592,6 +601,7 @@ class Status(Spend):
     attempts: int
     rental_ended: bool | None  # True only on a dated confirmation
 
+    blocked: bool = False  # placement is blocked on every target for this queued run
     attempt: str | None = None  # latest allocation after the explicit resume boundary
     machine: str | None = None
     hardware: Hardware | None = None

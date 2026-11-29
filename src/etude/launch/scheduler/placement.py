@@ -281,7 +281,7 @@ def quote_new_rental(
             if wave.failure == "unfunded"
             else "no free machine"
         )
-        raise LauncherError(f"cannot launch on {ondemand.name}: {reason}; etude queue would wait")
+        raise LauncherError(f"cannot rent a GPU: {reason}")
     return quote_placements(
         wave.placements,
         {key: key for key in budgets},

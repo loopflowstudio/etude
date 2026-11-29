@@ -25,11 +25,13 @@ until every rented machine reads `deleted`. `--rent NAME` and `--pool NAME` run
 the same loop against hand-configured targets.
 
 - **Records.** `--source DIR` puts local training, eval and the report in
-  one directory. A failed local seed leaves the remaining seeds and eval
-  eligible to run. The command reports the failure and exits `1` after the
-  pass. `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`. A bucket URI,
-  stored storage name, or local path works as `--source` on `run`, `launch`,
-  `queue`, `report`, `view` and `eval`.
+  one directory. Repeat `run` to resume a clean saved stop. A failed local
+  seed leaves the other seeds and eval eligible to run. Use the printed
+  `etude train --resume` command with the same `--source DIR` to retry it.
+  `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`. Bucket-backed
+  commands accept a URI, stored storage name or local path for `--source`,
+  including `smoke --step eval`, `checkpoints`, `continue`, `convert-eval`
+  and `delete-eval-files`.
 - **Observe first.** Re-running a finished experiment writes the report and
   exits `0` without calling any provider; re-running while runs are standing
   re-attaches without probing or renting.
@@ -39,11 +41,13 @@ the same loop against hand-configured targets.
   first pass on a launched target and prints how to resume eval passes and
   cleanup. `--timeout SECONDS` bounds the whole invocation without
   cancelling. Exit status `75` marks work still remaining (local saved stop,
-  `--timeout`, `--detach`, or Ctrl-C on re-attached work).
+  possibly live local run, `--timeout`, `--detach`, or Ctrl-C on re-attached work).
+  Attached runs wait through busy targets, rental cleanup and capacity retries,
+  and exit `1` with cancellation hints when every queued run is blocked.
 - **Spending limits.** Set the experiment spending ceiling with
   `etude limit set` before using `--gpu`. When the ceiling prevents a seed
-  from starting, `run` still evaluates results from the other seeds and
-  exits `1`.
+  from starting, `run` still evaluates results from the other seeds. It exits
+  `1` if the final pass still refuses work.
 - **Automatic database creation.** Commands that add launcher records, such
   as `etude limit set` or `etude launch`, can create a missing
   `launcher.sqlite`. Commands that change existing records require a

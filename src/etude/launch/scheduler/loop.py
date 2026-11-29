@@ -28,7 +28,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import chain
@@ -76,6 +76,7 @@ from etude.launch.records import (
     OnDemand,
     Outcome,
     Phase,
+    PlacementWait,
     Pool,
     Provider,
     Quote,
@@ -309,7 +310,7 @@ class Scheduler:
             for name, service in services.items()
         }
         self._reached: dict[tuple[str, str, str | None], Execution] = {}
-        self._trouble: dict[str, str] = {}  # why a pool or on-demand could not place work
+        self._trouble: dict[str, PlacementWait] = {}
         # By attempt: how much of a running job's log was stored when last fetched, and when.
         self._job_logs: dict[str, tuple[int, datetime]] = {}
         self._grants: dict[str, float] = {}  # by storage: a storage never changes once added
@@ -583,7 +584,7 @@ class Scheduler:
             if offer is None:
                 raise LauncherError(
                     f"on-demand {ondemand!r} has no machine to rent right now: "
-                    + self._trouble.get(ondemand, "unknown")
+                    + self._trouble[ondemand].message
                 )
             price = offer.usd_per_hour
             life = hours * 3600
@@ -716,6 +717,7 @@ class Scheduler:
         with limit_time(timeout):
             offer = self._offer(ondemand)
         in_use = self._in_use(ondemand)
+        problem = refusal(ondemand, in_use, offer)
         return Availability(
             ondemand=rent,
             offer=offer,
@@ -724,7 +726,7 @@ class Scheduler:
             in_use=in_use,
             max_machines=ondemand.max_machines,
             observed_at=self._clock(),
-            refusal=refusal(ondemand, in_use, offer),
+            refusal=problem.message if problem is not None else None,
         )
 
     def queue(
@@ -1325,7 +1327,7 @@ class Scheduler:
             while pending:
                 owned = self._free_owned(pool, now, excluded=used, allow_refused=False)
                 if owned is None:
-                    reason = self._trouble.get(pool.name, reason)
+                    reason = self._trouble[pool.name].message
                     break
                 used.add(owned.name)
                 place(pool, pool.slots, owned, None, HourlyRate(usd_per_hour=Decimal(0)))
@@ -1345,7 +1347,7 @@ class Scheduler:
             placements.extend(wave.placements)
             underfunded = underfunded or wave.failure == "unfunded"
             if wave.failure == "unavailable":
-                reason = self._trouble.get(ondemand.name, reason)
+                reason = self._trouble[ondemand.name].message
             if wave.failure == "out of time":
                 reason = "rented machine has too little time remaining"
         if pool is not None and not placements:
@@ -1723,6 +1725,16 @@ class Scheduler:
             )
         if last is not None and not retry:
             return seen.model_copy(update={"phase": "done", "outcome": last.outcome})
+        targets = [name for name in (record.launch.pool, record.launch.rent) if name is not None]
+        problems = {name: self._trouble[name] for name in targets if name in self._trouble}
+        blocked = bool(targets) and all(
+            name in problems and problems[name].blocked for name in targets
+        )
+        waits = [
+            f"{name}: {problems[name].message}" if name in problems else name for name in targets
+        ]
+        waiting = "waiting for " + "; ".join(waits)
+        reason = waiting
         if last is not None and session is not None:
             if superseded:
                 reason = "explicit resume"
@@ -1730,13 +1742,9 @@ class Scheduler:
                 reason = _refused(session, owned=rental is None)
             else:
                 reason = f"retrying after {last.cause or last.outcome}"
-            return seen.model_copy(update={"reason": reason})
-        waits = [
-            name + (f": {self._trouble[name]}" if name in self._trouble else "")
-            for name in (record.launch.pool, record.launch.rent)
-            if name is not None
-        ]
-        return seen.model_copy(update={"reason": "waiting for " + "; ".join(waits)})
+            if blocked:
+                reason += f"; {waiting}"
+        return seen.model_copy(update={"reason": reason, "blocked": blocked})
 
     # The loop
 
@@ -1747,6 +1755,7 @@ class Scheduler:
         free owned machine before anything is rented for it.
         """
         self._store.check_schema()
+        self._trouble.clear()
         supplies: tuple[Supply, ...] = (*self._store.pools(), *self._store.ondemands())
         for supply in supplies:
             remaining()
@@ -1755,6 +1764,7 @@ class Scheduler:
                     try:
                         self._tick_supply(supply, self._clock())
                     except Stale:
+                        self._trouble.pop(supply.name, None)
                         continue
         self._store.expire_launches(self._clock)
         self._bills(self._clock())
@@ -1872,10 +1882,10 @@ class Scheduler:
 
         A new machine is given up to its slots of waiting runs at once.
         """
-        off = isinstance(supply, Pool) and supply.off
-        waiting = (
-            [] if off else [r for r in self._store.waiting(supply.name) if not self.read(r.id).done]
-        )
+        if isinstance(supply, Pool) and supply.off:
+            self._trouble[supply.name] = PlacementWait("pool is off", blocked=True)
+            return
+        waiting = [r for r in self._store.waiting(supply.name) if not self.read(r.id).done]
         for held, free in self._open_sessions(supply, now):
             if not waiting:
                 return
@@ -1930,26 +1940,31 @@ class Scheduler:
                         else timedelta(seconds=60)
                     )
                     if now - refused.refused_at < pause:
-                        return  # the provider just said no; the refused run's status says why
+                        self._trouble[supply.name] = PlacementWait(_refused(refused))
+                        return
                 offer = self._rentable(supply)
                 if offer is None:
                     return
                 plan_price = offer.usd_per_hour or Decimal(0)
                 batch = self._batch(waiting, plan_price, now, supply.slots)
                 if not batch:
-                    self._trouble[supply.name] = "job dollars do not cover the hours"
+                    self._trouble[supply.name] = PlacementWait(
+                        "job dollars do not cover the hours", blocked=True
+                    )
                     return
                 try:
                     self._stage(supply, [planned.run for planned in batch])
                 except (OSError, LauncherError, StorageUnavailable) as error:
                     self._diagnose("source upload", "upload failed; nothing rented", error)
-                    self._trouble[supply.name] = "source upload failed"
+                    self._trouble[supply.name] = PlacementWait("source upload failed")
                     return
                 now = self._clock()  # the rental's window starts after the upload
                 self._store.check_lock(supply.name)
                 life = self._life(supply, [planned.run for planned in batch], waiting, plan_price)
                 if life < 1:
-                    self._trouble[supply.name] = "budget cannot cover the provider fallback timer"
+                    self._trouble[supply.name] = PlacementWait(
+                        "budget cannot cover the provider fallback timer", blocked=True
+                    )
                     return
                 batch_cap = (
                     sum((self._remaining(planned.run, now).usd for planned in batch), Decimal(0))
@@ -2029,7 +2044,7 @@ class Scheduler:
         if allow_refused and fallback is not None:
             self._trouble.pop(pool.name, None)
             return fallback
-        self._trouble[pool.name] = (
+        self._trouble[pool.name] = PlacementWait(
             _refused(blocked, owned=True) if blocked is not None else "no free machine"
         )
         return None
@@ -2071,13 +2086,15 @@ class Scheduler:
                 offer = offer if offer is not None else self._offer(ondemand)
             except Exception as trouble:  # noqa: BLE001
                 # No price, no rental: the runs stay queued, and status says why.
-                self._trouble[ondemand.name] = explain(trouble)
+                self._trouble[ondemand.name] = PlacementWait(explain(trouble))
                 return None
             problem = refusal(ondemand, in_use, offer, manual=manual)
-        if problem == "at its machine limit":
+        if problem is not None and problem.message == "at its machine limit":
             ending = [s.machine for s in self._store.finishing_sessions(supply=ondemand.name)]
             if ending:
-                problem += f" (finishing: {', '.join(ending)})"
+                problem = replace(
+                    problem, message=f"{problem.message} (finishing: {', '.join(ending)})"
+                )
         if problem is not None:
             self._trouble[ondemand.name] = problem
             return None
@@ -2532,7 +2549,9 @@ class Scheduler:
             session=None if attempt else session.id,
             attempt=attempt,
         )
-        self._trouble[session.supply] = "waiting for the machine or storage holding a run's folder"
+        self._trouble[session.supply] = PlacementWait(
+            "waiting for the machine or storage holding a run's folder"
+        )
 
     def _packet(self, session: Session) -> Packet:
         """What one session is sent: its deadline, its work and where its records go."""

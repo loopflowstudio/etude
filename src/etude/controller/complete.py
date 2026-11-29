@@ -24,7 +24,7 @@ from typer import BadParameter
 from etude.controller.advance import Pass, advance
 from etude.controller.declarations import require_training_options
 from etude.controller.experiment import Experiment, read_experiment, require_jobs
-from etude.controller.local import train
+from etude.controller.local import train, training_source
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, explain, sanitize
 from etude.launch import client
@@ -33,7 +33,6 @@ from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import Standing
-from etude.launch.records import Storage as BucketLocation
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, _pace_state
 from etude.launch.server import selected
@@ -122,7 +121,10 @@ def complete(
             if not launched:
                 if definition.train is None:
                     require_jobs(definition)
-                return _complete_here(definition, given, source, experiment, open_, retry_failed)
+                status = _complete_here(definition, given, source, experiment, open_, retry_failed)
+                if status == _UNFINISHED:
+                    print(f"continue with {reattach()}", flush=True)
+                return status
             require_jobs(definition)
             seen = client.standing(label)
             scoped = source is None or gpu is not None
@@ -138,8 +140,6 @@ def complete(
                     source=source,
                 )
                 launch_target = automatic
-                if source is None:
-                    source = automatic.storage.uri
                 storage = open_source(automatic.storage)
             if quote:
                 if isinstance(launch_target, AutomaticRental):
@@ -194,14 +194,9 @@ def _complete_here(
 ) -> int:
     trains = definition.training is not None or definition.train is not None
     resolved = resolve_source(source)
-    if trains and (
-        isinstance(resolved, BucketLocation) or str(resolved).startswith(("s3://", "r2://"))
-    ):
-        raise BadParameter("local training needs a directory", param_hint="--source")
-    storage = open_source(resolved)
-    directory: Path | None = None
-    if isinstance(storage, DirectoryStorage):
-        directory = storage.root.resolve()
+    storage = training_source(resolved) if trains else open_source(resolved)
+    directory = storage.root.resolve() if isinstance(storage, DirectoryStorage) else None
+    if directory is not None and not trains:
         storage = DirectoryStorage(directory)
     report = _Report(definition, storage, open_=open_)
     training = 0
@@ -255,7 +250,6 @@ def _follow(
     pacer = Pacer()
     stream = _RunStream()
     result: Pass | None = None
-    refused = False
     pass_at = time.monotonic()
     error: str | None = None
     active = _active(seen)
@@ -286,7 +280,6 @@ def _follow(
                 unfinished.extend(result.submitted)
                 stream.watch.update(result.submitted)
                 submitted_now = bool(result.submitted)
-                refused |= bool(result.refused)
             pass_at = time.monotonic() + _PASS_SECONDS
         running = bool(active or submitted_now)
         if reattach_after_pass is not None and (running or finishing):
@@ -314,10 +307,14 @@ def _follow(
                 launch = records.get(request.id) if request.id is not None else None
                 pool = launch.pool if launch is not None else None
                 rent = launch.rent if launch is not None else None
+                # The recorded automatic rental already selects its bucket and region.
+                resume_source = (
+                    None if isinstance(target, AutomaticRental) and rent else source_option
+                )
                 flags = (
                     *(("--pool", pool) if pool is not None else ()),
                     *(("--rent", rent) if rent is not None else ()),
-                    *(("--source", source_option) if source_option is not None else ()),
+                    *(("--source", resume_source) if resume_source is not None else ()),
                     "--experiment",
                     definition.name,
                     "--job",
@@ -333,7 +330,7 @@ def _follow(
             result.require_eval_delivery()
             return int(
                 bool(
-                    refused
+                    result.refused
                     or result.failed_training
                     or any(each.new or each.running or each.failed for each in result.tournaments)
                 )
@@ -363,6 +360,7 @@ def _follow(
             and not finishing
             and not next_finishing
             and all(item.status.phase == "queued" for item in (*active, *next_active))
+            and all(item.status.blocked for item in next_active)
             and [item.record.id for item in active] == [item.record.id for item in next_active]
         ):
             for item in next_active:

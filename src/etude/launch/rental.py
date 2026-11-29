@@ -249,13 +249,14 @@ class AutomaticRental:
                 rental = self._rental(kind, gpu, accounts, ondemands, names)
                 ondemand = rental.ondemand
                 count = occupied.get(ondemand.name, 0)
-                reason = refusal(ondemand, count, None)
-                if reason == "at its machine limit":
-                    reason += (
-                        f" ({ondemand.name}, {count}/{ondemand.max_machines} in use); "
-                        "see etude ondemand --help"
-                    )
-                if reason:
+                problem = refusal(ondemand, count, None)
+                if problem is not None:
+                    reason = problem.message
+                    if reason == "at its machine limit":
+                        reason += (
+                            f" ({ondemand.name}, {count}/{ondemand.max_machines} in use); "
+                            "see etude ondemand --help"
+                        )
                     choices.append(Candidate(kind, gpu, rental=rental, reason=reason))
                     continue
                 bucket = open_bucket(self.storage)
@@ -267,7 +268,10 @@ class AutomaticRental:
                     _send,
                 ).offer()
                 remaining()
-                choices.append(Candidate(kind, gpu, rental, offer, refusal(ondemand, count, offer)))
+                problem = refusal(ondemand, count, offer)
+                choices.append(
+                    Candidate(kind, gpu, rental, offer, problem.message if problem else None)
+                )
             except TimeoutError:
                 raise
             except (OSError, LauncherError, StorageUnavailable, ValueError) as failure:

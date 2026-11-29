@@ -40,7 +40,7 @@ def checkpoints(
     source: Annotated[
         str | None,
         typer.Option(
-            help="a runs directory, s3://bucket/prefix or r2://bucket/prefix; "
+            help="a bucket URI, stored storage name or runs directory; "
             "default: where runs are written on this computer"
         ),
     ] = None,
@@ -48,12 +48,12 @@ def checkpoints(
 ) -> None:
     """List recorded checkpoints."""
     from etude.identity import run_address
+    from etude.launch.storage.source import open_source, resolve_source
     from etude.run import runs
-    from etude.storage import default_root, storage_from_uri
+    from etude.storage import default_root
     from etude.train.read import read
 
-    source = source or str(default_root())
-    storage = storage_from_uri(source)
+    storage = open_source(resolve_source(source))
     found = [pair for pair in runs(storage) if experiment in (None, pair[0])]
     for name, run in found:
         data = read(storage, name, run)
@@ -66,5 +66,7 @@ def checkpoints(
             print(f"{address}\t{record.ordinal}\t{at}\t{tags}\t{size}\t{artifact.uri}")
     if not found:
         selection = f" for experiment {experiment!r}" if experiment is not None else ""
-        print(f"no runs{selection} in {source}", file=sys.stderr)
+        print(
+            f"no runs{selection} in {default_root() if source is None else source}", file=sys.stderr
+        )
         raise typer.Exit(1)
