@@ -70,7 +70,7 @@ prototype/coin@0  new, running
 prototype/coin@0 | ... job output as it arrives ...
 prototype/coin@0  running, steps 20, ~$0.04, machine runpod-l4-41840a01c3b1
 prototype/coin@0  finished
-eval prediction: 8 new, 0 running, 0 failed, queued prototype/evals-a1b2c3d4e5f6
+eval prediction: 8 new, 0 running, 0 failed, running prototype/evals-a1b2c3d4e5f6
 ...
 report: reports/prototype.html
 prototype: $0.14 of $2.00 committed
@@ -83,8 +83,9 @@ storage, provider and one-machine on-demand configuration for the winner.
 is stored; to change a stored limit later, use `etude limit set`.
 
 While attached, `etude run` streams job output, queues eval matches as
-checkpoints land, rewrites the report, and waits until every machine rented
-for its runs reads `deleted`. Press Ctrl-C to cancel runs this invocation
+checkpoints land and rewrites the report. After training, it waits for the
+rental to be deleted before admitting a new eval pass. It leaves every
+rental deleted on completion. Press Ctrl-C to cancel runs this invocation
 started and wait for their machines to be deleted, or pass `--detach` to submit
 the first pass and come back later with the printed command. Running the same
 command again after completion does nothing new, calls no provider, writes the

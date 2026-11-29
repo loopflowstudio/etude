@@ -1,6 +1,7 @@
 """Exercise the attached command with real declarations, storage and scheduling."""
 
 import shlex
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -189,13 +190,11 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     assert b.service.most_live == 1
     assert len(delivered) == 2
     assert all(item.status.rental_ended for item in b.scheduler.standing("attached"))
-    assert (counts.provider, counts.bucket, counts.ssh) == (
-        (41, 33, 0) if attached else (38, 32, 0)
-    )
+    assert (counts.provider, counts.bucket, counts.ssh) == (38, 32, 0)
     if not attached:
         return
     assert output.count("attached/base@0 | log of ") == 1
-    assert "eval duel: 1 new, 0 running, 0 failed, queued attached/evals-" in output
+    assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
     assert output.count("report: ") == 1
     assert (root / "reports/attached.html").is_file()
     with counting.record():
@@ -203,6 +202,37 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     reread = counting.snapshot()
     assert (reread.provider, reread.bucket, reread.ssh) == (0, 0, 0)
     assert b.service.creates == 2
+
+
+@pytest.mark.parametrize("during_training", [False, True], ids=["admission", "queued"])
+def test_run_reports_an_underfunded_eval_after_training_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    during_training: bool,
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    file = Path(args[0])
+    text = FILE.replace(
+        "play=play, repo=None, max_hours=1, max_usd=Decimal(1)",
+        'play=play, repo=None, max_hours=1, max_usd=Decimal("0.00001")',
+    )
+    if during_training:
+        text = text.replace('run.state == "finished"', 'run.state in {"running", "finished"}')
+        b.service.seconds = 15
+        monkeypatch.setattr("etude.controller.complete._PASS_SECONDS", 2)
+    file.write_text(text)
+    assert main(["run", *args, "--timeout", "90"]) == 1
+    output = capsys.readouterr()
+    assert "job dollars do not cover the hours" in output.err
+    rows = b.scheduler.standing("attached")
+    assert rows[0].status.rental_ended
+    assert b.service.creates == 1
+    if during_training:
+        assert "queued attached/evals-" in output.out
+        assert len(rows) == 2 and rows[1].status.phase == "queued"
+    else:
+        assert len(rows) == 1
 
 
 def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
@@ -359,7 +389,7 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
                 experiment="automatic",
                 run=record.name,
                 job="base",
-                seed=0,
+                seed=record.seed,
                 directory=bucket,
                 clocks=["updates"],
             ) as run:
@@ -463,6 +493,101 @@ def test_gpu_without_rentable_offers_leaves_no_records(
     assert "no provider can rent L4 now" in captured.err
     assert not launcher_file(automatic.home).exists()
     assert automatic.offers == []
+
+
+def test_gpu_reselects_for_a_new_seed_after_its_previous_provider_loses_credentials(
+    automatic: _Automatic,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert main([*automatic.args, "--provider", "runpod", "--max-usd", "2"]) == 0
+    capsys.readouterr()
+    monkeypatch.delenv("RUNPOD_API_KEY")
+    automatic.offers.clear()
+    args = [*automatic.args, "--seeds", "2"]
+    assert main([*args, "--quote"]) == 0
+    quote = capsys.readouterr().out
+    assert "runpod  no key: RUNPOD_API_KEY is not set" in quote
+    assert "automatic/base@1  new, would launch" in quote
+    assert automatic.offers == [("L4", False)]
+    automatic.offers.clear()
+    assert main(args) == 0
+    assert automatic.offers == [("L4", False)]
+    rows = client.standing("automatic")
+    assert [row.record.launch.rent for row in rows] == ["runpod-l4", "ec2-l4"]
+    assert all(row.status.rental_ended for row in rows)
+
+
+def test_gpu_probe_names_the_occupied_supply(
+    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [*automatic.args, "--provider", "runpod"]
+    assert main([*args, "--max-usd", "2", "--detach"]) == 75
+    capsys.readouterr()
+    automatic.offers.clear()
+    assert main([*args, "--experiment", "another", "--quote"]) == 1
+    assert "at its machine limit (runpod-l4, 1/1 in use)" in capsys.readouterr().out
+    assert automatic.offers == []
+
+
+def test_gpu_queues_new_work_on_the_live_target_without_probing(automatic: _Automatic) -> None:
+    args = [*automatic.args, "--max-usd", "2", "--detach"]
+    assert main([*args, "--provider", "runpod"]) == 75
+    automatic.offers.clear()
+    assert main([*args, "--seeds", "2"]) == 75
+    assert automatic.offers == []
+    rows = client.standing("automatic")
+    assert [row.record.launch.rent for row in rows] == ["runpod-l4", "runpod-l4"]
+    assert rows[1].status.phase == "queued"
+    assert automatic.service.creates == 1
+
+
+def test_gpu_preflight_without_r2_grant_credentials_leaves_no_launcher(
+    automatic: _Automatic,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("R2_ACCOUNT_ID", "fixture")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "fixture")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture")
+    monkeypatch.delenv("R2_API_TOKEN", raising=False)
+    args = [*automatic.args, "--provider", "runpod", "--source", "r2://bucket/prefix"]
+    assert main([*args, "--max-usd", "2"]) == 1
+    assert "R2_API_TOKEN is not set" in capsys.readouterr().err
+    assert not launcher_file(automatic.home).exists()
+    assert automatic.service.creates == 0
+    assert automatic.offers == []
+
+
+@pytest.mark.parametrize("target", ["gpu", "default"])
+def test_run_source_freeze_failure_leaves_no_launcher(
+    automatic: _Automatic,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+    file = Path(automatic.args[1])
+    file.write_text(file.read_text().replace("repo=None", f"repo={str(tmp_path)!r}"))
+    command = (
+        [*automatic.args, "--max-usd", "2"]
+        if target == "gpu"
+        else ["launch", str(file), "--source", str(tmp_path / "source")]
+    )
+    assert main(command) == 1
+    assert "HEAD" in capsys.readouterr().err
+    assert not launcher_file(automatic.home).exists()
+    assert automatic.service.creates == 0
+
+
+def test_run_requires_existing_named_rental_before_creating_launcher(
+    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, file, *_ = automatic.args
+    for command in ("run", "launch"):
+        assert main([command, file, "--rent", "missing", "--source", "s3://bucket/prefix"]) == 1
+        assert "no on-demand 'missing'" in capsys.readouterr().err
+        assert not launcher_file(automatic.home).exists()
 
 
 def test_gpu_needs_an_initial_limit_before_probing_or_creating(
@@ -585,3 +710,50 @@ def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert automatic.service.creates == 0
     assert not launcher_file(automatic.home).exists()
+
+
+def test_gpu_does_not_adopt_an_eight_gpu_on_demand_with_the_canonical_name(
+    automatic: _Automatic,
+) -> None:
+    assert (
+        main(
+            [
+                "storage",
+                "add",
+                "saved",
+                "--provider",
+                "s3",
+                "--bucket",
+                "bucket",
+                "--prefix",
+                "prefix",
+                "--region",
+                "us-west-2",
+            ]
+        )
+        == 0
+    )
+    assert main(["provider", "set", "runpod", "--kind", "runpod", "--storage", "saved"]) == 0
+    assert (
+        main(
+            [
+                "ondemand",
+                "add",
+                "runpod-l4",
+                "--provider",
+                "runpod",
+                "--gpu",
+                "NVIDIA L4",
+                "--gpu-count",
+                "8",
+            ]
+        )
+        == 0
+    )
+    assert main([*automatic.args, "--provider", "runpod", "--max-usd", "2"]) == 0
+    scheduler = client.default()
+    assert {item.name: item.template.gpu_count for item in scheduler.ondemands()} == {
+        "runpod-l4": 8,
+        "runpod-l4-saved": 1,
+    }
+    assert scheduler.standing("automatic")[0].record.launch.rent == "runpod-l4-saved"

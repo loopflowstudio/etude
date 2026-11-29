@@ -328,8 +328,8 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
         monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: scheduler)
         monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: scheduler)
         monkeypatch.setattr(
-            "etude.controller.advance.source_for",
-            lambda pool, rent, source=None: source or str(tmp_path / "track"),
+            "etude.launch.target.source_for",
+            lambda target, source: source or str(tmp_path / "track"),
         )
         monkeypatch.setattr(
             "etude.launch.client.standing", lambda experiment: scheduler.standing(experiment)
@@ -454,8 +454,8 @@ def training_jobs(python: str) -> Job:
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: scheduler)
     monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
+        "etude.launch.target.source_for",
+        lambda target, source: source or str(tmp_path / "track"),
     )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: scheduler.standing(experiment)

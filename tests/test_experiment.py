@@ -29,6 +29,7 @@ from etude.eval.tournament import evaluating, scores
 from etude.experiment import observe, state_of
 from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_group
 from etude.launch.records import Outcome, Standing, Status
+from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.records import (
     Clock,
@@ -528,7 +529,7 @@ def test_a_launched_pass_ships_its_checkpoints_and_is_not_launched_twice(
     save(training, bucket, tmp_path, range(1, 5))
 
     (first,) = advance(
-        eval_, source=bucket, mode="launch", rent="cpu8", directory=local
+        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
     ).tournaments
     (run,) = launcher.launched
     assert first.launched == run.id and first.new == 3 * len(DEALS)
@@ -540,7 +541,7 @@ def test_a_launched_pass_ships_its_checkpoints_and_is_not_launched_twice(
 
     # While it runs, a pass neither launches it again nor its matches.
     (again,) = advance(
-        eval_, source=bucket, mode="launch", rent="cpu8", directory=local
+        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
     ).tournaments
     assert (again.new, again.running, again.launched) == (0, 3 * len(DEALS), None)
     assert len(launcher.launched) == 1
@@ -564,16 +565,18 @@ def test_a_launched_pass_ships_its_checkpoints_and_is_not_launched_twice(
     assert any(u.startswith(str(inputs)) for u in uris)
 
     launcher.outcome = "succeeded"
-    (done,) = advance(eval_, source=bucket, mode="launch", rent="cpu8", directory=local).tournaments
+    (done,) = advance(
+        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
+    ).tournaments
     assert (done.new, done.launched) == (0, None)
 
     # A failed launched pass stops the next one instead of spending again.
     save(training, bucket, tmp_path, range(5, 7))
-    advance(eval_, source=bucket, mode="launch", rent="cpu8", directory=local)
+    advance(eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local)
     launcher.outcome = "failed"
     with pytest.raises(EtudeError, match="launched_pass_failed"):
         advance(
-            eval_, source=bucket, mode="launch", rent="cpu8", directory=local
+            eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
         ).require_eval_delivery()
 
 
@@ -592,20 +595,19 @@ def test_a_failed_launched_pass_stops_only_a_pass_wanting_its_matches(
     save(training, bucket, tmp_path, range(1, 5))
 
     (first,) = advance(
-        eval_, source=bucket, mode="launch", rent="cpu8", directory=local
+        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
     ).tournaments
     assert first.launched is not None
 
     # Now that pass failed too, and what it was given is still wanted.
     with pytest.raises(EtudeError, match="launched_pass_failed"):
         advance(
-            eval_, source=bucket, mode="launch", rent="cpu8", directory=local
+            eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
         ).require_eval_delivery()
     (again,) = advance(
         eval_,
         source=bucket,
-        mode="launch",
-        rent="cpu8",
+        target=ConfiguredTarget(rent="cpu8"),
         directory=local,
         retry_failed=True,
     ).tournaments
@@ -640,18 +642,18 @@ def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
     first = advance(
         experiment,
         source=bucket,
-        pool="occupied",
+        target=ConfiguredTarget(pool="occupied"),
         directory=local,
-        mode="queue",
+        queued=True,
     ).tournaments
     assert len(first) == 2 and all(p.launched is not None for p in first)
     assert all(launcher.status(str(run.id)).phase == "queued" for run in launcher.launched)
     again = advance(
         experiment,
         source=bucket,
-        pool="occupied",
+        target=ConfiguredTarget(pool="occupied"),
         directory=local,
-        mode="queue",
+        queued=True,
     ).tournaments
     assert all((p.running, p.launched) == (len(DEALS), None) for p in again)
     assert len(launcher.launched) == 1
@@ -872,7 +874,7 @@ def test_a_failed_eval_holds_only_its_matches_within_the_same_tournament(
     training = trainer(bucket, tmp_path)
     try:
         save(training, bucket, tmp_path, range(1, 3))
-        advance(experiment, source=bucket, mode="launch")
+        advance(experiment, source=bucket, target=ConfiguredTarget())
         (first,) = launcher.launched
         first_keys = {
             match.key for match in evaluation_group(first.job).evaluations[0].matches or ()
@@ -880,7 +882,7 @@ def test_a_failed_eval_holds_only_its_matches_within_the_same_tournament(
         launcher.outcome = "failed"
         save(training, bucket, tmp_path, range(3, 5))
         with pytest.raises(EtudeError, match="launched_pass_failed"):
-            advance(experiment, source=bucket, mode="launch").require_eval_delivery()
+            advance(experiment, source=bucket, target=ConfiguredTarget()).require_eval_delivery()
         assert len(launcher.launched) == 2
         new_keys = {
             match.key
@@ -952,7 +954,7 @@ def test_stopped_eval_undelivered_matches_are_new_on_the_next_pass(
     training = trainer(bucket, tmp_path)
     try:
         save(training, bucket, tmp_path, range(1, 3))
-        advance(experiment, source=bucket, mode="launch")
+        advance(experiment, source=bucket, target=ConfiguredTarget())
         (first,) = launcher.launched
         spec = evaluation_group(first.job).evaluations[0]
         with (
@@ -972,7 +974,9 @@ def test_stopped_eval_undelivered_matches_are_new_on_the_next_pass(
             launcher.launched.clear()
         (stopped,) = observe(bucket, "ppo").eval_runs
         assert stopped.state == "stopped"
-        (decision,) = advance(experiment, source=bucket, mode="queue").tournaments
+        (decision,) = advance(
+            experiment, source=bucket, target=ConfiguredTarget(), queued=True
+        ).tournaments
         assert decision.new == len(spec.matches or ()) > 0
         assert decision.running == decision.failed == 0
         assert decision.launched != first.id
