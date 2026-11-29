@@ -259,10 +259,11 @@ importing model libraries (`darwin` + `arm64` → `metal`, `nvidia-smi` respecti
 3. Hardware default: `2` on `metal`, `max(1, min(4, available_cpus() // 3))` on
    `cuda`, and `available_cpus()` on `cpu` or for code-only groups.
 
-`K` is then capped by pending matches and host memory (80% of host RAM,
-budgeting 2 GiB plus the largest bucket's checkpoint bytes per checkpoint worker
-and 256 MiB per code-only worker), with a floor of `1`. Accelerator memory is
-left to your loader.
+Every `K` is capped by pending matches, with a floor of `1`. The hardware
+default is also capped by host memory (80% of host RAM, budgeting 2 GiB plus the
+largest bucket's checkpoint bytes per checkpoint worker and 256 MiB per
+code-only worker); an explicit `workers=N` or `ETUDE_EVAL_WORKERS=N` is not.
+Accelerator memory is left to your loader.
 
 **Mixed groups.** When a group contains both checkpoint and code-only matches
 and their lanes resolve to different devices, worker counts or thread budgets,
@@ -285,13 +286,18 @@ settings (a CPU-only host or an explicit `workers=`), one pool serves both.
 **Homogeneous bucket routing.** Pending matches across all tournaments in the
 group are grouped into buckets keyed by
 `(function, batch_mode, environment, checkpoint_set)`. When a worker becomes
-idle, Etude selects the bucket with the fewest cold checkpoints for that worker
-while avoiding buckets another worker is already draining or whose checkpoints a
-peer already holds warm. A bucket of at most `fair = ceil(pending / K)` matches
-is dispatched whole. A larger bucket is split into homogeneous waves (`fair`
-when `fair <= 64`, else `ceil(fair / 2)`) so all `K` workers stay busy without
-stragglers. `play` buckets dispatch one match per assignment with the same
-checkpoint affinity. Each lane prints one stderr summary line naming `K`,
+a lane starts, Etude plans each bucket once from the lane's total and `K`
+(`fair = ceil(total / K)`). A checkpoint bucket is owned by the first worker
+that takes it, and no other worker loads its checkpoints, unless the lane has
+fewer buckets than workers or the bucket exceeds `fair` by more than 64
+matches; such a bucket, and every code-only bucket, is shared in waves (`fair`
+when `fair <= 64`, else `ceil(fair / 2)`; with fewer buckets than workers, its
+own share of `K` sized the same way). An owned `play_batch` bucket is
+dispatched whole. `play` buckets dispatch one match per assignment. An idle
+worker takes the eligible bucket with the fewest cold checkpoints, avoiding
+buckets a peer is draining or whose checkpoints a peer holds warm. With
+balanced checkpoint buckets and at least `K` of them, each checkpoint loads in
+exactly one worker, so a worker may idle while the last bucket finishes. Each lane prints one stderr summary line naming `K`,
 device, sizing reason (`default`, `workers=`, `ETUDE_EVAL_WORKERS`, or
 `memory`), bucket count and match count.
 
@@ -331,7 +337,10 @@ finish and on `SIGTERM`.
   as OOM kill or segfault), every match it already emitted stays stored. Only
   its un-emitted matches are marked `retry=True` (recording worker index, exit
   status and the batch's bucket) and replayed automatically on the next pass,
-  while the remaining workers finish the rest of the group.
+  while the remaining workers finish the rest of the group, including any
+  bucket the crashed worker owned. A worker that exits without being stopped,
+  even with status `0`, counts as crashed. When no worker survives, every
+  undispatched match is marked `retry=True` too.
 - **Explicit retries and stops.** Raising or emitting
   `etude.errors.RetryRequested` interrupts the group, seals completed work and
   marks unfinished matches `retry=True`. `SIGTERM` or the run deadline stops
