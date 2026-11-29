@@ -132,29 +132,32 @@ Unchanged: `Job.runs(...)`, `ExperimentState.runs`, the `etude runs` command,
 `report()`, typed flags on `training_jobs`, a job's command and
 identity, and everything already stored.
 
-## Eval jobs share one run, and Etude runs their agents
+## Eval as two synchronous functions on a routed worker pool
 
 ```python
-# game.py: imports no model library
-async def play(match: Match[Deal], agents: Sequence[Forward]) -> Tables:
+from collections.abc import Sequence
+
+from etude.eval.records import Match, restore
+from etude.eval.result import Emit, Tables
+from etude.jobs import EvalJob, ExperimentState
+
+
+def play_batch(matches: Sequence[Match[Deal]], emit: Emit[Deal]) -> None:
+    # Persistent eval worker: keep models and vectorized engine warm in module state.
+    for match, outcome in run_homogeneous(matches):
+        emit(match, outcome)
+
+
+def play(match: Match[Rules]) -> Tables:
+    # Simple one-match eval: load checkpoints from match.players, restore wrappers with restore().
     ...
-    [logits] = await agents[seat]([observation])
-    action = choose(logits, random)  # game-side randomness seeded from match.seed
 
 
-# models.py: may import Torch
-def load(
-    checkpoint: CheckpointRef,
-) -> ModelForward: ...  # deterministic list of inputs -> list of outputs
-
-
-# capacity.py
 def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     ...
-    net = Agents(load=load)
     return [
-        EvalJob(play=play, tournament=ladder, checkpoints=rated, agents=net, max_hours=1),
-        EvalJob(play=play, tournament=gauntlet, checkpoints=large, agents=net, max_hours=1),
+        EvalJob(play_batch=play_batch, tournament=ladder, checkpoints=rated, max_hours=1),
+        EvalJob(play_batch=play_batch, tournament=gauntlet, checkpoints=large, max_hours=1),
     ]
 ```
 
@@ -165,138 +168,71 @@ eval ladder: 48 new, 0 running, 0 failed, running capacity/evals-1a2b3c4d5e6f
 eval gauntlet: 24 new, 0 running, 0 failed, running capacity/evals-1a2b3c4d5e6f
 ```
 
-A pass hands down compatible eval jobs as one run on one machine.
+A pass hands down compatible eval jobs as one run on one machine. Etude spawns a
+persistent pool of `K` eval workers (`2` on Metal, `max(1, min(4, cpus // 3))`
+on CUDA, `available_cpus()` on CPU and for code-only groups, capped by pending
+matches and host memory; override with `workers=N` or `ETUDE_EVAL_WORKERS`) and
+routes homogeneous buckets of matches sharing the same function, environment and
+checkpoint set to workers with the fewest cold checkpoint loads. Your code owns
+model loading, device placement, batching and sampling inside each worker.
 
-An eval job may declare `agents=Agents(load=..., build=...)`. You write the
-game as `async def play(match, agents)` or as a streaming `play_many(matches)`
-async generator. `load(checkpoint)` returns a deterministic model forward.
-Etude shares checkpoint inference across multiple checkpoint game processes
-on declared, detected NVIDIA or Apple Silicon hardware (native arm64 Python).
-Direct game processes cache their forwards on dedicated inference threads and
-pass C-contiguous NumPy input arrays without copying.
-The forward returns one output per input, in order, independently of batch
-composition. Your game owns sampling, seeded from `match.seed`; player-record
-fields describe greedy/sample choice and temperature. The build hook returns
-any author object. Game code awaits the checkpoint forwards.
-Code and API players can declare `Agents(build=build)` without a loader; a
-code-only group starts no agent process
-([Agents](../docs/evaluation.md#agents)).
+Cross-process inference serving (`Agents`, `Forward`, `ModelForward`,
+`ForwardError`, `MatchStream`, `async def play`, `play_many`, the shared agent
+process, forward transports, import probes and `artifacts/agents/` reports) is
+removed. See [Evaluation](../docs/evaluation.md).
 
-`etude launch` and `etude queue` submit compatible pending eval matches as one
-run within the experiment's spending limit. Existing capacity is reused; a rental target permits
-renting when no machine has room, regardless of training activity or historical
-match duration. Without a rental target, the run waits in the pool's queue
-([Experiments](../docs/evaluation.md)).
+### Upgrade from 0.5.0
 
-### Upgrade
+| Before (0.5.0) | Now |
+| --- | --- |
+| `async def play(match, agents)` | `def play(match: Match[Rules]) -> Tables` |
+| `async def play_many(matches: MatchStream[Deal])` | `def play_batch(matches: Sequence[Match[Deal]], emit: Emit[Deal]) -> None` |
+| `EvalJob(..., play_many=..., agents=Agents(load=..., build=...))` | `EvalJob(..., play_batch=play_batch)` (or `play=play`, optional `workers=N`) |
+| `EvalRun.play_many(...)` | `EvalRun.play_batch(play_batch, workers=None)` |
+| `Agents(build=build)` reconstructing wrappers | `restore(player)` from `etude.eval.records` inside `play`/`play_batch` |
+| `ForwardError`, `ModelForward`, `Forward` from `etude.eval.agents` | removed; own model loading and inference errors in your eval module |
+| `MatchStream` from `etude.eval.game` | `Emit` from `etude.eval.result` |
 
-- **Make game functions async and await checkpoint forwards.** Define
-  `async def play(match, agents)` or write an async generator
-  `play_many(matches: MatchStream[Deal])` to step and refill vectorized slots.
-  Import `MatchStream` from `etude.eval.game`. Remove `max_delay_seconds` from
-  `Agents`. Ready requests flush immediately.
-- **Remove `workers=`** from `EvalJob(...)` and `evaluating(...)`; it is
-  refused. Etude sizes processes from CPU, memory and pending work, and
-  leaves a core for the shared agent process when possible. In a checkpoint
-  tournament each game process holds its fair share of unfinished matches,
-  capped at `max_batch` in either inference mode. Use `matches.target_matches`
-  to size the `play_many` game pool, request matches as slots free up, and
-  keep stepping held matches after an empty grant. Mixed groups share placement
-  and checkpoint inference.
-- **Guard Python scripts that play.** `evaluating(...)` without `workers=`
-  played in its own process; its games now play in fresh processes, which
-  import the script again. Put `run.play` under `if __name__ == "__main__":`.
-- **Existing results remain readable and are not replayed.** Results stay keyed
-  by tournament and match. Queued records still decode. To run a queued
-  declaration using synchronous `play`, update its game function and submit
-  the async declaration.
-- **A launched eval run is `EXPERIMENT/evals-DIGEST`**, not
-  `EXPERIMENT/TOURNAMENT-DIGEST`, and every tournament it plays prints that
-  one name. Each tournament's tables are in its own eval run below that
-  folder; `statsdb` and reports find them without change.
-- **Small eval backlogs can rent immediately.** `--min-eval-hours` is
-  removed from `launch` and `queue`. Pending matches no longer wait for an
-  estimated amount of work or for training to finish. Existing capacity,
-  the experiment's spending limit, rental limits and retry rules still apply.
-  `queue` records the request and returns without renting.
-- **A run's limits are its jobs' summed.** The eval run's `max_hours` and
-  `max_usd` are the totals of the eval jobs it plays, and the experiment's
-  spending limit admits it as one run.
-- **Ordinary game errors fail one match.** In `play_many`, yield the match
-  with its error to release and refill the slot. Refused tables and invalid
-  outcome types stop new grants for their tournament while held matches
-  finish. A checkpoint load failure applies to every undelivered scheduled
-  match seating that checkpoint across the group's tournaments, including
-  matches never dispatched. A loader import error leaves checkpoint matches
-  pending while code-only tournaments continue. A checkpoint load or forward
-  raising `RetryRequested` interrupts the group and marks its unfinished
-  matches `retry=True`.
-- **Some failed matches are replayed without `--retry-failed`.** A match the
-  machine failed rather than the game (unfinished at the run's time limit or
-  SIGTERM, a failed delivery, an agent process that exited, or code that
-  raised `etude.errors.RetryRequested`) is failed with `retry=True`, and the
-  next pass plays it again. An ordinary error from `play`, `load` or the forward
-  is `retry=False` and waits for `--retry-failed`, as before.
-- **`etude.jobs.with_matches` is removed.** The pass builds the run itself.
+- **Synchronous functions only.** `async def play`, `play_many=`, and `agents=`
+  are refused by `etude check` and at declaration time with a fix line showing
+  the new signature.
+- **Load checkpoints from `match.players` and cache in module state.** Every
+  checkpoint leaf arrives with its verified local `checkpoint.path`. Call
+  `restore(player)` to reconstruct composed frozen Pydantic records. Etude sets
+  `ETUDE_EVAL_WORKERS`, `ETUDE_EVAL_WORKER_INDEX`, `ETUDE_EVAL_DEVICE`,
+  `ETUDE_EVAL_CPUS`, `ETUDE_EVAL_HOST_MEMORY_MB`, `ETUDE_SCRATCH_DIR`, `TMPDIR`
+  and BLAS thread limits (`1` on Metal/CUDA, `cpus // K` on CPU) before
+  importing your module.
+- **Optional `workers=N` override.** Omit `workers` to share one machine-wide
+  pool across compatible eval jobs; setting `workers=N` groups only with jobs
+  that set the same value.
+- **Stored 0.5.0 results stay readable and are not replayed.** Historical
+  queued launcher records strip retired `agents` and `streaming` fields on
+  decode; queued 0.5.0 jobs naming `async def play` or `play_many` fail at
+  worker startup (`eval_startup_failed`) with the new signature.
+- **Failure and retry semantics.** `emit(match, exc)` or an ordinary exception
+  from `play` fails one match (`retry=False`). An uncaught exception escaping
+  `play_batch` or returning with un-emitted matches fails those un-emitted
+  matches and recycles the worker while later waves continue. A crashed worker
+  preserves every already-emitted match and marks only its un-emitted matches
+  `retry=True`. Raising or emitting `RetryRequested` interrupts the group and
+  marks unfinished matches `retry=True`.
+- **Guard Python scripts that play.** Keep `run.play(...)` and
+  `run.play_batch(...)` under `if __name__ == "__main__":`; eval workers run
+  in fresh spawned processes.
+- **A launched eval run is `EXPERIMENT/evals-DIGEST`** with summed `max_hours`
+  and `max_usd` across grouped jobs, and each tournament's tables live beneath
+  that folder. `--min-eval-hours` and `etude.jobs.with_matches` are removed.
 
-Match records retain execution seconds for reports. Completed matches are
-sealed and offered to storage individually. Game processes write
-`artifacts/agents/game-{pid}.json` with imports, matches and transport counts.
-Shared inference records batch rows, request counts and stage timings in
-`artifacts/agents/batches.json`. The loader selects its device, and
-`ETUDE_SCRATCH_DIR` supplies temporary fast scratch.
-The CPU placement choice follows a frozen 64-game Small-checkpoint comparison
-on one 32-vCPU host. Direct Etude loading took 46.36 s (4,970 games/hour),
-shared loading with 2/4/7 agent processes took 89.00/72.70/66.67 s, and the raw
-pool took 57.07 s. All five arms matched all 10,044 decisions and trajectories.
-Mean inference costs were 66.59 ms/decision direct versus 79.30 for the best
-shared arm. This is one shuffled panel on one host; it does not establish a
-universal CPU model-size crossover. GPU placement retains the earlier fair
-Large-checkpoint results below.
-
-On an Apple Silicon Mac (native arm64 Python), `play` can batch checkpoint
-inference through one shared agent process, with up to `cpus - 1` game processes
-and merged batches up to `max_batch` rows. Before the move to async play and
-immediate flushing, 128 held-out Manabot `w160l8` games on a 16-core M4 Max
-reached 6,992 games/hour with 15 concurrent games and shared MPS (7.43 mean
-rows/forward), 6,470 games/hour with 32 concurrent games and shared MPS,
-and 6,183 games/hour with direct CPU inference. The single-thread shared
-CPU comparison reached 1,222 games/hour. In a separate Apple Silicon check
-using `examples/agents.py` with one match per process, immediate flushing
-processed 24 rows in 20 batches, compared with two batches before the change.
-Scores matched.
-
-`Agents(load=load, devices=("cuda", "metal"))` is the default for checkpoint
-loaders. Use `("cuda",)` or `("metal",)` to share only on the corresponding
-hardware for `play` and `play_many`, or `("cpu",)` for direct inference on all
-hosts. Undeclared or unavailable accelerators use direct inference. On an
-accelerator, `play_many` plans one checkpoint game process per four pending
-matches, rounded up and bounded by `max_batch` matches per process. Startup
-output names the mode, its reason, the game count and the thread budget. Older
-queued loader records without a device declaration use the default.
-
-`matches.retry` distinguishes retryable infrastructure failures from ordinary
-game errors without adding another status. Standalone and grouped evals retain
-unfinished matches for retry when the shared agent process fails. Older match
-records default `retry` to false. The derived statsdb cache rebuilds from schema
-14 or 15 to 16 automatically.
-Game processes load play's defining module; for a job using shared inference, heavy
-imports there produce one warning per run naming their importer.
-
-Checkpoint seats now play directly: `CheckpointSlot()` replaces a bare inference seat;
-relative seats take no `inference=`. Author records wrap seats to describe
+Checkpoint seats play directly: `CheckpointSlot()` replaces a bare inference
+seat; relative seats take no `inference=`. Author records wrap seats to describe
 search or other composition. `compose(record)` preserves the wrapper type and
 fields in identity, replacing every leaf with its resolved checkpoint key, and
 names the player by them, such as `game:Sampled(over=small, temperature=0.5)`.
-The record declares the player and its identity; the built object is what `play` calls.
-Qualified type names distinguish wrappers from different modules. Resuming a
-run accepts relocated checkpoints throughout player trees and relative
-pairings, while still checking their fingerprints and authored settings.
-`Agents(load=load, build=build)` calls `load(checkpoint)` where Etude places inference
-and `build(player, leaves)` in each game. The hook receives the author's tree
-and checkpoint forwards; nested and bare players reuse those
-networks and their batches where shared. `Agents.config` and `Inference` are removed.
-Released inference-configured results retain their keys and stay delivered.
+Qualified type names distinguish wrappers from different modules. Resuming a run
+accepts relocated checkpoints throughout player trees and relative pairings,
+while still checking their fingerprints and authored settings. Released
+inference-configured results retain their keys and stay delivered.
 ## Policies by name
 
 A policy, what one run of a job trained, has a name, and a seat can name one
@@ -361,8 +297,8 @@ may supply `line=`; policy references derive it. Released records stay readable.
 ## Package levels and supported Python imports
 
 ```python
-from etude.jobs import Agents, EvalJob, ExperimentState, TrainingJob
-from etude.eval.result import Tables
+from etude.jobs import EvalJob, ExperimentState, TrainingJob
+from etude.eval.result import Emit, Tables
 from etude.launch.client import launch, queue
 ```
 
@@ -471,11 +407,9 @@ uv run etude guide
 
 `etude check FILE` validates an experiment file offline before launching or
 spending money, running the runtime's own checks across `training_jobs()`,
-`eval_jobs(state)`, `report()`, `train(config)` and game-module
-imports (warning when a shared-inference game module pulls in heavy model
-libraries). It reports errors as `FILE:LINE: error: ...` with inline `fix:`
-lines (exit `1`), or prints the planned runs, budgets and tournaments as a
-first launch sees them (exit `0`). Pass `--source DIR` to count remaining
+`eval_jobs(state)`, `report()`, and `train(config)`. It reports errors as
+`FILE:LINE: error: ...` with inline `fix:` lines (exit `1`), or prints the
+planned runs, budgets and tournaments as a first launch sees them (exit `0`). Pass `--source DIR` to count remaining
 runs and matches against local results, or `--format json` for machine-readable
 output. JSON issue paths are relative inside the working directory, as in text
 output. Exit `2` means nothing was checked.
