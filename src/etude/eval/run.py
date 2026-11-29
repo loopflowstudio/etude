@@ -30,7 +30,8 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 
 from etude.call import Function
 from etude.errors import EtudeError, RetryRequested, explain, sanitize
-from etude.eval.agents import AgentProcess, ForwardError, LoaderImportError, running_agents
+from etude.eval.agent_process import AgentProcess, running_agents
+from etude.eval.agents import ForwardError, LoaderImportError
 from etude.eval.block import (
     Block,
     Staging,
@@ -716,7 +717,7 @@ def play_together(
 
         def fail_loader(error: LoaderImportError) -> None:
             nonlocal placement, queues
-            if placement.bus is None:
+            if placement.inference is None:
                 return  # A peer already reported the loader failure.
             refusal = EtudeError("eval_startup_failed", 500, detail=str(error))
             refusal.__cause__ = error
@@ -739,7 +740,7 @@ def play_together(
 
         with ExitStack() as agent_lifetime:
             agent_process: AgentProcess | None = None
-            if placement.bus == "socket":
+            if placement.inference == "shared":
                 try:
                     agent_process = agent_lifetime.enter_context(
                         running_agents(agents, checkout, owned, placement)
@@ -760,7 +761,7 @@ def play_together(
                 checkpoint_streams = [each for each in child.served if each.uses_checkpoints]
                 if not warned_imports and checkpoint_streams:
                     warning = report.imports.warning(
-                        count_limit=placement.bus == "socket"
+                        count_limit=placement.inference == "shared"
                         and any(not each.streaming for each in checkpoint_streams)
                     )
                     if warning:
@@ -771,21 +772,23 @@ def play_together(
             grant_error: tuple[_GameProcess, OSError] | None = None
 
             def spawn_one(*, can_use_checkpoints: bool) -> _GameProcess:
-                bus = placement.bus if can_use_checkpoints else None
+                inference = placement.inference if can_use_checkpoints else None
                 threads = placement.code_threads
-                if bus is not None:
-                    threads = placement.inference_threads if bus == "local" else 1
+                if inference is not None:
+                    threads = placement.inference_threads if inference == "direct" else 1
                 parent, child_pipe = context.Pipe()
                 process = context.Process(
                     target=run_game_process,
                     args=(child_pipe, owned),
                     kwargs={
                         "threads": threads,
-                        "agents": agent_address if bus == "socket" else None,
+                        "agents": agent_address if inference == "shared" else None,
                         "checkout": checkout,
                         "build": agents.build,
-                        "load": agents.load if bus == "local" else None,
-                        "checkpoint_bytes": placement.checkpoint_bytes if bus == "local" else 0,
+                        "load": agents.load if inference == "direct" else None,
+                        "checkpoint_bytes": placement.checkpoint_bytes
+                        if inference == "direct"
+                        else 0,
                         "max_batch": agents.max_batch,
                     },
                 )

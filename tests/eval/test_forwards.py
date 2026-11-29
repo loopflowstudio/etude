@@ -66,16 +66,14 @@ def test_mirror_sends_all_branches_once_per_ply_and_builds_author_objects(
 
 def test_mirror_trajectories_do_not_depend_on_other_inputs_in_the_batch() -> None:
     small = checkpoint("small")
-    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(
-        load, 32, 1024, encode=identify_outcome
-    )
+    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(load, 32, 1024)
     answers: list[tuple[int, ForwardOutcome]] = []
     next_id = 0
 
     async def shared(inputs: list[object], *, rows: int | None = None) -> list[object]:
         nonlocal next_id
         next_id += 1
-        batches.add(answers.append, next_id, small.checkpoint, [100], 1)
+        batches.add(answers.append, next_id, small.checkpoint, [100], 1, encode=identify_outcome)
         next_id += 1
         batches.add(
             answers.append,
@@ -83,6 +81,7 @@ def test_mirror_trajectories_do_not_depend_on_other_inputs_in_the_batch() -> Non
             small.checkpoint,
             inputs,
             len(inputs) if rows is None else rows,
+            encode=identify_outcome,
         )
         batches.flush()
         first = answers.pop(0)

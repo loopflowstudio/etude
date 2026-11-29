@@ -2,8 +2,8 @@
 
 `ForwardBus` takes `ForwardCall`s from a game process and resolves one future
 per call with its outputs, or with `ForwardError`. Two transports implement it:
-`LocalForwardBus` (`etude.eval.batching`, an inference thread in the game
-process) and `SocketForwardBus` (`etude.eval.agents`, the shared agent process).
+`LocalForwardBus` (an inference thread in the game process) and
+`ShmForwardBus` (the shared agent process).
 
 Both transports normalize buffer and CPU DLPack leaves on the producing
 thread. Leaves are found inside lists, tuples, dicts and dataclass instances.
@@ -64,11 +64,10 @@ class ForwardOutcome:
 class BusReport(Record):
     """What one game process's bus moved and how.
 
-    `arrays` went by pointer; `arrays_copied` and `copied_bytes` count game-side
-    input array payloads copied (into a pickle, a contiguous copy or out of a
-    non-NumPy array). `pickled` and `pickled_bytes` count game-side pickled
-    calls and their in-band bytes; `wire_bytes` crossed a socket in either
-    direction.
+    `arrays` went by pointer. `arrays_copied` and `copied_bytes` count
+    game-side layout or conversion copies. `pickled` and `pickled_bytes`
+    count pickled requests and their in-band bytes. `wire_bytes` and
+    `shared_bytes` count socket traffic and arena payloads in both directions.
     """
 
     calls: int = 0
@@ -79,11 +78,17 @@ class BusReport(Record):
     pickled_bytes: int = 0
     copied_bytes: int = 0
     wire_bytes: int = 0
+    shared_bytes: int = 0
+    fallback_calls: int = 0
     handoff_seconds: float = 0.0
     round_trip_seconds: float = 0.0
 
 
 class ForwardBus(Protocol):
+    @property
+    def failure(self) -> Exception | None:
+        """Process-level failure observed by the time the bus closes."""
+
     @property
     def flight(self) -> Flight:
         """The bus's lock ledger, also used by the game before submitting a batch."""
@@ -183,7 +188,8 @@ def _normalize(
             if np is not None and isinstance(item, np.ndarray):
                 array = None
                 if copy_arrays or (copied is not None and item.flags.writeable):
-                    array = np.array(item, copy=True, order="C")
+                    # Preserve ndarray subclasses, including masked arrays' masks.
+                    array = np.array(item, copy=True, order="C", subok=True)
             else:
                 array = _as_array(item, "output" if copied is None else "input")
             leaves[key] = item if array is None else array
@@ -342,13 +348,14 @@ class Flight:
                     self._restore(view)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Flight:
     id: int
     checkpoint: str
     future: asyncio.Future[list[object]]
     locked: list[ndarray]
     sent_at: float
+    release: Callable[[], None] | None = None
 
 
 type _FlightError = BaseException | Callable[[str], BaseException]
@@ -363,7 +370,8 @@ class PackedCall[Payload]:
     arrays_copied: int = 0
     copied_bytes: int = 0
     pickled_bytes: int | None = None
-    wire_bytes: int = 0
+    shared_bytes: int = 0
+    release: Callable[[], None] | None = None
 
 
 type _Pack[Payload] = Callable[[int, CheckpointRef, Normalized, int], PackedCall[Payload]]
@@ -386,7 +394,8 @@ class _FlightBook:
         self._copied_bytes = 0
         self._pickled = 0
         self._pickled_bytes = 0
-        self._wire_bytes = 0
+        self._shared_bytes = 0
+        self._fallback_calls = 0
         self._handoff_seconds = 0.0
         self._round_trip_seconds = 0.0
 
@@ -458,6 +467,7 @@ class _FlightBook:
                         )
                     )
                 else:
+                    entry.release = packet.release
                     packets.append(packet)
             for entry in staged:
                 self._in_flight[entry.id] = entry
@@ -465,7 +475,7 @@ class _FlightBook:
         except BaseException:
             for entry in staged:
                 self._in_flight.pop(entry.id, None)
-                self.flight.unlock(entry.locked)
+                self._release(entry)
             # Submission raised before returning any futures to their callers.
             for future in futures:
                 if future.done() and not future.cancelled():
@@ -479,18 +489,27 @@ class _FlightBook:
             if packet.pickled_bytes is not None:
                 self._pickled += 1
                 self._pickled_bytes += packet.pickled_bytes
-            self._wire_bytes += packet.wire_bytes
+            self._shared_bytes += packet.shared_bytes
         return payloads
 
-    def add_handoff(self, seconds: float, *, wire_bytes: int = 0) -> None:
+    def add_handoff(self, seconds: float, *, shared_bytes: int = 0, fallback: bool = False) -> None:
         self._handoff_seconds += seconds
-        self._wire_bytes += wire_bytes
+        self._shared_bytes += shared_bytes
+        self._fallback_calls += fallback
+
+    def _release(self, entry: _Flight) -> None:
+        self.flight.unlock(entry.locked)
+        if entry.release is not None:
+            entry.release()
 
     def deliver(self, request_id: int, outcome: ForwardOutcome) -> None:
-        entry = self._in_flight.pop(request_id, None)
+        entry = self._in_flight.get(request_id)
         if entry is None:
             return
-        self.flight.unlock(entry.locked)
+        if entry.checkpoint != outcome.checkpoint:
+            raise ValueError("forward reply belongs to a different checkpoint")
+        del self._in_flight[request_id]
+        self._release(entry)
         self._answers += 1
         self._round_trip_seconds += time.monotonic() - entry.sent_at
         future = entry.future
@@ -507,14 +526,14 @@ class _FlightBook:
         if self.closed_error is None:
             self.closed_error = error
         for entry in self._in_flight.values():
-            self.flight.unlock(entry.locked)
+            self._release(entry)
             if not entry.future.done():
                 entry.future.set_exception(
                     error if isinstance(error, BaseException) else error(entry.checkpoint)
                 )
         self._in_flight.clear()
 
-    def report(self) -> BusReport:
+    def report(self, *, wire_bytes: int = 0) -> BusReport:
         return BusReport(
             calls=self._calls,
             answers=self._answers,
@@ -523,7 +542,9 @@ class _FlightBook:
             pickled=self._pickled,
             pickled_bytes=self._pickled_bytes,
             copied_bytes=self._copied_bytes,
-            wire_bytes=self._wire_bytes,
+            wire_bytes=wire_bytes,
+            shared_bytes=self._shared_bytes,
+            fallback_calls=self._fallback_calls,
             handoff_seconds=self._handoff_seconds,
             round_trip_seconds=self._round_trip_seconds,
         )

@@ -178,13 +178,14 @@ with evaluating(
   (including failures and refusals), and embeds a frozen `BusReport`.
   Compare `calls` and `answers` for completed requests. `arrays` counts inputs
   passed by pointer. `arrays_copied` and `copied_bytes` count game-side input
-  copies, including layout and conversion copies in direct mode and copies into
-  the arena in shared mode. `pickled` and `pickled_bytes` measure game-side
+  layout or conversion copies. `pickled` and `pickled_bytes` measure game-side
   serialization. `wire_bytes` counts socket traffic and `shared_bytes` counts
   shared-memory payload, both across requests and replies. `fallback_calls`
-  counts calls whose inputs or reply traveled in band when shared memory or
-  reply space was unavailable. `handoff_seconds` and `round_trip_seconds`
-  measure transfer work and elapsed request time.
+  counts calls that used the socket for payloads after allocation refusal or
+  when a reply exceeded a learned reservation. `handoff_seconds` and
+  `round_trip_seconds` measure transfer work and elapsed request time.
+  Earlier reports load with defaults for the new fields. Reading newer reports
+  requires a version that recognizes those fields.
   A game-thread import hook covers module load, wrapper loading and play
   through process exit. Heavy imports (Torch, JAX, TensorFlow or MLX) warn once
   per group with checkpoint work. Shared `play` also warns above
@@ -335,13 +336,13 @@ Etude never imports a model library.
 | `etude.eval.agents` | Author surface (`Forward`, `ModelForward`, `ForwardError`), `LoadFailure`, `LoaderImportError` |
 | `etude.eval.bus` | `ForwardBus`, `ForwardCall`, `ForwardOutcome`, `BusReport`, `Flight`, `_FlightBook`, array codec |
 | `etude.eval.batching` | Transport-neutral `_Batches` (per-request replies, `drop_peer`), `Batch`, `_BatchReport`, `_resolve_loader` |
-| `etude.eval.local_bus` | `LocalForwardBus`, `_inference_loop`, local codec, direct game spawn target |
-| `etude.eval.shm_bus` | `Arena`, frames, `ShmForwardBus`, shared game spawn target (never imports `batching`) |
+| `etude.eval.local_bus` | `LocalForwardBus`, `_inference_loop`, direct codec and bus factory |
+| `etude.eval.shm_bus` | `Arena`, frames, `ShmForwardBus`, shared bus factory |
 | `etude.eval.agent_process` | `AgentProcess`, `running_agents`, `_run_agents` |
 | `etude.eval.game` | Event loop and `MatchStream`; depends only on the `ForwardBus` protocol |
 
-Each mode's spawn target owns its bus import, keeping `batching` and model
-libraries out of shared game processes without function-level imports.
+The game spawn target sets the thread environment before importing its bus
+factory. Shared games leave batching and model loading to the agent process.
 
 <!-- implementation-reference -->
 ```python
@@ -353,6 +354,9 @@ class ForwardCall:
 
 
 class ForwardBus(Protocol):
+    @property
+    def failure(self) -> Exception | None: ...
+
     @property
     def flight(self) -> Flight: ...
 
@@ -370,7 +374,7 @@ abandons its awaitable.
 
 Both transports use `_FlightBook` to bind checkpoint keys, lock inputs and
 resolve each submitted call. `_FlightBook._prepare` runs a release hook when
-packing aborts so blocks or other per-call resources claimed by earlier calls
+packing aborts so spans or other per-call resources claimed by earlier calls
 in a batch return cleanly. Each transport packs the normalized inputs and
 reports the bytes it moved. The ledger sends the batch of successfully packed
 calls and returns encoding errors to their callers. The barrier holds a
@@ -389,45 +393,37 @@ models. Plain C-contiguous, non-object NumPy inputs travel as read-only views.
 Pickle protocol 5 carries containers with eligible array buffers sent out of
 band. The thread copies NumPy outputs before replying, so the model can reuse
 its buffers. It posts replies to the game loop with `call_soon_threadsafe`.
-Closing the bus signals the thread, prints the `etude: agents: stopped` summary
-and joins within the evaluation deadline. If the join expires, outstanding
+Closing the bus signals the thread and joins within the evaluation deadline. If the join expires, outstanding
 calls keep their inputs locked. An unexpected thread exit fails pending and
 later calls with `RetryRequested`.
 
-**Shared inference.** `ShmForwardBus` (`etude.eval.shm_bus`) talks to
-`AgentProcess` (`etude.eval.agent_process`) over a private Unix socket control
-channel (`loop.add_reader`/`add_writer` on the game side, `socket.recv_fds` on
-the agent side) while array bytes travel through a per-process `Arena` of
-anonymous shared-memory segments: Linux `os.memfd_create` +
-`os.posix_fallocate` (falling back to an immediately unlinked file under
-`Resources.scratch` if `memfd_create` raises `ENOSYS`/`EPERM`), or macOS
-immediately unlinked `SharedMemory`. Nothing named crosses the wire and the
-kernel frees pages when the last mapping closes, including after `SIGKILL`.
-Each new segment is passed once with `Segment(id, size)` and an `SCM_RIGHTS`
-fd; the agent `mmap`s it and closes the fd. Segments grow geometrically
-(`max(2 MiB, next_pow2(2 * needed))`) with a coalescing free list, and idle
-undersized segments are retired with `DropSegment(id)` (the agent suppresses
-`BufferError` if a model retained a view, letting the mapping die with the
-process).
+**Shared inference.** Each game process opens a `ShmForwardBus` on its first
+checkpoint assignment. The bus sends control frames over a non-blocking Unix
+socket and places array bytes in an anonymous arena. Linux preallocates
+sealed memfd segments with `posix_fallocate`. macOS unlinks POSIX shared
+memory immediately after opening it. The game announces each segment once
+with one `SCM_RIGHTS` descriptor attached to the first frame byte. The agent
+uses `recvmsg` for every read and keeps the mapping after closing the received
+descriptor.
 
-Each call claims one block from the free list: 64-byte-aligned input buffers
-followed by a page-rounded reply reservation sized from the largest reply bytes
-per row seen for that checkpoint. Ownership makes one round trip with no
-acknowledgement; the block returns when the reply arrives, the bus closes or
-packing aborts. `Bind` sends each `CheckpointRef` once per connection, lazily
-before that checkpoint's first request inside `submit()`. Inputs that are all
-plain C-contiguous arrays (`dtype.names is None`, no `subdtype`, not
-`hasobject`) send a typed descriptor table (dtype, shape, offset) with no
-pickle; other shapes send pickle protocol 5 control bytes plus a buffer table.
-The agent reads inputs as read-only views, materializes lazy outputs on the
-inference thread, and writes replies into the block using the same two layouts.
-The first reply per checkpoint per game process, any reply that outgrows its
-reservation, and any call whose allocation raises `ENOSPC` travel as an in-band
-pickle (and `ENOSPC` prints one stderr line). An undecodable body fails that
-call with a permanent `ForwardError`. When a game process disconnects, the
-agent sees EOF, calls `_Batches.drop_peer(peer)`, lets any in-flight forward
-finish, then unmaps that peer's segments; an unexpected agent disconnect or
-truncated frame requests a retry.
+Each call takes a span from a coalescing free list. New segments have a 2 MiB
+minimum and grow to the next power of two at or above twice the live and
+requested bytes. A span holds 64-byte-aligned inputs and a reply reservation
+learned from previous replies to the checkpoint, capped at 8 MiB per row and
+64 MiB per call. The game releases it after a matching reply, a failed
+submission or bus shutdown. Cancelling an await leaves the span in flight.
+The game sends each checkpoint binding with its first request on the connection.
+
+Plain numeric NumPy arrays use a typed descriptor table, including arrays
+with strides. Other values use protocol-5 pickle with eligible buffers placed
+in the same span. The agent borrows read-only inputs for the duration of
+`forward` and snapshots all replies in a batch before sending any. The first
+reply teaches the game how much to reserve. Allocation refusal and overflow
+use the socket for the payload. Shared replies are copied into owned storage
+before the game resolves the call. A model that retains an input view keeps
+its mapping alive, but later calls can reuse those bytes after the reply.
+Disconnecting discards the peer's queued requests and releases the transport's
+references to its segments.
 
 On both transports, the array codec walks lists, tuples, dictionary values and
 dataclass fields. It retains containers with unchanged leaves and reconstructs

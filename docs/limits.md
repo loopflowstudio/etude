@@ -40,10 +40,11 @@ failure recovery requires.
   retry until the attempt limit).
   Tournaments that already finished or failed keep their status.
 - Under shared inference, each game process's anonymous shared-memory arena
-  counts against the container's host RAM limit (not Docker's 64 MB `/dev/shm`
-  on Linux when `memfd_create` is available). If allocation fails with `ENOSPC`,
-  affected calls fall back to in-band socket transport and return the same
-  outputs (`fallback_calls` in `artifacts/agents/game-{pid}.json`).
+  counts against the container's RAM limit. Linux memfd segments use the
+  kernel's shared-memory mount, independent of Docker's `/dev/shm` size.
+  Allocation errors such as `ENOSPC` fall back to socket transport and count
+  toward `fallback_calls` in `artifacts/agents/game-{pid}.json`. The kernel may
+  kill a process when the container runs out of memory.
 - Direct inference isolates loaded models on the inference thread, but a game
   module that defines `load` (or imports the same stateful module) still shares
   Python module globals with it inside one interpreter. The in-flight read-only
@@ -53,7 +54,8 @@ failure recovery requires.
   (`dict`, `list`, `bytearray`) snapshot when the zero-delay barrier flushes
   (versus on call in `play_many`). In either mode, a model that retains an
   input view past its reply keeps a read-only view that may see later calls'
-  bytes once its buffer or shared-memory block is reused.
+  bytes once its buffer or shared span is reused. Finish asynchronous reads
+  of borrowed inputs before returning from the forward, or take an owned copy.
 - A match must return rows to count as done. In `play`, caught `ForwardError`s
   still fail the match; in `play_many`, yield `(match, error)` for failed slots
   or let the error escape to fail held matches. An escaped checkpoint load

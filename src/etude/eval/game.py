@@ -4,7 +4,7 @@ Each spawned game process runs one `asyncio` event loop consuming one or more
 tournament streams (`MatchStream[Rules]`) over its parent pipe. `play_many`
 consumes `MatchStream` directly and submits forwards eagerly on call; Etude drives
 `async def play` as bounded match tasks behind a zero-delay forward barrier.
-Both share one `ForwardBus` (`LocalForwardBus` or `SocketForwardBus`) and send
+Both share one `ForwardBus` (`LocalForwardBus` or `ShmForwardBus`) and send
 each finished match to the parent for storage.
 """
 
@@ -37,7 +37,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Generic, cast
+from typing import TYPE_CHECKING, Generic, Literal, cast
 
 from pydantic import Field
 
@@ -48,7 +48,6 @@ from etude.eval.agents import (
     ForwardError,
     LoaderImportError,
     LoadFailure,
-    SocketForwardBus,
 )
 from etude.eval.bus import BusReport, ForwardBus, ForwardCall, _BusClosed
 from etude.eval.composition import build_agents
@@ -63,7 +62,6 @@ if TYPE_CHECKING:
     from numpy import ndarray
 
     from etude.checkpoints import CheckpointRef
-    from etude.eval.batching import LocalForwardBus
 
 MAX_GAME_IMPORTS = 256
 _HEAVY = frozenset({"torch", "jax", "tensorflow", "mlx"})
@@ -103,6 +101,7 @@ class GameReport(Record):
     matches: int
     wall_seconds: float
     bus: BusReport = Field(default_factory=BusReport)
+    inference: Literal["direct", "shared"] | None = None
 
 
 # Checkpoint load errors and inference retries need scheduler action even if caught by play.
@@ -635,19 +634,16 @@ class ImportTracker:
 async def _serve_streams(
     pipe: Connection,
     *,
-    agents: str | None,
     checkout: str | None,
     build: Function | None,
-    load: Function | None,
-    checkpoint_bytes: int,
     max_batch: int,
-    artifacts: Path | None,
+    open_bus: Callable[[], Awaitable[ForwardBus]] | None,
+    inference: Literal["direct", "shared"] | None,
     imports: ImportTracker,
 ) -> None:
     started = time.monotonic()
     loop = asyncio.get_running_loop()
     bus: ForwardBus | None = None
-    direct: LocalForwardBus | None = None
     inference_started = False
     bus_report = BusReport()
     forwarder: _Forwarder | None = None
@@ -660,7 +656,7 @@ async def _serve_streams(
     parent_closed = False
 
     async def close_bus() -> None:
-        nonlocal bus, bus_report, direct
+        nonlocal bus, bus_report
         if forwarder is not None:
             forwarder.clear_pending()
         if bus is not None:
@@ -669,12 +665,8 @@ async def _serve_streams(
             # Let `fail_all` callbacks run so inference failures drain and unawaited
             # futures settle before process exit.
             await asyncio.sleep(0)
-        if direct is not None:
-            # A direct inference thread that failed after startup (or outlived the
-            # deadline) fails the process, as the shared agent's exit status does.
-            owner, direct = direct, None
-            if owner.failure is not None:
-                raise owner.failure
+            if active.failure is not None:
+                raise active.failure
 
     def drain_failures() -> tuple[InferenceFailure, ...]:
         return forwarder.drain_failures() if forwarder else ()
@@ -749,33 +741,18 @@ async def _serve_streams(
             # are not the game's; afterwards only the import hook counts.
             if bus is None and not inference_started:
                 imports.capture_loaded()
-            if stream_error is None and spec.uses_checkpoints and bus is None:
+            if stream_error is None and spec.uses_checkpoints and bus is None and open_bus:
                 starting = True
-                if load is not None:
+                try:
                     with imports.paused():
-                        # Only direct-inference games import the local bus.
-                        from etude.eval.batching import LocalForwardBus  # noqa: PLC0415
-
+                        bus = await open_bus()
+                except LoaderImportError as failure:
                     inference_started = True
-                    local = LocalForwardBus(
-                        load,
-                        checkout=checkout,
-                        max_batch=max_batch,
-                        memory=checkpoint_bytes,
-                        artifacts=artifacts,
-                    )
-                    bus = direct = local
-                    try:
-                        await local.wait_until_ready()
-                    except LoaderImportError as failure:
-                        await close_bus()
-                        starting = False
-                        pipe.send(StreamEnd(error=failure, startup_failed=True))
-                        continue
-                elif agents is not None:
-                    bus = await SocketForwardBus.connect(agents)
-                if bus is not None:
-                    forwarder = _Forwarder(bus, max_batch=max_batch)
+                    starting = False
+                    pipe.send(StreamEnd(error=failure, startup_failed=True))
+                    continue
+                inference_started = True
+                forwarder = _Forwarder(bus, max_batch=max_batch)
                 starting = False
             if stream_error is None:
                 if forwarder is not None:
@@ -865,6 +842,7 @@ async def _serve_streams(
         matches=outcomes_sent,
         wall_seconds=time.monotonic() - started,
         bus=bus_report,
+        inference=inference if inference_started else None,
     )
     with suppress(EOFError, OSError):
         pipe.send(
@@ -890,18 +868,37 @@ def run_game_process(
 ) -> None:
     """Spawn target for one game process; configures child environment before author imports."""
     resources.configure(threads)
+    open_bus: Callable[[], Awaitable[ForwardBus]] | None = None
+    inference: Literal["direct", "shared"] | None = None
     try:
+        if load is not None:
+            # Process entry point: only direct games import the inference owner.
+            from etude.eval.local_bus import open_local_bus  # noqa: PLC0415
+
+            inference = "direct"
+            open_bus = partial(
+                open_local_bus,
+                load,
+                max_batch=max_batch,
+                memory=checkpoint_bytes,
+                checkout=checkout,
+                artifacts=resources.artifacts,
+            )
+        elif agents is not None:
+            # Process entry point: code-only games have no transport.
+            from etude.eval.shm_bus import ShmForwardBus  # noqa: PLC0415
+
+            inference = "shared"
+            open_bus = partial(ShmForwardBus.connect, agents)
         with ImportTracker() as imports:
             asyncio.run(
                 _serve_streams(
                     pipe,
-                    agents=agents,
                     checkout=checkout,
                     build=build,
-                    load=load,
-                    checkpoint_bytes=checkpoint_bytes,
                     max_batch=max_batch,
-                    artifacts=resources.artifacts,
+                    open_bus=open_bus,
+                    inference=inference,
                     imports=imports,
                 )
             )

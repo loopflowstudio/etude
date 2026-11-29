@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import json
+import mmap
 import os
+import socket
+import subprocess
 import sys
 import threading
 import weakref
-from collections.abc import AsyncIterator, Callable, Sequence
+from array import array as fd_array
+from collections.abc import AsyncIterator, Buffer, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from multiprocessing import Pipe
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, cast
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -25,28 +29,45 @@ from etude.checkpoints import CheckpointRef
 from etude.controller.declarations import asked
 from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError, RetryRequested
-from etude.eval.agents import (
-    Forward,
-    ForwardError,
-    ModelForward,
-    SocketForwardBus,
-    running_agents,
+from etude.eval.agent_process import _run_agents, running_agents
+from etude.eval.agents import Forward, ForwardError, ModelForward
+from etude.eval.batching import Batch, _Batches, _BatchReport
+from etude.eval.bus import (
+    BusReport,
+    Flight,
+    ForwardBus,
+    ForwardCall,
+    ForwardOutcome,
+    arrays,
+    normalize_inputs,
 )
-from etude.eval.batching import Batch, LocalForwardBus, _BatchReport, _run_agents
-from etude.eval.bus import BusReport, Flight, ForwardBus, ForwardCall, arrays, normalize_inputs
 from etude.eval.composition import build_agents
 from etude.eval.game import GameReport, MatchStream, _Forwarder
+from etude.eval.local_bus import LocalForwardBus
 from etude.eval.match import environment
 from etude.eval.query import statsdb
 from etude.eval.records import Match, compose
 from etude.eval.resources import TournamentQueue, place, resources
 from etude.eval.result import Tables
+from etude.eval.shm_bus import (
+    _REPLY,
+    _REPLY_INFO,
+    _SEGMENT,
+    ShmForwardBus,
+    _Channel,
+    _Frame,
+    _frame,
+    _Payload,
+    _Peer,
+    _ReceivedCall,
+    _stage,
+)
 from etude.eval.tournament import evaluating
 from etude.jobs import Agents, EvalGroup, ExperimentState, evaluation_group, hold_group
 from tests.eval import mirror as mirror_panel
 from tests.eval.arithmetic import checkpoint
 from tests.eval.playing import wait_for_games
-from tests.test_eval_groups import group, job
+from tests.test_eval_groups import group, job, wire_failures
 
 type _Transport = Literal["local", "socket"]
 
@@ -88,7 +109,7 @@ async def _open_bus(
             try:
                 assert parent.poll(5), "socket listener did not start"
                 parent.recv()
-                bus = await SocketForwardBus.connect(address)
+                bus = await ShmForwardBus.connect(address)
                 try:
                     yield bus
                 finally:
@@ -848,7 +869,7 @@ def test_play_barrier_keeps_in_flight_inputs_locked_if_close_cannot_join(
                     await staged_answer
 
                 with monkeypatch.context() as patch:
-                    patch.setattr("etude.eval.batching.seconds_left", lambda: 0.0)
+                    patch.setattr("etude.eval.local_bus.seconds_left", lambda: 0.0)
                     report = await bus.close()
                 assert report.calls == 1
                 assert report.answers == 0
@@ -982,6 +1003,15 @@ def test_raising_forward_fails_play_match_even_when_caught(
 
 def _identity_load(ref: CheckpointRef) -> ModelForward:
     return lambda inputs: inputs
+
+
+def _readonly_echo_load(ref: CheckpointRef) -> ModelForward:
+    def forward(inputs: list[object]) -> list[object]:
+        for array in arrays(inputs):
+            assert not array.flags.writeable
+        return inputs
+
+    return forward
 
 
 async def _catches_unpicklable_input(match: Match, agents: Sequence[Forward]) -> Tables:
@@ -1343,47 +1373,21 @@ def test_local_bus_counts_fortran_contiguous_consistently_at_top_level_and_neste
     assert report.handoff_seconds > 0.0
 
 
-def test_disconnect_during_connect_retries_the_first_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def disconnected(
-        factory: Callable[[], asyncio.Protocol], address: str
-    ) -> tuple[asyncio.Transport, asyncio.Protocol]:
-        transport = Mock(spec=asyncio.Transport)
-        protocol = factory()
-        # The event loop can deliver EOF before the task awaiting connect resumes.
-        protocol.connection_made(transport)
-        protocol.connection_lost(None)
-        return transport, protocol
-
+def test_disconnect_before_first_call_retries() -> None:
     async def run() -> None:
-        monkeypatch.setattr(asyncio.get_running_loop(), "create_unix_connection", disconnected)
-        bus = await SocketForwardBus.connect("fixture.sock")
+        client, peer = socket.socketpair()
+        peer.close()
+        bus = ShmForwardBus(client)
         try:
             ref = checkpoint("disconnected").checkpoint
             bus.bind(ref)
             [answer] = bus.submit([ForwardCall(ref.key, [1], 1)])
-            assert answer.done()
             with pytest.raises(RetryRequested, match="agent process exited"):
-                await answer
+                await asyncio.wait_for(answer, 5)
         finally:
             await bus.close()
 
     asyncio.run(run())
-
-
-def test_socket_bus_counts_pickled_per_call() -> None:
-    cp = checkpoint("sock_count").checkpoint
-
-    async def run() -> BusReport:
-        async with _open_bus("socket", _identity_load, max_batch=8) as bus:
-            bus.bind(cp)
-            f1, f2 = bus.submit([ForwardCall(cp.key, [1], 1), ForwardCall(cp.key, [2], 1)])
-            assert await f1 == [1]
-            assert await f2 == [2]
-            return await bus.close()
-
-    report = asyncio.run(run())
-    assert report.calls == report.answers == 2
-    assert report.pickled == 2
 
 
 def test_local_bus_thread_exit_fails_pending_and_future_calls_with_retry() -> None:
@@ -1820,8 +1824,8 @@ def test_undecodable_request_fails_only_its_call(
     other = checkpoint("other_request").checkpoint
 
     async def run(address: str) -> None:
-        healthy = await SocketForwardBus.connect(address)
-        broken = await SocketForwardBus.connect(address)
+        healthy = await ShmForwardBus.connect(address)
+        broken = await ShmForwardBus.connect(address)
         try:
             healthy.bind(cp)
             broken.bind(cp)
@@ -1900,3 +1904,508 @@ def test_socket_decode_error_stops_only_its_tournament(
         assert db.sql("select score from scores").fetchall() == [(1,), (1,)]
     finally:
         db.close()
+
+
+def test_spawned_shared_bus_warm_arrays_use_the_arena(tmp_path: Path) -> None:
+    definition = Agents(load=_readonly_echo_load).plain(None)
+    placement = place((TournamentQueue(1, uses_checkpoints=True),), loader=definition)
+    ref = checkpoint("shared").checkpoint
+
+    async def run(address: str) -> None:
+        bus = await ShmForwardBus.connect(address)
+        bus.bind(ref)
+        value = np.arange(4096, dtype=">f4").reshape(64, 64)[:, ::2]
+
+        async def echo(item: object) -> object:
+            [future] = bus.submit([ForwardCall(ref.key, [item], 32)])
+            [output] = await asyncio.wait_for(future, 5)
+            return output
+
+        def check(output: object) -> None:
+            assert isinstance(output, np.ndarray)
+            np.testing.assert_array_equal(output, value)
+            assert output.flags.writeable and output.base is None
+            assert output.dtype == value.dtype
+
+        try:
+            check(await echo(value))  # The first reply teaches the reservation size.
+            initial = bus.report()
+            check(await echo(value))
+            typed = bus.report()
+            assert typed.pickled == 0
+            assert typed.shared_bytes - initial.shared_bytes == 2 * value.nbytes
+            assert typed.wire_bytes - initial.wire_bytes < 1024
+
+            nested = np.ascontiguousarray(value)
+            nested.flags.writeable = False
+            reply = await echo({"tensor": nested})
+            assert isinstance(reply, dict)
+            check(reply["tensor"])
+            both = bus.report()
+            assert both.pickled == 1
+            assert both.shared_bytes - typed.shared_bytes == 2 * value.nbytes
+            assert both.wire_bytes - typed.wire_bytes < 1024
+            assert both.fallback_calls == 0
+            assert both.calls == both.answers == 3
+        finally:
+            await bus.close()
+
+    with resources(tmp_path) as owned, running_agents(definition, None, owned, placement) as agent:
+        assert agent.process.pid != os.getpid()
+        asyncio.run(run(agent.address))
+
+
+def test_shared_array_layouts_preserve_values_and_ownership() -> None:
+    ref = checkpoint("layouts").checkpoint
+    annotated = np.dtype("f4", metadata={"name": "units"})
+    values = [
+        np.array([True, False]),
+        np.array([1.5, 2], dtype="f2"),
+        np.array(3, dtype=">i4"),
+        np.empty((0, 2), dtype="i8"),
+        np.empty((2, 0), dtype="f4"),
+        np.arange(12, dtype="i2").reshape(3, 4).T,
+        np.arange(6)[::2],
+        np.array(["2026-01-01"], dtype="datetime64[D]"),
+        np.array([(1, 2)], dtype=[("a", "i4"), ("b", "i4")]),
+        np.array([1], dtype=annotated),
+        np.array(["row", {"x": "y"}], dtype=object),
+        np.ma.array([1, 2], mask=[False, True]),
+    ]
+
+    async def run() -> None:
+        async with _open_bus("socket", _readonly_echo_load) as bus:
+            bus.bind(ref)
+            for value in values:
+                for _ in range(2):
+                    [answer] = bus.submit([ForwardCall(ref.key, [value], 1)])
+                    [output] = await asyncio.wait_for(answer, 5)
+                    assert isinstance(output, np.ndarray)
+                    np.testing.assert_array_equal(output, value)
+                    assert output.dtype == value.dtype
+                    assert output.dtype.metadata == value.dtype.metadata
+                    assert output.flags.writeable and output.base is None
+                    if isinstance(value, np.ma.MaskedArray):
+                        assert isinstance(output, np.ma.MaskedArray)
+                        np.testing.assert_array_equal(output.mask, value.mask)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [errno.ENOSPC, errno.ENOMEM, errno.EFBIG, errno.EPERM])
+def test_shared_allocation_refusal_keeps_one_serialization_and_counts_inline_bytes(
+    monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    def refuse(size: int) -> int:
+        raise OSError(error, "fixture allocation refusal")
+
+    monkeypatch.setattr("etude.eval.shm_bus._open_segment", refuse)
+    ref = checkpoint("fallback").checkpoint
+    value = np.arange(2048, dtype="f4")
+    _CountedValue.serializations = 0
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [_CountedValue(cast(list[np.ndarray], item)[0]) for item in inputs]
+
+    async def run() -> BusReport:
+        async with _open_bus("socket", load) as bus:
+            bus.bind(ref)
+            [answer] = bus.submit([ForwardCall(ref.key, [_CountedValue(value)], 1)])
+            [output] = await asyncio.wait_for(answer, 5)
+            np.testing.assert_array_equal(output, [value])
+            return await bus.close()
+
+    report = asyncio.run(run())
+    assert _CountedValue.serializations == 2
+    assert report.calls == report.answers == report.fallback_calls == report.pickled == 1
+    assert report.wire_bytes > 2 * value.nbytes
+    assert report.shared_bytes == 0
+
+
+class _CountedValue:
+    serializations = 0
+
+    def __init__(self, array: np.ndarray) -> None:
+        self.array = array
+
+    def __reduce__(self) -> tuple[type[list[object]], tuple[list[np.ndarray]]]:
+        type(self).serializations += 1
+        return list, ([self.array],)
+
+
+def _growing_reply_load(ref: CheckpointRef) -> ModelForward:
+    return lambda inputs: [np.arange(int(str(size)), dtype="f4") for size in inputs]
+
+
+@pytest.mark.parametrize("cap", [None, 512])
+def test_shared_reply_overflow_learns_size_up_to_cap(
+    monkeypatch: pytest.MonkeyPatch, cap: int | None
+) -> None:
+    if cap is not None:
+        monkeypatch.setattr("etude.eval.shm_bus._MAX_RESERVATION", cap)
+    ref = checkpoint("growing").checkpoint
+
+    async def run() -> BusReport:
+        async with _open_bus("socket", _growing_reply_load) as bus:
+            bus.bind(ref)
+            for size in (10, 3000, 3000):
+                [answer] = bus.submit([ForwardCall(ref.key, [size], 1)])
+                [output] = await asyncio.wait_for(answer, 5)
+                np.testing.assert_array_equal(output, np.arange(size, dtype="f4"))
+            return await bus.close()
+
+    report = asyncio.run(run())
+    assert report.calls == report.answers == 3
+    assert report.fallback_calls == (1 if cap is None else 2)
+    assert report.shared_bytes == (3000 * 4 if cap is None else 0)
+
+
+def _receive_call(peer: _Peer, calls: list[_ReceivedCall], frame: _Frame) -> None:
+    call = peer.receive(frame)
+    if call is not None:
+        assert isinstance(call, _ReceivedCall)
+        calls.append(call)
+
+
+def test_shared_descriptor_on_partial_frame_and_multiple_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PartialWrite(socket.socket):
+        split = True
+        blocked = False
+
+        def sendmsg(
+            self,
+            buffers: Iterable[Buffer],
+            ancdata: Iterable[tuple[int, int, Buffer]] = (),
+            flags: int = 0,
+            address: object = None,
+            /,
+        ) -> int:
+            assert address is None
+            if self.split:
+                self.split = False
+                self.blocked = True
+                buffers = [memoryview(next(iter(buffers)))[:1]]
+            return super().sendmsg(buffers, ancdata, flags)
+
+        def send(self, data: Buffer, flags: int = 0, /) -> int:
+            if self.blocked:
+                self.blocked = False
+                raise BlockingIOError
+            return super().send(data, flags)
+
+    monkeypatch.setattr("etude.eval.shm_bus._MIN_SEGMENT", 128)
+
+    async def run() -> None:
+        tx, rx = socket.socketpair()
+        bus = ShmForwardBus(PartialWrite(fileno=tx.detach()))
+        peer = _Peer(rx)
+        ref = checkpoint("partial").checkpoint
+        bus.bind(ref)
+        seen_segments: list[int] = []
+        calls: list[_ReceivedCall] = []
+
+        def receive(frame: _Frame) -> None:
+            if frame.tag == _SEGMENT:
+                assert frame.fd is not None and not os.get_inheritable(frame.fd)
+                seen_segments.append(frame.id)
+            _receive_call(peer, calls, frame)
+
+        try:
+            value = np.arange(16, dtype="f4")  # One 64-byte span.
+            requests = [ForwardCall(ref.key, [value], 1)] * 3
+            answers = bus.submit(requests)
+            peer.channel.read(receive)
+            assert not seen_segments and not calls
+            bus._write()
+            peer.channel.read(receive)
+            assert seen_segments == [1, 2]
+            assert len(peer.checkpoints) == 1
+            assert len(calls) == 3
+            for call in calls:
+                peer.channel.queue(call.encode(call.id, ForwardOutcome(ref.key, call.inputs)))
+            peer.channel.write()
+            for answer in answers:
+                [output] = await asyncio.wait_for(answer, 5)
+                np.testing.assert_array_equal(output, value)
+
+            assert bus._arena.live_bytes == 0
+            # Larger learned reply reservations still fit without another segment.
+            answers = bus.submit(requests)
+            peer.channel.read(receive)
+            assert len(calls) == 6 and seen_segments == [1, 2]
+            for answer in answers:
+                answer.cancel()
+        finally:
+            peer.close()
+            await bus.close()
+
+    asyncio.run(run())
+
+
+def test_shared_truncated_descriptor_closes_received_fds() -> None:
+    class Truncated(socket.socket):
+        def recvmsg(
+            self, bufsize: int, ancbufsize: int = 0, flags: int = 0
+        ) -> tuple[bytes, list[tuple[int, int, bytes]], int, None]:
+            return (
+                b"\x01",
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fd_array("i", [received]).tobytes())],
+                socket.MSG_CTRUNC,
+                None,
+            )
+
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        received = os.dup(sender.fileno())
+        with Truncated(fileno=receiver.detach()) as sock:
+            channel = _Channel(sock)
+            with pytest.raises(ValueError, match="truncated forward descriptor"):
+                channel.read(lambda frame: pytest.fail("truncated frame was delivered"))
+            with pytest.raises(OSError) as closed:
+                os.fstat(received)
+            assert closed.value.errno == errno.EBADF
+
+
+def test_shared_cancel_keeps_span_and_peer_close_keeps_retained_view() -> None:
+    async def run() -> None:
+        game, agent = socket.socketpair()
+        bus = ShmForwardBus(game)
+        peer = _Peer(agent)
+        ref = checkpoint("spans").checkpoint
+        bus.bind(ref)
+        calls: list[_ReceivedCall] = []
+        try:
+            first, second = (np.full(16, value, dtype="f4") for value in (1, 2))
+            [cancelled] = bus.submit([ForwardCall(ref.key, [first], 1)])
+            cancelled.cancel()
+            [following] = bus.submit([ForwardCall(ref.key, [second], 1)])
+            peer.channel.read(lambda frame: _receive_call(peer, calls, frame))
+            assert len(calls) == 2
+            assert len(peer.checkpoints) == len(peer.segments) == 1
+            first_call, second_call = calls
+            [view] = first_call.inputs
+            assert isinstance(view, np.ndarray) and not view.flags.writeable
+            np.testing.assert_array_equal(view, first)
+            [next_view] = second_call.inputs
+            np.testing.assert_array_equal(next_view, second)
+
+            for call in calls:
+                peer.channel.queue(call.encode(call.id, ForwardOutcome(ref.key, call.inputs)))
+            peer.channel.write()
+            [output] = await asyncio.wait_for(following, 5)
+            np.testing.assert_array_equal(output, second)
+            assert first.flags.writeable and second.flags.writeable
+            assert bus._arena.live_bytes == 0
+
+            mapping = weakref.ref(peer.segments[1])
+            calls.clear()
+            del call, first_call, second_call, next_view
+            peer.close()
+            assert mapping() is not None
+            np.testing.assert_array_equal(view, first)
+            del view
+            assert mapping() is None
+        finally:
+            peer.close()
+            await bus.close()
+
+    asyncio.run(run())
+
+
+def test_shared_failed_pack_releases_tentative_span(monkeypatch: pytest.MonkeyPatch) -> None:
+    write = _Payload.write
+    ref = checkpoint("pack").checkpoint
+
+    def fail_once(payload: _Payload, mapping: mmap.mmap, start: int) -> None:
+        monkeypatch.setattr(_Payload, "write", write)
+        raise ValueError("fixture packing error")
+
+    async def run() -> None:
+        async with _open_bus("socket", _identity_load) as bus:
+            assert isinstance(bus, ShmForwardBus)
+            bus.bind(ref)
+            value = np.arange(16)
+            monkeypatch.setattr(_Payload, "write", fail_once)
+            bad, good = bus.submit([ForwardCall(ref.key, [value], 1)] * 2)
+            with pytest.raises(ForwardError, match="fixture packing error"):
+                await bad
+            [output] = await asyncio.wait_for(good, 5)
+            np.testing.assert_array_equal(output, value)
+            assert value.flags.writeable
+            assert bus._arena.live_bytes == 0
+            assert len(bus._arena.segments) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("encode_output", "could not encode outputs"),
+        ("decode_output", "agent reply failed to decode"),
+    ],
+)
+def test_shared_merged_bad_reply_preserves_sibling(value: str, message: str) -> None:
+    ref = checkpoint("merged").checkpoint
+
+    async def run() -> None:
+        sockets = [socket.socketpair() for _ in range(2)]
+        buses = [ShmForwardBus(game) for game, _ in sockets]
+        peers = [_Peer(agent) for _, agent in sockets]
+        batches = _Batches[bytes](wire_failures, 2, 1024)
+        answers = []
+        try:
+            for bus, peer, item in zip(buses, peers, (value, 7), strict=True):
+                bus.bind(ref)
+                [answer] = bus.submit([ForwardCall(ref.key, [item], 1)])
+                answers.append(answer)
+                requests: list[_ReceivedCall] = []
+                peer.channel.read(lambda frame: _receive_call(peer, requests, frame))
+                [request] = requests
+                batches.add(
+                    peer.channel.queue,
+                    request.id,
+                    request.checkpoint,
+                    request.inputs,
+                    request.rows,
+                    encode=request.encode,
+                    peer=peer,
+                )
+            [batch] = batches.flush()
+            assert (batch.rows, batch.requests, batch.forward_calls, batch.loads) == (2, 2, 1, 1)
+            for peer in peers:
+                peer.channel.write()
+            bad, good = answers
+            with pytest.raises(ForwardError, match=message):
+                await asyncio.wait_for(bad, 5)
+            assert await asyncio.wait_for(good, 5) == [7]
+        finally:
+            for peer in peers:
+                peer.close()
+            for bus in buses:
+                await bus.close()
+
+    asyncio.run(run())
+
+
+def test_shared_stalled_peer_allows_sibling_forward_and_shutdown() -> None:
+    encoded_large_reply = threading.Event()
+
+    class Reply:
+        def __reduce__(self) -> tuple[type[bytes], tuple[bytes]]:
+            encoded_large_reply.set()
+            return bytes, (b"x" * (256 * 1024),)
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [Reply() if item == "large" else item for item in inputs]
+
+    ref = checkpoint("stalled").checkpoint
+    with TemporaryDirectory(dir="/tmp", prefix="etude-bus-") as scratch:
+        address = scratch + "/agents.sock"
+        parent, child = Pipe()
+        with parent, child:
+            server = threading.Thread(
+                target=_run_agents, args=(address, load, None, 8, 1024, child, scratch)
+            )
+            server.start()
+
+            async def run() -> None:
+                paused: ShmForwardBus | None = None
+                healthy: ShmForwardBus | None = None
+                try:
+                    assert parent.poll(5)
+                    assert parent.recv() is None
+                    paused = await ShmForwardBus.connect(address)
+                    asyncio.get_running_loop().remove_reader(paused._channel.sock)
+                    paused.bind(ref)
+                    [large] = paused.submit([ForwardCall(ref.key, ["large"], 1)])
+                    large.cancel()
+                    assert await asyncio.to_thread(encoded_large_reply.wait, 5)
+                    healthy = await ShmForwardBus.connect(address)
+                    healthy.bind(ref)
+                    [small] = healthy.submit([ForwardCall(ref.key, [7], 1)])
+                    assert await asyncio.wait_for(small, 5) == [7]
+                    parent.send(None)
+                    await asyncio.to_thread(server.join, 5)
+                    assert not server.is_alive()
+                finally:
+                    if healthy is not None:
+                        await healthy.close()
+                    if paused is not None:
+                        await paused.close()
+
+            try:
+                asyncio.run(run())
+            finally:
+                if server.is_alive():
+                    parent.send(None)
+                    server.join(5)
+
+
+def test_shared_cold_typed_reply_imports_numpy_on_demand() -> None:
+    # A zero-size array needs no reserved reply span, even on the first call.
+    ref = checkpoint("cold").checkpoint
+    payload = _stage([np.empty((0, 2), dtype="f4")])
+    reply = _frame(_REPLY, 1, ref.key, _REPLY_INFO.pack(0, 0, False), payload.control)
+    program = """
+import asyncio
+import socket
+import sys
+
+from etude.checkpoints import CheckpointRef
+from etude.eval.bus import ForwardCall
+from etude.eval.shm_bus import ShmForwardBus
+
+async def run() -> None:
+    game, agent = socket.socketpair()
+    ref = CheckpointRef.model_validate_json(sys.argv[1])
+    bus = ShmForwardBus(game)
+    try:
+        assert "numpy" not in sys.modules
+        bus.bind(ref)
+        [answer] = bus.submit([ForwardCall(ref.key, [1], 1)])
+        agent.sendall(bytes.fromhex(sys.argv[2]))
+        [output] = await asyncio.wait_for(answer, 5)
+        assert "numpy" in sys.modules
+        assert output.shape == (0, 2)
+        assert output.flags.writeable and output.base is None
+        assert bus.report().shared_bytes == 0
+    finally:
+        agent.close()
+        await bus.close()
+
+asyncio.run(run())
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, ref.model_dump_json(), reply.hex()],
+        check=True,
+        timeout=10,
+    )
+
+
+class _OpaqueReply:
+    def __init__(self, value: float) -> None:
+        self.array = np.full(16, value, dtype="f4")
+
+
+def test_shared_pickle_reply_detaches_buffers_hidden_in_opaque_objects() -> None:
+    ref = checkpoint("opaque").checkpoint
+
+    def load(ref: CheckpointRef) -> ModelForward:
+        return lambda inputs: [_OpaqueReply(float(str(value))) for value in inputs]
+
+    async def run() -> None:
+        async with _open_bus("socket", load) as bus:
+            bus.bind(ref)
+            retained = []
+            for index in (0, 1, 2):
+                [answer] = bus.submit([ForwardCall(ref.key, [index], 1)])
+                [reply] = await asyncio.wait_for(answer, 5)
+                assert isinstance(reply, _OpaqueReply)
+                retained.append(reply)
+            np.testing.assert_array_equal(retained[1].array, np.full(16, 1, dtype="f4"))
+            assert (await bus.close()).shared_bytes == 2 * retained[1].array.nbytes
+
+    asyncio.run(run())

@@ -74,18 +74,30 @@ jobs:
         run: uv run --no-sync python scripts/test_network.py uv run --no-sync pytest
         timeout-minutes: 15
 
+  macos-eval-bus:
+    needs: [scratch-clear]
+    if: ${{ !cancelled() && needs.scratch-clear.outputs.candidate == 'true' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - run: uv run --no-sync pytest tests/eval/test_bus.py -q
+        timeout-minutes: 5
+
   tests-result:
     # A skipped check is not proof. Only PR checkpoints may skip the aggregate;
     # a failed classifier must still produce a failing required check.
     if: ${{ always() && (github.event_name != 'pull_request' || needs.scratch-clear.result != 'success' || needs.scratch-clear.outputs.candidate != 'false') }}
     runs-on: ubuntu-latest
-    needs: [scratch-clear, client-lint, client-test]
+    needs: [scratch-clear, client-lint, client-test, macos-eval-bus]
     steps:
       - name: Aggregate check results
         env:
           SCRATCH_CLEAR: ${{ needs.scratch-clear.result }}
           CLIENT_LINT: ${{ needs.client-lint.result }}
           CLIENT_TEST: ${{ needs.client-test.result }}
+          MACOS_EVAL_BUS: ${{ needs.macos-eval-bus.result }}
         run: |
           failures=0
           check_result() {
@@ -99,4 +111,5 @@ jobs:
           check_result scratch-clear "$SCRATCH_CLEAR"
           check_result client-lint "$CLIENT_LINT"
           check_result client-test "$CLIENT_TEST"
+          check_result macos-eval-bus "$MACOS_EVAL_BUS"
           exit "$failures"

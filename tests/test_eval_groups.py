@@ -33,22 +33,8 @@ from etude.controller.experiment import Experiment, read_experiment
 from etude.controller.smoke import Step, smoke_file
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import resources as eval_resources
-from etude.eval.agents import (
-    Answer,
-    CheckpointRequest,
-    Forward,
-    ForwardError,
-    LoadFailure,
-    ModelForward,
-    SocketForwardBus,
-    decode_answer,
-    decode_requests,
-    encode_answer,
-    encode_request,
-    recv_frame,
-    send_frame,
-)
-from etude.eval.batching import Batch, _add_socket_batch, _Batches, _send_peer
+from etude.eval.agents import Forward, ForwardError, LoadFailure, ModelForward
+from etude.eval.batching import Batch, _Batches
 from etude.eval.bus import ForwardCall, ForwardOutcome
 from etude.eval.game import Assign, GameReport, Grant, MatchStream, Outcome, Stop, StreamEnd, Take
 from etude.eval.loader import AgentLoader
@@ -59,11 +45,11 @@ from etude.eval.resources import (
     THREAD_VARIABLES,
     Accelerator,
     Device,
-    Inference,
     Placement,
     Resources,
     TournamentQueue,
     _detect_accelerator,
+    _Reason,
     available_cpus,
     memory_bytes,
     place,
@@ -71,6 +57,7 @@ from etude.eval.resources import (
 )
 from etude.eval.result import Result, Tables
 from etude.eval.run import EvalRun, Playing, Terminated
+from etude.eval.shm_bus import _REPLY, ShmForwardBus, _Channel, _frame
 from etude.eval.tournament import evaluating, played
 from etude.experiment import observe, state_of
 from etude.jobs import (
@@ -664,24 +651,24 @@ def test_play_arity_and_removed_workers_are_refused(tmp_path: Path) -> None:
     ),
     [
         # Saturated play CPU: 64 pending, max_batch=32 -> 16/32 processes.
-        (32, (64,), True, 32, None, ("local", 32, 1)),
-        (16, (64,), True, 32, None, ("local", 16, 1)),
-        (16, (5,), True, 32, None, ("local", 5, 2)),
-        (16, (30,), True, 256, None, ("local", 16, 1)),
-        (16, (16,), True, 32, None, ("local", 16, 1)),
+        (32, (64,), True, 32, None, ("direct", 32, 1)),
+        (16, (64,), True, 32, None, ("direct", 16, 1)),
+        (16, (5,), True, 32, None, ("direct", 5, 2)),
+        (16, (30,), True, 256, None, ("direct", 16, 1)),
+        (16, (16,), True, 32, None, ("direct", 16, 1)),
         # Direct processes use demand across all queues.
-        (16, (4, 3, 2), True, 8, None, ("local", 9, 1)),
-        (3, (20,), True, 32, None, ("local", 3, 1)),
-        (2, (20,), True, 32, None, ("local", 2, 1)),
+        (16, (4, 3, 2), True, 8, None, ("direct", 9, 1)),
+        (3, (20,), True, 32, None, ("direct", 3, 1)),
+        (2, (20,), True, 32, None, ("direct", 2, 1)),
         (8, (20,), False, 32, None, (None, 8, 0)),
-        (8, (20,), True, 32, None, ("local", 4, 1)),
-        (8, (20,), True, 32, 1.5, ("local", 2, 3)),
-        (8, (1,), True, 32, None, ("local", 1, 7)),
-        (1, (20,), True, 32, None, ("local", 1, 1)),
+        (8, (20,), True, 32, None, ("direct", 4, 1)),
+        (8, (20,), True, 32, 1.5, ("direct", 2, 3)),
+        (8, (1,), True, 32, None, ("direct", 1, 7)),
+        (1, (20,), True, 32, None, ("direct", 1, 1)),
         (1, (20,), False, 32, None, (None, 1, 0)),
         (8, (), True, 32, None, (None, 0, 0)),
         (8, (0,), True, 32, None, (None, 0, 0)),
-        (8, (20,), True, 32, 2.0, ("local", 1, 7)),
+        (8, (20,), True, 32, 2.0, ("direct", 1, 7)),
     ],
 )
 def test_place_respects_cpu_pending_and_memory(
@@ -703,7 +690,7 @@ def test_place_respects_cpu_pending_and_memory(
         loader=Agents(load=load, max_batch=max_batch, memory_gb=memory_gb).plain(None),
     )
     assert (
-        chosen.bus,
+        chosen.inference,
         chosen.processes,
         chosen.inference_threads,
     ) == expected
@@ -724,7 +711,7 @@ def test_place_sizes_direct_caches_for_a_match(
         loader=Agents(load=load, memory_gb=2).plain(None),
         match_bytes=match_mib * 1024**2,
     )
-    assert placement.bus == "local"
+    assert placement.inference == "direct"
     assert placement.processes == processes
     assert placement.inference_threads == threads
     assert placement.checkpoint_bytes == 2 * 1024**3 // processes
@@ -743,20 +730,20 @@ def test_place_sizes_direct_caches_for_a_match(
     ),
     [
         # Saturated play GPU (4 cores).
-        (4, (64,), False, 32, None, True, "0", ("socket", 3, 1)),
+        (4, (64,), False, 32, None, True, "0", ("shared", 3, 1)),
         # A single game process keeps inference local even on a declared accelerator.
-        (4, (1,), False, 32, None, True, "0", ("local", 1, 3)),
-        (16, (16,), False, 32, None, True, "0", ("socket", 15, 1)),
+        (4, (1,), False, 32, None, True, "0", ("direct", 1, 3)),
+        (16, (16,), False, 32, None, True, "0", ("shared", 15, 1)),
         # Three one-match tournaments leave one core for inference.
-        (4, (1, 1, 1), False, 32, None, True, "0", ("socket", 3, 1)),
-        (4, (64,), False, 8, None, True, "0", ("socket", 3, 1)),
-        (16, (64,), False, 4, None, True, "0", ("socket", 4, 12)),
-        (4, (64,), False, 32, 15.5, True, "0", ("socket", 2, 2)),
-        (4, (2, 3), True, 32, None, True, "0", ("socket", 2, 2)),
+        (4, (1, 1, 1), False, 32, None, True, "0", ("shared", 3, 1)),
+        (4, (64,), False, 8, None, True, "0", ("shared", 3, 1)),
+        (16, (64,), False, 4, None, True, "0", ("shared", 4, 12)),
+        (4, (64,), False, 32, 15.5, True, "0", ("shared", 2, 2)),
+        (4, (2, 3), True, 32, None, True, "0", ("shared", 2, 2)),
         (4, (64,), False, 32, None, False, "0", (None, 4, 0)),
         (4, (2, 3), True, 32, None, False, "0", (None, 4, 0)),
-        (4, (64,), False, 32, None, True, "", ("local", 4, 1)),
-        (4, (2, 3), True, 32, None, True, "", ("local", 2, 1)),
+        (4, (64,), False, 32, None, True, "", ("direct", 4, 1)),
+        (4, (2, 3), True, 32, None, True, "", ("direct", 2, 1)),
     ],
 )
 def test_cuda_placement_routes_both_play_functions(
@@ -786,7 +773,7 @@ def test_cuda_placement_routes_both_play_functions(
         loader=Agents(load=load, max_batch=max_batch, memory_gb=memory_gb).plain(None),
     )
     assert (
-        chosen.bus,
+        chosen.inference,
         chosen.processes,
         chosen.inference_threads,
     ) == expected
@@ -807,7 +794,7 @@ def test_place_allocates_the_remaining_accelerator_processes_to_streaming(
         TournamentQueue(128, streaming=True, uses_checkpoints=True),
     )
     plan = place(queues, loader=Agents(load=load, max_batch=32).plain(None))
-    assert plan.bus == "socket"
+    assert plan.inference == "shared"
     assert plan.processes == 15
     assert plan.assignments(queues, 32, available=15, checkpoint_slots=15) == (0, 1) * 7 + (0,)
 
@@ -824,7 +811,7 @@ def test_large_accelerator_panel_keeps_four_matches_per_process(
 
     plan = place(queues, loader=loader)
 
-    assert plan.bus == "socket"
+    assert plan.inference == "shared"
     assert plan.processes == plan.checkpoint_processes == 32
     assignments = plan.assignments(queues, loader.max_batch, available=63, checkpoint_slots=63)
     assert assignments == (0,) * 32
@@ -841,7 +828,7 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 4)
     monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 16 * 1024**3)
     assert place((TournamentQueue(6),), loader=AgentLoader()) == Placement(
-        bus=None,
+        inference=None,
         processes=4,
         checkpoint_processes=0,
         code_threads=1,
@@ -853,7 +840,7 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
         (TournamentQueue(2, streaming=True), TournamentQueue(3, streaming=True)),
         loader=AgentLoader(),
     ) == Placement(
-        bus=None,
+        inference=None,
         processes=4,
         checkpoint_processes=0,
         code_threads=1,
@@ -869,7 +856,7 @@ def test_code_only_and_cpu_streaming_do_not_probe_gpu(
         loader=Agents(load=load, devices=("cpu",)).plain(None),
         match_bytes=16 * 1024**3,
     ) == Placement(
-        bus="local",
+        inference="direct",
         processes=1,
         checkpoint_processes=1,
         code_threads=4,
@@ -898,7 +885,7 @@ def test_checkpoint_process_cap_leaves_room_for_code_only_streams(
     )
     loader = Agents(load=load, max_batch=2).plain(None)
     placement = place(queues, loader=loader)
-    assert placement.bus == "socket"
+    assert placement.inference == "shared"
     assert placement.processes == processes
     assert placement.checkpoint_processes == 2
     assert placement.code_threads == code_threads
@@ -929,7 +916,7 @@ def test_place_reserves_checkpoint_memory_once(
         loader=Agents(load=load, max_batch=2, memory_gb=memory_gb).plain(None),
         match_bytes=2 * 1024**3 if shared else 1,
     )
-    assert placement.bus == ("socket" if shared else "local")
+    assert placement.inference == ("shared" if shared else "direct")
     assert placement.processes > 1
     reserved = (1024 if memory_gb is None else 1536) * 1024**2
     owners = 1 if shared else placement.processes
@@ -992,7 +979,7 @@ def test_apple_silicon_placement_bounds_games_by_cores_and_memory(
         accelerator or "no accelerator detected",
     )
     held = int(memory_gb * 1024**3) if memory_gb is not None else 8 * 1024**3
-    assert plan.bus == ("socket" if shared else "local")
+    assert plan.inference == ("shared" if shared else "direct")
     assert plan.checkpoint_bytes == (held if shared else held // processes)
 
 
@@ -1009,9 +996,9 @@ def test_apple_silicon_placement_bounds_games_by_cores_and_memory(
 )
 def test_agent_devices_share_only_on_declared_accelerators(
     monkeypatch: pytest.MonkeyPatch,
-    detected: Inference,
+    detected: _Reason,
     devices: tuple[Device, ...],
-    inference: Inference,
+    inference: _Reason,
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: detected)
     loader = Agents(load=load, devices=devices).plain(None)
@@ -1235,10 +1222,14 @@ def test_batch_merges_rows_up_to_max_batch_and_runs_oversized_alone() -> None:
     first_answers: list[tuple[int, ForwardOutcome]] = []
     second_answers: list[tuple[int, ForwardOutcome]] = []
     player = checkpoint("one")
-    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(echo, 4, 1024, encode=identify_outcome)
-    batches.add(first_answers.append, 1, player.checkpoint, [("a", "b")], 2)
-    batches.add(second_answers.append, 2, player.checkpoint, [("c", "d")], 2)
-    batches.add(second_answers.append, 3, player.checkpoint, ["e"], 1)
+    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(echo, 4, 1024)
+    batches.add(
+        first_answers.append, 1, player.checkpoint, [("a", "b")], 2, encode=identify_outcome
+    )
+    batches.add(
+        second_answers.append, 2, player.checkpoint, [("c", "d")], 2, encode=identify_outcome
+    )
+    batches.add(second_answers.append, 3, player.checkpoint, ["e"], 1, encode=identify_outcome)
     first = batches.flush()
     assert first_answers.pop(0) == (1, ForwardOutcome("one", [("a", "b")]))
     assert second_answers.pop(0) == (2, ForwardOutcome("one", [("c", "d")]))
@@ -1249,37 +1240,38 @@ def test_batch_merges_rows_up_to_max_batch_and_runs_oversized_alone() -> None:
     assert second_answers.pop(0) == (3, ForwardOutcome("one", ["e"]))
     assert [b.rows for b in second] == [1]
     # A single pre-collated call above max_batch runs alone and reports real rows.
-    batches.add(first_answers.append, 4, player.checkpoint, ["big"], 6)
+    batches.add(first_answers.append, 4, player.checkpoint, ["big"], 6, encode=identify_outcome)
     oversized = batches.flush()
     assert first_answers.pop(0) == (4, ForwardOutcome("one", ["big"]))
     assert [b.rows for b in oversized] == [6]
 
 
 def test_oversized_game_request_uses_bounded_forwards_and_one_ordered_reply() -> None:
-    game, agent = socket.socketpair()
     player = checkpoint("one")
-    batches = _Batches(echo, 2, 1024, encode=encode_answer)
+    batches = _Batches[tuple[int, ForwardOutcome]](echo, 2, 1024)
     inputs: list[object] = [1, 2, 3, 4, 5]
-    with game, agent:
-        _add_socket_batch(
-            batches,
-            _send_peer(agent),
-            [CheckpointRequest(1, player.checkpoint, inputs, len(inputs))],
-            receive_seconds=0.2,
-        )
-        observed = batches.flush(queue_wait_seconds=0.3)
-        assert decode_answer(recv_frame(game)) == Answer(1, ForwardOutcome("one", inputs))
-        assert not wait([game], timeout=0)
-        assert [(batch.rows, batch.forward_calls) for batch in observed] == [
-            (2, 1),
-            (2, 1),
-            (1, 1),
-        ]
-        assert [
-            (batch.requests, batch.receive_seconds, batch.queue_wait_seconds) for batch in observed
-        ] == [(1, 0.2, 0.3), (0, 0.0, 0.0), (0, 0.0, 0.0)]
-        assert all(batch.send_seconds == 0.0 for batch in observed[1:])
-        assert batches.loads == 1
+    replies: list[tuple[int, ForwardOutcome]] = []
+    batches.add(
+        replies.append,
+        1,
+        player.checkpoint,
+        inputs,
+        len(inputs),
+        receive_seconds=0.2,
+        encode=identify_outcome,
+    )
+    observed = batches.flush(queue_wait_seconds=0.3)
+    assert replies == [(1, ForwardOutcome("one", inputs))]
+    assert [(batch.rows, batch.forward_calls) for batch in observed] == [
+        (2, 1),
+        (2, 1),
+        (1, 1),
+    ]
+    assert [
+        (batch.requests, batch.receive_seconds, batch.queue_wait_seconds) for batch in observed
+    ] == [(1, 0.2, 0.3), (0, 0.0, 0.0), (0, 0.0, 0.0)]
+    assert all(batch.send_seconds == 0.0 for batch in observed[1:])
+    assert batches.loads == 1
 
 
 def test_lru_charges_checkpoint_bytes_and_keeps_players_with_waiting_inputs() -> None:
@@ -1293,20 +1285,22 @@ def test_lru_charges_checkpoint_bytes_and_keeps_players_with_waiting_inputs() ->
         for name in ("a", "b", "c")
     ]
     a, b, c = players
-    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(echo, 1, 2, encode=identify_outcome)
+    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(echo, 1, 2)
     answers: list[tuple[int, ForwardOutcome]] = []
     for index, player in enumerate((a, b), start=1):
-        batches.add(answers.append, index, player.checkpoint, [player.name], 1)
+        batches.add(
+            answers.append, index, player.checkpoint, [player.name], 1, encode=identify_outcome
+        )
         batches.flush()
         assert answers.pop(0) == (index, ForwardOutcome(player.checkpoint.key, [player.name]))
     # While a still has waiting rows in pending, loading c evicts b instead of a.
-    batches.add(answers.append, 3, c.checkpoint, ["c"], 1)
-    batches.add(answers.append, 4, a.checkpoint, ["a"], 1)
+    batches.add(answers.append, 3, c.checkpoint, ["c"], 1, encode=identify_outcome)
+    batches.add(answers.append, 4, a.checkpoint, ["a"], 1, encode=identify_outcome)
     batches.flush()
     assert answers.pop(0) == (3, ForwardOutcome(c.checkpoint.key, ["c"]))
     assert answers.pop(0) == (4, ForwardOutcome(a.checkpoint.key, ["a"]))
     assert batches.loads == 3
-    batches.add(answers.append, 5, b.checkpoint, ["b"], 1)
+    batches.add(answers.append, 5, b.checkpoint, ["b"], 1, encode=identify_outcome)
     batches.flush()
     assert answers.pop(0) == (5, ForwardOutcome(b.checkpoint.key, ["b"]))
     assert batches.loads == 4  # b was evicted to make room for c.
@@ -1420,50 +1414,18 @@ def test_bad_wire_payload_fails_only_its_request(
         db.close()
 
 
-@pytest.mark.parametrize(
-    ("payload", "message"),
-    [
-        ("encode_output", "could not encode outputs"),
-        ("decode_output", "agent reply failed to decode"),
-    ],
-)
-def test_bad_output_preserves_the_other_reply_in_a_merged_forward(
-    payload: str, message: str
-) -> None:
-    ref = checkpoint("one").checkpoint
-    batches = _Batches(wire_failures, 2, 1024, encode=encode_answer)
-    game, agent = socket.socketpair()
-    with game, agent:
-        _add_socket_batch(
-            batches,
-            _send_peer(agent),
-            [
-                CheckpointRequest(1, ref, [payload], 1),
-                CheckpointRequest(2, ref, [7], 1),
-            ],
-        )
-        [batch] = batches.flush()
-        assert (batch.rows, batch.requests, batch.forward_calls) == (2, 2, 1)
-        bad = decode_answer(recv_frame(game))
-        assert (bad.id, bad.outcome.checkpoint) == (1, ref.key)
-        assert type(bad.outcome.result) is ForwardError
-        assert message in str(bad.outcome.result)
-        assert decode_answer(recv_frame(game)) == Answer(2, ForwardOutcome(ref.key, [7]))
-
-
 @pytest.mark.parametrize("truncated", [False, True])
 def test_agent_disconnection_retries_unanswered_requests(tmp_path: Path, truncated: bool) -> None:
     async def exchange(address: str, listener: socket.socket) -> None:
         ref = checkpoint("one").checkpoint
-        bus = await SocketForwardBus.connect(address)
+        bus = await ShmForwardBus.connect(address)
         peer, _ = listener.accept()
         with peer:
             try:
                 bus.bind(ref)
                 futures = bus.submit([ForwardCall(ref.key, [1], 1), ForwardCall(ref.key, [2], 1)])
                 if truncated:
-                    header, body = encode_answer(1, ForwardOutcome(ref.key, [1]))
-                    send_frame(peer, header, body[:-1])
+                    peer.sendall(_frame(_REPLY, 1, ref.key, b"reply")[:-1])
                 peer.shutdown(socket.SHUT_WR)
                 async with asyncio.timeout(5):
                     answers = await asyncio.gather(*futures, return_exceptions=True)
@@ -1541,6 +1503,7 @@ async def play(match: Match, agents: Sequence[Forward]) -> Tables:
     assert "separate_loading" not in sys.modules
     assert "etude.eval.batching" not in sys.modules
     assert await agents[0]([]) == []
+    assert "numpy" not in sys.modules
     return {"scores": [{"seat": 0, "score": int(str((await agents[0]([1]))[0]))}]}
 """)
     (tmp_path / "separate_loading.py").write_text(
@@ -1549,15 +1512,15 @@ async def play(match: Match, agents: Sequence[Forward]) -> Tables:
     program = """
 import json
 import multiprocessing
+import select
 import socket
 import sys
 import threading
-from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from etude.call import Function
-from etude.eval.agents import CheckpointRequest, decode_requests, encode_answer, recv_frame, send_frame
 from etude.eval.bus import ForwardOutcome
+from etude.eval.shm_bus import _Frame, _Peer
 from etude.eval.game import Assign, GameEnd, Grant, Outcome, Stop, StreamEnd, Take, run_game_process
 from etude.eval.records import Match
 from etude.eval.resources import Resources
@@ -1572,12 +1535,19 @@ with TemporaryDirectory(dir="/tmp", prefix="etude-test-") as scratch, socket.soc
     def answer() -> None:
         peer, _ = listener.accept()
         with peer:
-            batch = list(decode_requests(recv_frame(peer)))
-            counts["received"] += 1
-            for req in batch:
-                assert isinstance(req, CheckpointRequest)
-                send_frame(peer, *encode_answer(req.id, ForwardOutcome(req.checkpoint.key, req.inputs)))
+            connection = _Peer(peer)
+            def receive(frame: _Frame) -> None:
+                counts["received"] += 1
+                req = connection.receive(frame)
+                assert req is not None and not isinstance(req, bytes)
+                connection.channel.queue(req.encode(req.id, ForwardOutcome(req.checkpoint.key, req.inputs)))
                 counts["sent"] += 1
+            while not counts["sent"]:
+                if select.select([peer], [], [], 5)[0]:
+                    connection.channel.read(receive)
+                else:
+                    raise TimeoutError("missing forward request")
+            connection.channel.write()
     thread = threading.Thread(target=answer)
     thread.start()
     parent, child = multiprocessing.Pipe()
@@ -1659,19 +1629,17 @@ def test_sigterm_reaps_agents_and_games_and_records_retry(
 
 
 def test_a_failed_load_is_not_attempted_again_in_the_run() -> None:
-    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(
-        raises_load, 1, 10, encode=identify_outcome
-    )
+    batches: _Batches[tuple[int, ForwardOutcome]] = _Batches(raises_load, 1, 10)
     answers: list[tuple[int, ForwardOutcome]] = []
     player = checkpoint("one")
-    batches.add(answers.append, 1, player.checkpoint, [1], 1)
+    batches.add(answers.append, 1, player.checkpoint, [1], 1, encode=identify_outcome)
     batches.flush()
     _, first = answers.pop(0)
     assert isinstance(first.result, LoadFailure)
     assert "fixture loading error" in str(first.result)
     # If loading is attempted a second time this function would now succeed.
     batches.forwards.load = echo
-    batches.add(answers.append, 2, player.checkpoint, [2], 1)
+    batches.add(answers.append, 2, player.checkpoint, [2], 1, encode=identify_outcome)
     batches.flush()
     _, second = answers.pop(0)
     assert isinstance(second.result, LoadFailure)
@@ -1946,13 +1914,13 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
     (tmp_path / f"{module}.py").write_text(
         "from multiprocessing import parent_process\n"
         "from typing import NoReturn\n"
-        "from etude.eval.agents import SocketForwardBus\n"
+        "from etude.eval.shm_bus import ShmForwardBus\n"
         "from etude.eval.records import Match\n"
         "from etude.eval.result import Tables\n"
         "async def reject_connection(address: str) -> NoReturn:\n"
         "    raise AssertionError('code-only game tried to connect to the shared agent')\n"
         "if parent_process() is not None:\n"
-        "    SocketForwardBus.connect = reject_connection\n"
+        "    ShmForwardBus.connect = reject_connection\n"
         "async def play(match: Match, agents: list[object]) -> Tables:\n"
         "    return {'scores': [{'seat': 0, 'score': 7}]}\n"
         "def load(checkpoint: object) -> NoReturn:\n"
@@ -2021,7 +1989,7 @@ def test_code_only_tournament_bypasses_inference_in_a_mixed_group(
 def test_mixed_group_keeps_code_slots_outside_checkpoint_placement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    device: Inference,
+    device: _Reason,
     code_games: int,
     model_names: tuple[str, ...],
 ) -> None:
@@ -2275,7 +2243,9 @@ def disconnect_after_request(
         control.send(None)
         peer, _ = listener.accept()
         with peer:
-            recv_frame(peer)
+            channel = _Channel(peer)
+            if wait([peer], timeout=5):
+                channel.read(lambda frame: None)
         # Keep the process alive so the game must report the lost connection.
         control.recv()
 
@@ -2283,7 +2253,7 @@ def disconnect_after_request(
 def test_caught_agent_disconnect_prevents_fallback_outcomes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.agents._run", disconnect_after_request)
+    monkeypatch.setattr("etude.eval.agent_process._run", disconnect_after_request)
     panel = [Match(players=(checkpoint("one"),), index=index) for index in range(2)]
     with (
         pytest.raises(RetryRequested, match="agent process exited before answering"),
@@ -2511,64 +2481,6 @@ def test_loader_failure_preserves_previously_delivered_matches(
         assert db.sql("select count(distinct match) from scores").fetchone() == (2,)
     finally:
         db.close()
-
-
-class WireValue:
-    serializations = 0
-
-    def __init__(self, value: int) -> None:
-        self.value = value
-
-    def __reduce__(self) -> tuple[type[str], tuple[str]]:
-        type(self).serializations += 1
-        return str, (str(self.value),)
-
-
-def wire_agent(checkpoint: CheckpointRef) -> ModelForward:
-    def forward(inputs: list[object]) -> list[object]:
-        return [WireValue(int(str(row))) for row in inputs]
-
-    return forward
-
-
-def test_protocol_counts_one_serialization_each_way_and_batches_shared_checkpoint() -> None:
-    # Small real sockets retain the wire bytes; no load or clock threshold.
-    cp = checkpoint("wire")
-    batches = _Batches(wire_agent, 2, 1024, encode=encode_answer)
-    sockets = [socket.socketpair() for _ in range(2)]
-    clients = [parent for parent, _ in sockets]
-    receivers = [child for _, child in sockets]
-    answer_size = sum(map(len, encode_answer(1, ForwardOutcome("wire", [WireValue(0)]))))
-    WireValue.serializations = 0
-    observations = []
-
-    try:
-        for turn in range(2):
-            for index, (peer_client, receiver) in enumerate(zip(clients, receivers, strict=True)):
-                request = CheckpointRequest(
-                    turn * 2 + index + 1, cp.checkpoint, [WireValue(turn)], 1
-                )
-                send_frame(peer_client, *encode_request(request))
-                decoded = list(decode_requests(recv_frame(receiver)))
-                _add_socket_batch(batches, _send_peer(receiver), decoded)
-            observations.extend(batches.flush())
-            for index, peer_client in enumerate(clients):
-                answer_payload = recv_frame(peer_client)
-                assert len(answer_payload) == answer_size
-                assert decode_answer(answer_payload) == Answer(
-                    turn * 2 + index + 1, ForwardOutcome("wire", [str(turn)])
-                )
-        assert WireValue.serializations == 8  # Four decisions, one encoding each way.
-        assert [batch.rows for batch in observations] == [2, 2]
-        assert [batch.requests for batch in observations] == [2, 2]
-        assert [batch.forward_calls for batch in observations] == [1, 1]
-        assert [batch.loads for batch in observations] == [1, 0]
-        assert batches.loads == 1
-    finally:
-        for peer_client in clients:
-            peer_client.close()
-        for receiver in receivers:
-            receiver.close()
 
 
 def test_agentless_game_reports_have_no_inference_wait(tmp_path: Path) -> None:
@@ -3146,7 +3058,7 @@ def test_play_many_backfills_after_an_author_error_and_stops_on_retry(
 def test_mixed_play_functions_share_checkpoint_inference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    accelerator: Inference,
+    accelerator: _Reason,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(eval_resources, "_detect_accelerator", lambda: accelerator)
@@ -3193,9 +3105,11 @@ def test_mixed_play_functions_share_checkpoint_inference(
     artifacts = tmp_path / "grouped/artifacts/agents"
     reports = _game_reports(artifacts)
     if shared:
+        assert all(report.inference == "shared" for report in reports if report.matches)
         for name in ("first", "second"):
             [stream] = [report for report in reports if report.tournaments == (name,)]
             assert (stream.matches, stream.bus.calls) == (2, 2)
+            assert stream.bus.shared_bytes > 0
         [ordinary] = [report for report in reports if report.tournaments == ("ordinary",)]
         assert ordinary.matches == 1
         assert all(report.bus.wire_bytes > 0 for report in reports if report.matches)
@@ -3204,7 +3118,8 @@ def test_mixed_play_functions_share_checkpoint_inference(
     else:
         [report] = reports
         assert (report.tournaments, report.matches) == (("first", "second", "ordinary"), 5)
-        assert report.bus.wire_bytes == 0
+        assert report.inference == "direct"
+        assert report.bus.wire_bytes == report.bus.shared_bytes == 0
         assert report.bus.arrays > 0 and report.bus.arrays_copied == 0
         [batch_file] = artifacts.glob("batches-*.json")
         assert not (artifacts / "batches.json").exists()
@@ -3730,7 +3645,7 @@ def test_play_many_caps_large_grants_across_game_processes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
-    accelerator: Inference,
+    accelerator: _Reason,
     cpus: int,
     games: int,
     max_batch: int,

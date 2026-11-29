@@ -112,7 +112,7 @@ type Device = Literal["cuda", "metal", "cpu"]
 type _Unavailable = Literal[
     "no accelerator detected", "CUDA_VISIBLE_DEVICES hides GPUs", "nvidia-smi failed"
 ]
-type Inference = (
+type _Reason = (
     Accelerator
     | _Unavailable
     | Literal[
@@ -179,13 +179,13 @@ class TournamentQueue:
 class Placement:
     """Game process budget, its checkpoint-capable subset and inference resources."""
 
-    bus: Literal["local", "socket"] | None
+    inference: Literal["direct", "shared"] | None
     processes: int
     checkpoint_processes: int
     code_threads: int
     inference_threads: int
     checkpoint_bytes: int
-    reason: Inference | Literal["no pending matches"]
+    reason: _Reason | Literal["no pending matches"]
 
     def assignments(
         self,
@@ -219,7 +219,7 @@ class Placement:
         self, tournaments: Sequence[str], *, play_targets: set[int], stream_targets: set[int]
     ) -> str | None:
         """Describe the placement of one evaluation group."""
-        if not self.processes or (self.bus is None and not stream_targets):
+        if not self.processes or (self.inference is None and not stream_targets):
             return None
         process = "game process" if self.processes == 1 else "game processes"
         capacity = []
@@ -236,22 +236,21 @@ class Placement:
             hint = str(low) if low == high else f"{low}–{high}"
             capacity.append(f"slots requested by play_many (initial target_matches={hint})")
         processes = f"{self.processes} {process}"
-        if self.bus is not None and self.checkpoint_processes < self.processes:
+        if self.inference is not None and self.checkpoint_processes < self.processes:
             processes += f" ({self.checkpoint_processes} with checkpoints)"
         games = ", ".join((processes, *capacity))
-        if self.bus is None:
+        if self.inference is None:
             return f"etude: {games}"
-        mode = "shared" if self.bus == "socket" else "direct"
         threads = self.inference_threads
         unit = "thread" if threads == 1 else "threads"
-        each = " each" if self.bus == "local" and self.checkpoint_processes > 1 else ""
+        each = " each" if self.inference == "direct" and self.checkpoint_processes > 1 else ""
         return (
-            f"etude: agents: {mode} inference for {', '.join(tournaments)} ({self.reason}); "
+            f"etude: agents: {self.inference} inference for {', '.join(tournaments)} ({self.reason}); "
             f"{games}; {threads} inference {unit}{each}"
         )
 
 
-def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:
+def _select_inference(loader: "AgentLoader", checkpoints: bool) -> _Reason:
     if loader.load is None:
         return "no loader"
     if not checkpoints:
@@ -267,7 +266,7 @@ def _select_inference(loader: "AgentLoader", checkpoints: bool) -> Inference:
             return unavailable
 
 
-def _streaming_batch(inference: Inference | Literal["no pending matches"], max_batch: int) -> int:
+def _streaming_batch(inference: _Reason | Literal["no pending matches"], max_batch: int) -> int:
     if inference in ("no loader", "no checkpoints", "no pending matches"):
         return 1
     if inference in ("cuda", "metal"):
@@ -290,7 +289,7 @@ def place(
     total = sum(queue.matches for queue in queues)
     if not total:
         return Placement(
-            bus=None,
+            inference=None,
             processes=0,
             checkpoint_processes=0,
             code_threads=0,
@@ -305,7 +304,7 @@ def place(
     if inference in ("no loader", "no checkpoints"):
         processes = min(cpus, max(1, host_bytes // GAME_BYTES), total)
         return Placement(
-            bus=None,
+            inference=None,
             processes=processes,
             checkpoint_processes=0,
             code_threads=max(1, cpus // processes),
@@ -338,7 +337,7 @@ def place(
     game_cores = checkpoint_processes + (processes - checkpoint_processes) * code_threads
     owners = 1 if shared else checkpoint_processes
     return Placement(
-        bus="socket" if shared else "local",
+        inference="shared" if shared else "direct",
         processes=processes,
         checkpoint_processes=checkpoint_processes,
         code_threads=code_threads,
