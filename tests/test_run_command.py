@@ -102,7 +102,10 @@ def test_run_plays_an_eval_only_file(
     assert (Path(output.split("report: ")[-1].strip())).is_file()
 
 
-def test_local_run_completes_a_stage_declared_after_its_inputs_are_saved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fail_seed", [False, True])
+def test_local_run_completes_a_stage_declared_after_its_inputs_are_saved(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fail_seed: bool
+) -> None:
     file = tmp_path / "local_stages.py"
     file.write_text("""from pydantic import BaseModel
 
@@ -112,11 +115,14 @@ from etude.train.tracking import track
 
 class Config(BaseModel):
     learns: bool = False
+    fail_seed: bool = False
 
 
 def train(config: Config) -> None:
     with track(config=config) as run:
         run.log({"loss": 0.25}, updates=1)
+        if config.fail_seed and run.seed == 1:
+            raise RuntimeError("player failed")
         if config.learns:
             (run.out / "learned.pack").write_bytes(run.input("start").read_bytes())
         else:
@@ -125,22 +131,29 @@ def train(config: Config) -> None:
             run.checkpoint(packs, updates=1)
 
 
-def training_jobs(state: ExperimentState) -> list[TrainingJob[Config]]:
-    player = TrainingJob(name="player", train=train, config=Config())
-    if any(run.launch == "belief" and run.state == "finished" for run in state.runs):
-        return []
+def training_jobs(state: ExperimentState, *, fail_seed: bool = False) -> list[TrainingJob[Config]]:
+    player = TrainingJob(name="player", train=train, config=Config(fail_seed=fail_seed),
+                         seeds=(0, 1, 2))
     for run in state.runs:
-        if run.launch == "player" and run.final is not None:
+        if run.launch == "player" and run.seed == 2 and run.final is not None:
             return [player, TrainingJob(name="belief", train=train, config=Config(learns=True),
                                         start=run.final)]
     return [player]
 """)
     records = tmp_path / "records"
     args = ["run", str(file), "--source", str(records)]
-    assert main(args) == 0
+    if fail_seed:
+        args.append("--fail-seed")
+    assert main(["train", *args[1:], "--job", "player", "--seed", "0"]) == 0
+    capsys.readouterr()
+    assert main(args) == int(fail_seed)
+    out = capsys.readouterr()
+    assert out.out.count("local_stages/player@0  finished") == 1
     assert (records / "local_stages/belief@0/out/learned.pack").read_bytes() == b"games"
+    if fail_seed:
+        assert "local_stages/player@1 failed: RuntimeError: player failed" in out.err
+        assert "resume with:" in out.out
     assert (records / "reports/local_stages.html").is_file()
-    assert main(args) == 0
 
 
 def test_local_run_does_not_repeat_a_recipe_without_tracking(tmp_path: Path) -> None:
@@ -252,10 +265,12 @@ def test_local_saved_stop_resumes_at_its_saved_step(
 
 
 def test_local_failed_seed_hint_resumes_from_its_records_directory(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
-    file = tmp_path / "local_retry.py"
+    file = tmp_path / "my recipes" / "local_retry.py"
+    file.parent.mkdir()
     file.write_text(
         "import os\n"
         + prototype.read_text()
@@ -269,18 +284,25 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
         )
     )
     records = tmp_path / "records with spaces"
-    args = ["run", str(file), "--source", str(records), "--seeds", "2"]
+    alias = tmp_path / "this recipe.py"
+    alias.symlink_to(file)
+    relative_file = alias.name
+    args = ["run", relative_file, "--source", records.name, "--seeds", "2"]
     assert main(args) == 1
     first = capsys.readouterr()
     assert "fixture training failed" in first.err and "4 played" in first.out
     assert main(args) == 1
     out = capsys.readouterr().out
     assert "local_retry/coin@0  failed" in out
+    assert "resume with:\netude train " in out
     (resume,) = [line for line in out.splitlines() if line.startswith("etude train ")]
     resume_args = shlex.split(resume)[1:]
+    assert resume_args[:4] == ["train", relative_file, "--source", str(records)]
     assert "--" not in resume_args and resume_args[-2:] == ["--seeds", "2"]
+    (follow,) = [line for line in out.splitlines() if line.startswith("etude run ")]
+    assert shlex.split(follow) == ["etude", *args]
     assert main(resume_args) == 0
-    assert main(args) == 0
+    assert main(shlex.split(follow)[1:]) == 0
     assert "4 played" in capsys.readouterr().out
 
 
@@ -304,6 +326,7 @@ def test_local_run_gives_a_resume_hint_without_entering_a_possibly_live_run(
         ]
         assert resume[:5] == ["etude", "train", str(file), "--source", str(records)]
         assert "--resume" in resume
+        assert resume[-4:] == ["--job", "live_recipe", "--seed", "0"]
         assert "called a possibly live run" not in out.err
 
 
@@ -342,6 +365,40 @@ def test_configured_detach_submits_once_and_wait_finishes_the_rental(
     assert main(["wait", "--experiment", "attached"]) == 0
     assert all(row.status.rental_ended for row in b.scheduler.standing("attached"))
     assert len(b.scheduler.standing("attached")) == 2
+
+
+@pytest.mark.parametrize("timeout", [1, 60], ids=["deadline-expires", "slot-frees"])
+def test_detach_waits_for_rental_deletion_before_its_first_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    timeout: int,
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    assert main(["launch", *args]) == 0
+    b.run(0)
+    b.run(b.service.seconds)
+    (before,) = b.scheduler.standing("attached")
+    assert before.status.done and before.status.rental_ended is False
+    capsys.readouterr()
+
+    command = ["run", *args, "--seeds", "2"]
+    assert main([*command, "--detach", "--timeout", str(timeout)]) == 75
+    rows = b.scheduler.standing("attached")
+    output = capsys.readouterr().out
+    assert shlex.split(
+        next(line for line in output.splitlines() if line.startswith("continue with "))
+    )[2:] == ["etude", *command]
+    if timeout == 1:
+        assert "no new runs submitted" in output
+        assert "detached" not in output
+        assert len(rows) == b.service.creates == 1
+    else:
+        assert "attached: detached" in output
+        assert rows[0].status.rental_ended is True
+        assert rows[1].record.id == "attached/base@1" and not rows[1].status.done
+        assert b.service.creates == 2 and b.service.most_live == 1
 
 
 def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
@@ -898,6 +955,35 @@ def test_local_training_explains_a_stored_storage_name(
     _save_bucket()
     assert main(["run", str(file), "--source", "saved"]) == 2
     assert "'saved' names a stored bucket. For a local path, use ./saved" in capsys.readouterr().err
+
+
+def test_launched_commands_refuse_an_unknown_source_before_provider_or_storage_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    counting = Counting(b.store, b.service)
+    args[-1] = "tset"
+    for command in (("run", "--detach"), ("launch",), ("queue",)):
+        with counting.record():
+            assert main([*command, *args]) == 1
+        counts = counting.snapshot()
+        assert (counts.provider, counts.bucket, counts.ssh) == (0, 0, 0)
+        error = capsys.readouterr().err
+        assert "--source 'tset' names no storage or existing runs directory" in error
+        assert "fix: use a name from etude storages" in error
+    assert b.scheduler.standing() == ()
+    Path("tset").mkdir()
+    assert main(["queue", *args]) == 0
+    assert b.scheduler.read("attached/base@0").phase == "queued"
+
+
+def test_gpu_run_refuses_an_unknown_source_before_probing(
+    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main([*automatic.args, "--source", "missing"]) == 1
+    assert "--source 'missing' names no storage" in capsys.readouterr().err
+    assert automatic.offers == [] and automatic.service.creates == 0
+    assert not launcher_file(automatic.home).exists()
 
 
 def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(

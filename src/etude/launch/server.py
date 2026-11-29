@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -28,7 +28,7 @@ from pydantic import Field, RootModel, TypeAdapter, field_validator
 
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, explain, sanitize
-from etude.home import home
+from etude.home import SERVER_FILE, home
 from etude.launch.database import launcher_file, open_home
 from etude.launch.errors import LaunchError, SchemaAdvanced
 from etude.launch.logs import ConsoleTail
@@ -42,6 +42,7 @@ from etude.launch.records import (
     Quote,
     Standing,
     Status,
+    Storage,
 )
 from etude.launch.scheduler.loop import Pacer, Scheduler
 from etude.launch.source import freeze, retain, source_archive, stored
@@ -136,6 +137,23 @@ class StandingRequest(Record):
     experiment: str | None = None
     job: str | None = None
     refresh: bool = False
+
+
+class StorageRequest(Record):
+    operation: Literal["storage"] = "storage"
+    name: str
+
+    def read(self) -> Storage | None:
+        if address := selected():
+            return TypeAdapter(Storage | None).validate_json(PythonClient(address)._request(self))
+        return self.read_local()
+
+    def read_local(self) -> Storage | None:
+        root = home()
+        if not launcher_file(root).is_file():
+            return None
+        with closing(open_home(root)) as store:
+            return store.find_storage(self.name)
 
 
 class LimitsRequest(Record):
@@ -243,6 +261,7 @@ type Request = Annotated[
     | OutputRequest
     | RunOperation
     | StandingRequest
+    | StorageRequest
     | LimitsRequest
     | ObservationRequest
     | WaitRequest
@@ -266,6 +285,8 @@ type Response = (
     | tuple[ExperimentLimit, ...]
     | tuple[RunRecord, ...]
     | tuple[Standing, ...]
+    | Storage
+    | None
     | Launch
     | Quote
     | str
@@ -279,7 +300,7 @@ class ServerReply(RootModel[Response]):
 def selected() -> str | None:
     if os.environ.get("ETUDE_SERVER_LOCAL"):
         return None
-    path = home() / "server"
+    path = home() / SERVER_FILE
     return path.read_text().strip() if path.exists() else None
 
 
@@ -290,11 +311,11 @@ def set_address(address: str, *, startup_seconds: float | None = None) -> None:
         address, startup_seconds=startup_seconds
     )  # fails here, with a reason, if the machine cannot be a server
     home().mkdir(parents=True, exist_ok=True, mode=0o700)
-    write(home() / "server", address)
+    write(home() / SERVER_FILE, address)
 
 
 def unset() -> None:
-    (home() / "server").unlink(missing_ok=True)
+    (home() / SERVER_FILE).unlink(missing_ok=True)
 
 
 # The server runs the client's own code, sent over SSH and kept by digest
@@ -556,7 +577,7 @@ def receive(open_scheduler: Callable[[], Scheduler]) -> int:
     response: Response
     if isinstance(request, ObservationRequest):
         response = LauncherObservation.read(request.consoles)
-    elif isinstance(request, LimitsRequest):
+    elif isinstance(request, (LimitsRequest, StorageRequest)):
         response = request.read_local()
     else:
         response = _answer(open_scheduler(), request)

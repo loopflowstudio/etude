@@ -63,8 +63,9 @@ def training_source(source: Source) -> DirectoryStorage:
 
 
 def train(
-    path: Path | Experiment,
+    path: Path,
     *,
+    definition: Experiment | None = None,
     config: str | None = None,
     seed: int | None = None,
     job: str | None = None,
@@ -79,17 +80,14 @@ def train(
 ) -> int:
     """Train the selected jobs' seeds here, stopping the selection after a saved stop.
 
-    A complete invocation rereads declarations after each successful training pass.
+    A complete invocation rereads declarations after each training pass.
     Files with only `train(config)` define one job with seed 0. Files with
     `training_jobs()` use exactly the same declarations and addresses as a launch.
     """
     if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
         raise ValueError("--seconds must be finite and positive")
-    definition = (
-        path
-        if isinstance(path, Experiment)
-        else read_experiment(path.resolve(), experiment=experiment)
-    )
+    if definition is None:
+        definition = read_experiment(path.resolve(), experiment=experiment)
     file = definition.file
     assert file is not None
     require_training_options(given, definition)
@@ -98,6 +96,7 @@ def train(
     if definition.training is not None:
         # Recipes may complete without writing records, so remember addresses tried here.
         attempted: set[str] = set()
+        failed = False
         while True:
             remaining()
             state = observe(base, label, retained=() if complete else None)
@@ -112,11 +111,9 @@ def train(
             known = TrainingRuns(state.runs, requested=(r.id for r in requests))
             if not complete or job is not None or seed is not None:
                 requests = select_runs(requests, job=job, seed=seed)
-            addresses: set[str] = set()
             with TemporaryDirectory(prefix="etude-inputs-") as folder:
                 prepared: list[_Training | _Finished] = []
                 refusals: list[str] = []
-                failed = False
                 for request in requests:
                     assert request.id is not None  # read_training_jobs addresses every run
                     if request.id in attempted:
@@ -141,13 +138,14 @@ def train(
                                 prior.address, file=sys.stderr if json_output else sys.stdout
                             )
                             if complete:
+                                attempted.add(request.id)
                                 if prior.state in {"running", "failed"}:
                                     if prior.state == "running":
                                         print(
                                             "resume only after the previous training process exits"
                                         )
                                     _show_resume(
-                                        file,
+                                        path,
                                         base,
                                         label,
                                         given,
@@ -182,7 +180,7 @@ def train(
                                 request.job.inputs, inputs, Path(folder) / "artifacts", base
                             )
                         prepared.append(attempt)
-                        addresses.add(request.id)
+                        attempted.add(request.id)
                     except (EtudeError, LauncherError, ValueError, TypeError) as error:
                         if len(requests) == 1:
                             raise
@@ -190,11 +188,13 @@ def train(
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
                 status = _train_each(
-                    prepared, given=given, json_output=json_output, complete=complete
-                ) or int(failed)
-            if status or not complete or not prepared:
+                    prepared, path=path, given=given, json_output=json_output, complete=complete
+                )
+            if status == 75 or not complete:
                 return status
-            attempted.update(addresses)
+            failed |= status != 0
+            if not prepared:
+                return int(failed)
     if job not in (None, file.stem) or seed not in (None, 0):
         raise ValueError(
             "select the file's sole job and seed 0; define training_jobs() for other jobs or seeds"
@@ -216,7 +216,7 @@ def train(
             if prior.state in {"running", "failed"}:
                 if prior.state == "running":
                     print("resume only after the previous training process exits")
-                _show_resume(file, base, label, given)
+                _show_resume(path, base, label, given, job=file.stem, seed=0)
             return 75 if prior.state == "running" else int(prior.state != "finished")
     return _train_each(
         [
@@ -235,6 +235,7 @@ def train(
                 seconds=seconds,
             )
         ],
+        path=path,
         given=given,
         json_output=json_output,
         complete=complete,
@@ -247,24 +248,27 @@ def _show_resume(
     experiment: str,
     given: Sequence[str],
     *,
-    job: str | None = None,
-    seed: int | str | None = None,
+    job: str,
+    seed: int | str | None,
 ) -> None:
+    cwd = Path.cwd()
+    display = file.relative_to(cwd) if file.is_relative_to(cwd) else file
     command = [
         "etude",
         "train",
-        str(file),
+        str(display),
         "--source",
         str(directory.resolve()),
         "--experiment",
         experiment,
         "--resume",
+        "--job",
+        job,
     ]
-    if job is not None:
-        command.extend(("--job", job))
     if seed is not None:
         command.extend(("--seed", str(seed)))
     command.extend(given)
+    print("resume with:", flush=True)
     print(sanitize(shlex.join(command)), flush=True)
 
 
@@ -341,7 +345,6 @@ def _prepare(
     if until is not None:
         values.update(ETUDE_UNTIL_CLOCK=until.clock, ETUDE_UNTIL_VALUE=str(until.value))
     return _Training(
-        file=file,
         recipe=recipe,
         settings=settings,
         values=values,
@@ -362,7 +365,6 @@ class _Finished:
 
 @dataclass(frozen=True)
 class _Training:
-    file: Path
     recipe: Callable[..., object]
     settings: BaseModel
     values: dict[str, str]
@@ -374,6 +376,7 @@ class _Training:
 def _train_each(
     attempts: list[_Training | _Finished],
     *,
+    path: Path,
     given: Sequence[str],
     json_output: bool,
     complete: bool,
@@ -387,7 +390,7 @@ def _train_each(
                 return 75
             if status != 0 and complete:
                 _show_resume(
-                    attempt.file,
+                    path,
                     Path(attempt.values["ETUDE_TRACK_DIR"]),
                     attempt.experiment,
                     given,

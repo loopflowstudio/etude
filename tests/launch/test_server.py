@@ -36,7 +36,8 @@ from etude.launch.records import Pool
 from etude.launch.server import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
 from etude.spec import Job, RunRequest, Runtime, Until
-from tests.launch.counting import job_text
+from etude.storage import DirectoryStorage
+from tests.launch.counting import Counting, job_text
 from tests.launch.fake import bench
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
@@ -131,14 +132,29 @@ def training_jobs() -> list[TrainingJob]:
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 
+    counting = Counting(backend.store, backend.service)
+    for command in (("run", "--detach"), ("launch",), ("queue",)):
+        before = exchanges
+        with counting.record():
+            assert main([*command, str(file), "--rent", "l4", "--source", "tset"]) == 1
+        assert exchanges == before + 1  # Only the storage lookup reaches the server.
+        counts = counting.snapshot()
+        assert (counts.provider, counts.bucket) == (0, 0)
+        assert "--source 'tset' names no storage" in capsys.readouterr().err
+    assert [row.record.id for row in backend.scheduler.standing()] == ["ppo/base@0"]
+
     assert main(["limit", "set", "rented", "--max-usd", "1"]) == 0
+    sources = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path / "delivery")}
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri", lambda uri, *, region=None: sources[uri, region]
+    )
     attachment = [
         "run",
         str(file),
         "--rent",
         "l4",
         "--source",
-        str(tmp_path / "tracking"),
+        "test",
         "--experiment",
         "rented",
         "--detach",

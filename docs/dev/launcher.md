@@ -185,7 +185,9 @@ The server stores archives under `ETUDE_HOME/sources` and can launch or
 continue without a repository checkout. A pass reads the experiment's
 standing from the server. For an
 on-demand or a default target, one further read returns the applicable spending
-limit. With a server selected, `--source` locates the stored experiment data.
+limit. With a server selected, a bare `--source` name takes one read to
+resolve the server's stored bucket and region before the pass reads standing.
+An explicit path or URI skips that lookup.
 Logs stream back over SSH. Fetch copies to the client's chosen directory and
 checks the returned digest before replacing its output.
 A lost SSH reply is an error; launch is not automatically retried.

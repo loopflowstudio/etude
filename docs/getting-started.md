@@ -41,8 +41,8 @@ in a directory you choose, pass `--source DIR`.
 
 After a saved stop, repeat the same `etude run` command to resume training
 and finish the remaining seeds and evals. For a failed seed, use the printed
-`etude train --resume` command, then repeat `etude run`. Both commands accept
-`--source DIR` so they can use the same records.
+`etude train --resume` command, then the printed `etude run` command. Both
+use the same records directory.
 
 `track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable

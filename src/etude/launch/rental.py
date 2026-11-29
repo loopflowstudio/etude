@@ -307,6 +307,10 @@ def _storage(source: str | None, known: Sequence[Storage]) -> Storage:
             if item.name == source:
                 item.require_unambiguous_source()
                 return item
+        raise LauncherError(
+            f"--source {source!r} names no storage",
+            fix="use a name from etude storages or pass --source s3://YOUR_BUCKET/prefix",
+        )
     service, _, address = source.partition("://")
     bucket, _, prefix = address.partition("/")
     prefix = prefix.strip("/")

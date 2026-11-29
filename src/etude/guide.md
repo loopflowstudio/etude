@@ -38,7 +38,7 @@ uv run etude wait
 
 - `etude check` executes the declarations locally and prints planned runs
   and matches. Errors name the source line and include a fix when available.
-  Pass `--source DIR` to count remaining work from local results.
+  Pass `--source ./runs` to count remaining work from local results.
 - `etude run` trains, evaluates and writes the report in one command. With no
   target flags it runs in process on this computer (with no database, keys,
   git or network). Pass `--source DIR` to choose where those records go.

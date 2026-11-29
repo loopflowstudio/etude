@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 LAUNCHER_DATABASE = "launcher.sqlite"
+SERVER_FILE = "server"
 
 
 def home() -> Path:

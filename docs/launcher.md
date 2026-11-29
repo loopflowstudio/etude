@@ -54,14 +54,15 @@ file's own training flags.
   standing, it re-attaches and follows them without probing or renting.
 - **Choose a records directory for local work.** `--source DIR` puts training,
   eval and the report in that directory. Local `run` rereads
-  `training_jobs(state)` after each successful training pass, so stages that
+  `training_jobs(state)` after each training pass, so stages that
   depend on earlier results finish in the same invocation. If one seed fails,
-  the command finishes the other seeds in that pass and runs the evals it can,
-  then exits `1`.
+  the command finishes the other seeds, later stages their results unlock, and
+  eligible evals before exiting `1`.
   A saved stop ends the pass before the next seed. Repeat the command to
   resume the stopped seed and finish the pass. A failed or possibly live
   seed prints an explicit `etude train FILE --resume --source DIR` command
-  for use after the previous process has exited.
+  for use after the previous process has exited. Then use the printed
+  `etude run` command to finish eval and write the report.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
   retained job output as `ADDRESS | line`. When an attempt ends before its job
@@ -81,8 +82,10 @@ file's own training flags.
   standing keep running, with the re-attach command (including its target flags)
   and `etude cancel --experiment NAME`. A second Ctrl-C exits at once and
   prints `etude wait`. `--detach` (launched targets only) submits the first
-  pass and returns. Use the printed `etude run` command to submit further eval
-  passes and clean up, or `etude wait` to finish submitted work and clean up.
+  pass and returns. If the previous rental is still being deleted, it waits
+  for deletion within `--timeout` before starting the pass. Use the printed
+  `etude run` command to submit further eval passes and clean up, or
+  `etude wait` to finish submitted work and clean up.
   Otherwise, rentals can stay up until their own deadlines.
   `--timeout SECONDS` bounds the whole invocation (observation,
   probing, passes and final wait) without cancelling launched work on expiry.
@@ -548,11 +551,13 @@ with `--watch` or `--quote`. `--watch SECONDS` repeats passes until Ctrl-C so
 newly landed checkpoints queue or launch their eval matches automatically.
 
 `--source` takes a bucket URI, a stored storage name or a path to a runs
-directory. The storage name keeps its configured region. Source names are
-looked up where the command runs, including on the selected server for
-`continue`. If the same argument names a stored bucket and an existing path,
-give the bucket URI or an explicit path such as `./results`. Local training
-and offline `check` require a directory.
+directory. Names use the selected launcher's storage records and keep their
+configured region. Paths are read where the command runs. If the same
+argument names a stored bucket and an existing path, give the bucket URI or
+an explicit path such as `./results`. On `launch`, `queue` and configured
+`run` targets, a bare name must identify a stored bucket or an existing
+directory. Local training and offline `check` require a directory. Use an
+explicit path with `check` to keep the check offline under a selected server.
 
 When `--source` is omitted on `launch` or `queue`, Etude derives
 the target's delivery storage and lists only this experiment's prefixes (plus
@@ -633,11 +638,11 @@ The optional SSH server keeps the scheduler running independently of this
 terminal. Configure it with `etude server` commands; `etude server --help`
 lists setup, selection and run operations. Client calls use the selected server;
 tracking and reports read the chosen directory or bucket. `etude run --rent
-NAME` and `--pool NAME` run through the selected server (passing `--source`
-when needed), while `--gpu` is refused there—configure an on-demand on the
-server and use `--rent NAME`. A local `etude view`
-polls the selected server for run placement, spending limits, scheduler heartbeat
-and requested consoles at most once every 30 seconds. Pass `--source` to read
+NAME` and `--pool NAME` run through the selected server with `--source`.
+Use a storage name from the server, a bucket URI or a path on this computer.
+To rent on the server, configure an on-demand and use `--rent NAME`.
+A local `etude view` polls the selected server for run placement, spending limits,
+scheduler heartbeat and requested consoles at most once every 30 seconds. Pass `--source` to read
 the corresponding run files. For a selected server, `/machines` names the host
 and points to `etude machines`. With a local launcher, that page shows machine
 windows and costs and links each occupied slot to its run. See the

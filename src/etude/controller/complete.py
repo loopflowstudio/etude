@@ -121,17 +121,26 @@ def complete(
             if not launched:
                 if definition.train is None:
                     require_jobs(definition)
-                status = _complete_here(definition, given, source, experiment, open_, retry_failed)
+                command = reattach()
+                status = _complete_here(
+                    file,
+                    definition,
+                    given,
+                    source,
+                    experiment,
+                    open_,
+                    retry_failed,
+                    reattach=command,
+                )
                 if status == _UNFINISHED:
-                    print(f"continue with {reattach()}", flush=True)
+                    print(f"continue with {command}", flush=True)
                 return status
             require_jobs(definition)
-            seen = client.standing(label)
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
                 launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
-                storage = open_source(source_for(launch_target, source))
+                location = source_for(launch_target, source)
             else:
                 automatic = AutomaticRental(
                     gpu,
@@ -140,7 +149,9 @@ def complete(
                     source=source,
                 )
                 launch_target = automatic
-                storage = open_source(automatic.storage)
+                location = automatic.storage
+            seen = client.standing(label)
+            storage = open_source(location)
             if quote:
                 if isinstance(launch_target, AutomaticRental):
                     launch_target.follow(seen)
@@ -177,6 +188,8 @@ def complete(
         if timeout is None:
             raise LauncherError(explain(error)) from error
         print(f"{label}: {explain(error)}; work was left in place", flush=True)
+        if detach and not submitted:
+            print("no new runs submitted", flush=True)
         if unfinished:
             print(f"unfinished: {', '.join(unfinished)}", flush=True)
         print(f"continue with {reattach()}", flush=True)
@@ -186,12 +199,15 @@ def complete(
 
 
 def _complete_here(
+    file: Path,
     definition: Experiment,
     given: Sequence[str],
     source: str | None,
     experiment: str | None,
     open_: bool,
     retry_failed: bool,
+    *,
+    reattach: str,
 ) -> int:
     trains = definition.training is not None or definition.train is not None
     resolved = resolve_source(source)
@@ -204,12 +220,20 @@ def _complete_here(
     if trains:
         assert directory is not None
         training = train(
-            definition, given=given, experiment=experiment, complete=True, directory=directory
+            file,
+            definition=definition,
+            given=given,
+            experiment=experiment,
+            complete=True,
+            directory=directory,
         )
         if training == _UNFINISHED:
             report.show((), final=True)
             remaining()
             return training
+        if training:
+            print("finish eval and write the report with:", flush=True)
+            print(reattach, flush=True)
     if definition.eval is not None:
         try:
             result = advance(
@@ -284,7 +308,8 @@ def _follow(
                 submitted_now = bool(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
         running = bool(active or submitted_now)
-        if detach and (running or finishing):
+        if detach and passed and running:
+            assert result is not None
             print(f"{definition.name}: detached", flush=True)
             print(f"continue with {reattach}", flush=True)
             wait = shlex.join(["etude", "wait", "--experiment", definition.name])
@@ -293,10 +318,9 @@ def _follow(
                 "Otherwise, rentals can stay up until their deadlines.",
                 flush=True,
             )
-            if result is not None:
-                result.require_eval_delivery()
-                if result.refused or result.failed_training:
-                    return 1
+            result.require_eval_delivery()
+            if result.refused or result.failed_training:
+                return 1
             return _UNFINISHED
         if not running and not finishing:
             assert result is not None
