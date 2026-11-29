@@ -29,7 +29,9 @@ the same loop against hand-configured targets.
   one directory. Repeat `run` to resume a clean saved stop. A failed local
   seed leaves the other seeds, stages their results unlock, and eligible evals
   running. Use the printed `etude train --resume` and `etude run` commands
-  to recover and finish.
+  to recover and finish, including after a second Ctrl-C interrupts a seed.
+  Launched recovery prints `etude launch --resume` for the first failed seed
+  on a target and `etude queue --resume` for the others.
   `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`. Bucket-backed
   commands accept a URI, stored storage name or local path for `--source`,
   including `smoke --step eval`, `checkpoints`, `continue`, `convert-eval`
@@ -50,7 +52,7 @@ the same loop against hand-configured targets.
   target prevents the pass. If only rental cleanup remains, it first waits for
   deletion. It prints how to resume eval passes and cleanup.
   `--timeout SECONDS` bounds the whole invocation without
-  cancelling. Exit status `75` marks work still remaining (local saved stop,
+  cancelling. Exit status `75` marks work still remaining (local interrupt,
   possibly live local run, `--timeout`, `--detach`, or Ctrl-C on re-attached work).
   Attached runs wait through busy targets, rental cleanup and capacity retries,
   and exit `1` with cancellation hints when every queued run is blocked.

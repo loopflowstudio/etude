@@ -62,7 +62,9 @@ file's own training flags.
   resume the stopped seed and finish the pass. A failed seed prints an
   explicit `etude train FILE --resume --source DIR` command, followed by
   the `etude run` command that finishes any declared eval and writes the
-  report. For a possibly live seed, wait for the previous process to exit,
+  report. Two Ctrl-C presses before the recipe reaches a stop point can
+  leave a failed seed that needs the same recovery commands.
+  For a possibly live seed, wait for the previous process to exit,
   use the printed `etude train` command, then repeat the original `etude run`.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
@@ -81,11 +83,11 @@ file's own training flags.
 - **Stop, detach or bound time.** Ctrl-C cancels only runs *this invocation
   submitted* and waits for their machines to be deleted; runs it found already
   standing keep running, with the re-attach command (including its target flags)
-  and `etude cancel --experiment NAME`. A second Ctrl-C exits at once and
-  prints `etude wait`. `--detach` (launched targets only) returns after the first
-  pass. If active work on another target prevents the pass, it returns with
-  no new runs submitted. If only rental cleanup remains, it waits for deletion
-  within `--timeout` before starting the pass. Use the printed
+  and `etude cancel --experiment NAME`. During rental cleanup, a second Ctrl-C
+  exits at once and prints `etude wait`. `--detach` (launched targets only)
+  returns after the first pass. If active work on another target prevents the
+  pass, it returns with no new runs submitted. If only rental cleanup remains,
+  it waits for deletion within `--timeout` before starting the pass. Use the printed
   `etude run` command to submit further eval passes and clean up, or
   `etude wait` to finish submitted work and clean up.
   Otherwise, rentals can stay up until their own deadlines.
@@ -94,12 +96,13 @@ file's own training flags.
   An in-process training recipe observes the allowance at Etude's stop points.
 - **Exit codes.** `0` everything declared is finished and delivered; `1` a run
   or match failed, or admission was refused; `2` unusable file or options; `75`
-  stopped with work left (a local saved stop, a possibly live local run,
+  stopped with work left (a local interrupt, a possibly live local run,
   `--timeout`, `--detach`, or Ctrl-C on re-attached work). A failed launched
   training run prints `etude launch`'s `--job/--seed/--resume` hint with its
-  target and experiment label. Automatic rentals recover from the recorded
-  target's bucket and region. Resume on the launcher that holds the run record.
-  `etude launch` returns after submission. Follow it with the printed
+  target and experiment label. Further failed seeds on the same target use
+  `etude queue --resume` so they can wait for a slot. Automatic rentals
+  recover from the recorded target's bucket and region. Resume on the launcher
+  that holds the run record. After submitting the retries, use the printed
   `etude run` command to finish any declared eval, write the report and
   clean up.
   A failed eval pass prints `--retry-failed`.

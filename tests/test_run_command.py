@@ -233,8 +233,9 @@ def test_local_training_rejects_a_bucket_source(
 
 
 @pytest.mark.parametrize("declared", [False, True], ids=["recipe", "declared-seeds"])
-def test_local_saved_stop_resumes_at_its_saved_step(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], declared: bool
+@pytest.mark.parametrize("interrupts", [1, 2], ids=["saved-stop", "hard-interrupt"])
+def test_local_interrupt_resumes_at_its_saved_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], declared: bool, interrupts: int
 ) -> None:
     prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
     file = tmp_path / "local_stop.py"
@@ -245,10 +246,11 @@ def test_local_saved_stop_resumes_at_its_saved_step(
         "import os\nimport signal\n"
         + text.replace("seeds=(0,)", "seeds=(0, 1)").replace(
             "            run.save()",
-            """            run.save()
-            print(f"step {run.seed}:{update}")
+            f"""            run.save()
+            print(f"step {{run.seed}}:{{update}}")
             if run.seed == 0 and update == 2 and os.environ["ETUDE_RESUME"] == "0":
-                signal.raise_signal(signal.SIGINT)""",
+                for _ in range({interrupts}):
+                    signal.raise_signal(signal.SIGINT)""",
         )
     )
     records = tmp_path / "records with spaces"
@@ -259,16 +261,30 @@ def test_local_saved_stop_resumes_at_its_saved_step(
     assert "step 0:3" not in out
     assert "local_stop/coin@1" not in out
     assert "eval prediction:" not in out
-    (resume,) = [line for line in out.splitlines() if line.startswith("continue with ")]
-    resume_args = shlex.split(resume.removeprefix("continue with "))
-    assert resume_args == ["etude", *args]
-
-    assert main(resume_args[1:]) == 0
+    if interrupts == 2:
+        assert "continue with " not in out
+        (resume,) = [
+            shlex.split(line) for line in out.splitlines() if line.startswith("etude train ")
+        ]
+        assert "--resume" in resume
+        (follow,) = [line for line in out.splitlines() if line.startswith("etude run ")]
+        assert main(resume[1:]) == 0
+        retried = capsys.readouterr().out
+        assert "step 0:3" in retried and "step 0:1\n" not in retried
+    else:
+        (resume_line,) = [line for line in out.splitlines() if line.startswith("continue with ")]
+        follow = resume_line.removeprefix("continue with ")
+    follow_args = shlex.split(follow)
+    assert follow_args == ["etude", *args]
+    assert main(follow_args[1:]) == 0
     out = capsys.readouterr().out
-    assert "step 0:3" in out and "step 0:1\n" not in out
+    if interrupts == 1:
+        assert "step 0:3" in out and "step 0:1\n" not in out
     if declared:
         assert "step 1:1" in out and "8 played" in out
-    assert (records / "reports/local_stop.html").is_file()
+    report = records.resolve() / "reports/local_stop.html"
+    assert f"report: {report}" in out
+    assert report.is_file()
 
 
 def test_local_failed_seed_hint_resumes_from_its_records_directory(
@@ -1409,6 +1425,38 @@ def test_gpu_resume_hint_preserves_target_storage(
     assert main(resume) == 0
     (row,) = client.standing("automatic")
     assert client.default().wait(row.record.id, timeout=90)[0].outcome == "succeeded"
+
+
+def test_gpu_resume_hints_retry_two_failed_seeds_on_the_same_rental(
+    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_limit("automatic", "5")
+    args = [*automatic.args, "--provider", "runpod", "--seeds", "2"]
+    automatic.service.outcome = lambda work: "failed"
+    assert main(args) == 1
+    rows = client.standing("automatic")
+    assert [(row.record.launch.rent, row.status.outcome) for row in rows] == [
+        ("runpod-l4", "failed"),
+        ("runpod-l4", "failed"),
+    ]
+    output = capsys.readouterr().out
+    retries = [
+        shlex.split(line)[1:]
+        for line in output.splitlines()
+        if line.startswith(("etude launch ", "etude queue "))
+    ]
+    assert [retry[0] for retry in retries] == ["launch", "queue"]
+    (follow,) = [line for line in output.splitlines() if line.startswith("etude run ")]
+    automatic.service.outcome = lambda work: "succeeded"
+    for retry in retries:
+        assert main(retry) == 0
+    report = automatic.home.parent / "delivery/reports/automatic.html"
+    report.unlink()
+    assert main(shlex.split(follow)[1:]) == 0
+    assert report.is_file()
+    rows = client.standing("automatic")
+    assert [row.status.outcome for row in rows] == ["succeeded", "succeeded"]
+    assert all(row.status.rental_ended for row in rows)
 
 
 def test_a_first_limit_command_initializes_but_a_read_does_not(

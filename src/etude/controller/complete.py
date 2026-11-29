@@ -327,6 +327,7 @@ def _follow(
                 client.wait(*ids, timeout=remaining())
                 stream.show(seen, final=True)
             records = {item.record.id: item.record.launch for item in seen}
+            retry_targets: set[tuple[str | None, str | None]] = set()
             for request in result.failed_training:
                 launch = records.get(request.id) if request.id is not None else None
                 if launch is not None:
@@ -338,6 +339,9 @@ def _follow(
                     print("Replace --rent NAME with the target originally used for this run.")
                 if launch is None:
                     print(f"Resume {request.id} on the launcher that holds its run record.")
+                retry_target = (pool, rent)
+                command = "queue" if retry_target in retry_targets else "launch"
+                retry_targets.add(retry_target)
                 # The recorded automatic rental already selects its bucket and region.
                 resume_source = (
                     None
@@ -356,15 +360,12 @@ def _follow(
                     str(request.seed),
                     "--resume",
                 )
-                print(shlex.join(["etude", "launch", str(file), *flags, *given]))
+                print(shlex.join(["etude", command, str(file), *flags, *given]))
             if result.failed_training:
                 work = "write the report and clean up"
                 if definition.eval is not None:
                     work = f"finish eval, {work}"
-                print(
-                    "After etude launch returns from submission, run the following command to "
-                    f"{work}."
-                )
+                print(f"After submitting the retries, run the following command to {work}.")
                 print(reattach, flush=True)
             report.show(seen, final=True)
             if limit := client.limit(definition.name):

@@ -385,7 +385,18 @@ def _train_each(
     failed = False
     for attempt in attempts:
         if isinstance(attempt, _Training):
-            status = _train(attempt, json_output=json_output, complete=complete)
+            directory = Path(attempt.values["ETUDE_TRACK_DIR"])
+            retry_after_interrupt = False
+            try:
+                status = _train(attempt, json_output=json_output, complete=complete)
+            except KeyboardInterrupt:
+                if reattach is None:
+                    raise
+                data = read(directory, attempt.experiment, attempt.address)
+                retry_after_interrupt = data.file is not None and (
+                    data.outcome is None or data.outcome.state == "failed"
+                )
+                status = 1 if retry_after_interrupt else 75
             if status == 75:
                 if reattach is not None:
                     remaining()
@@ -394,12 +405,15 @@ def _train_each(
             if status != 0 and complete:
                 _show_resume(
                     path,
-                    Path(attempt.values["ETUDE_TRACK_DIR"]),
+                    directory,
                     attempt.experiment,
                     given,
                     job=attempt.values["ETUDE_JOB_NAME"],
                     seed=attempt.values.get("ETUDE_SEED"),
                 )
+            if retry_after_interrupt:
+                print(f"After the retry finishes, run:\n{reattach}", flush=True)
+                return 75
             failed |= status != 0
             continue
         finished = f"finished at {attempt.position}"
