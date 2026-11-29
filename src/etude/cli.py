@@ -51,6 +51,17 @@ def _experiment_file(ctx: typer.Context, file: Path | None, help: bool = False) 
     return file
 
 
+def _training_file(ctx: typer.Context, file: Path | None, help: bool) -> Path:
+    file = _experiment_file(ctx, file, help)
+    if help:
+        # File help loads the declaration parser without starting the command.
+        from etude.controller.declarations import show_training_options
+
+        show_training_options(file)
+        raise typer.Exit()
+    return file
+
+
 @app.command(
     "check",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
@@ -66,13 +77,8 @@ def check_experiment(
     help: FileHelp = False,
 ) -> None:
     """Validate an experiment file offline before launching it."""
-    file = _experiment_file(ctx, file, help)
+    file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    if help:
-        from etude.controller.declarations import show_training_options
-
-        show_training_options(file)
-        return
     from etude.controller.check import show_check
 
     directory = None
@@ -156,13 +162,8 @@ def train_recipe(
     help: FileHelp = False,
 ) -> None:
     """Train a recipe on this computer; 0 finished, 75 stopped, other failed."""
-    file = _experiment_file(ctx, file, help)
+    file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    if help:
-        from etude.controller.declarations import show_training_options
-
-        show_training_options(file)
-        return
     from etude.controller.local import train, training_source
     from etude.spec import Until
 
@@ -212,19 +213,14 @@ def _submit(
     retry_failed: bool = False,
 ) -> None:
     _reject_max_usd(file, ctx.args)
-    file = _experiment_file(ctx, file, help)
-    # File help only needs the declaration parser.
-    if help:
-        from etude.controller.declarations import show_training_options
-
-        show_training_options(file)
-        return
+    file = _training_file(ctx, file, help)
+    # Entry points load only the command being run.
     import time
 
     from etude.controller.advance import advance
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
-    from etude.controller.source import open_source, source_for
+    from etude.controller.source import open_source
     from etude.launch.target import ConfiguredTarget
     from etude.spec import Until
 
@@ -238,7 +234,7 @@ def _submit(
     if resume and watch is not None:
         raise LauncherError("--resume cannot be combined with --watch")
     target = ConfiguredTarget(pool=pool, rent=rent)
-    storage = open_source(source_for(target, source))
+    storage = open_source(source, target=target)
     try:
         while True:
             result = advance(
@@ -323,13 +319,8 @@ def run_experiment(
 ) -> None:
     """Train, evaluate and write the report here or on another machine."""
     _reject_max_usd(file, ctx.args)
-    file = _experiment_file(ctx, file, help)
+    file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    if help:
-        from etude.controller.declarations import show_training_options
-
-        show_training_options(file)
-        return
     from etude.controller.complete import complete
 
     raise typer.Exit(
@@ -469,7 +460,7 @@ def smoke_experiment(
 
     from etude.controller.declarations import show_training_options
     from etude.controller.smoke import STEPS, Step, smoke_file
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
 
     steps = step or list(STEPS)
     unknown = sorted(set(steps) - set(STEPS))
@@ -482,7 +473,7 @@ def smoke_experiment(
         file,
         given=ctx.args,
         steps=[cast(Step, each) for each in steps],
-        source=open_source(resolve_source(source)) if source is not None else None,
+        source=open_source(source) if source is not None else None,
         keep=keep,
     )
 
@@ -499,10 +490,10 @@ def view(
 ) -> None:
     """Serve live run charts and experiment reports from the selected source."""
     # This command alone loads the live index and HTTP server.
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
     from etude.view import serve
 
-    storage = open_source(resolve_source(source))
+    storage = open_source(source)
     serve(storage, path, (host, port))
 
 
@@ -545,12 +536,12 @@ def report(
     import time
     import webbrowser
 
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
     from etude.page import Page, Pages, index, render, render_index, target, write
 
     if experiment is not None and path.is_dir():
         raise ValueError("--experiment needs one Python file")
-    storage = open_source(resolve_source(source))
+    storage = open_source(source)
     shown: object = None
     pages = Pages(storage)
     try:
@@ -620,11 +611,11 @@ def eval_experiment(
 
     from etude.controller.advance import advance
     from etude.controller.experiment import read_experiment, require_eval
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
 
     definition = read_experiment(file, experiment=experiment)
     require_eval(definition)
-    storage = open_source(resolve_source(source))
+    storage = open_source(source)
     try:
         while True:
             advance(
@@ -650,10 +641,10 @@ def convert_eval(
     experiment: ExperimentOption = None,
 ) -> None:
     """Write blocks holding an eval run's per-file records, beside them; nothing is deleted."""
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
     from etude.eval.convert import convert
 
-    done = convert(run, open_source(resolve_source(source)), experiment=experiment)
+    done = convert(run, open_source(source), experiment=experiment)
     print(
         f"{run}: {done.blocks} blocks, {done.matches} matches, {done.blobs} blobs,"
         f" replacing {done.replaced} files"
@@ -670,10 +661,10 @@ def delete_eval_files(
     experiment: ExperimentOption = None,
 ) -> None:
     """Delete an eval run's per-file records that its blocks in SOURCE replace; refuses before."""
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
     from etude.eval.convert import delete_files
 
-    removed = delete_files(run, open_source(resolve_source(source)), experiment=experiment)
+    removed = delete_files(run, open_source(source), experiment=experiment)
     print(f"{run}: deleted {removed} files")
 
 
@@ -711,7 +702,7 @@ def continue_run(
     from contextlib import ExitStack
 
     from etude.carriage import put_back
-    from etude.controller.source import open_source, resolve_source
+    from etude.controller.source import open_source
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
@@ -725,7 +716,7 @@ def continue_run(
     except LauncherError as error:
         raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
     name = parent.id.rsplit("/", 1)[-1]
-    listing = RunListing.read(open_source(resolve_source(source)), run=name)
+    listing = RunListing.read(open_source(source), run=name)
     with ExitStack() as relay:
         if source is None and not any(item.file.id == parent.id for item in listing.declarations):
             # A parent on another owned host can supply its own records.

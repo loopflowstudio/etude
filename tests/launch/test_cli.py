@@ -371,10 +371,6 @@ def test_launch_makes_machines_that_start_themselves(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.controller.source.source_for",
-        lambda target, source: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
@@ -392,6 +388,8 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         str(path),
         "--rent",
         "l4",
+        "--source",
+        str(tmp_path / "track"),
     )
     ids = [line.split()[0] for line in lines]
     assert len(ids) == (2 if cohort else 1)

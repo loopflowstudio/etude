@@ -26,22 +26,27 @@ from tests.launch.counting import Counting
 from tests.launch.fake import L4, Bench, Clock, FakeService, bench
 from tests.train.tracking import open_run
 
-FILE = """from decimal import Decimal
+PROTOTYPE = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
+
+IMPORTS = """from decimal import Decimal
 
 from etude.eval.match import environment
 from etude.eval.records import Benchmark, Code, Seating
 from etude.jobs import EvalJob, TrainingJob
 from tests.eval.games import play
 from tests.launch.tasks import Command, train_command
+"""
 
+TRAINING = (
+    IMPORTS
+    + """
 def training_jobs(*, seeds: int = 1):
     return [TrainingJob(name="base", train=train_command, config=Command(command="true"),
                         repo=None, seeds=tuple(range(seeds)), max_hours=1, max_usd=Decimal(1))]
+"""
+)
 
-def eval_jobs(state):
-    if not any(run.state == "finished" for run in state.runs):
-        return []
-    return [EvalJob(
+EVAL_BODY = """    return [EvalJob(
         tournament=Benchmark(name="duel", environment=environment("duels"), seatings=(
             Seating(name="match", players=(Code(name="a", config={"strength": 1}),
                 Code(name="b", config={"strength": 0})), configs=({},), games=1),
@@ -49,6 +54,18 @@ def eval_jobs(state):
         play=play, repo=None, max_hours=1, max_usd=Decimal(1),
     )]
 """
+
+
+EVAL_ONLY = IMPORTS + "\ndef eval_jobs(state):\n" + EVAL_BODY
+FILE = (
+    TRAINING
+    + """
+def eval_jobs(state):
+    if not any(run.state == "finished" for run in state.runs):
+        return []
+"""
+    + EVAL_BODY
+)
 
 
 def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, list[str]]:
@@ -74,15 +91,14 @@ def test_run_trains_and_evaluates_without_a_launcher(
     home = tmp_path / "fresh"
     monkeypatch.setenv("ETUDE_HOME", str(home))
     monkeypatch.setenv("ETUDE_STORAGE", "s3://does-not-exist/offline")
-    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
-    assert main(["run", str(prototype)]) == 0
+    assert main(["run", str(PROTOTYPE)]) == 0
     out = capsys.readouterr().out
     assert "prototype/coin@0" in out
     assert "8 played" in out
     assert f"report: {home / 'track/reports/prototype.html'}" in out
     assert (home / "track/reports/prototype.html").is_file()
     assert not (home / "launcher.sqlite").exists()
-    assert main(["run", str(prototype)]) == 0
+    assert main(["run", str(PROTOTYPE)]) == 0
     assert "eval prediction: nothing to play" in capsys.readouterr().out
 
 
@@ -91,11 +107,7 @@ def test_run_plays_an_eval_only_file(
 ) -> None:
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
     file = tmp_path / "only_matches.py"
-    imports, _, body = FILE.partition("def training_jobs")
-    evaluate = body[body.index("def eval_jobs") :].replace(
-        '    if not any(run.state == "finished" for run in state.runs):\n        return []\n', ""
-    )
-    file.write_text(imports + evaluate)
+    file.write_text(EVAL_ONLY)
     assert main(["run", str(file)]) == 0
     output = capsys.readouterr().out
     assert "1 played" in output
@@ -190,10 +202,9 @@ def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
     monkeypatch.setenv("ETUDE_HOME", str(home))
     monkeypatch.setenv("ETUDE_STORAGE", "some-named-bucket")
     monkeypatch.setenv("TEST_SECRET", "fixture-sensitive-value")
-    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
     file = tmp_path / "local_seeds.py"
     file.write_text(
-        prototype.read_text()
+        PROTOTYPE.read_text()
         .replace("seeds=(0,)", "seeds=(0, 1)")
         .replace(
             "        counts = run.resume",
@@ -237,9 +248,8 @@ def test_local_training_rejects_a_bucket_source(
 def test_local_interrupt_resumes_at_its_saved_step(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], declared: bool, interrupts: int
 ) -> None:
-    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
     file = tmp_path / "local_stop.py"
-    text = prototype.read_text()
+    text = PROTOTYPE.read_text()
     if not declared:
         text = text.partition("\ndef training_jobs")[0]
     file.write_text(
@@ -291,12 +301,11 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
     file = tmp_path / "my recipes" / "local_retry.py"
     file.parent.mkdir()
     file.write_text(
         "import os\n"
-        + prototype.read_text()
+        + PROTOTYPE.read_text()
         .replace("def training_jobs()", "def training_jobs(*, seeds: int)")
         .replace("seeds=(0,)", "seeds=tuple(range(seeds))")
         .replace(
@@ -413,7 +422,7 @@ def test_detach_waits_for_rental_deletion_before_its_first_pass(
     timeout: int,
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
-    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    Path(args[0]).write_text(TRAINING)
     assert main(["launch", *args]) == 0
     b.run(0)
     b.run(b.service.seconds)
@@ -444,7 +453,7 @@ def test_automatic_detach_leaves_pool_active_work_without_submitting(
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
     file, _, _, _, directory = args
-    Path(file).write_text(FILE.partition("def eval_jobs")[0])
+    Path(file).write_text(TRAINING)
     b.scheduler.add_machine("shared", "owned")
     assert main(["launch", file, "--pool", "shared", "--source", directory]) == 0
     (before,) = b.scheduler.standing("attached")
@@ -626,7 +635,7 @@ def test_run_waits_for_a_rental_occupied_by_another_experiment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
-    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    Path(args[0]).write_text(TRAINING)
     b.service.seconds = 15
     (other,) = b.scheduler.launch(
         Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)), rent="l4"
@@ -646,7 +655,7 @@ def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
-    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    Path(args[0]).write_text(TRAINING)
     b.scheduler.add_machine("shared", "owned")
     b.scheduler.set_ondemand_max("l4", 0)
     b.scheduler.launch(Job(command="true", experiment="other", max_hours=1), pool="shared")
@@ -666,7 +675,7 @@ def test_run_waits_through_a_spot_capacity_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
-    Path(args[0]).write_text(FILE.partition("def eval_jobs")[0])
+    Path(args[0]).write_text(TRAINING)
     b.scheduler.add_ondemand(
         OnDemand(name="spot", template=L4.model_copy(update={"spot": True}), setup_seconds=0)
     )
@@ -700,6 +709,9 @@ def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
+    alias = tmp_path / "alias.py"
+    alias.symlink_to(args[0])
+    args[0] = str(alias)
     b.service.seconds = 300
     assert main(["run", *args, "--seeds", "2", "--timeout", "1"]) == 75
     first = capsys.readouterr().out
@@ -838,7 +850,7 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
     home = tmp_path / "fresh"
     bucket = tmp_path / "delivery"
     file = tmp_path / "automatic.py"
-    file.write_text(FILE.partition("def eval_jobs")[0])
+    file.write_text(TRAINING)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ETUDE_HOME", str(home))
     monkeypatch.setenv("ETUDE_STORAGE", "s3://bucket/prefix")
@@ -978,14 +990,7 @@ def test_eval_and_report_open_a_named_bucket_using_its_region(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     file = tmp_path / "named_source.py"
-    imports, _, body = FILE.partition("def training_jobs")
-    file.write_text(
-        imports
-        + body[body.index("def eval_jobs") :].replace(
-            '    if not any(run.state == "finished" for run in state.runs):\n        return []\n',
-            "",
-        )
-    )
+    file.write_text(EVAL_ONLY)
     _save_bucket()
     records = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path / "delivery")}
     monkeypatch.setenv("AWS_REGION", "us-east-1")
@@ -1021,7 +1026,7 @@ def test_directory_source_takes_precedence_for_directory_only_commands(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     file = tmp_path / "local_source.py"
-    file.write_text(FILE.partition("def eval_jobs")[0])
+    file.write_text(TRAINING)
     (tmp_path / "saved").mkdir()
     _save_bucket()
     assert main([command, str(file), "--source", "saved"]) == 0
@@ -1519,9 +1524,7 @@ def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     file = tmp_path / "underfunded.py"
-    file.write_text(
-        FILE.partition("def eval_jobs")[0].replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")')
-    )
+    file.write_text(TRAINING.replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")'))
     args = ["run", str(file), "--gpu", "L4"]
     assert main([*args, "--quote"]) == 1
     assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err

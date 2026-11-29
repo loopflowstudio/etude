@@ -33,6 +33,7 @@ from etude.jobs import (
     EvalJob,
     Evaluation,
     ExperimentState,
+    TrainingRunSummary,
     _group_key,
     evaluation_group,
     fetch_checkpoints,
@@ -65,13 +66,22 @@ class TournamentDecision:
 
 
 @dataclass(frozen=True)
+class FailedTraining:
+    """The declaration selects a retry. The observed run identifies its original target."""
+
+    job: str
+    seed: int | None
+    prior: TrainingRunSummary
+
+
+@dataclass(frozen=True)
 class Pass:
     """The outcome of one reconciliation, including work owned by its caller."""
 
     tournaments: tuple[TournamentDecision, ...]
     submitted: tuple[str, ...]
     refused: tuple[str, ...]
-    failed_training: tuple[RunRequest, ...]
+    failed_training: tuple[FailedTraining, ...]
     has_results: bool
 
     def require_eval_delivery(self) -> None:
@@ -139,7 +149,7 @@ def advance(
     new: list[RunRequest] = []
     requests: list[RunRequest] = []
     refused: list[str] = []
-    failed_training: list[RunRequest] = []
+    failed_training: list[FailedTraining] = []
     # One line per declared run, keyed by address; a new run's line waits for its placement.
     lines: dict[str | None, tuple[str, str | None]] = {}
     if target is not None and callable(experiment.training):
@@ -172,7 +182,7 @@ def advance(
                 if prior.state in {"failed", "stopped"} or (
                     prior.state == "running" and prior.standing is None
                 ):
-                    failed_training.append(request.model_copy(update={"id": prior.address}))
+                    failed_training.append(FailedTraining(request.job.name, request.seed, prior))
                 continue
             if reason := plan_spend(request.job):
                 lines[request.id] = f"{request.id}  new, not queued: {reason}", None

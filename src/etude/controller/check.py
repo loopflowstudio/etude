@@ -7,7 +7,6 @@ this path.
 
 from __future__ import annotations
 
-import shlex
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import nullcontext, redirect_stdout
@@ -26,7 +25,13 @@ from etude.controller.declarations import (
     with_queued_runs,
 )
 from etude.controller.diagnostics import Issue, declaration
-from etude.controller.experiment import EvalFunction, declared_report, read_experiment, require_jobs
+from etude.controller.experiment import (
+    EvalFunction,
+    ExperimentCommand,
+    declared_report,
+    read_experiment,
+    require_jobs,
+)
 from etude.controller.game_imports import check_game_imports
 from etude.controller.import_probe import ImportProbe
 from etude.errors import (
@@ -279,11 +284,15 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
         print(f"{file}: {', '.join(counts)}")
     if not checked.ok:
         return
+    arguments = list(given)
+    if checked.experiment != file.stem:
+        arguments.extend(("--experiment", checked.experiment))
+    command = ExperimentCommand(file, arguments)
     if checked.kind == "local_recipe":
-        print(f"{file}: ok, local recipe: {_command(checked, 'run')}; nothing to launch")
+        print(f"{file}: ok, local recipe: {command.format('run')}; nothing to launch")
         return
     if checked.kind == "report_only":
-        print(f"{file}: ok, report only: {_command(checked, 'report')}; nothing to launch")
+        print(f"{file}: ok, report only: {command.format('report')}; nothing to launch")
         return
     if checked.source is not None:
         print(f"{file}: ok, from local runs in {checked.source}")
@@ -319,9 +328,8 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
                 f"  {_budget(tournament.max_hours, tournament.max_usd)}"
             )
     if checked.training or any(tournament.matches for tournament in checked.evals):
-        source = ("--source", str(checked.source)) if checked.source is not None else ()
-        print(f"next: {_command(checked, 'run', *source, *given)}")
-        print(f"GPU quote: {_command(checked, 'run', '--gpu', 'NAME', '--quote', *given)}")
+        print(f"next: {command.format('run', source=checked.source)}")
+        print(f"GPU quote: {command.format('run', gpu='NAME', quote=True)}")
     else:
         print("nothing to launch" if checked.source is None else "nothing left to launch")
 
@@ -329,14 +337,6 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
 def _budget(hours: float, usd: Decimal | None) -> str:
     cap = f"max_usd {usd:.2f}" if usd is not None else "no max_usd: owned pools only"
     return f"max_hours {hours:g}  {cap}"
-
-
-def _command(checked: Check, verb: str, *flags: str) -> str:
-    """Spell the command that repeats this check's pass, quoted for a shell."""
-    command = ["etude", verb, str(checked.file), *flags]
-    if checked.experiment != checked.file.stem:
-        command.extend(("--experiment", checked.experiment))
-    return shlex.join(command)
 
 
 def _count(number: int, noun: str, *, plural: str | None = None) -> str:

@@ -81,40 +81,37 @@ class AutomaticRental:
             self.storage = _storage(source, reader.storages() if reader else ())
         self._bound: _RentalSetup | None = None
 
-    def follow(self, seen: Sequence[Standing]) -> None:
-        """Use the latest live run's target while active work shares that supply."""
+    def follow(self, seen: Sequence[Standing]) -> bool:
+        """Bind to the latest matching live rental, returning whether one was found."""
         self._bound = None
-        active = [item for item in seen if not item.status.done and item.record.launch.rent]
-        if not active:
-            return
+        rents = [
+            rent for item in seen if not item.status.done and (rent := item.record.launch.rent)
+        ]
+        if not rents:
+            return False
         with retained_scheduler() as reader:
-            accounts = {item.name: item for item in reader.providers()} if reader else {}
-            by_name = {item.name: item for item in reader.ondemands()} if reader else {}
-        for standing in reversed(active):
-            name = standing.record.launch.rent
-            if name is None or name not in by_name:
+            if reader is None:
+                return False
+            accounts = {item.name: item for item in reader.providers()}
+            ondemands = {item.name: item for item in reader.ondemands()}
+        for name in reversed(rents):
+            ondemand = ondemands.get(name)
+            if ondemand is None:
                 continue
-            ondemand = by_name[name]
             account = accounts.get(ondemand.template.provider)
-            if (
-                account is not None
-                and account.kind != "colab"
-                and (self.provider is None or account.kind == self.provider)
-                and self._matches(ondemand, account, account.kind)
-            ):
+            if account is None or (self.provider is not None and account.kind != self.provider):
+                continue
+            if self._matches(ondemand, account, gpu_for(self.gpu, account.kind)):
                 self._bound = _RentalSetup(account, ondemand, stored=True)
-                break
-
-    @property
-    def rent(self) -> str | None:
-        return None if self._bound is None else self._bound.ondemand.name
+                return True
+        return False
 
     def limit(self, experiment: str) -> ExperimentLimit | None:
         return client.limit(experiment)
 
     def preview(self, runs: list[RunRequest]) -> Quote:
         if self._bound is not None:
-            return client.default().quote(runs, rent=self.rent, refresh=False)
+            return client.default().quote(runs, rent=self._bound.ondemand.name, refresh=False)
         chosen = self._choose()
         return self._quote(runs, chosen)
 
@@ -153,11 +150,9 @@ class AutomaticRental:
             queued=queued,
         )
 
-    def _matches(self, ondemand: OnDemand, account: Provider, kind: ProviderKind) -> bool:
-        gpu = gpu_for(self.gpu, kind)
+    def _matches(self, ondemand: OnDemand, account: Provider, gpu: str | None) -> bool:
         return (
             gpu is not None
-            and account.kind == kind
             and ondemand.max_machines > 0
             and ondemand
             == OnDemand(
@@ -189,7 +184,11 @@ class AutomaticRental:
         stem = f"{kind}-{self.gpu.lower()}" + ("-spot" if self.spot else "")
         for ondemand in sorted(ondemands, key=lambda item: (item.name != stem, item.name)):
             account = accounts.get(ondemand.template.provider)
-            if account is not None and self._matches(ondemand, account, kind):
+            if (
+                account is not None
+                and account.kind == kind
+                and self._matches(ondemand, account, gpu)
+            ):
                 return _RentalSetup(account, ondemand, stored=True)
         account = accounts.get(kind)
         if account is None:

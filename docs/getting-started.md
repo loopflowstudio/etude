@@ -59,9 +59,9 @@ baseline. See [evaluation](evaluation.md) for wrappers and model libraries.
 
 Export your bucket URI in `ETUDE_STORAGE` and inject a provider key (for example
 `RUNPOD_API_KEY`, `VAST_API_KEY`, or `AWS_*`) and bucket credentials through
-your secret store. Substitute your bucket name below; the prototype already
-caps each job at $0.50 and 0.01 hours. Quotes rent nothing; the second command
-can spend money.
+your secret store. Substitute your bucket name below. The prototype caps each
+job at $0.50 and 0.01 hours. Preview the offers with `--quote`, set the
+experiment ceiling, then run with `--gpu L4 --open` to rent a machine.
 
 ```text
 $ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
@@ -84,21 +84,10 @@ report: reports/prototype.html
 prototype: $0.14 of $2.00 committed
 ```
 
-`etude run --gpu L4` checks each provider whose key is in the environment,
-picks the cheapest rentable offer, and records its storage, provider and
-one-machine on-demand configuration. `etude limit set` sets the spending
-ceiling for the experiment and creates the launcher database on first use.
-
-While attached, `etude run` streams job output, queues eval matches as
-checkpoints land and rewrites the report. After training, it waits for the
-rental to be deleted before admitting a new eval pass. Queued work waits for
-busy targets and spot retries. If it is blocked by funding or target settings,
-Etude prints the reason and a cancellation command. It leaves every
-rental deleted on completion. Press Ctrl-C to cancel runs this invocation
-started and wait for their machines to be deleted, or pass `--detach` to submit
-the first pass and come back later with the printed command. Running the same
-command again after completion does nothing new, calls no provider, writes the
-report and exits `0`.
+Etude rents the cheapest available L4, streams job output and queues evals
+as checkpoints arrive. When it prints the final report and exits successfully,
+the launcher has confirmed deletion of the rentals. Repeat the command to
+rebuild the report from the delivered results.
 
 Fetch the published checkpoint to inspect it locally:
 

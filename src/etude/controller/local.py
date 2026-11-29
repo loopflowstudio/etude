@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shlex
 import shutil
 import signal
 import subprocess
@@ -34,14 +33,14 @@ from etude.controller.declarations import (
     require_training_options,
     select_runs,
 )
-from etude.controller.experiment import Experiment, read_experiment
+from etude.controller.experiment import Experiment, ExperimentCommand, read_experiment
 from etude.controller.source import open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
-from etude.jobs import load_job_function
+from etude.jobs import TrainingRunSummary, load_job_function
 from etude.records import RunRecord
 from etude.run import RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
@@ -90,6 +89,9 @@ def train(
     assert file is not None
     require_training_options(given, definition)
     complete = reattach is not None
+    cwd = Path.cwd()
+    display = path.relative_to(cwd) if path.is_relative_to(cwd) else path
+    command = ExperimentCommand(display, given)
     label = definition.name
     base = directory if directory is not None else default_root()
     if definition.training is not None:
@@ -117,6 +119,7 @@ def train(
                     assert request.id is not None  # read_training_jobs addresses every run
                     if request.id in attempted:
                         continue
+                    attempted.add(request.id)
                     try:
                         prior = known.find(request.id, request.job, request.seed)
                         resume_stopped = complete and prior is not None and prior.state == "stopped"
@@ -137,23 +140,17 @@ def train(
                                 prior.address, file=sys.stderr if json_output else sys.stdout
                             )
                             if complete:
-                                attempted.add(request.id)
-                                if prior.state in {"running", "failed"}:
-                                    if prior.state == "running":
-                                        print(
-                                            "resume only after the previous training process exits"
-                                        )
-                                    _show_resume(
-                                        path,
-                                        base,
-                                        label,
-                                        given,
-                                        job=request.job.name,
-                                        seed=request.seed,
-                                    )
-                                if prior.state == "running":
-                                    return 75
-                                failed |= prior.state != "finished"
+                                status = _known_status(
+                                    command,
+                                    base,
+                                    label,
+                                    prior,
+                                    job=request.job.name,
+                                    seed=request.seed,
+                                )
+                                if status == 75:
+                                    return status
+                                failed |= status != 0
                             continue
                         identity = (prior.stored_address if prior else None) or request.id
                         inputs = Path(folder) / "runs" / request.id
@@ -179,7 +176,6 @@ def train(
                                 request.job.inputs, inputs, Path(folder) / "artifacts", base
                             )
                         prepared.append(attempt)
-                        attempted.add(request.id)
                     except (EtudeError, LauncherError, ValueError, TypeError) as error:
                         if len(requests) == 1:
                             raise
@@ -187,7 +183,7 @@ def train(
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
                 status = _train_each(
-                    prepared, path=path, given=given, json_output=json_output, reattach=reattach
+                    prepared, command=command, json_output=json_output, reattach=reattach
                 )
             if status == 75 or not complete:
                 return status
@@ -212,11 +208,7 @@ def train(
                 resume = True
                 break
             print(f"{label}  {prior.state}", flush=True)
-            if prior.state in {"running", "failed"}:
-                if prior.state == "running":
-                    print("resume only after the previous training process exits")
-                _show_resume(path, base, label, given, job=file.stem, seed=0)
-            return 75 if prior.state == "running" else int(prior.state != "finished")
+            return _known_status(command, base, label, prior, job=file.stem, seed=0)
     return _train_each(
         [
             _prepare(
@@ -234,41 +226,41 @@ def train(
                 seconds=seconds,
             )
         ],
-        path=path,
-        given=given,
+        command=command,
         json_output=json_output,
         reattach=reattach,
     )
 
 
-def _show_resume(
-    file: Path,
+def _known_status(
+    command: ExperimentCommand,
     directory: Path,
     experiment: str,
-    given: Sequence[str],
+    prior: TrainingRunSummary,
+    *,
+    job: str,
+    seed: int | None,
+) -> int:
+    if prior.state == "running":
+        print("resume only after the previous training process exits")
+    if prior.state in {"running", "failed"}:
+        _show_resume(command, directory, experiment, job=job, seed=seed)
+    return 75 if prior.state == "running" else int(prior.state != "finished")
+
+
+def _show_resume(
+    command: ExperimentCommand,
+    directory: Path,
+    experiment: str,
     *,
     job: str,
     seed: int | str | None,
 ) -> None:
-    cwd = Path.cwd()
-    display = file.relative_to(cwd) if file.is_relative_to(cwd) else file
-    command = [
-        "etude",
-        "train",
-        str(display),
-        "--source",
-        str(directory.resolve()),
-        "--experiment",
-        experiment,
-        "--resume",
-        "--job",
-        job,
-    ]
-    if seed is not None:
-        command.extend(("--seed", str(seed)))
-    command.extend(given)
+    retry = command.format(
+        "train", source=directory.resolve(), experiment=experiment, resume=True, job=job, seed=seed
+    )
     print("resume with:", flush=True)
-    print(sanitize(shlex.join(command)), flush=True)
+    print(sanitize(retry), flush=True)
 
 
 def _prepare(
@@ -375,8 +367,7 @@ class _Training:
 def _train_each(
     attempts: list[_Training | _Finished],
     *,
-    path: Path,
-    given: Sequence[str],
+    command: ExperimentCommand,
     json_output: bool,
     reattach: str | None,
 ) -> int:
@@ -404,10 +395,9 @@ def _train_each(
                 return 75
             if status != 0 and complete:
                 _show_resume(
-                    path,
+                    command,
                     directory,
                     attempt.experiment,
-                    given,
                     job=attempt.values["ETUDE_JOB_NAME"],
                     seed=attempt.values.get("ETUDE_SEED"),
                 )

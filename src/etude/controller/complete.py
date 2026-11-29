@@ -21,11 +21,11 @@ from types import FrameType
 
 from typer import BadParameter
 
-from etude.controller.advance import Pass, advance
+from etude.controller.advance import FailedTraining, Pass, advance
 from etude.controller.declarations import require_training_options
-from etude.controller.experiment import Experiment, read_experiment, require_jobs
+from etude.controller.experiment import Experiment, ExperimentCommand, read_experiment, require_jobs
 from etude.controller.local import train, training_source
-from etude.controller.source import open_source, resolve_source, source_for
+from etude.controller.source import open_source
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, explain, sanitize
 from etude.launch import client
@@ -87,29 +87,20 @@ def complete(
     if source is None and gpu is not None:
         source = os.environ.get("ETUDE_STORAGE")
 
-    def reattach() -> str:
-        flags = [
-            flag
-            for name, value in (
-                ("--pool", pool),
-                ("--rent", rent),
-                ("--gpu", gpu),
-                ("--provider", provider),
-                ("--source", source),
-                ("--experiment", experiment),
-            )
-            if value is not None
-            for flag in (name, value)
-        ]
-        if spot:
-            flags.append("--spot")
-        if retry_failed:
-            flags.append("--retry-failed")
-        if open_:
-            flags.append("--open")
-        if quote:
-            flags.append("--quote")
-        return shlex.join(["etude", "run", str(file), *flags, *given])
+    command = ExperimentCommand(file, given)
+    reattach = command.format(
+        "run",
+        pool=pool,
+        rent=rent,
+        gpu=gpu,
+        provider=provider,
+        source=source,
+        experiment=experiment,
+        spot=spot,
+        retry_failed=retry_failed,
+        open=open_,
+        quote=quote,
+    )
 
     submitted: list[str] = []
     unfinished: list[str] = []
@@ -117,6 +108,7 @@ def complete(
     try:
         with limit_time(timeout):
             definition = read_experiment(file.resolve(), experiment=experiment)
+            label = definition.name  # A symlink can have a different stem.
             require_training_options(given, definition)
             if not launched:
                 if definition.train is None:
@@ -129,25 +121,23 @@ def complete(
                     experiment,
                     open_,
                     retry_failed,
-                    reattach=reattach(),
+                    reattach=reattach,
                 )
             require_jobs(definition)
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
                 launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
-                location = source_for(launch_target, source)
+                storage = open_source(source, target=launch_target)
             else:
-                automatic = AutomaticRental(
+                launch_target = AutomaticRental(
                     gpu,
                     provider=provider,
                     spot=spot,
                     source=source,
                 )
-                launch_target = automatic
-                location = automatic.storage
+                storage = open_source(launch_target.storage)
             seen = client.standing(label)
-            storage = open_source(location)
             if quote:
                 if isinstance(launch_target, AutomaticRental):
                     launch_target.follow(seen)
@@ -165,9 +155,8 @@ def complete(
                 return int(bool(result.refused))
             report = _Report(definition, storage, open_=open_)
             return _follow(
-                file,
+                command,
                 definition,
-                given,
                 storage,
                 report,
                 seen,
@@ -177,7 +166,7 @@ def complete(
                 retry_failed=retry_failed,
                 scoped=scoped,
                 source_option=source,
-                reattach=reattach(),
+                reattach=reattach,
                 detach=detach,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
@@ -188,10 +177,10 @@ def complete(
             print("no new runs submitted", flush=True)
         if unfinished:
             print(f"unfinished: {', '.join(unfinished)}", flush=True)
-        print(f"continue with {reattach()}", flush=True)
+        print(f"continue with {reattach}", flush=True)
         return _UNFINISHED
     except KeyboardInterrupt:
-        return _interrupt(label, submitted, reattach(), launched=launched and not quote)
+        return _interrupt(label, submitted, reattach, launched=launched and not quote)
 
 
 def _complete_here(
@@ -206,7 +195,7 @@ def _complete_here(
     reattach: str,
 ) -> int:
     trains = definition.training is not None or definition.train is not None
-    storage = training_source(source) if trains else open_source(resolve_source(source))
+    storage = training_source(source) if trains else open_source(source)
     directory = storage.root.resolve() if isinstance(storage, DirectoryStorage) else None
     if directory is not None and not trains:
         storage = DirectoryStorage(directory)
@@ -253,9 +242,8 @@ def _complete_here(
 
 
 def _follow(
-    file: Path,
+    command: ExperimentCommand,
     definition: Experiment,
-    given: Sequence[str],
     source: Storage,
     report: _Report,
     seen: tuple[Standing, ...],
@@ -271,27 +259,26 @@ def _follow(
 ) -> int:
     pacer = Pacer()
     stream = _RunStream()
-    result: Pass | None = None
     pass_at = time.monotonic()
-    error: str | None = None
     active = _active(seen)
     stream.watch.update(item.record.id for item in active)
     while True:
         unfinished[:] = [item.record.id for item in active]
         remaining()
         stream.show(seen)
-        submitted_now = False
+        result: Pass | None = None
         finishing = any(item.status.rental_ended is False for item in seen)
-        passed = (bool(active) or not finishing) and time.monotonic() >= pass_at
-        if passed and isinstance(target, AutomaticRental):
-            target.follow(seen)
-            passed = not active or target.rent is not None
-        if passed:
+        # Checkpoint passes are periodic during training. When the last rental
+        # is gone, reconcile immediately before declaring the experiment done.
+        due = time.monotonic() >= pass_at if active else not finishing
+        if due and isinstance(target, AutomaticRental):
+            due = target.follow(seen) or not active
+        if due:
             with _defer_interrupt():
                 result = advance(
                     definition,
                     source=source,
-                    given=given,
+                    given=command.given,
                     target=target,
                     queued=bool(active),
                     retry_failed=retry_failed,
@@ -301,12 +288,10 @@ def _follow(
                 submitted.extend(result.submitted)
                 unfinished.extend(result.submitted)
                 stream.watch.update(result.submitted)
-                submitted_now = bool(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
-        running = bool(active or submitted_now)
-        if detach and running:
+        if detach and unfinished:
             print(f"{definition.name}: detached", flush=True)
-            if not submitted_now:
+            if result is None or not result.submitted:
                 print("no new runs submitted", flush=True)
             print(f"continue with {reattach}", flush=True)
             wait = shlex.join(["etude", "wait", "--experiment", definition.name])
@@ -320,53 +305,16 @@ def _follow(
                 if result.refused or result.failed_training:
                     return 1
             return _UNFINISHED
-        if not running and not finishing:
+        if not unfinished and not finishing:
             assert result is not None
             ids = tuple(item.record.id for item in seen)
             if ids:
                 client.wait(*ids, timeout=remaining())
                 stream.show(seen, final=True)
-            records = {item.record.id: item.record.launch for item in seen}
-            retry_targets: set[tuple[str | None, str | None]] = set()
-            for request in result.failed_training:
-                launch = records.get(request.id) if request.id is not None else None
-                if launch is not None:
-                    pool, rent = launch.pool, launch.rent
-                elif isinstance(target, ConfiguredTarget):
-                    pool, rent = target.pool, target.rent
-                else:
-                    pool, rent = None, "NAME"
-                    print("Replace --rent NAME with the target originally used for this run.")
-                if launch is None:
-                    print(f"Resume {request.id} on the launcher that holds its run record.")
-                retry_target = (pool, rent)
-                command = "queue" if retry_target in retry_targets else "launch"
-                retry_targets.add(retry_target)
-                # The recorded automatic rental already selects its bucket and region.
-                resume_source = (
-                    None
-                    if isinstance(target, AutomaticRental) and rent is not None
-                    else source_option
-                )
-                flags = (
-                    *(("--pool", pool) if pool is not None else ()),
-                    *(("--rent", rent) if rent is not None else ()),
-                    *(("--source", resume_source) if resume_source is not None else ()),
-                    "--experiment",
-                    definition.name,
-                    "--job",
-                    request.job.name,
-                    "--seed",
-                    str(request.seed),
-                    "--resume",
-                )
-                print(shlex.join(["etude", command, str(file), *flags, *given]))
             if result.failed_training:
-                work = "write the report and clean up"
-                if definition.eval is not None:
-                    work = f"finish eval, {work}"
-                print(f"After submitting the retries, run the following command to {work}.")
-                print(reattach, flush=True)
+                _show_training_retries(
+                    command, definition, result.failed_training, target, source_option, reattach
+                )
             report.show(seen, final=True)
             if limit := client.limit(definition.name):
                 print(f"{definition.name}: {limit.format_committed(show_limit=True)}", flush=True)
@@ -378,22 +326,9 @@ def _follow(
                     or any(each.new or each.running or each.failed for each in result.tournaments)
                 )
             )
-        if passed and result is not None and result.has_results:
+        if result is not None and result.has_results:
             report.show(seen, final=False)
-        while True:
-            try:
-                fresh = client.refresh_standing(definition.name)
-            except (OSError, StorageUnavailable, LauncherError) as failure:
-                if isinstance(failure, (TimeoutError, SchemaAdvanced)):
-                    raise
-                message = explain(failure)
-                if error != message:
-                    print(f"{definition.name}: {message}", file=sys.stderr, flush=True)
-                error = message
-                _pause(pacer, active)
-            else:
-                error = None
-                break
+        fresh = _refresh(definition.name, pacer, active)
         next_active = _active(fresh)
         next_finishing = any(item.status.rental_ended is False for item in fresh)
         # A tick plans before it confirms deletions. Give queued work a tick
@@ -417,19 +352,75 @@ def _follow(
                 )
             report.show(fresh, final=True)
             return 1
-        if set(item.record.id for item in active) - {item.record.id for item in next_active}:
-            pass_at = time.monotonic()
-        if submitted_now and not next_active:
-            pass_at = time.monotonic()
-        if finishing and not next_active and not next_finishing:
+        completed = {item.record.id for item in active} - {item.record.id for item in next_active}
+        if completed:
             pass_at = time.monotonic()
         seen, active = fresh, next_active
         if active or next_finishing:
             _pause(pacer, active)
 
 
+def _show_training_retries(
+    command: ExperimentCommand,
+    definition: Experiment,
+    failures: Sequence[FailedTraining],
+    target: ConfiguredTarget | AutomaticRental,
+    source: str | None,
+    reattach: str,
+) -> None:
+    retry_targets: set[tuple[str | None, str | None]] = set()
+    for failure in failures:
+        if failure.prior.standing is not None:
+            launch = failure.prior.standing.record.launch
+            pool, rent = launch.pool, launch.rent
+        else:
+            if isinstance(target, ConfiguredTarget):
+                pool, rent = target.pool, target.rent
+            else:
+                pool, rent = None, "NAME"
+                print("Replace --rent NAME with the target originally used for this run.")
+            print(f"Resume {failure.prior.address} on the launcher that holds its run record.")
+
+        # Later retries must queue behind the first on a single-machine target.
+        verb = "queue" if (pool, rent) in retry_targets else "launch"
+        retry_targets.add((pool, rent))
+        # The recorded automatic rental already selects its bucket and region.
+        print(
+            command.format(
+                verb,
+                pool=pool,
+                rent=rent,
+                source=None if isinstance(target, AutomaticRental) and rent is not None else source,
+                experiment=definition.name,
+                job=failure.job,
+                seed=failure.seed,
+                resume=True,
+            )
+        )
+    work = "write the report and clean up"
+    if definition.eval is not None:
+        work = f"finish eval, {work}"
+    print(f"After submitting the retries, run the following command to {work}.")
+    print(reattach, flush=True)
+
+
 def _active(seen: Sequence[Standing]) -> tuple[Standing, ...]:
     return tuple(item for item in seen if not item.status.done)
+
+
+def _refresh(experiment: str, pacer: Pacer, active: Sequence[Standing]) -> tuple[Standing, ...]:
+    previous_error: str | None = None
+    while True:
+        try:
+            return client.refresh_standing(experiment)
+        except (TimeoutError, SchemaAdvanced):
+            raise
+        except (OSError, StorageUnavailable, LauncherError) as failure:
+            message = explain(failure)
+            if previous_error != message:
+                print(f"{experiment}: {message}", file=sys.stderr, flush=True)
+                previous_error = message
+            _pause(pacer, active)
 
 
 def _pause(pacer: Pacer, active: Sequence[Standing]) -> None:

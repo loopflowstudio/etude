@@ -29,6 +29,7 @@ from etude.cli import main
 from etude.jobs import continue_from
 from etude.launch import ssh_boot
 from etude.launch.aws import Keys
+from etude.launch.database import launcher_file
 from etude.launch.errors import Refused
 from etude.launch.executor import Executor, local
 from etude.launch.openssh import ssh_command
@@ -1316,7 +1317,7 @@ def test_ssh_launch_full_disk_failover_and_solo_refusal_cli(
         "mini-1": Executor(OwnedMachine("mini-1"), SSHStart(mini1_ssh), SSHJournal(mini1_ssh)),
         "mini-2": Executor(OwnedMachine("mini-2"), SSHStart(mini2_ssh), SSHJournal(mini2_ssh)),
     }
-    store = open_database(tmp_path / "state.db")
+    store = open_database(launcher_file(tmp_path / "home"))
     scheduler = Scheduler(store, {"ssh": lambda held: services[held.name]})
     scheduler.add_pool(Pool(name="lab"))
     scheduler.add_machine("mini-1", "mini-1", pool="lab")
@@ -1336,10 +1337,6 @@ def test_ssh_launch_full_disk_failover_and_solo_refusal_cli(
     monkeypatch.setattr("etude.launch.client._client", lambda: scheduler)
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(
-        "etude.controller.source.source_for",
-        lambda target, source: source or str(tmp_path / "track"),
     )
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     try:

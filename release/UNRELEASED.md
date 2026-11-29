@@ -13,59 +13,39 @@ uv run etude limit set experiment --max-usd 2
 uv run etude run experiment.py --gpu L4
 ```
 
-`etude run FILE.py` trains, evaluates and writes the experiment report in one
-command. With no target flags it runs in process on this computer with no
-database, keys, git or network and rereads `training_jobs(state)` after each
-successful pass to finish later stages. With `--gpu NAME` it probes providers whose
-credentials are in the environment (`T4`, `L4`, `A10`, `3090`, `4090`, `5090`,
-`L40S`, `A100`, `H100`, with optional `--spot` and `--provider KIND`), picks
-the cheapest rentable offer, persists only the winning storage/provider/on-demand
-configuration (`max_machines=1`), streams `ADDRESS | line` job output and status
-changes, queues eval passes as checkpoints land, rewrites the report and waits
-until every rented machine reads `deleted`. `--rent NAME` and `--pool NAME` run
-the same loop against hand-configured targets.
+`etude run FILE.py` trains every available stage, evaluates saved checkpoints
+and writes the report. Local training needs only a records directory. On a
+rental, Etude streams job output, queues evals as checkpoints arrive and
+waits for confirmed machine deletion. Repeat the command to follow active
+work or rebuild the report after completion.
 
-- **Records.** `--source DIR` puts local training, eval and the report in
-  one directory. Repeat `run` to resume a clean saved stop. A failed local
-  seed leaves the other seeds, stages their results unlock, and eligible evals
-  running. Use the printed `etude train --resume` and `etude run` commands
-  to recover and finish, including after a second Ctrl-C interrupts a seed.
-  Launched recovery prints `etude launch --resume` for the first failed seed
-  on a target and `etude queue --resume` for the others.
-  `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`. Bucket-backed
-  commands accept a URI, stored storage name or local path for `--source`,
-  including `smoke --step eval`, `checkpoints`, `continue`, `convert-eval`
-  and `delete-eval-files`. Storage names come from the selected launcher.
-  Launched targets refuse unknown bare names before submitting work.
-  `check`, `train` and local `run` with training read `--source` as a local
-  directory, including bare names such as `runs`.
-- **Training options.** `etude train FILE --help` shows the file's flags.
-  Rename declaration parameters named `config`, `seconds` or `json` to free
-  those names for the command's own options.
-- **Observe first.** Re-running a finished experiment writes the report and
-  exits `0` without calling any provider; re-running while runs are standing
-  re-attaches without probing or renting.
-- **Stopping and exit codes.** Ctrl-C cancels only runs submitted by the
-  current invocation and waits for their machines to be deleted; standing work
-  is left running with the re-attach command. `--detach` returns after the
-  first pass on a launched target or immediately if active work on another
-  target prevents the pass. If only rental cleanup remains, it first waits for
-  deletion. It prints how to resume eval passes and cleanup.
-  `--timeout SECONDS` bounds the whole invocation without
-  cancelling. Exit status `75` marks work still remaining (local interrupt,
-  possibly live local run, `--timeout`, `--detach`, or Ctrl-C on re-attached work).
-  Attached runs wait through busy targets, rental cleanup and capacity retries,
-  and exit `1` with cancellation hints when every queued run is blocked.
-- **Spending limits.** Set the experiment spending ceiling with
-  `etude limit set` before using `--gpu`. When the ceiling prevents a seed
-  from starting, `run` still evaluates results from the other seeds. It exits
-  `1` if the final pass still refuses work.
-- **Automatic database creation.** Commands that add launcher records, such
-  as `etude limit set` or `etude launch`, can create a missing
-  `launcher.sqlite`. Commands that change existing records require a
-  database. Schema changes require an explicit `etude database upgrade`.
-- **`examples/prototype.py` job budgets.** Each job's `max_usd` is raised from
-  `$0.10` to `$0.50` so it covers setup on a rented L4.
+- **Renting.** Set the experiment ceiling with `etude limit set`. With
+  `--gpu NAME`, Etude checks providers with credentials in the environment,
+  chooses the cheapest available offer and saves its configuration.
+  `ETUDE_STORAGE` supplies the delivery bucket for automatic rentals.
+  Existing targets work with `--rent NAME` and `--pool NAME`.
+- **Records.** Bucket-backed commands accept stored storage names and use the
+  region configured on the selected launcher. Local training and `check`
+  interpret `--source` as a directory. Launched targets reject unknown bare
+  names before admitting work.
+- **Recovery.** Repeat `run` after a saved local stop. For failed seeds,
+  follow the printed retry commands, then repeat `run`. Local retries use
+  `train --resume`. Launched retries use `launch --resume` for the first
+  seed on a target and `queue --resume` for the rest. `--detach` and
+  `--timeout` print a reattachment command when work remains. On a launched
+  target, Ctrl-C cancels runs submitted by the current invocation and waits
+  for cleanup.
+- **Training options.** Rename `training_jobs()` parameters named `config`,
+  `seconds` or `json`. The `train` command reserves those names and
+  `etude train FILE --help` shows the file's own flags.
+- **Launcher database.** Commands that add records can initialize a missing
+  `launcher.sqlite`. Existing databases still require `etude database upgrade`
+  for schema changes.
+- **Prototype budget.** The per-job ceiling in `examples/prototype.py`
+  increases from $0.10 to $0.50 to cover setup on a rented L4.
+
+The launcher guide covers GPU names, placement, exit codes and recovery.
+[Running an experiment](../docs/launcher.md#running-an-experiment)
 
 ## One experiment-file model
 

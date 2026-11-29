@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 type Source = str | Path | BucketLocation | None
 
 
-def resolve_source(source: str | Path | None, *, launching: bool = False) -> Source:
+def _resolve_source(source: Source, *, launching: bool) -> Source:
     """Resolve bare names on the selected launcher before they can be used as paths."""
     if not isinstance(source, str) or "/" in source or source in (".", ".."):
         return source
@@ -37,15 +37,14 @@ def resolve_source(source: str | Path | None, *, launching: bool = False) -> Sou
     return source
 
 
-def source_for(target: ConfiguredTarget, source: str | None) -> Source:
-    """Find the target's delivery storage unless a source is supplied."""
-    explicit = resolve_source(source, launching=True)
-    delivery = target.delivery_storage(explicit=source is not None)
-    return explicit if explicit is not None else delivery
-
-
-def open_source(source: Source) -> Storage:
-    """Open a resolved records source, defaulting to this computer's run directory."""
+def open_source(source: Source, *, target: ConfiguredTarget | None = None) -> Storage:
+    """Open the explicit source, the target's delivery bucket or the local run directory."""
+    source = _resolve_source(source, launching=target is not None)
+    if target is not None:
+        # Validate the named target even when the caller supplies its own records source.
+        delivery = target.delivery_storage(explicit=source is not None)
+        if source is None:
+            source = delivery
     if source is None:
         source = default_root()
     if isinstance(source, (str, Path)):
@@ -57,6 +56,6 @@ def open_directory(source: str | None) -> DirectoryStorage | None:
     """Open only local sources without constructing a bucket client."""
     if source is not None and source.startswith(("s3://", "r2://")):
         return None
-    storage = open_source(source)
+    storage = etude.storage.storage_from_uri(source if source is not None else default_root())
     assert isinstance(storage, DirectoryStorage)
     return storage
