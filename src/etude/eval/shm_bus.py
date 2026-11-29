@@ -56,6 +56,11 @@ _REFUSED = {errno.ENOMEM, errno.ENOSPC, errno.EFBIG, errno.ENOSYS, errno.EPERM}
 _MAX_REPLY_PER_ROW = 8 * 1024**2
 _MAX_RESERVATION = 64 * 1024**2
 
+# Linux uapi/linux/fcntl.h defines these even when Python omits the constants.
+_F_ADD_SEALS = 1024 + 9
+_F_SEAL_SHRINK = 0x0002
+_F_SEAL_GROW = 0x0004
+
 
 def _align(size: int) -> int:
     return (size + _ALIGNMENT - 1) & -_ALIGNMENT
@@ -75,7 +80,7 @@ def _open_segment(size: int) -> int:
     fd = os.memfd_create("etude-eval", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
         os.posix_fallocate(fd, 0, size)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW)
+        fcntl.fcntl(fd, _F_ADD_SEALS, _F_SEAL_SHRINK | _F_SEAL_GROW)
         return fd
     except BaseException:
         os.close(fd)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import gc
 import json
 import mmap
@@ -57,6 +58,7 @@ from etude.eval.shm_bus import (
     _Channel,
     _Frame,
     _frame,
+    _open_segment,
     _Payload,
     _Peer,
     _ReceivedCall,
@@ -2010,6 +2012,25 @@ def test_shared_array_layouts_preserve_values_and_ownership() -> None:
                         np.testing.assert_array_equal(output.mask, value.mask)
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux memfd seals")
+def test_memfd_stays_sealed_when_python_omits_constants(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("F_ADD_SEALS", "F_SEAL_SHRINK", "F_SEAL_GROW"):
+        monkeypatch.delattr(fcntl, name, raising=False)
+
+    size = mmap.PAGESIZE
+    fd = _open_segment(size)
+    try:
+        for attempted_size in (0, 2 * size):
+            with pytest.raises(PermissionError):
+                os.ftruncate(fd, attempted_size)
+        assert os.fstat(fd).st_size == size
+        with mmap.mmap(fd, size) as mapping:
+            mapping[0] = 42
+            assert mapping[0] == 42
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("error", [errno.ENOSPC, errno.ENOMEM, errno.EFBIG, errno.EPERM])
