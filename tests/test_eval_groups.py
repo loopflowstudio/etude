@@ -658,7 +658,14 @@ def test_play_arity_and_removed_workers_are_refused(tmp_path: Path) -> None:
         with pytest.raises(LauncherError, match="async def"):
             active.play(sync_play)  # type: ignore[arg-type]
     with pytest.raises(ValidationError, match="workers"):
-        EvalJob.model_validate({**job("bad", None).model_dump(exclude_unset=True), "workers": 2})
+        EvalJob.model_validate(
+            {
+                "tournament": tournament("bad"),
+                "enter": (checkpoint("left"), checkpoint("right")),
+                "play": plain,
+                "workers": 2,
+            }
+        )
     with pytest.raises(ValidationError, match="max_delay_seconds"):
         Agents.model_validate({"max_delay_seconds": 0.05})
 
@@ -1710,7 +1717,7 @@ def test_keyboard_interrupt_reaps_shared_agents_and_games(
             "_interrupt_eval_parent, games=2)\n"
         )
         monkeypatch.setenv("ETUDE_TRACK_DIR", str(directory))
-        assert main(["eval", str(file)]) == 0
+        assert main(["eval", str(file)]) == 75
     assert {p.pid for p in active_children()} <= before
     log = capfd.readouterr().err
     assert "shared inference" in log and "agents: stopped" in log
@@ -1718,7 +1725,7 @@ def test_keyboard_interrupt_reaps_shared_agents_and_games(
         RunOutcome.model_validate_json(path.read_bytes()).state
         for path in directory.rglob("outcome.json")
     }
-    assert states == {"failed"}
+    assert states == {"failed" if launched else "stopped"}
 
 
 def test_a_failed_load_is_not_attempted_again_in_the_run() -> None:

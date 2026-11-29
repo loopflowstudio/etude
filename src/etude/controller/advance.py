@@ -360,6 +360,7 @@ def _play_here(
                 checkout=executable.repo,
                 directory=directory,
                 storages=[source],
+                assigned=False,
                 stop=stop,
             )
         except Terminated as error:

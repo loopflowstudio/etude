@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 from textwrap import dedent
@@ -147,7 +149,8 @@ def test_short_prototype_trains_evaluates_and_reports(
     assert panel["matches"] == 0
     assert main(["eval", str(file)]) == 0
     assert "eval prototype: nothing to play" in capsys.readouterr().out
-    assert main(["report", str(file)]) == 0
+    # Report refreshes checkout imports. Keep that process separate from pytest's modules.
+    subprocess.run([sys.executable, "-m", "etude", "report", str(file)], check=True)
     assert (tmp_path / "reports/prototype.html").is_file()
 
 

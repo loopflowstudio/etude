@@ -679,6 +679,7 @@ class EvalJob(Job):
     agents: Agents = Field(default_factory=Agents, exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
+    _uses_short_form: bool = PrivateAttr(default=False)
     # An unnamed short job has seatings before its experiment supplies a name.
     _seatings: tuple[Seating, ...] = PrivateAttr(default=())
 
@@ -753,6 +754,7 @@ class EvalJob(Job):
         if name is not None:
             options["tournament"] = Benchmark(name=name, environment=world, seatings=seatings)
         job = validate(options)
+        job._uses_short_form = True
         if name is None:
             job._seatings = seatings
         return job._validate_evaluation()
@@ -1011,7 +1013,12 @@ def hold_group(
     # A launched attempt's courier collects only below its assigned track folder.
     launched = os.environ.get("ETUDE_RUN_ADDRESS") or os.environ.get("ETUDE_RUN")
     return _hold_group(
-        group, launched=launched, checkout=checkout, directory=directory, storages=storages
+        group,
+        launched=launched,
+        checkout=checkout,
+        directory=directory,
+        storages=storages,
+        assigned=True,
     )
 
 
@@ -1022,6 +1029,7 @@ def _hold_group(
     checkout: str | None,
     directory: Path | str | None,
     storages: Sequence[Storage],
+    assigned: bool,
     stop: Path | None = None,
 ) -> tuple[EvalResult, ...]:
     results: list[EvalResult] = []
@@ -1072,6 +1080,7 @@ def _hold_group(
                         code=spec.code,
                         directory=base,
                         storages=() if launched else storages,
+                        assigned=assigned,
                         progress=progress,
                     )
                 )

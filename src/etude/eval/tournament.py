@@ -275,6 +275,7 @@ def _open_play(
     directory: Path,
     checkpoint_paths: Mapping[str, str] | None = None,
     storages: Sequence[Storage] = (),
+    assigned: bool = False,
     progress: _Report | None = None,
 ) -> Iterator[Playing]:
     """Open an explicitly addressed game queue, with or without a tournament."""
@@ -287,7 +288,7 @@ def _open_play(
         storages=storages,
         progress=progress,
         resume=True,
-        assigned=progress is not None,
+        assigned=assigned,
     ) as active:
         yield Playing(
             run=active,

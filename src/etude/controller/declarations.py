@@ -277,7 +277,7 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
         returned = function(state)
         given = returned if isinstance(returned, (list, tuple)) else [returned]
         jobs: list[EvalJob] = []
-        names: set[str] = set()
+        names: dict[str, bool] = {}
         for each in given:
             if not isinstance(each, EvalJob):
                 raise LauncherError(
@@ -286,13 +286,13 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
                     at=function,
                 )
             name = each.tournament.name if each.tournament is not None else state.experiment
-            if name in names:
+            if name in names and (names[name] or each._uses_short_form):
                 raise LauncherError(
                     f"{path.name}: eval_jobs() declares tournament {name!r} more than once",
                     fix="give each short EvalJob a distinct name= or use distinct tournament names",
                     at=function,
                 )
-            names.add(name)
+            names[name] = each._uses_short_form
             if not local:
                 each.require_hours()
             jobs.append(each)
