@@ -8,6 +8,7 @@ and resume unfinished work. You own the learning algorithm and game rules.
 uv add 'etude-sdk[eval]'                              # Python 3.12, in your project
 uv run etude check experiment.py                      # validate declarations offline
 uv run etude run experiment.py --open                 # train, eval and report locally
+uv add 'etude-sdk[eval,s3]'                           # S3 or R2 delivery for --gpu
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo       # delivery bucket for --gpu
 uv run etude limit set experiment --max-usd 2         # set the experiment spending ceiling
 uv run etude run experiment.py --gpu L4               # same file on a rented GPU

@@ -64,6 +64,7 @@ job at $0.50 and 0.01 hours. Preview the offers with `--quote`, set the
 experiment ceiling, then run with `--gpu L4 --open` to rent a machine.
 
 ```text
+$ uv add 'etude-sdk[eval,s3]'
 $ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude run examples/prototype.py --gpu L4 --quote
 $ uv run etude limit set prototype --max-usd 2

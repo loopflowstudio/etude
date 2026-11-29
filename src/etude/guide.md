@@ -21,6 +21,7 @@ To run the same file on a rented GPU (quote first, then run with a spending
 limit):
 
 ```sh
+uv add 'etude-sdk[eval,s3]'
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set 'experiment' --max-usd 5

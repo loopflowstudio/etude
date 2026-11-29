@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, get_args
 
 from etude.deadline import remaining
 from etude.errors import LauncherError, sanitize
@@ -45,6 +45,9 @@ class _RentalSetup:
     stored: bool
 
 
+_KIND_WIDTH = max(len(kind) for kind in get_args(ProviderKind))
+
+
 @dataclass(frozen=True)
 class Candidate:
     kind: ProviderKind
@@ -53,13 +56,15 @@ class Candidate:
     offer: Offer | None = None
     reason: str | None = None
 
-    def show(self) -> None:
+    def show(self, gpu_width: int) -> None:
         rate = self.offer.usd_per_hour if self.offer is not None else None
         reason = " ".join(sanitize(self.reason or "rentable now").split())
+        kind = f"{self.kind:<{_KIND_WIDTH}}"
         if rate is not None:
-            print(f"  {self.kind}  {self.gpu}  ${rate:f}/hour  {reason}", flush=True)
+            gpu = f"{self.gpu or '':<{gpu_width}}"
+            print(f"  {kind}  {gpu}  ${rate:f}/hour  {reason}", flush=True)
         else:
-            print(f"  {self.kind}  {reason}", flush=True)
+            print(f"  {kind}  {reason}", flush=True)
 
     @property
     def price(self) -> Decimal | None:
@@ -211,8 +216,9 @@ class AutomaticRental:
     def _choose(self) -> Candidate:
         candidates = self._probe()
         print(f"gpu {self.gpu}", flush=True)
+        priced_gpus = [row.gpu or "" for row in candidates if row.offer is not None]
         for candidate in candidates:
-            candidate.show()
+            candidate.show(max(map(len, priced_gpus), default=0))
         priced = [(price, row) for row in candidates if (price := row.price) is not None]
         if not priced:
             raise LauncherError(f"no provider can rent {self.gpu} now")

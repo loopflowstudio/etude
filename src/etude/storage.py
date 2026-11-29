@@ -198,16 +198,50 @@ class DirectoryStorage:
         return found
 
 
+# Bucket answers that mean the caller's credentials, not the request, are wrong.
+_REFUSED_CREDENTIALS = frozenset(
+    ("AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "SignatureDoesNotMatch")
+)
+
+
+def _refused(reason: str) -> EtudeError:
+    return EtudeError(
+        "storage_credentials_refused",
+        401,
+        detail=reason,
+        fix="refresh the bucket credentials in this environment (AWS SSO: aws sso login)",
+    )
+
+
 def _storage_request[T](operation: Callable[[], T]) -> T:
     # Optional cloud dependency: local storage never loads botocore.
     from botocore.exceptions import (  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
+        ClientError,
         ConnectionError,
+        CredentialRetrievalError,
         HTTPClientError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        SSOError,
+        TokenRetrievalError,
     )
 
     try:
         return call(operation)
     except FileNotFoundError:
+        raise
+    except (
+        CredentialRetrievalError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        SSOError,
+        TokenRetrievalError,
+    ) as error:
+        raise _refused(type(error).__name__) from None
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code in _REFUSED_CREDENTIALS:
+            raise _refused(code) from None
         raise
     except (ConnectionError, HTTPClientError, OSError) as error:
         logging.getLogger(__name__).warning("storage request failed (%s)", type(error).__name__)
@@ -621,7 +655,9 @@ def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
         from botocore.session import get_session  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
         from botocore.utils import parse_timestamp  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
     except ImportError:
-        raise EtudeError(f"{provider}_requires_boto3", 422) from None
+        raise EtudeError(
+            f"{provider}_requires_boto3", 422, fix="uv add 'etude-sdk[eval,s3]'"
+        ) from None
     timeout = socket_timeout()
     config = Config(connect_timeout=timeout, read_timeout=timeout, max_pool_connections=64)
     if provider == "s3":

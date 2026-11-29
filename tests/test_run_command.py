@@ -1131,7 +1131,7 @@ def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     output = capsys.readouterr().out
     assert "runpod  NVIDIA L4  $0.59/hour  rentable now" in output
-    assert "ec2  L4  $0.39/hour  rentable now" in output
+    assert "ec2     L4         $0.39/hour  rentable now" in output
     assert "automatic/base@0  new, would launch" in output
     assert "automatic/base@1  new, would queue" in output
     assert "planned first-wave rental cost: $0.88; nothing rented" in output

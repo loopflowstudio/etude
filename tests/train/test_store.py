@@ -545,6 +545,21 @@ def test_s3_reads_use_one_request_and_normalize_missing_objects() -> None:
         assert requests == 4
 
 
+def test_refused_bucket_credentials_are_one_diagnostic_with_a_fix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="etude-keys")
+        storage = S3Storage("etude-keys", client=client)
+        monkeypatch.setattr(client._request_signer, "_credentials", None)
+        with pytest.raises(EtudeError) as missing:
+            storage.versions("experiment/")
+        assert missing.value.code == "storage_credentials_refused"
+        assert "NoCredentialsError" in str(missing.value)
+        assert missing.value.fix is not None
+
+
 def test_destination_without_delete_keeps_covered_blocks_readable(tmp_path: Path) -> None:
     bucket = AppendOnlyDirectory(tmp_path / "bucket")
     run = open_run(
