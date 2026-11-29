@@ -27,7 +27,7 @@ A **match** is the unit: players in, tables out, counted once by its key.
 The short `EvalJob` form above takes `vs=` (one opponent or a sequence of
 opponents) and `games=`. `config=` defaults to the default instance of `play`'s
 `Match[Rules]` annotation, `base_seed=` to `0` and `name=` to the experiment's
-name. Its game environment is `etude.environment(<play's module>)`; to include
+name. Its game environment is `etude.environment(play)`. To include
 game files in the environment's identity, use an explicit `Benchmark` with
 `environment=etude.environment("coin-prediction", files=[...])`. The short form builds one
 `(CheckpointSlot(), opponent)` seating per opponent. `vs=etude.CheckpointSlot()`
@@ -46,7 +46,7 @@ import etude
 
 PANEL = etude.Benchmark(
     name="prediction",
-    environment=etude.environment(play.__module__),
+    environment=etude.environment(play),
     seatings=(
         etude.Seating(
             name="fair",
@@ -549,7 +549,7 @@ if __name__ == "__main__":
   experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
   installed by default for `.df()`.
 - **`experiment.arena(*, play=... | play_many=..., agents=..., measure=None, config=..., games=..., base_seed=0, environment=None)`**
-  binds the game and an `etude.Environment` (default `etude.environment(<play's module>)`)
+  binds the game and an `etude.Environment` (default `etude.environment(play)`)
   to the experiment. `config` defaults to the default instance of `play`'s
   `Match[Rules]` annotation. The arena lists storage once and updates its
   in-memory index as it plays, so repeated calls do not re-list storage.

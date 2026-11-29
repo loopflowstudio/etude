@@ -12,7 +12,6 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
 from etude.cache import Content
 from etude.checkpoints import CheckpointRecord
@@ -58,6 +57,7 @@ def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> No
     named = EvalJob(play=play, vs=Code(name="fair"), games=1, name="comparison")
     assert isinstance(named.tournament, Benchmark)
     assert named.recorded("experiment").tournament.name == "comparison"
+    assert named.tournament.environment == environment(play)
 
 
 def test_short_eval_job_sets_process_variables_and_names_self_play() -> None:
@@ -69,7 +69,7 @@ def test_short_eval_job_sets_process_variables_and_names_self_play() -> None:
     (spec,) = evaluation_group(lowered).evaluations
     benchmark = spec.definition
     assert isinstance(benchmark, Benchmark)
-    assert benchmark.environment == environment(play.__module__)
+    assert benchmark.environment == environment("tests.eval.games")
     (seating,) = benchmark.seatings
     assert seating.name == "self"
     model = checkpoint("model")
@@ -105,13 +105,13 @@ def test_explicit_eval_job_sets_game_environment_on_the_benchmark() -> None:
         (spec,) = evaluation_group(lowered).evaluations
         assert spec.definition.environment == given
         assert lowered.environment == (process_variables or ())
-    with pytest.raises(LauncherError, match="tournament= already sets"):
+    with pytest.raises(LauncherError, match="tournament= already sets the name and seatings"):
         EvalJob(play=play, tournament=benchmark, base_seed=0)
 
-    with pytest.raises(ValidationError, match="environment"):
-        EvalJob.model_validate(
-            {"play": play, "vs": CheckpointSlot(), "games": 1, "environment": given}
-        )
+    for form in ({"vs": CheckpointSlot(), "games": 1}, {"tournament": benchmark}):
+        with pytest.raises(LauncherError, match="environment= sets process variables") as refused:
+            EvalJob.model_validate({"play": play, "environment": given, **form})
+        assert refused.value.fix is not None and "Benchmark(environment=...)" in refused.value.fix
 
 
 TRAIN = """

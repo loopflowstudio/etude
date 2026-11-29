@@ -26,6 +26,8 @@ Play code can use `await forward.one(observation)` and
 `await forward.batch(array)` to receive a single result directly.
 `vs=etude.CheckpointSlot()` creates a seating named `self`. Keep an explicit
 `tournament=` for custom seating names or a custom game environment.
+Use `etude.environment(play)` to keep the short benchmark's environment when
+expanding it to an explicit `Benchmark`.
 Use `environment=` on the job to set process variables.
 
 ## Local training and evaluation from Python

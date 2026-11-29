@@ -377,7 +377,7 @@ class Code(Record):
         data = _versioned(data)
         if not isinstance(data, dict) or (function := data.get("fn")) is None:
             return data
-        if "config" in data:
+        if data.get("config") is not None:
             raise LauncherError(
                 "Code(fn=) cannot take config", fix="use Code(config=...) with Agents(build=)"
             )

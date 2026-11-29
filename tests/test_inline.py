@@ -174,34 +174,52 @@ def test_a_short_eval_graduates_to_explicit_seating_and_reuses_matches(
 
     experiment.train(train, TrainingConfig())
     file = tmp_path / "graduation.py"
-    imports = """\
-import etude
-from tests.test_inline import ONE, Rules, load_value, play
+    declarations = """\
+from collections.abc import Sequence
 
-def eval_jobs(state):
+import etude
+from tests.test_inline import ONE, Rules, load_value
+
+async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
+    value = int(str(await agents[0].one(None)))
+    return {"scores": [{"seat": 0, "won": value == 2}]}
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     agents = etude.Agents(load=load_value)
 """
     file.write_text(
-        imports
+        declarations
         + """\
     return etude.EvalJob(play=play, agents=agents, checkpoints=state.checkpoints,
-                         vs=ONE, games=1, repo=None)
+                         vs=ONE, games=2, repo=None)
 """
     )
     assert main(["eval", str(file)]) == 0
-    assert "1 played" in capsys.readouterr().out
+    assert "2 played" in capsys.readouterr().out
+    script_play = cast(Play, runpy.run_path(str(file), run_name="__main__")["play"])
+    candidate = experiment.state().checkpoints[0]
+    arena = experiment.arena(
+        play=script_play, agents=etude.Agents(load=load_value), games=2, measure=MEASURE
+    )
+    assert arena.score(candidate, vs=ONE) == etude.MatchScore(
+        value=1, interval=(1, 1), matches=2, played=0, reused=2
+    )
     explicit = """\
-    seating = etude.Seating(name="one", players=(etude.CheckpointSlot(), ONE), games=2{config})
-    benchmark = etude.Benchmark(name="graduation", environment=etude.environment(play.__module__),
+    seating = etude.Seating(name="one", players=(etude.CheckpointSlot(), ONE), games={games}{config})
+    benchmark = etude.Benchmark(name="graduation", environment=etude.environment(play),
                                 seatings=(seating,))
     return etude.EvalJob(play=play, agents=agents, checkpoints=state.checkpoints,
                          tournament=benchmark, repo=None)
 """
-    file.write_text(imports + explicit.format(config=""))
+    file.write_text(declarations + explicit.format(games=2, config=""))
     assert main(["eval", str(file)]) == 1
     assert "seating_conflict: seating 'one' differs in config" in capsys.readouterr().err
 
-    file.write_text(imports + explicit.format(config=", config=Rules()"))
+    file.write_text(declarations + explicit.format(games=2, config=", config=Rules()"))
+    assert main(["eval", str(file)]) == 0
+    assert "eval graduation: nothing to play" in capsys.readouterr().out
+
+    file.write_text(declarations + explicit.format(games=3, config=", config=Rules()"))
     assert main(["eval", str(file)]) == 0
     assert "1 new, 0 running, 0 failed, 1 played" in capsys.readouterr().out
 
@@ -423,7 +441,7 @@ def eval_jobs(state):
     seating = etude.Seating(name="fixed", players=(ONE, ZERO), games={games},
                            config=InterruptRules(marker=Path({str(tmp_path / "interrupted")!r})))
     benchmark = etude.Benchmark(name="interrupt",
-                                environment=etude.environment(play_with_interrupt.__module__),
+                                environment=etude.environment(play_with_interrupt),
                                 seatings=(seating,))
     return etude.EvalJob(play=play_with_interrupt, tournament=benchmark, repo=None)
 
@@ -524,7 +542,7 @@ def test_arena_names_available_score_columns_and_reuses_the_results(
 def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    env = etude.environment(__name__)
+    env = etude.environment(play)
     benchmark = etude.Benchmark(
         name="already_played",
         environment=env,

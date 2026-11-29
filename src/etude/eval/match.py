@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from pydantic import BaseModel
 
+from etude.call import Function
 from etude.eval.records import (
     Environment,
     as_config,
@@ -20,10 +21,12 @@ KIND = "evaluation"
 
 
 def environment(
-    name: str,
+    name: str | Callable[..., object],
     *,
     files: Sequence[Path | str] = (),
     config: Mapping[str, object] | BaseModel | None = None,
 ) -> Environment:
-    """What matches are played in: its defining files, hashed like code, and its config."""
+    """Describe where matches play, using a name or a game function's import module."""
+    if callable(name):
+        name = Function.named(name).module
     return Environment(name=name, files=digest_files(files), config=as_config(config))

@@ -9,6 +9,7 @@ from random import Random
 import numpy as np
 import pytest
 
+from etude.errors import LauncherError
 from etude.eval.agents import Forward
 from etude.eval.batching import _Batches
 from etude.eval.bus import ForwardOutcome
@@ -144,7 +145,9 @@ async def play_inline_code(match: Match, agents: Sequence[Forward]) -> Tables:
 
 
 def test_inline_code_is_portable_and_plays_without_an_inference_bus(tmp_path: Path) -> None:
-    inline = Code(name="one", fn=echo)
+    inline = Code(name="one", fn=echo, config=None)
+    with pytest.raises(LauncherError, match=r"Code\(fn=\) cannot take config"):
+        Code(name="one", fn=echo, config={})
     stored = Code.model_validate_json(inline.model_dump_json())
     assert stored.fn is None
     assert inline == stored == Code(name="one") and inline.key == stored.key

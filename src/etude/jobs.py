@@ -60,6 +60,7 @@ from etude.eval.records import (
     Code,
     Composition,
     Config,
+    Environment,
     Line,
     Match,
     Opponent,
@@ -715,11 +716,17 @@ class EvalJob(Job):
         value = {
             key: item for key, item in value.items() if item is not None or key not in optional
         }
+        if isinstance(value.get("environment"), Environment):
+            raise LauncherError(
+                "EvalJob environment= sets process variables",
+                fix="set the game environment on Benchmark(environment=...) or "
+                "RoundRobin(environment=...) and pass it as tournament=",
+            )
         if value.get("tournament") is not None:
             if short & value.keys():
                 raise LauncherError(
-                    "tournament= already sets the game environment and seatings",
-                    fix="put the game environment and seating options on the tournament",
+                    "tournament= already sets the name and seatings",
+                    fix="put the name and seating options on the tournament",
                 )
             return validate(value)._validate_evaluation()
         opponents = value.get("vs")
@@ -734,7 +741,7 @@ class EvalJob(Job):
         config = TypeAdapter(BaseModel | Mapping[str, object] | None).validate_python(
             value.get("config")
         )
-        function = Function.named(game)
+        world = environment(game)
         name = value.get("name")
         selected: tuple[Opponent, ...] = (
             tuple(opponents)
@@ -749,9 +756,7 @@ class EvalJob(Job):
         )
         options = {key: item for key, item in value.items() if key not in short}
         if name is not None:
-            options["tournament"] = Benchmark(
-                name=name, environment=environment(function.module), seatings=seatings
-            )
+            options["tournament"] = Benchmark(name=name, environment=world, seatings=seatings)
         job = validate(options)
         if name is None:
             job._seatings = seatings
@@ -815,10 +820,10 @@ class EvalJob(Job):
             refs = (_input_checkpoint(self.checkpoint),)
         tournament = self.tournament
         if tournament is None:
-            module = Function.named(self._game()).module
+            world = environment(self._game())
             tournament = Benchmark(
-                name=experiment or module.rsplit(".", 1)[-1],
-                environment=environment(module),
+                name=experiment or world.name.rsplit(".", 1)[-1],
+                environment=world,
                 seatings=self._seatings,
             )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))

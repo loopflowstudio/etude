@@ -60,11 +60,12 @@ uv run etude report experiment.py --open
   `etude.EvalJob(play=..., agents=..., checkpoints=state.checkpoints, vs=..., games=...)`
   for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
   to share an environment across evaluations or include the game's source files in its
-  identity. When expanding a short job that took the defaults from `Match[Rules]`,
-  set `etude.Seating(..., config=Rules())` and keep the tournament name, environment,
-  seating name, players and base seed to reuse completed matches. Use the original
-  config if the short job supplied one. `vs=etude.CheckpointSlot()` creates a
-  `self` seating. Ctrl-C during `etude eval` exits 75 and keeps completed matches.
+  identity. When expanding a short job, use `etude.environment(play)` and keep
+  the tournament name, seating name, players and base seed to reuse completed
+  matches. Set `etude.Seating(..., config=Rules())` if the short job took its
+  defaults from `Match[Rules]`, or pass the config the short job supplied.
+  `vs=etude.CheckpointSlot()` creates a `self` seating. Ctrl-C during `etude eval`
+  exits 75 and keeps completed matches.
   Game functions, loaders, `Code(fn=...)` baselines, `build` hooks and player wrapper records
   must be importable top-level definitions in a `.py` module. Put
   `load(checkpoint)` and heavy model-library imports (such as `torch`) in a
