@@ -1,12 +1,14 @@
 """Game results without the parent evaluation process or its storage machinery."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from etude.eval.records import Config, Environment
+from pydantic import BaseModel, JsonValue
+
+from etude.eval.records import Config, Environment, Match
 from etude.records import Record
 
-__all__ = ("Tables", "Row", "Value", "Result")
+__all__ = ("Tables", "Row", "Value", "Result", "Emit")
 
 
 type Value = bool | int | float | str | None
@@ -27,6 +29,11 @@ class Result:
     tables: Tables = field(default_factory=dict)
     blobs: Sequence[bytes] = ()
     execution: Config = field(default_factory=dict)
+
+
+type Emit[C: BaseModel | Mapping[str, JsonValue]] = Callable[
+    [Match[C], Tables | Result | Exception], None
+]
 
 
 class EvalResult(Record):

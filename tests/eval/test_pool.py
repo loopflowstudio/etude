@@ -1,0 +1,400 @@
+"""Check bucket routing and retained results through real eval processes."""
+
+from __future__ import annotations
+
+import os
+import signal
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from pydantic import BaseModel
+
+from etude.call import Function
+from etude.checkpoints import CheckpointRef
+from etude.controller.check import check_file
+from etude.errors import EtudeError, RetryRequested
+from etude.eval import pool
+from etude.eval.match import environment
+from etude.eval.records import (
+    Benchmark,
+    CheckpointPlayer,
+    Code,
+    Config,
+    Match,
+    Seating,
+    checkpoint_player,
+)
+from etude.eval.result import Emit
+from etude.eval.schedule import Batch, Router, Scheduled, bucket_matches
+from etude.eval.tournament import evaluating
+from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, evaluation_group, hold_group
+from etude.records import ArtifactRef
+
+_WORLD = environment("routed")
+_PLAY = Function(module=__name__, name="play_batch")
+_BASELINE = Code(name="baseline")
+_LOADED: set[str] = set()
+
+
+def _checkpoint(name: str) -> CheckpointPlayer:
+    return checkpoint_player(
+        CheckpointRef(address=name, artifact=ArtifactRef(uri=f"/{name}", sha256="1" * 64))
+    )
+
+
+def _matches(groups: Sequence[tuple[Sequence[str], int]]) -> list[Match]:
+    return [
+        Match(players=(*(_checkpoint(key) for key in keys), _BASELINE), index=index)
+        for keys, size in groups
+        for index in range(size)
+    ]
+
+
+def _router(matches: Sequence[Match], workers: int, *, batched: bool) -> Router:
+    return Router(
+        bucket_matches((_PLAY, batched, _WORLD.identity, Scheduled(0, match)) for match in matches),
+        workers,
+    )
+
+
+@dataclass
+class _Routed:
+    loads: int
+    sizes: list[int]
+    initially_idle: bool
+    idled_while_owned: bool
+
+
+def _route(router: Router, workers: int) -> _Routed:
+    slots: dict[int, tuple[int, Batch]] = {}
+    held: dict[int, set[str]] = defaultdict(set)
+    result = _Routed(0, [], False, False)
+    now = 0
+    while router.buckets or slots:
+        for index in range(workers):
+            if index in slots:
+                continue
+            if (batch := router.take(index)) is None:
+                result.idled_while_owned |= bool(router.buckets)
+                continue
+            keys = batch.key.checkpoints
+            result.loads += len(keys - held[index])
+            held[index].update(keys)
+            size = len(batch.matches)
+            result.sizes.append(size)
+            # Give the slots different speeds to exercise competing finish orders.
+            slots[index] = (now + size * 10 + index, batch)
+        if now == 0:
+            result.initially_idle = len(slots) < workers
+        if slots:
+            index = min(slots, key=lambda slot: slots[slot][0])
+            now, _ = slots.pop(index)
+            router.finish(index)
+    return result
+
+
+@pytest.mark.parametrize(
+    ("sizes", "workers", "loads", "waves"),
+    [
+        ((2, 2, 2), 2, 3, [2, 2, 2]),
+        ((32, 32, 32), 2, 3, [32, 32, 32]),
+        ((64, 64, 64, 64), 4, 4, [64] * 4),
+        ((128, 128, 128, 128), 2, 4, [128] * 4),
+        ((180, 170), 2, 2, [170, 180]),
+        ((512,), 4, 4, [64] * 8),
+    ],
+)
+def test_router_plans_checkpoint_ownership_and_waves(
+    sizes: tuple[int, ...], workers: int, loads: int, waves: list[int]
+) -> None:
+    matches = _matches([((f"c{index}",), size) for index, size in enumerate(sizes)])
+    routed = _route(_router(matches, workers, batched=True), workers)
+    assert routed.loads == loads
+    assert sorted(routed.sizes) == waves
+    assert not routed.initially_idle
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_router_never_steals_balanced_owned_buckets(batched: bool) -> None:
+    matches = _matches([((f"c{index}",), 128) for index in range(4)])
+    routed = _route(_router(matches, 2, batched=batched), 2)
+    assert routed.loads == 4
+    assert routed.sizes == ([128] * 4 if batched else [1] * 512)
+    # An owned single-match bucket remains visible while a peer drains it.
+    assert routed.idled_while_owned is not batched
+
+
+def test_router_accounts_for_peers_when_selecting_checkpoint_sets() -> None:
+    matches = _matches([(("c1", "c2"), 4), (("c1", "c3"), 4), (("c4", "c5"), 4)])
+    routed = _route(_router(matches, 2, batched=True), 2)
+    assert routed.loads == 5
+
+
+def test_a_dominant_bucket_is_shared_without_starving_smaller_buckets() -> None:
+    matches = _matches([(("large",), 10_000), (("a",), 10), (("b",), 10), (("c",), 10)])
+    routed = _route(_router(matches, 4, batched=True), 4)
+    assert routed.loads == 7
+    assert Counter(routed.sizes) == {10: 3, 1254: 7, 1222: 1}
+    assert not routed.initially_idle and not routed.idled_while_owned
+
+
+def test_router_waits_for_owned_bucket_and_releases_it_after_a_crash() -> None:
+    matches = _matches([(("a",), 2), (("b",), 2), (("c",), 2)])
+    router = _router(matches, 2, batched=False)
+    first, second = router.take(0), router.take(1)
+    assert first is not None and first.key.checkpoints == {"a"}
+    assert second is not None and second.key.checkpoints == {"b"}
+    router.finish(0)
+    for expected in ("a", "c", "c"):
+        batch = router.take(0)
+        assert batch is not None and batch.key.checkpoints == {expected}
+        router.finish(0)
+    assert router.take(0) is None
+    router.release(1)
+    resumed = router.take(0)
+    assert resumed is not None and resumed.key.checkpoints == {"b"}
+    assert router.pending == 0
+
+
+def test_same_match_key_in_two_tournaments_gets_separate_batches() -> None:
+    a, b = _matches([(("a",), 2)])
+    buckets = bucket_matches(
+        (_PLAY, True, _WORLD.identity, Scheduled(index, match))
+        for index, match in enumerate((a, a, b))
+    )
+    router = Router(buckets, 1)
+    first = router.take(0)
+    assert first is not None and [each.tournament for each in first.matches] == [0, 2]
+    router.finish(0)
+    second = router.take(0)
+    assert second is not None and [each.tournament for each in second.matches] == [1]
+
+
+def play_batch(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
+    for match in matches:
+        player = match.players[0]
+        assert isinstance(player, CheckpointPlayer) and match.index is not None
+        key = player.checkpoint.key
+        if key not in _LOADED:
+            _LOADED.add(key)
+            with Path(os.environ["EVAL_TEST_LOADS"]).open("a") as log:
+                log.write(f"{key} {os.getpid()}\n")
+        if key == "a" and match.index == 1:
+            if os.environ.get("EVAL_TEST_CRASH") == "signal":
+                os.kill(os.getpid(), signal.SIGKILL)
+            if os.environ.get("EVAL_TEST_CRASH") == "zero":
+                os._exit(0)
+        emit(
+            match.model_copy(),
+            {"scores": [{"seat": 0, "workers": int(os.environ["ETUDE_EVAL_WORKERS"]), "score": 1}]},
+        )
+
+
+@pytest.mark.parametrize(("workers", "crash", "completed"), [(2, "zero", 3), (1, "signal", 1)])
+def test_a_crash_preserves_emitted_matches_and_retries_only_unplayed_ones(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: int,
+    crash: str,
+    completed: int,
+) -> None:
+    log = tmp_path / "loads.txt"
+    monkeypatch.setenv("EVAL_TEST_LOADS", str(log))
+    monkeypatch.setenv("EVAL_TEST_CRASH", crash)
+    matches = _matches([(("a",), 3), (("b",), 2)])
+    with evaluating(
+        _WORLD, experiment="routed", matches=matches, run="panel", directory=tmp_path
+    ) as run:
+        with pytest.raises(RetryRequested, match=r"eval worker 0 crashed .*\(a\)"):
+            run.play_batch(play_batch, workers=workers)
+        # Read the actual sealed blocks before closing and reopening the run.
+        recorded = run._stored()
+        assert len(recorded) == len(matches)
+        assert sum(record.state == "done" for record in recorded.values()) == completed
+        assert all(record.retry == (record.state == "failed") for record in recorded.values())
+        assert recorded[matches[0].key].state == "done"
+
+    monkeypatch.delenv("EVAL_TEST_CRASH")
+    with evaluating(
+        _WORLD, experiment="routed", matches=matches, run="panel", directory=tmp_path, resume=True
+    ) as run:
+        result = run.play_batch(play_batch, workers=workers)
+        assert (result.played, result.skipped) == (len(matches) - completed, completed)
+        assert all(record.state == "done" for record in run._stored().values())
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_worker_overrides_are_honored_despite_a_small_memory_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    log = tmp_path / "loads.txt"
+    monkeypatch.setenv("EVAL_TEST_LOADS", str(log))
+    monkeypatch.setenv("ETUDE_EVAL_WORKERS", "1" if explicit else "2")
+    monkeypatch.setattr(pool, "memory_bytes", lambda: 4 * 1024**3)
+    monkeypatch.setattr(pool, "available_cpus", lambda: 2)
+    monkeypatch.setattr(pool, "detect_accelerator", lambda: "metal")
+    matches = _matches([(("a",), 2), (("b",), 2), (("c",), 2)])
+    with evaluating(
+        _WORLD, experiment="routed", matches=matches, run="panel", directory=tmp_path
+    ) as run:
+        assert run.play_batch(play_batch, workers=2 if explicit else None).played == 6
+    loaded = [line.split() for line in log.read_text().splitlines()]
+    assert Counter(key for key, _ in loaded) == {"a": 1, "b": 1, "c": 1}
+    assert len({pid for _, pid in loaded}) == 2
+
+
+class Deal(BaseModel):
+    score: int = 7
+
+
+def _batched_rules(matches: Sequence[Match[Deal]], emit: Emit[Deal], *, slots: int = 64) -> None:
+    for match in matches:
+        emit(match, {"scores": [{"seat": 0, "score": match.config.score + slots}]})
+
+
+def test_batch_accepts_a_typed_match_and_optional_keyword(tmp_path: Path) -> None:
+    matches = [Match(players=(_BASELINE,), config={"score": 3})]
+    with evaluating(
+        _WORLD, experiment="routed", matches=matches, run="panel", directory=tmp_path
+    ) as run:
+        assert run.play_batch(_batched_rules, workers=1).played == 1
+
+
+def _returns_early(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
+    emit(matches[0], {"scores": [{"seat": 0, "score": 1}]})
+
+
+def test_a_batch_returning_early_fails_only_missing_matches(tmp_path: Path) -> None:
+    matches = _matches([(("a",), 2)])
+    with evaluating(
+        _WORLD, experiment="routed", matches=matches, run="panel", directory=tmp_path
+    ) as run:
+        with pytest.raises(EtudeError, match="1 matches un-emitted"):
+            run.play_batch(_returns_early, workers=1)
+        recorded = run._stored()
+        assert recorded[matches[0].key].state == "done"
+        assert recorded[matches[1].key].state == "failed"
+        assert not recorded[matches[1].key].retry
+
+
+def _tuple_deals(matches: tuple[Match[Deal], ...], emit: Emit[Deal]) -> None:
+    assert isinstance(matches, tuple) and len({match.key for match in matches}) == len(matches)
+    for match in matches:
+        emit(match.model_copy(), {"scores": [{"seat": 0, "score": match.config.score}]})
+
+
+def test_defaulted_configs_keep_distinct_tickets_and_calls(tmp_path: Path) -> None:
+    matches = [Match(players=(_BASELINE,), config=config) for config in ({}, {"score": 7})]
+    with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
+        assert run.play_batch(_tuple_deals, workers=1).played == 2
+        assert set(run._stored()) == {match.key for match in matches}
+
+
+def _refuse_first(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
+    for index, match in enumerate(matches):
+        emit(match, {} if not index else {"scores": [{"seat": 0, "score": 1}]})
+
+
+def test_terminal_refusal_stops_accepting_outcomes_already_in_flight(tmp_path: Path) -> None:
+    matches = _matches([(("a",), 3)])
+    with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
+        with pytest.raises(EtudeError, match="match_has_no_rows"):
+            run.play_batch(_refuse_first, workers=1)
+        records = run._stored()
+        assert set(records) == {matches[0].key}
+        assert records[matches[0].key].state == "failed"
+
+
+def _request_stop(match: Match[Config]) -> dict[str, list[dict[str, int]]]:
+    Path(os.environ["ETUDE_STOP_FILE"]).touch()
+    return {"scores": [{"seat": 0, "score": 1}]}
+
+
+def test_stop_drains_results_before_marking_unfinished_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_STOP_FILE", str(tmp_path / "stop"))
+    matches = _matches([((), 2)])
+    with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
+        with pytest.raises(RetryRequested, match="evaluation stopped"):
+            run.play(_request_stop, workers=1)
+        recorded = run._stored()
+        assert recorded[matches[0].key].state == "done"
+        assert recorded[matches[1].key].retry
+
+
+def test_lowered_tournaments_share_a_pool_and_resume(tmp_path: Path) -> None:
+    jobs = [
+        EvalJob(
+            tournament=Benchmark(
+                name=f"panel-{score}",
+                environment=_WORLD,
+                seatings=(
+                    Seating(
+                        name="plain",
+                        players=(_BASELINE, Code(name="other")),
+                        config={"score": score},
+                        games=2,
+                    ),
+                ),
+            ),
+            play_batch=_batched_rules,
+            workers=1,
+            repo=None,
+        )
+        for score in (3, 5)
+    ]
+    specs = tuple(
+        evaluation_group(job.lower(ExperimentState(experiment="routed"))).evaluations[0]
+        for job in jobs
+    )
+    group = EvalGroup(evaluations=specs)
+    assert [result.played for result in hold_group(group, directory=tmp_path)] == [2, 2]
+    assert [result.skipped for result in hold_group(group, directory=tmp_path)] == [2, 2]
+    # A 0.5.0 queued job retains its matches while dropping the retired controls.
+    snapshot = {**specs[0].model_dump(mode="json"), "agents": {"max_batch": 4}, "streaming": True}
+    del snapshot["batch"], snapshot["workers"]
+    restored = Evaluation.model_validate(snapshot)
+    assert restored.matches == specs[0].matches and not restored.batch and restored.workers is None
+    assert "batch" not in restored.model_dump() and "workers" not in restored.model_dump()
+
+
+def test_released_async_play_is_refused_offline_with_its_new_signature(tmp_path: Path) -> None:
+    file = tmp_path / "legacy_eval.py"
+    file.write_text(
+        """from etude.eval.match import environment
+from etude.eval.records import Benchmark, Code, Match, Seating
+from etude.eval.result import Tables
+from etude.jobs import EvalJob, ExperimentState
+
+async def play(match: Match, agents: list[object]) -> Tables:
+    return {}
+
+def eval_jobs(state: ExperimentState) -> EvalJob:
+    panel = Benchmark(
+        name="legacy",
+        environment=environment("legacy"),
+        seatings=(Seating(name="one", players=(Code(name="one"), Code(name="two")), games=1),),
+    )
+    return EvalJob(tournament=panel, play=play, max_hours=1)
+"""
+    )
+    outcome = check_file(file)
+    assert not outcome.ok
+    assert outcome.issues[0].fix == "def play(match: Match[Rules]) -> Tables:"
+
+
+def test_removed_agents_import_has_a_fix_in_offline_check(tmp_path: Path) -> None:
+    file = tmp_path / "legacy_agents.py"
+    file.write_text("from etude.jobs import Agents\n")
+    outcome = check_file(file)
+    assert not outcome.ok
+    assert outcome.issues[0].fix is not None
+    assert "def play(match: Match[Rules])" in outcome.issues[0].fix
+    assert (
+        "def play_batch(matches: Sequence[Match[Rules]], emit: Emit[Rules])"
+        in outcome.issues[0].fix
+    )

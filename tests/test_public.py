@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude.jobs": tuple(
-        "TrainingJob EvalJob Agents ExperimentState continue_from TrainingRunSummary "
+        "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()
     ),
     "etude.experiment": ("observe",),
@@ -26,14 +26,12 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.stopping": ("Stopped",),
     "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
-    "etude.eval.agents": ("Forward", "ModelForward", "ForwardError"),
-    "etude.eval.game": ("MatchStream",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose Benchmark RoundRobin Seating Seat Earlier "
+        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
         "Fraction At Final Aligned Match Environment Player Rollup".split()
     ),
     "etude.eval.match": ("environment",),
-    "etude.eval.result": tuple("Tables Row Value Result".split()),
+    "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
     "etude.eval.tournament": tuple("evaluating scores ScorePoint Scores".split()),
     "etude.eval.query": tuple("statsdb read_blobs estimate compare Estimate Comparison".split()),
     "etude.report": tuple(

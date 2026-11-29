@@ -1,6 +1,6 @@
 """A live evaluation run: match validation, staging, rollups and outcome publication.
 
-EvalRun owns match execution, game processes and its local DuckDB connection
+EvalRun owns result storage and its local DuckDB connection
 until finish. Result is the playing code's returned data; EvalResult counts
 what play completed. Tournament scheduling lives in eval.tournament.
 """
@@ -8,7 +8,6 @@ what play completed. Tournament scheduling lives in eval.tournament.
 from __future__ import annotations
 
 import inspect
-import multiprocessing
 import os
 import secrets
 import signal
@@ -17,20 +16,17 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cached_property
 from hashlib import sha256
-from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Literal, NoReturn
 
 from etude.call import Function
 from etude.errors import EtudeError, RetryRequested, explain, sanitize
-from etude.eval.agents import AgentProcess, ForwardError, LoaderImportError, running_agents
 from etude.eval.block import (
     Block,
     Staging,
@@ -40,23 +36,7 @@ from etude.eval.block import (
     seal_abandoned,
     stage,
 )
-from etude.eval.game import (
-    GAME_IMPORT_FIX,
-    Assign,
-    GameEnd,
-    GameReport,
-    Grant,
-    InferenceFailure,
-    Outcome,
-    Play,
-    PlayMany,
-    Stop,
-    StreamEnd,
-    Take,
-    _match_type,
-    run_game_process,
-)
-from etude.eval.loader import AgentLoader
+from etude.eval.pool import Terminated, play_pool
 from etude.eval.records import (
     ADDED,
     COLUMN_TYPES,
@@ -69,13 +49,12 @@ from etude.eval.records import (
     Rollup,
     as_config,
     outcomes,
-    player_checkpoints,
 )
-from etude.eval.resources import Resources, TournamentQueue, place, resources, seconds_left
 from etude.eval.result import EvalResult as EvalResult
 from etude.eval.result import Result as Result
 from etude.eval.result import Row
 from etude.eval.result import Tables as Tables
+from etude.eval.worker import Fault, Outcome, Play, PlayBatch, _match_type
 from etude.records import RunCounters, RunWriter, Tally
 from etude.run import Declared, Run, StorageDestination, report_progress
 from etude.stopping import Stopped
@@ -84,7 +63,6 @@ from etude.storage import DirectoryStorage, Storage, run_prefix
 if TYPE_CHECKING:
     import duckdb
 
-    from etude.jobs import Agents
 
 # Etude's own tables, which `etude.eval.query.statsdb` keeps beside the author's.
 ETUDE_TABLES = (
@@ -151,32 +129,27 @@ class EvalRun(Run):
         )
         self._report.write()
 
-    def play(
-        self,
-        play: Play,
-        *,
-        agents: Agents | None = None,
-    ) -> EvalResult:
-        """Play selected matches with constructed seats, skipping durable results on resume."""
-        return self._play(play, agents, streaming=False)
+    def play(self, play: Play, *, workers: int | None = None) -> EvalResult:
+        """Play selected matches, skipping durable results on resume."""
+        return self._play(play, workers=workers, batch=False)
 
-    def play_many(self, play_many: PlayMany, *, agents: Agents | None = None) -> EvalResult:
-        """Play selected matches with a streaming generator that owns its slots."""
-        return self._play(play_many, agents, streaming=True)
+    def play_batch(self, play_batch: PlayBatch, *, workers: int | None = None) -> EvalResult:
+        """Play homogeneous batches and store each outcome as it is emitted."""
+        return self._play(play_batch, workers=workers, batch=True)
 
-    def _play(self, play: Play | PlayMany, agents: Agents | None, *, streaming: bool) -> EvalResult:
-        _match_type(play, streaming=streaming)
+    def _play(self, play: Play | PlayBatch, *, workers: int | None, batch: bool) -> EvalResult:
+        if workers is not None and workers < 1:
+            raise EtudeError("eval_workers_must_be_positive", 422)
+        _match_type(play, batch=batch)
         authored = inspect.unwrap(play)
-        function = Function(module=authored.__module__, name=authored.__qualname__)
-        definition = agents.plain(None) if agents is not None else AgentLoader()
-        tournament = Playing(
-            run=self,
-            play=function,
-            tournament=self.name,
-            agent_loader=definition,
-            streaming=streaming,
-        )
-        (result,) = play_together((tournament,), artifacts=self.files.root / "artifacts" / "agents")
+        module = authored.__module__
+        checkout = None
+        if module == "__main__":
+            file = Path(inspect.getfile(authored)).resolve()
+            module, checkout = file.stem, str(file.parent)
+        function = Function(module=module, name=authored.__qualname__)
+        tournament = Playing(run=self, play=function, tournament=self.name, batch=batch)
+        (result,) = play_together((tournament,), workers=workers, checkout=checkout)
         if isinstance(result, (EtudeError, RetryRequested)):
             raise result
         return result
@@ -244,9 +217,7 @@ class EvalRun(Run):
     def _record_failure(
         self, scheduled: Sequence[Match], error: BaseException
     ) -> EtudeError | RetryRequested:
-        if isinstance(error, ForwardError):
-            detail = str(error)
-        elif isinstance(error, subprocess.SubprocessError):
+        if isinstance(error, subprocess.SubprocessError):
             detail = explain(error)
         else:
             detail = f"{type(error).__name__}: {error}"
@@ -503,10 +474,6 @@ class _Report:
         self.written = time.monotonic()
 
 
-class Terminated(RetryRequested):
-    """An eval run stopped on request, SIGTERM, or an approaching deadline."""
-
-
 @contextmanager
 def _terminable() -> Iterator[None]:
     """Turn SIGTERM into `Terminated` while matches are played, on the main thread only."""
@@ -524,65 +491,23 @@ def _terminable() -> Iterator[None]:
         signal.signal(signal.SIGTERM, before)
 
 
-@dataclass(eq=False)
+@dataclass
 class Playing:
-    """A live tournament, its remaining grants and its retained outcomes."""
+    """Accept and record one tournament's results and remember its first failure."""
 
     run: EvalRun
     play: Function
     tournament: str
-    agent_loader: AgentLoader
-    streaming: bool = False
-    pending: deque[Match] = field(init=False)
+    batch: bool
     skipped: int = field(init=False)
     played: int = 0
     failure: EtudeError | RetryRequested | None = None
+    aborted: bool = False
 
     def __post_init__(self) -> None:
-        self.pending = deque(m for m in self.run.matches if m.key not in self.run.done)
-        self.skipped = len(self.run.matches) - len(self.pending)
+        self.skipped = sum(match.key in self.run.done for match in self.run.matches)
 
-    @cached_property
-    def match_bytes(self) -> int | None:
-        """Largest pending match's checkpoint footprint at placement, or None for code-only play."""
-        if self.agent_loader.load is None:
-            return None
-        largest = None
-        for match in self.pending:
-            sizes: dict[str, int] = {}
-            for player in match.players:
-                for checkpoint in player_checkpoints(player):
-                    key = checkpoint.key
-                    sizes[key] = max(sizes.get(key, 0), checkpoint.artifact.size_bytes or 0)
-            if sizes:
-                largest = max(largest or 0, sum(sizes.values()))
-        return largest
-
-    @property
-    def uses_checkpoints(self) -> bool:
-        return self.match_bytes is not None
-
-    def queue(self, held: tuple[int, ...] = ()) -> TournamentQueue:
-        return TournamentQueue(
-            len(self.pending),
-            streaming=self.streaming,
-            uses_checkpoints=self.uses_checkpoints,
-            held=held,
-        )
-
-    def grant(self, count: int, *, peers: tuple[int, ...], held: int = 0) -> tuple[Match, ...]:
-        """Grant up to the stream's share of unfinished matches."""
-        count = min(
-            count, self.queue(peers).available_share(self.agent_loader.max_batch, held=held)
-        )
-        granted: list[Match] = []
-        while self.pending and len(granted) < count:
-            match = self.pending.popleft()
-            if match.key not in self.run._failed and match.key not in self.run.done:
-                granted.append(match)
-        return tuple(granted)
-
-    def _remember_failure(
+    def remember_failure(
         self, error: EtudeError | RetryRequested, *, terminal: bool = False
     ) -> None:
         if self.failure is None or (
@@ -591,57 +516,45 @@ class Playing:
         ):
             self.failure = error
 
-    def fail_checkpoint(self, failure: ForwardError) -> None:
-        affected = [
-            match
-            for match in self.run.matches
-            if match.key not in self.run.done
-            and match.key not in self.run._failed
-            and any(
-                checkpoint.key == failure.checkpoint
-                for player in match.players
-                for checkpoint in player_checkpoints(player)
-            )
-        ]
-        if not affected:
-            return
-        self._remember_failure(self.run._record_failure(affected, failure))
-        self.pending = deque(match for match in self.pending if match.key not in self.run._failed)
+    def retry_matches(self, matches: Iterable[Match], error: RetryRequested) -> bool:
+        affected = not self.aborted and self.run.fail_pending(error, matches)
+        if affected:
+            self.remember_failure(error)
+        return affected
 
-    def fail_matches(
-        self, matches: Sequence[Match], error: BaseException, *, terminal: bool = False
-    ) -> bool:
-        """Fail unfinished matches and return whether any failure was recorded."""
-        if isinstance(error, RetryRequested):
-            raise error
+    def fail_matches(self, matches: Sequence[Match], fault: Fault, *, code: str) -> None:
+        if self.aborted:
+            return
+        if fault.retry:
+            self.retry_matches(matches, RetryRequested(fault.detail))
+            return
         affected = [
             match
             for match in matches
             if match.key not in self.run._failed and match.key not in self.run.done
         ]
         if affected:
-            self._remember_failure(self.run._record_failure(affected, error), terminal=terminal)
-        if terminal:
-            self.pending.clear()
-        return bool(affected)
+            for match in affected:
+                self.run._stage_failure(match, fault.detail)
+            self.run._seal()
+            self.aborted = fault.refused
+            self.remember_failure(
+                EtudeError(code, 500, detail=fault.detail, fix=fault.fix), terminal=fault.refused
+            )
 
     def accept(self, match: Match, outcome: Outcome, started: float) -> None:
-        if match.key in self.run._failed:
+        if self.aborted or match.key in self.run._failed:
             return
-        if outcome.error is not None:
-            self.fail_matches((match,), outcome.error, terminal=outcome.refused)
+        if isinstance(outcome.result, Fault):
+            self.fail_matches((match,), outcome.result, code="match_failed")
             return
         try:
-            if outcome.result is None:
-                self.run.fail(
-                    match, RuntimeError("game process returned neither a result nor an error")
-                )
             self.run._store_played(match, outcome.result, outcome.seconds)
         except EtudeError as error:
             if error.code != "match_failed":
                 raise
-            self._remember_failure(error, terminal=True)
-            self.pending.clear()
+            self.remember_failure(error, terminal=True)
+            self.aborted = True
             return
         self.played += 1
         print(
@@ -652,461 +565,23 @@ class Playing:
         )
 
 
-@dataclass
-class _GameStream:
-    playing: Playing
-    held: dict[str, Match] = field(default_factory=dict)
-    received_matches: bool = False
-
-    def restore(self) -> None:
-        self.playing.pending.extendleft(reversed(self.held.values()))
-
-
-@dataclass
-class _GameProcess:
-    process: multiprocessing.context.SpawnProcess
-    pipe: Connection
-    can_use_checkpoints: bool
-    stream: _GameStream | None = None
-    served: list[Playing] = field(default_factory=list)
-    stopping: bool = False
-    done: bool = False
-
-
 def play_together(
-    plays: Sequence[Playing],
-    *,
-    artifacts: Path,
-    checkout: str | None = None,
+    plays: Sequence[Playing], *, workers: int | None = None, checkout: str | None = None
 ) -> tuple[EvalResult | EtudeError | RetryRequested, ...]:
-    """Run all pending tournament queues under one placement."""
-    pending = tuple(each for each in plays if each.pending)
-    failed_owner: tuple[Playing, ...] = ()
-    agents = pending[0].agent_loader if pending else AgentLoader()
-    if any(each.agent_loader != agents for each in pending):
-        raise EtudeError("incompatible_eval_agents", 422)
-    started = time.monotonic()
-    failed_checkpoints: set[str] = set()
-
-    def apply_inference_failures(failures: Sequence[InferenceFailure]) -> None:
-        # An inference retry interrupts the group before accepting any accompanying outcome.
-        retry = next((failure for failure in failures if isinstance(failure, RetryRequested)), None)
-        if retry is not None:
-            raise retry
-        for failure in failures:
-            if not isinstance(failure, ForwardError) or failure.checkpoint in failed_checkpoints:
-                continue
-            failed_checkpoints.add(failure.checkpoint)
-            for each in plays:
-                each.fail_checkpoint(failure)
-
-    def run_pending(owned: Resources) -> None:
-        nonlocal failed_owner
-        if any(each.run.should_stop for each in pending):
-            raise Terminated("evaluation stopped before its execution deadline")
-        stopping = False
-        warned_imports = False
-        placement = place(
-            [each.queue() for each in pending],
-            loader=agents,
-            match_bytes=max(each.match_bytes or 0 for each in pending),
-        )
-        queues = pending
-        live: list[_GameProcess] = []
-
-        def fail_loader(error: LoaderImportError) -> None:
-            nonlocal placement, queues
-            if placement.bus is None:
-                return  # A peer already reported the loader failure.
-            refusal = EtudeError("eval_startup_failed", 500, detail=str(error))
-            refusal.__cause__ = error
-            held: Counter[Playing] = Counter()
-            for child in live:
-                if child.stream is not None:
-                    held[child.stream.playing] += len(child.stream.held)
-            for each in queues:
-                if each.uses_checkpoints and (each.pending or held[each]):
-                    each._remember_failure(refusal)
-                    each.pending.clear()
-            queues = tuple(each for each in queues if not each.uses_checkpoints)
-            placement = place(
-                [
-                    TournamentQueue(len(each.pending) + held[each], streaming=each.streaming)
-                    for each in queues
-                ],
-                loader=agents,
-            )
-
-        with ExitStack() as agent_lifetime:
-            agent_process: AgentProcess | None = None
-            if placement.bus == "socket":
-                try:
-                    agent_process = agent_lifetime.enter_context(
-                        running_agents(agents, checkout, owned, placement)
-                    )
-                except LoaderImportError as error:
-                    fail_loader(error)
-                    if not queues:
-                        return
-            agent_address = agent_process.address if agent_process is not None else None
-
-            def record_report(child: _GameProcess, report: GameReport) -> None:
-                nonlocal warned_imports
-                name = f"game-{report.pid}.json"
-                try:
-                    DirectoryStorage(owned.artifacts).put(name, report.model_dump_json().encode())
-                except OSError as error:
-                    raise RetryRequested(f"game report {name} could not be retained") from error
-                checkpoint_streams = [each for each in child.served if each.uses_checkpoints]
-                if not warned_imports and checkpoint_streams:
-                    warning = report.imports.warning(
-                        count_limit=placement.bus == "socket"
-                        and any(not each.streaming for each in checkpoint_streams)
-                    )
-                    if warning:
-                        print(f"etude: {warning}; {GAME_IMPORT_FIX}", file=sys.stderr, flush=True)
-                        warned_imports = True
-
-            context = multiprocessing.get_context("spawn")
-            grant_error: tuple[_GameProcess, OSError] | None = None
-
-            def spawn_one(*, can_use_checkpoints: bool) -> _GameProcess:
-                bus = placement.bus if can_use_checkpoints else None
-                threads = placement.code_threads
-                if bus is not None:
-                    threads = placement.inference_threads if bus == "local" else 1
-                parent, child_pipe = context.Pipe()
-                process = context.Process(
-                    target=run_game_process,
-                    args=(child_pipe, owned),
-                    kwargs={
-                        "threads": threads,
-                        "agents": agent_address if bus == "socket" else None,
-                        "checkout": checkout,
-                        "build": agents.build,
-                        "load": agents.load if bus == "local" else None,
-                        "checkpoint_bytes": placement.checkpoint_bytes if bus == "local" else 0,
-                        "max_batch": agents.max_batch,
-                    },
-                )
-                try:
-                    process.start()
-                except BaseException:
-                    parent.close()
-                    raise
-                finally:
-                    child_pipe.close()
-                return _GameProcess(
-                    process=process, pipe=parent, can_use_checkpoints=can_use_checkpoints
-                )
-
-            def attribute_failure(child: _GameProcess) -> None:
-                nonlocal failed_owner
-                failed_owner = (
-                    (child.stream.playing,) if child.stream is not None else tuple(child.served)
-                )
-
-            def send(child: _GameProcess, message: Assign | Stop) -> None:
-                try:
-                    child.pipe.send(message)
-                except (OSError, EOFError) as error:
-                    attribute_failure(child)
-                    raise RetryRequested(
-                        "game process exited before returning its match"
-                    ) from error
-
-            def stop_idle(children: Iterable[_GameProcess]) -> None:
-                for child in children:
-                    send(child, Stop())
-                    child.stopping = True
-
-            def assign_ready() -> list[Assign]:
-                nonlocal stopping
-                idle = [
-                    child
-                    for child in live
-                    if child.stream is None and not child.stopping and not child.pipe.closed
-                ]
-                # Replanning can lower the cap while existing children finish.
-                spawnable = max(0, placement.processes - len(live))
-                available = spawnable + len(idle)
-                if not available:
-                    return []
-                if stopping or not any(each.pending for each in queues):
-                    stop_idle(idle)
-                    return []
-                idle_checkpoint = deque(child for child in idle if child.can_use_checkpoints)
-                idle_code = deque(child for child in idle if not child.can_use_checkpoints)
-                checkpoint_spawns = min(
-                    spawnable,
-                    max(
-                        0,
-                        placement.checkpoint_processes
-                        - sum(child.can_use_checkpoints for child in live),
-                    ),
-                )
-                held_by_queue: dict[Playing, list[int]] = {}
-                for child in live:
-                    if child.stream is not None:
-                        held_by_queue.setdefault(child.stream.playing, []).append(
-                            len(child.stream.held)
-                        )
-                demand = [each.queue(tuple(held_by_queue.get(each, ()))) for each in queues]
-                assignments = placement.assignments(
-                    demand,
-                    agents.max_batch,
-                    available=available,
-                    checkpoint_slots=len(idle_checkpoint) + checkpoint_spawns,
-                )
-                specs: dict[int, Assign] = {}
-                for index, count in Counter(assignments).items():
-                    each = queues[index]
-                    if each.run.should_stop:
-                        stopping = True
-                        stop_idle(idle)
-                        return []
-                    specs[index] = Assign(
-                        tournament=each.tournament,
-                        function=each.play,
-                        streaming=each.streaming,
-                        target_matches=demand[index].available_share(
-                            agents.max_batch, starting=count
-                        ),
-                        uses_checkpoints=each.uses_checkpoints,
-                    )
-                # Reserve compatible idle children before code-only streams reuse them.
-                for index in sorted(
-                    assignments, key=lambda index: not specs[index].uses_checkpoints
-                ):
-                    needs_checkpoints = specs[index].uses_checkpoints
-                    ready = idle_checkpoint if needs_checkpoints else idle_code or idle_checkpoint
-                    if ready:
-                        child = ready.popleft()
-                    else:
-                        # Keep enough children eligible for checkpoint work even when
-                        # a code-only stream takes the first assignment on that slot.
-                        can_use_checkpoints = needs_checkpoints or (
-                            len(live) + checkpoint_spawns == placement.processes
-                        )
-                        child = spawn_one(can_use_checkpoints=can_use_checkpoints)
-                        checkpoint_spawns -= can_use_checkpoints
-                        live.append(child)
-                    send(child, specs[index])
-                    child.stream = _GameStream(playing=queues[index])
-                    child.served.append(queues[index])
-                return list(specs.values())
-
-            def fail_stream(
-                stream: _GameStream, error: BaseException, *, startup_failed: bool = False
-            ) -> None:
-                each = stream.playing
-                checkpoint_failed = (
-                    isinstance(error, ForwardError) and error.checkpoint in failed_checkpoints
-                )
-                recorded = each.fail_matches(
-                    list(stream.held.values()), error, terminal=not checkpoint_failed
-                )
-                if not recorded and not checkpoint_failed:
-                    if each.failure is not None and stream.held:
-                        return  # These matches already carry their checkpoint failure.
-                    code = "eval_startup_failed" if startup_failed else "eval_stream_failed"
-                    failure = EtudeError(
-                        code, 500, detail=str(error) if startup_failed else explain(error)
-                    )
-                    failure.__cause__ = error
-                    each._remember_failure(failure, terminal=True)
-
-            def handle_message(child: _GameProcess, message: object) -> None:
-                nonlocal stopping, grant_error
-                stream = child.stream
-                if isinstance(message, GameEnd):
-                    record_report(child, message.report)
-                    if isinstance(message.error, RetryRequested):
-                        raise message.error
-                    apply_inference_failures(message.inference_failures)
-                    if message.error is not None:
-                        if stream is not None:
-                            fail_stream(stream, message.error)
-                            child.stream = None
-                        else:
-                            for each in child.served:
-                                each._remember_failure(
-                                    EtudeError(
-                                        "eval_stream_failed", 500, detail=explain(message.error)
-                                    )
-                                )
-                    child.done = True
-                    child.pipe.close()
-                    return
-                if stream is None:
-                    raise TypeError(f"unexpected {type(message).__name__} without a stream")
-                each = stream.playing
-                if isinstance(message, Take):
-                    if not stopping and each.pending and each.run.should_stop:
-                        stopping = True
-                    granted: tuple[Match, ...] = ()
-                    if not stopping and grant_error is None and message.count > 0 and each.pending:
-                        peers = tuple(
-                            len(active.held)
-                            for peer in live
-                            if peer is not child
-                            and (active := peer.stream) is not None
-                            and active.playing is each
-                        )
-                        granted = each.grant(message.count, peers=peers, held=len(stream.held))
-                        stream.held.update((match.key, match) for match in granted)
-                        stream.received_matches |= bool(granted)
-                    try:
-                        child.pipe.send(
-                            Grant(
-                                matches=granted,
-                                drained=stopping or grant_error is not None or not each.pending,
-                            )
-                        )
-                    except OSError as error:
-                        if grant_error is None:
-                            grant_error = (child, error)
-                        child.pipe.close()
-                elif isinstance(message, Outcome):
-                    held = stream.held
-                    # A retry during acceptance still belongs to this grant.
-                    if isinstance(message.error, RetryRequested):
-                        raise message.error
-                    apply_inference_failures(message.inference_failures)
-                    each.accept(held[message.match_key], message, started)
-                    del held[message.match_key]
-                elif isinstance(message, StreamEnd):
-                    apply_inference_failures(message.inference_failures)
-                    if message.startup_failed and isinstance(message.error, LoaderImportError):
-                        fail_loader(message.error)
-                    elif message.error is not None:
-                        fail_stream(
-                            stream,
-                            message.error,
-                            startup_failed=message.startup_failed or not stream.received_matches,
-                        )
-                    elif stream.held:
-                        fail_stream(
-                            stream,
-                            RuntimeError("play_many returned without yielding its held matches"),
-                        )
-                    elif each.streaming and not stopping and each.pending:
-                        fail_stream(
-                            stream,
-                            RuntimeError("play_many returned before taking all pending matches"),
-                        )
-                    child.stream = None
-                else:
-                    raise TypeError(f"unexpected game message {type(message).__name__}")
-
-            def receive(child: _GameProcess) -> object:
-                try:
-                    message = child.pipe.recv()
-                except (EOFError, OSError):
-                    child.pipe.close()
-                else:
-                    try:
-                        handle_message(child, message)
-                    except RetryRequested:
-                        attribute_failure(child)
-                        raise
-                    return message
-                return None
-
-            try:
-                initial = assign_ready()
-                description = placement.describe(
-                    [each.tournament for each in queues if each.uses_checkpoints],
-                    play_targets={spec.target_matches for spec in initial if not spec.streaming},
-                    stream_targets={spec.target_matches for spec in initial if spec.streaming},
-                )
-                if description is not None:
-                    print(description, file=sys.stderr, flush=True)
-                while live:
-                    left = seconds_left()
-                    allowance = (
-                        None
-                        if left is None
-                        else max(0.0, left - max(each.run._slowest for each in pending))
-                    )
-                    handles: list[Connection | int] = []
-                    for child in live:
-                        if not child.pipe.closed:
-                            handles.append(child.pipe)
-                        handles.append(child.process.sentinel)
-                    if agent_process is not None:
-                        handles.append(agent_process.process.sentinel)
-                    ready = set(wait(handles, timeout=allowance))
-                    if agent_process is not None:
-                        agent_process.check()
-                        if agent_process.process.sentinel in ready:
-                            raise RetryRequested("agent process exited before games finished")
-                    if not ready:
-                        raise RetryRequested("evaluation deadline reached before a match completed")
-                    for child in live:
-                        if not child.pipe.closed and child.pipe in ready:
-                            while not child.pipe.closed and child.pipe.poll():
-                                if isinstance(receive(child), Take):
-                                    break
-                    exited = [child for child in live if child.process.sentinel in ready]
-                    # Retain buffered outcomes before reporting a game process crash.
-                    for child in exited:
-                        while not child.pipe.closed and child.pipe.poll():
-                            receive(child)
-                    if grant_error is not None:
-                        child, cause = grant_error
-                        attribute_failure(child)
-                        raise RetryRequested(
-                            "game process exited before receiving its match grant"
-                        ) from cause
-                    for child in exited:
-                        child.process.join()
-                        if not child.done or child.process.exitcode != 0:
-                            attribute_failure(child)
-                            raise RetryRequested("game process exited before returning its match")
-                        live.remove(child)
-                        child.process.close()
-                        child.pipe.close()
-                    assign_ready()
-            except RetryRequested:
-                # Keep unreturned grants eligible for retry after the children are reaped.
-                for child in live:
-                    if child.stream is not None:
-                        child.stream.restore()
-                raise
-            finally:
-                for child in live:
-                    if child.process.is_alive():
-                        child.process.terminate()
-                for child in live:
-                    # A native forward can ignore SIGTERM; escalate as for the shared agent.
-                    remaining = seconds_left()
-                    child.process.join(timeout=2.0 if remaining is None else min(remaining, 2.0))
-                    if child.process.is_alive():
-                        child.process.kill()
-                        child.process.join()
-                    child.process.close()
-                    child.pipe.close()
-            if agent_process is not None:
-                agent_process.check()
-            if stopping:
-                raise Terminated("evaluation stopped before its execution deadline")
-
+    """Run compatible tournaments together and return results in declaration order."""
     try:
-        if pending:
-            with _terminable(), resources(artifacts) as owned:
-                run_pending(owned)
+        with _terminable():
+            play_pool(plays, workers=workers, checkout=checkout)
     except RetryRequested as error:
-        affected = False
-        for each in plays:
-            if each.run.fail_pending(error, each.pending):
-                each.failure = error
-                affected = True
-            each.pending.clear()
-        if not isinstance(error, Terminated):
-            for each in failed_owner or (() if affected else pending):
-                if each.failure is None:
-                    each.failure = error
+        affected = [each.retry_matches(each.run.matches, error) for each in plays]
+        if isinstance(error, Terminated):
+            raise
+        if (
+            plays
+            and not any(affected)
+            and not any(isinstance(each.failure, RetryRequested) for each in plays)
+        ):
+            plays[0].remember_failure(error)
     finally:
         for each in plays:
             each.run._report.failed += each.run.failed

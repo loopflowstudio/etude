@@ -285,21 +285,22 @@ settings (a CPU-only host or an explicit `workers=`), one pool serves both.
 
 **Homogeneous bucket routing.** Pending matches across all tournaments in the
 group are grouped into buckets keyed by
-`(function, batch_mode, environment, checkpoint_set)`. When a worker becomes
-a lane starts, Etude plans each bucket once from the lane's total and `K`
+`(function, batch_mode, environment, checkpoint_set)`. At the start of a
+lane, Etude plans each bucket once from the lane's total and `K`
 (`fair = ceil(total / K)`). A checkpoint bucket is owned by the first worker
-that takes it, and no other worker loads its checkpoints, unless the lane has
+that takes it, and no other worker takes its matches, unless the lane has
 fewer buckets than workers or the bucket exceeds `fair` by more than 64
 matches; such a bucket, and every code-only bucket, is shared in waves (`fair`
 when `fair <= 64`, else `ceil(fair / 2)`; with fewer buckets than workers, its
 own share of `K` sized the same way). An owned `play_batch` bucket is
 dispatched whole. `play` buckets dispatch one match per assignment. An idle
 worker takes the eligible bucket with the fewest cold checkpoints, avoiding
-buckets a peer is draining or whose checkpoints a peer holds warm. With
-balanced checkpoint buckets and at least `K` of them, each checkpoint loads in
-exactly one worker, so a worker may idle while the last bucket finishes. Each lane prints one stderr summary line naming `K`,
-device, sizing reason (`default`, `workers=`, `ETUDE_EVAL_WORKERS`, or
-`memory`), bucket count and match count.
+buckets a peer is draining or whose checkpoints a peer holds warm. Balanced
+buckets with disjoint checkpoint sets load each checkpoint in one worker when
+there are at least `K` buckets. A worker may idle while the last owned bucket
+finishes. Overlapping sets can require duplicate loads. Each lane prints one
+stderr summary line naming `K`, device, sizing reason (`default`, `workers=`,
+`ETUDE_EVAL_WORKERS`, or `memory`), bucket count and match count.
 
 ## Results and retry
 
