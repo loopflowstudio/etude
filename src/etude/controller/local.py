@@ -29,7 +29,7 @@ from etude.call import changed_config, config_type
 from etude.controller.declarations import format_known_run, read_training_jobs, select_runs
 from etude.controller.experiment import Experiment, read_experiment
 from etude.deadline import remaining
-from etude.errors import EtudeError, LauncherError, SourceLocation
+from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
@@ -57,6 +57,7 @@ def train(
     json_output: bool = False,
     given: Sequence[str] = (),
     complete: bool = False,
+    directory: Path | None = None,
 ) -> int:
     """Train the selected jobs' seeds here, stopping the selection after a saved stop.
 
@@ -73,8 +74,9 @@ def train(
     file = definition.file
     assert file is not None
     label = definition.name
+    base = directory if directory is not None else default_root()
     if definition.training is not None:
-        state = observe(default_root(), label, retained=() if complete else None)
+        state = observe(base, label, retained=() if complete else None)
         requests = read_training_jobs(
             file,
             given,
@@ -88,6 +90,7 @@ def train(
         with TemporaryDirectory(prefix="etude-inputs-") as folder:
             prepared: list[_Training | _Finished] = []
             refusals: list[str] = []
+            failed = False
             for request in requests:
                 assert request.id is not None  # read_training_jobs addresses every run
                 try:
@@ -98,12 +101,15 @@ def train(
                             file=sys.stderr if json_output else sys.stdout,
                         )
                         print_view(prior.address, file=sys.stderr if json_output else sys.stdout)
-                        if complete and prior.state != "finished":
-                            return 75 if prior.state in {"running", "stopped"} else 1
+                        if complete:
+                            if prior.state in {"running", "stopped"}:
+                                return 75
+                            failed |= prior.state != "finished"
                         continue
                     identity = (prior.stored_address if prior else None) or request.id
-                    directory = Path(folder) / "runs" / request.id
+                    inputs = Path(folder) / "runs" / request.id
                     attempt = _prepare(
+                        base,
                         file,
                         load_job_function(request.job, current=True),
                         label=request.job.experiment or label,  # a job may name its own
@@ -117,10 +123,10 @@ def train(
                         seconds=seconds,
                         known=prior is not None,
                         environment=request.job.environment,
-                        inputs_directory=directory,
+                        inputs_directory=inputs,
                     )
                     if isinstance(attempt, _Training):
-                        _place_inputs(request.job.inputs, directory, Path(folder) / "artifacts")
+                        _place_inputs(request.job.inputs, inputs, Path(folder) / "artifacts", base)
                     prepared.append(attempt)
                 except (EtudeError, LauncherError, ValueError, TypeError) as error:
                     if len(requests) == 1:
@@ -128,7 +134,7 @@ def train(
                     refusals.append(f"{request.id}: {error}")
             if refusals:
                 raise EtudeError("selection_refused", detail="\n".join(refusals))
-            return _train_each(prepared, json_output=json_output)
+            return _train_each(prepared, json_output=json_output, complete=complete) or int(failed)
     if job not in (None, file.stem) or seed not in (None, 0):
         raise ValueError(
             "select the file's sole job and seed 0; define training_jobs() for other jobs or seeds"
@@ -140,7 +146,7 @@ def train(
             at=SourceLocation(file, 1),
         )
     if complete:
-        prior_recipe = observe(default_root(), label, retained=())
+        prior_recipe = observe(base, label, retained=())
         for prior_run in prior_recipe.runs:
             if prior_run.address == label:
                 print(f"{label}  {prior_run.state}", flush=True)
@@ -150,6 +156,7 @@ def train(
     return _train_each(
         [
             _prepare(
+                base,
                 file,
                 definition.train,
                 label=label,
@@ -164,10 +171,12 @@ def train(
             )
         ],
         json_output=json_output,
+        complete=complete,
     )
 
 
 def _prepare(
+    base: Path,
     file: Path,
     recipe: Callable[..., object],
     *,
@@ -189,7 +198,6 @@ def _prepare(
     A known run that stored nothing here (a launch cancelled or lost before its
     first save) has no attempt to resume, so `resume` starts its first one.
     """
-    base = default_root()
     root = run_directory(base, label, identity)[1]
     prior = RunFiles(root).run_file()
     kind = config_type(recipe)
@@ -268,12 +276,15 @@ class _Training:
     seconds: float | None
 
 
-def _train_each(attempts: list[_Training | _Finished], *, json_output: bool) -> int:
-    """Train the checked runs in order, ending at the first saved stop."""
+def _train_each(attempts: list[_Training | _Finished], *, json_output: bool, complete: bool) -> int:
+    """End at a saved stop; an experiment run can continue after a recipe fails."""
+    failed = False
     for attempt in attempts:
         if isinstance(attempt, _Training):
-            if _train(attempt, json_output=json_output):
+            status = _train(attempt, json_output=json_output, complete=complete)
+            if status == 75:
                 return 75
+            failed |= status != 0
             continue
         finished = f"finished at {attempt.position}"
         if len(attempts) == 1:
@@ -284,15 +295,16 @@ def _train_each(attempts: list[_Training | _Finished], *, json_output: bool) -> 
         print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
         if json_output:
             _print_outcome(attempt.address, attempt.experiment, stopped=False)
-    return 0
+    return int(failed)
 
 
-def _train(attempt: _Training, *, json_output: bool) -> bool:
-    """Call the recipe as one attempt; true when it stopped after saving."""
+def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
+    """Call one recipe and restore its environment before reporting a failure."""
     values = dict(attempt.values)
     if (seconds := remaining(attempt.seconds)) is not None:
         values["ETUDE_DEADLINE"] = datetime.fromtimestamp(time.time() + seconds, UTC).isoformat()
     stopped = False
+    failure: str | None = None
     with _attempt(values):
         if not json_output:
             print(attempt.address, flush=True)
@@ -302,12 +314,20 @@ def _train(attempt: _Training, *, json_output: bool) -> bool:
                 attempt.recipe(attempt.settings)
         except Stopped:
             stopped = True
+        except Exception as error:  # noqa: BLE001 - the recipe is authored code
+            if not complete:
+                raise
+            failure = explain(error)
+    if failure is not None:
+        remaining()
+        print(f"{attempt.address} failed: {sanitize(failure)}", file=sys.stderr, flush=True)
+        return 1
     if json_output:
         _print_outcome(attempt.address, attempt.experiment, stopped=stopped)
-    return stopped
+    return 75 if stopped else 0
 
 
-def _place_inputs(inputs: tuple[Input, ...], directory: Path, artifacts: Path) -> None:
+def _place_inputs(inputs: tuple[Input, ...], directory: Path, artifacts: Path, base: Path) -> None:
     """Verify each distinct input once per pass and link the run's names to it."""
     directory.mkdir(parents=True)
     for given in inputs:
@@ -318,7 +338,7 @@ def _place_inputs(inputs: tuple[Input, ...], directory: Path, artifacts: Path) -
                     "input_not_located",
                     detail=f"{given.name}: bucket key {given.key!r}; give uri or run for local training",
                 )
-            uri = DirectoryStorage(default_root()).uri(f"{given.run}/{given.key}")
+            uri = DirectoryStorage(base).uri(f"{given.run}/{given.key}")
         content = Content(sha256=given.sha256, size_bytes=given.size_bytes)
         path = artifacts / content.name
         try:

@@ -71,7 +71,7 @@ def test_run_trains_and_evaluates_without_a_launcher(
 ) -> None:
     home = tmp_path / "fresh"
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.setenv("ETUDE_SOURCE", "s3://does-not-exist/offline")
+    monkeypatch.setenv("ETUDE_STORAGE", "s3://does-not-exist/offline")
     prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
     assert main(["run", str(prototype)]) == 0
     out = capsys.readouterr().out
@@ -98,6 +98,73 @@ def test_run_plays_an_eval_only_file(
     output = capsys.readouterr().out
     assert "1 played" in output
     assert (Path(output.split("report: ")[-1].strip())).is_file()
+
+
+def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "fresh"
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    monkeypatch.setenv("ETUDE_STORAGE", "some-named-bucket")
+    monkeypatch.setenv("TEST_SECRET", "fixture-sensitive-value")
+    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
+    file = tmp_path / "local_seeds.py"
+    file.write_text(
+        prototype.read_text()
+        .replace("seeds=(0,)", "seeds=(0, 1)")
+        .replace(
+            "        counts = run.resume",
+            "        if run.seed == 0:\n"
+            '            raise RuntimeError("fixture-sensitive-value")\n'
+            "        counts = run.resume",
+        )
+    )
+    records = tmp_path / "all records"
+    args = ["run", str(file), "--source", records.as_uri()]
+    assert main(args) == 1
+    output = capsys.readouterr()
+    assert "local_seeds/coin@0 failed: RuntimeError: [redacted]" in output.err
+    assert "fixture-sensitive-value" not in output.err
+    assert "4 played" in output.out
+    assert (records / "local_seeds/coin@0/run.json").is_file()
+    assert (records / "local_seeds/coin@1/run.json").is_file()
+    assert (records / "reports/local_seeds.html").is_file()
+    assert not (home / "track").exists()
+    assert not launcher_file(home).exists()
+    assert main(args) == 1
+    assert "eval prediction: nothing to play" in capsys.readouterr().out
+
+
+def test_local_training_rejects_a_bucket_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("R2_ACCOUNT_ID", raising=False)
+    file = tmp_path / "local.py"
+    file.write_text(FILE)
+    assert main(["run", str(file), "--source", "r2://bucket/prefix"]) == 2
+    assert "local training needs a directory" in capsys.readouterr().err
+
+
+def test_local_saved_stop_leaves_later_seeds_and_eval_unstarted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prototype = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
+    file = tmp_path / "local_stop.py"
+    file.write_text(
+        prototype.read_text()
+        .replace("seeds=(0,)", "seeds=(0, 1)")
+        .replace(
+            "        counts = run.resume",
+            "        from etude.stopping import Stopped\n"
+            "        raise Stopped()\n"
+            "        counts = run.resume",
+        )
+    )
+    assert main(["run", str(file)]) == 75
+    out = capsys.readouterr().out
+    assert "local_stop/coin@0" in out
+    assert "local_stop/coin@1" not in out
+    assert "eval prediction:" not in out
 
 
 def test_local_run_cannot_detach(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -135,6 +202,41 @@ def test_configured_detach_submits_once_and_wait_finishes_the_rental(
     assert main(["wait", "--experiment", "attached"]) == 0
     assert all(row.status.rental_ended for row in b.scheduler.standing("attached"))
     assert len(b.scheduler.standing("attached")) == 2
+
+
+def test_configured_rental_uses_its_storage_and_sets_a_first_ceiling_only_on_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    records = {b.scheduler.storages()[0].uri: DirectoryStorage(tmp_path / "delivery")}
+    monkeypatch.setattr("etude.controller.complete.storage_from_uri", records.__getitem__)
+    monkeypatch.setenv("ETUDE_STORAGE", "r2://unrelated/bucket")
+    command = ["run", *args[:-2], "--max-usd", "1"]
+    assert main([*command, "--quote"]) == 0
+    assert "would launch" in capsys.readouterr().out
+    assert b.scheduler.limit("attached") is None
+    b.service.refuse = 1
+    assert main(command) == 1
+    assert "no capacity" in capsys.readouterr().err
+    assert b.scheduler.standing("attached") == ()
+    assert b.scheduler.limit("attached") is None
+
+    assert main([*command, "--detach"]) == 75
+    (reattach,) = [
+        line.removeprefix("continue with ")
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("continue with ")
+    ]
+    assert shlex.split(reattach) == ["etude", *command]
+    assert (limit := b.scheduler.limit("attached")) is not None
+    assert limit.max_usd == limit.committed_usd == 1
+    assert main([*command[:-1], "2"]) == 1
+    assert "differs from the stored spending limit" in capsys.readouterr().err
+    assert (unchanged := b.scheduler.limit("attached")) is not None
+    assert unchanged.max_usd == limit.max_usd
+    assert unchanged.set_at == limit.set_at
+    assert b.service.creates == 2
+    assert main(["wait", "--experiment", "attached"]) == 0
 
 
 @pytest.mark.parametrize("attached", [True, False], ids=["run", "launch-wait"])
@@ -280,6 +382,7 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
+    args[-1] = str(tmp_path / "records with spaces")
     observe, logs = b.service.observe, b.service.logs
     b.service.outcome = lambda work: "failed"
 
@@ -300,13 +403,27 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
 
     monkeypatch.setattr(b.service, "observe", before_job_started)
     monkeypatch.setattr(b.service, "logs", logs_without_job)
-    assert main(["run", *args]) == 1
-    (run,) = b.scheduler.standing("attached")
+    assert main(["run", *args, "--experiment", "study", "--seeds", "1"]) == 1
+    (run,) = b.scheduler.standing("study")
     assert run.status.rental_ended
     output = capsys.readouterr().out
-    assert "attached/base@0 | bootstrap | startup" in output
-    assert "attached/base@0 | worker | startup" in output
-    assert f"etude launch {args[0]} --rent l4 --job base --seed 0 --resume" in output
+    assert "study/base@0 | bootstrap | startup" in output
+    assert "study/base@0 | worker | startup" in output
+    (resume,) = [line for line in output.splitlines() if line.startswith("etude launch ")]
+    assert shlex.split(resume) == [
+        "etude",
+        "launch",
+        *args,
+        "--experiment",
+        "study",
+        "--job",
+        "base",
+        "--seed",
+        "0",
+        "--resume",
+        "--seeds",
+        "1",
+    ]
 
 
 @dataclass(frozen=True)
@@ -325,7 +442,7 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
     file.write_text(FILE.partition("def eval_jobs")[0])
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.setenv("ETUDE_SOURCE", "s3://bucket/prefix")
+    monkeypatch.setenv("ETUDE_STORAGE", "s3://bucket/prefix")
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
@@ -676,7 +793,7 @@ def test_gpu_reuses_named_storage_and_matched_on_demand(
     assert main(["provider", "set", "aws", "--kind", "ec2", "--storage", "saved"]) == 0
     assert main(["ondemand", "add", "existing", "--provider", "aws", "--gpu", "L4"]) == 0
     capsys.readouterr()
-    monkeypatch.delenv("ETUDE_SOURCE")
+    monkeypatch.delenv("ETUDE_STORAGE")
     path = launcher_file(automatic.home)
     files = (path, path.with_name(path.name + "-wal"))
     before = {file: file.read_bytes() for file in files if file.exists()}

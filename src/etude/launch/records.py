@@ -691,23 +691,24 @@ class ExperimentCeiling(Record):
         return ask == 0 or committed + ask <= self.max_usd
 
 
-def initial_ceiling(
-    experiment: str, requested: Decimal | None, stored: ExperimentCeiling | None
-) -> Decimal:
-    """The ceiling for automatic rentals. Only explicit limit commands may change it."""
+def check_ceiling(
+    experiment: str,
+    requested: Decimal | None,
+    stored: ExperimentCeiling | None,
+    *,
+    required: bool = False,
+) -> None:
+    """Accept a first or equal ceiling. Only explicit limit commands may change it."""
     command = f"etude limit set {experiment} --max-usd D"
-    if stored is not None:
-        if requested is not None and requested != stored.max_usd:
-            raise LauncherError(
-                f"{experiment}: --max-usd differs from the stored spending limit; run {command}"
-            )
-        return stored.max_usd
-    if requested is None:
+    if stored is not None and requested is not None and requested != stored.max_usd:
+        raise LauncherError(
+            f"{experiment}: --max-usd differs from the stored spending limit; run {command}"
+        )
+    if stored is None and requested is None and required:
         raise LauncherError(
             f"{experiment}: renting with --gpu requires a spending limit\n"
             f"fix: pass --max-usd D or run {command}"
         )
-    return requested
 
 
 class ExperimentLimit(ExperimentCeiling):
@@ -761,6 +762,7 @@ class Launch(Record):
     target: Target | None = None  # absent from evidence written before experiment limits
     state: Literal["preparing", "admitting", "admitted", "failed"] = "preparing"
     expires_at: datetime | None = None
+    ceiling: ExperimentCeiling | None = None  # first ceiling proposed by this admission
 
     @property
     def pending(self) -> bool:

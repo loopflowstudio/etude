@@ -344,6 +344,36 @@ def test_abandoned_preparation_expires_and_fences_the_late_ssh_client(tmp_path: 
     assert other.limits()[0].reserved_usd == 0
 
 
+def test_a_first_ceiling_reserves_concurrently_and_survives_only_admission(tmp_path: Path) -> None:
+    b = bench(tmp_path)
+    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    run = _request("first")
+    launch = b.scheduler.prepare_launch((run,), rent="l4", max_usd=Decimal(1))
+    assert other.limit("ppo") is None
+    with pytest.raises(LauncherError, match="limited to"):
+        other.queue(_request("ordinary"), rent="l4")
+    with pytest.raises(LauncherError, match="differs from the pending spending limit"):
+        other.prepare_launch((_request("wider"),), rent="l4", max_usd=Decimal(2))
+    b.scheduler.fail_launch(launch.id, "source preparation failed")
+    assert other.limit("ppo") is None
+    assert other.submit((run,), None, "l4", queued=True, max_usd=Decimal(2)) == ("ppo/first",)
+    (limit,) = other.limits()
+    assert limit.max_usd == 2
+    assert limit.committed_usd == 1
+
+
+def test_an_explicit_ceiling_unset_during_preparation_is_not_restored(tmp_path: Path) -> None:
+    b = bench(tmp_path)
+    run = _request("first")
+    launch = b.scheduler.prepare_launch((run,), rent="l4", max_usd=Decimal(1))
+    b.scheduler.set_limit("ppo", Decimal(2))
+    b.scheduler.unset_limit("ppo")
+    assert b.scheduler.submit_launch(launch.id, launch.addressed((run,)), queued=True) == (
+        "ppo/first",
+    )
+    assert b.scheduler.limit("ppo") is None
+
+
 @pytest.mark.parametrize("historical", [False, True], ids=["expired", "predates-leases"])
 def test_abandoned_launch_logs_finish_after_retry_before_the_scheduler_sweeps(
     tmp_path: Path,
@@ -650,15 +680,17 @@ def test_unlimited_admission_and_limited_queries_use_bounded_reads(tmp_path: Pat
     count = Counting(b.store, b.service)
     with count.record():
         b.scheduler.queue(_request("queued"), rent="l4")
-    assert count.snapshot() == Counts(database=39)
+    assert count.snapshot() == Counts(database=40)
     lookup = query_plan(b.store, lambda: b.store.limit("ppo"))
     runs = query_plan(b.store, lambda: b.store.runs(experiment="ppo"))
     reservations = query_plan(b.store, lambda: b.store.reservations("ppo", b.clock()))
+    admission = query_plan(b.store, lambda: b.store._pending_ceiling("ppo", b.clock()))
     sweep = query_plan(b.store, lambda: b.store.expire_launches(b.clock))
     assert any("SEARCH experiment_limits USING INDEX" in step for step in lookup), lookup
     assert any("SEARCH r USING INDEX runs_experiment" in step for step in runs), runs
     for index in ("launches_reserving", "sessions_open_machines", "launch_acquisitions"):
         assert any(index in step for step in reservations), reservations
+        assert any(index in step for step in admission), admission
     assert sum("SEARCH l USING INDEX launches_reserving" in step for step in sweep) == 1, sweep
 
 

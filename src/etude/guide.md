@@ -6,7 +6,7 @@ Offline reference for experiment authors and coding agents.
 
 Save and commit the example below as `experiment.py` in a uv project with
 `etude-sdk[eval]` installed. Validate offline, run locally to iterate, then
-run the same file on a rented GPU with your bucket URI (`ETUDE_SOURCE`),
+run the same file on a rented GPU with your bucket URI (`ETUDE_STORAGE`),
 bucket credentials and a provider key in the environment.
 
 For local iteration on this computer:
@@ -21,7 +21,7 @@ To run the same file on a rented GPU (quote first, then run with a spending
 limit):
 
 ```sh
-export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude run experiment.py --gpu L4 --max-usd 5
 ```
@@ -40,12 +40,15 @@ uv run etude wait
   Pass `--source DIR` to count remaining work from local results.
 - `etude run` trains, evaluates and writes the report in one command. With no
   target flags it runs in process on this computer (with no database, keys,
-  git or network). With `--gpu NAME` it probes providers whose keys are set,
+  git or network). Pass `--source DIR` to choose where those records go.
+  With `--gpu NAME` it uses `ETUDE_STORAGE` unless you pass `--source`, probes
+  providers whose keys are set,
   rents the cheapest available, streams job output, queues eval as checkpoints
   land and waits for rented machines to be deleted. Add `--quote` to check
   prices without writing or renting, `--spot` for spot instances, `--provider
   KIND` to pin a provider, `--detach` to submit the first pass and exit, or
-  `--timeout SECONDS` to bound the wait.
+  `--timeout SECONDS` to bound the wait. Use `--max-usd` to set the first
+  spending ceiling on a successful launch with `--gpu`, `--rent` or `--pool`.
 - `etude train`, `etude eval` and `etude report` run those local steps
   individually.
 - `etude launch` starts what fits and queues the rest (`--quote` prices the

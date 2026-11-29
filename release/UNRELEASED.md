@@ -7,7 +7,7 @@ These notes help existing Etude users upgrade their experiments to the next rele
 ```sh
 uv run etude run examples/prototype.py --open
 
-export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude run experiment.py --gpu L4 --max-usd 2
 ```
@@ -23,6 +23,10 @@ changes, queues eval passes as checkpoints land, rewrites the report and waits
 until every rented machine reads `deleted`. `--rent NAME` and `--pool NAME` run
 the same loop against hand-configured targets.
 
+- **Records.** `--source DIR` puts local training, eval and the report in
+  one directory. A failed local seed leaves the remaining seeds and eval
+  eligible to run. The command reports the failure and exits `1` after the
+  pass. `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`.
 - **Observe first.** Re-running a finished experiment writes the report and
   exits `0` without calling any provider; re-running while runs are standing
   re-attaches without probing or renting.
@@ -34,11 +38,11 @@ the same loop against hand-configured targets.
   cancelling. Exit status `75` marks work still remaining (local saved stop,
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
 - **Initial spending limit on `run`.** `--gpu` requires an experiment spending
-  limit. When none is stored, `etude run --max-usd D` stores that initial
-  limit; when one is stored, an equal value is accepted and a different value
-  is refused with the `etude limit set` message. Shell permission rules gating
-  `etude limit set` must gate `etude run --max-usd` too. `launch` and `queue`
-  still refuse `--max-usd`.
+  limit. With `--gpu`, `--rent` or `--pool`, a successful admission can store a
+  first ceiling from `--max-usd D`. When a limit already exists, the flag accepts
+  an equal value. Changing the value requires `etude limit set`. Shell
+  permission rules gating `etude limit set` must gate `etude run --max-usd` too.
+  `launch` and `queue` still refuse `--max-usd`.
 - **Automatic initial database creation.** Any write command (`run` with a
   launched target, `limit set`, `storage add`, `provider set`, `ondemand add`,
   `pool add`, `launch`, `queue`) creates a missing `launcher.sqlite`

@@ -131,6 +131,28 @@ def training_jobs() -> list[TrainingJob]:
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 
+    attachment = [
+        "run",
+        str(file),
+        "--rent",
+        "l4",
+        "--source",
+        str(tmp_path / "tracking"),
+        "--experiment",
+        "rented",
+        "--max-usd",
+        "1",
+        "--detach",
+    ]
+    assert main(attachment) == 75
+    assert backend.scheduler.record("rented/base@0").launch.rent == "l4"
+    assert (rented := backend.scheduler.limit("rented")) is not None
+    assert rented.max_usd == rented.committed_usd == 1
+    assert backend.service.creates == 1
+    assert not launcher_file(local).exists()
+    backend.scheduler.cancel("rented/base@0")
+    assert backend.scheduler.wait("rented/base@0")[0].rental_ended
+
 
 @pytest.fixture(autouse=True)
 def _command_environment(command_python: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -393,6 +415,39 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     assert all(scheduler.record(id).launch.autorun for id in ids)
     assert all(scheduler.read(id).phase == "queued" for id in ids)
     assert not launcher_file(client).exists()
+
+
+def test_run_on_the_server_pool_sets_a_zero_ceiling_for_owned_work(
+    server: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    client, remote = server
+    path = tmp_path / "owned.py"
+    path.write_text("""from etude.jobs import TrainingJob
+from tests.launch.tasks import Command, RUNTIME, train_command
+
+def training_jobs() -> list[TrainingJob]:
+    return [TrainingJob(name="base", train=train_command, runtime=RUNTIME,
+                        config=Command(command="true"), repo=None, max_hours=1, max_usd=1)]
+""")
+    result = command(
+        "run",
+        str(path),
+        "--pool",
+        "server",
+        "--source",
+        str(remote / "track"),
+        "--max-usd",
+        "0",
+        "--detach",
+    )
+    assert result.returncode == 75, result.stderr
+    scheduler = _open(remote)
+    assert scheduler.record("owned/base@0").launch.pool == "server"
+    assert (ceiling := scheduler.limit("owned")) is not None
+    assert ceiling.max_usd == ceiling.committed_usd == 0
+    assert not launcher_file(client).exists()
+    assert command("wait", "--experiment", "owned").returncode == 0
 
 
 def test_python_api_uses_server_and_preserves_checkpoint_ancestry(

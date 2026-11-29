@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn
@@ -89,6 +90,7 @@ class LaunchInput(Record):
     sources: tuple[Source, ...] = ()
     queued: bool = False
     launch: str | None = None
+    max_usd: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     def retain_sources(self) -> None:
         for source in self.sources:
@@ -142,6 +144,7 @@ class LimitsRequest(Record):
     operation: Literal["limits"] = "limits"
     experiment: str | None = None
     for_default_target: bool = False
+    initial: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     def read(self) -> tuple[ExperimentLimit, ...]:
         if address := selected():
@@ -152,19 +155,34 @@ class LimitsRequest(Record):
 
     def read_local(self) -> tuple[ExperimentLimit, ...]:
         with retained_scheduler() as scheduler:
-            if scheduler is None or (
-                self.for_default_target and scheduler.default_target().rent is None
-            ):
+            if scheduler is None:
+                if self.experiment is None or self.initial is None:
+                    return ()
+                return (
+                    ExperimentLimit(
+                        experiment=self.experiment,
+                        max_usd=self.initial,
+                        set_at=datetime.now(UTC),
+                        committed_usd=Decimal(0),
+                        reserved_usd=Decimal(0),
+                        estimated=False,
+                    ),
+                )
+            if self.for_default_target and scheduler.default_target().rent is None:
                 return ()
             if self.experiment is None:
                 return scheduler.limits()
-            limit = scheduler.limit(self.experiment)
+            limit = scheduler.limit(self.experiment, initial=self.initial)
             return (limit,) if limit is not None else ()
 
 
-def read_limit(experiment: str, *, for_default_target: bool = False) -> ExperimentLimit | None:
+def read_limit(
+    experiment: str, *, for_default_target: bool = False, initial: Decimal | None = None
+) -> ExperimentLimit | None:
     """For a declaration using the default target, only a rentable target needs a ceiling."""
-    limits = LimitsRequest(experiment=experiment, for_default_target=for_default_target).read()
+    limits = LimitsRequest(
+        experiment=experiment, for_default_target=for_default_target, initial=initial
+    ).read()
     return limits[0] if limits else None
 
 
@@ -428,7 +446,7 @@ class PythonClient:
                     sources[key] = Source.read(*key)
         return prepared.model_copy(update={"sources": tuple(sources.values())})
 
-    def _submit(self, submission: LaunchInput) -> tuple[str, ...]:
+    def submit(self, submission: LaunchInput) -> tuple[str, ...]:
         launch = Launch.model_validate_json(
             self._request(SubmissionRequest(operation="prepare_launch", submission=submission))
         )
@@ -459,7 +477,7 @@ class PythonClient:
         *,
         rent: str | None = None,
     ) -> tuple[str, ...]:
-        return self._submit(
+        return self.submit(
             LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent, queued=True)
         )
 
@@ -470,7 +488,7 @@ class PythonClient:
         *,
         rent: str | None = None,
     ) -> tuple[str, ...]:
-        return self._submit(LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent))
+        return self.submit(LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent))
 
     def quote(
         self,
@@ -569,7 +587,7 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
     match request:
         case SubmissionRequest(operation="prepare_launch", submission=submission):
             response = scheduler.prepare_launch(
-                submission.runs, submission.pool, rent=submission.rent
+                submission.runs, submission.pool, rent=submission.rent, max_usd=submission.max_usd
             )
         case SubmissionRequest(operation="missing_sources", submission=submission):
             if submission.launch is not None:
@@ -585,7 +603,9 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
         case SubmissionRequest(operation="launch", submission=submission):
             identity, runs = submission.launch, submission.runs
             if identity is None:
-                launch = scheduler.prepare_launch(runs, submission.pool, rent=submission.rent)
+                launch = scheduler.prepare_launch(
+                    runs, submission.pool, rent=submission.rent, max_usd=submission.max_usd
+                )
                 identity, runs = launch.id, launch.addressed(runs)
             response = scheduler.submit_launch(
                 identity,

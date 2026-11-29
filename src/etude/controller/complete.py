@@ -39,7 +39,7 @@ from etude.launch.scheduler.loop import Pacer, _pace_state
 from etude.launch.server import selected
 from etude.launch.target import ConfiguredTarget, source_for
 from etude.page import Page, Pages, render, target, write
-from etude.storage import Storage, default_root, storage_from_uri
+from etude.storage import DirectoryStorage, Storage, default_root, storage_from_uri
 from etude.storage_timeout import StorageUnavailable
 
 _PASS_SECONDS = 60.0
@@ -72,8 +72,10 @@ def complete(
     launched = configured or gpu is not None
     if gpu is not None and configured:
         raise BadParameter("--gpu cannot be combined with --pool or --rent")
-    if gpu is None and (provider is not None or spot or max_usd is not None):
-        raise BadParameter("--provider, --spot and --max-usd require --gpu")
+    if gpu is None and (provider is not None or spot):
+        raise BadParameter("--provider and --spot require --gpu")
+    if max_usd is not None and not launched:
+        raise BadParameter("--max-usd needs --gpu, --rent or --pool")
     if provider == "colab":
         raise BadParameter("configure Colab as an on-demand and use --rent NAME")
     if quote and not launched:
@@ -86,8 +88,8 @@ def complete(
             "and use --rent NAME"
         )
     ceiling = _ceiling(max_usd)
-    if source is None and launched:
-        source = os.environ.get("ETUDE_SOURCE")
+    if source is None and gpu is not None:
+        source = os.environ.get("ETUDE_STORAGE")
 
     def reattach() -> str:
         flags = [
@@ -105,7 +107,7 @@ def complete(
         ]
         if spot:
             flags.append("--spot")
-        if max_usd is not None and not submitted:
+        if max_usd is not None and (configured or not submitted):
             flags.extend(("--max-usd", max_usd))
         if retry_failed:
             flags.append("--retry-failed")
@@ -131,7 +133,9 @@ def complete(
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
-                launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
+                launch_target = ConfiguredTarget(
+                    pool=pool, rent=rent, refresh_quote=False, max_usd=ceiling
+                )
                 storage = storage_from_uri(source_for(launch_target, source))
             else:
                 automatic = AutomaticRental(
@@ -171,6 +175,7 @@ def complete(
                 target=launch_target,
                 retry_failed=retry_failed,
                 scoped=scoped,
+                source_option=source,
                 reattach_after_pass=reattach if detach else None,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
@@ -205,18 +210,31 @@ def _complete_here(
     open_: bool,
     retry_failed: bool,
 ) -> int:
+    trains = definition.training is not None or definition.train is not None
+    if trains and source is not None and source.startswith(("s3://", "r2://")):
+        raise BadParameter("local training needs a directory", param_hint="--source")
     storage = storage_from_uri(source or default_root())
+    directory: Path | None = None
+    if isinstance(storage, DirectoryStorage):
+        directory = storage.root.resolve()
+        storage = DirectoryStorage(directory)
     report = _Report(definition, storage, open_=open_)
-    if definition.training is not None or definition.train is not None:
-        status = train(definition, given=given, experiment=experiment, complete=True)
-        if status:
+    training = 0
+    if trains:
+        assert directory is not None
+        training = train(
+            definition, given=given, experiment=experiment, complete=True, directory=directory
+        )
+        if training == _UNFINISHED:
             report.show((), final=True)
-            return status
+            remaining()
+            return training
     if definition.eval is not None:
         try:
             result = advance(
                 definition,
                 source=storage,
+                directory=directory,
                 retry_failed=retry_failed,
                 scoped=source is None,
                 retained=(),
@@ -230,7 +248,7 @@ def _complete_here(
         failed = False
     remaining()
     report.show((), final=True)
-    return int(failed)
+    return int(bool(training or failed))
 
 
 def _follow(
@@ -245,6 +263,7 @@ def _follow(
     target: ConfiguredTarget | AutomaticRental,
     retry_failed: bool,
     scoped: bool,
+    source_option: str | None,
     reattach_after_pass: Callable[[], str] | None,
 ) -> int:
     pacer = Pacer()
@@ -311,6 +330,9 @@ def _follow(
                 flags = (
                     *(("--pool", pool) if pool is not None else ()),
                     *(("--rent", rent) if rent is not None else ()),
+                    *(("--source", source_option) if source_option is not None else ()),
+                    "--experiment",
+                    definition.name,
                     "--job",
                     request.job.name,
                     "--seed",

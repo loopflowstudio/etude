@@ -1,6 +1,7 @@
 """Submission operations shared by configured targets and automatic rentals."""
 
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
@@ -9,7 +10,7 @@ from etude.errors import LauncherError
 from etude.home import home
 from etude.launch import client
 from etude.launch.database import launcher_file
-from etude.launch.records import ExperimentLimit, OnDemand, Quote
+from etude.launch.records import ExperimentLimit, OnDemand, Quote, check_ceiling
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.server import read_limit, retained_scheduler, selected
 from etude.launch.source import freeze
@@ -33,11 +34,17 @@ class ConfiguredTarget:
     pool: str | None = None
     rent: str | None = None
     refresh_quote: bool = True
+    max_usd: Decimal | None = None
 
     def limit(self, experiment: str) -> ExperimentLimit | None:
-        if self.rent is None and self.pool is not None:
+        owned = self.rent is None and self.pool is not None
+        if owned and self.max_usd is None:
             return None
-        return read_limit(experiment, for_default_target=self.rent is None)
+        limit = read_limit(
+            experiment, for_default_target=self.rent is None and not owned, initial=self.max_usd
+        )
+        check_ceiling(experiment, self.max_usd, limit)
+        return None if owned else limit
 
     def preview(self, runs: list[RunRequest]) -> Quote:
         return client.quote(runs, self.pool, rent=self.rent, refresh=self.refresh_quote)
@@ -51,8 +58,9 @@ class ConfiguredTarget:
             remaining()
             if not launcher_file(home()).exists():
                 client.writable()
-        submit = client.queue if queued else client.launch
-        return submit(prepared, self.pool, rent=self.rent)
+        return client.submit_configured(
+            prepared, self.pool, self.rent, queued=queued, max_usd=self.max_usd
+        )
 
     def _require_grant(self) -> None:
         if self.pool is not None and self.rent is None:

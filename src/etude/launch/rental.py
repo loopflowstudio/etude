@@ -27,11 +27,11 @@ from etude.launch.records import (
     Quote,
     Standing,
     Storage,
-    initial_ceiling,
+    check_ceiling,
     refusal,
 )
 from etude.launch.scheduler.placement import quote_new_rental
-from etude.launch.server import retained_scheduler
+from etude.launch.server import read_limit, retained_scheduler
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
 from etude.spec import RunRequest
@@ -111,20 +111,9 @@ class AutomaticRental:
         return None if self._bound is None else self._bound.ondemand.name
 
     def limit(self, experiment: str) -> ExperimentLimit | None:
-        with retained_scheduler() as reader:
-            stored = reader.limit(experiment, initial=self.max_usd) if reader else None
-        if stored is not None:
-            initial_ceiling(experiment, self.max_usd, stored)
-        elif self.max_usd is not None:
-            stored = ExperimentLimit(
-                experiment=experiment,
-                max_usd=self.max_usd,
-                set_at=datetime.now(UTC),
-                committed_usd=Decimal(0),
-                reserved_usd=Decimal(0),
-                estimated=False,
-            )
-        return stored
+        limit = read_limit(experiment, initial=self.max_usd)
+        check_ceiling(experiment, self.max_usd, limit)
+        return limit
 
     def preview(self, runs: list[RunRequest]) -> Quote:
         if self._bound is not None:
@@ -140,7 +129,7 @@ class AutomaticRental:
         queued: bool,
     ) -> tuple[str, ...]:
         remaining()
-        initial_ceiling(experiment, self.max_usd, client.limit(experiment))
+        check_ceiling(experiment, self.max_usd, client.limit(experiment), required=True)
         require_grant_credentials(self.storage)
         if self._bound is not None:
             rental = self._bound
@@ -164,7 +153,6 @@ class AutomaticRental:
             self.storage,
             rental.account,
             rental.ondemand,
-            experiment,
             max_usd=self.max_usd,
             queued=queued,
         )
@@ -309,7 +297,7 @@ class AutomaticRental:
 
 
 def _storage(source: str | None, known: Sequence[Storage]) -> Storage:
-    fix = "fix: export ETUDE_SOURCE=s3://YOUR_BUCKET/prefix or use --source NAME"
+    fix = "fix: export ETUDE_STORAGE=s3://YOUR_BUCKET/prefix or use --source NAME"
     if source is None:
         if len(known) == 1:
             return known[0]

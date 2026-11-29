@@ -396,17 +396,15 @@ class Scheduler:
         storage: Storage,
         account: Provider,
         ondemand: OnDemand,
-        experiment: str,
         *,
         max_usd: Decimal | None,
         queued: bool,
     ) -> tuple[str, ...]:
         """Configure a rental target and enforce its ceiling while claiming a launch."""
-        _validate_experiment(experiment)
-        with self._store.configuring_rental(
-            storage, account, ondemand, experiment, max_usd=max_usd, at=self._clock()
-        ):
-            launch = self.prepare_launch(runs, rent=ondemand.name)
+        with self._store.configuring_rental(storage, account, ondemand):
+            launch = self.prepare_launch(
+                runs, rent=ondemand.name, max_usd=max_usd, require_ceiling=True
+            )
         return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
 
     def rental_counts(self) -> Counter[str]:
@@ -472,13 +470,23 @@ class Scheduler:
             )
         return measured
 
-    def _check_limits(self, requests: Sequence[LaunchRequest], now: datetime) -> None:
+    def _check_limits(
+        self,
+        requests: Sequence[LaunchRequest],
+        now: datetime,
+        ceiling: ExperimentCeiling | None = None,
+    ) -> None:
         experiments: dict[str, list[LaunchRequest]] = {}
         for request in requests:
             if request.experiment and request.ask_usd > 0:
                 experiments.setdefault(request.experiment, []).append(request)
         for experiment, asks in experiments.items():
-            if (limit := self._store.limit(experiment)) is not None:
+            limit = (
+                ceiling
+                if ceiling is not None and ceiling.experiment == experiment
+                else self._store.admission_limit(experiment, now)
+            )
+            if limit is not None:
                 self._measure_limit(limit, now, asks)
 
     def set_startup(self, name: str, seconds: float | None) -> None:
@@ -738,7 +746,7 @@ class Scheduler:
         rent: str | None = None,
     ) -> tuple[str, ...]:
         """Record runs for the next free slots, without requiring capacity now."""
-        return self._submit(expand_runs(runs), pool, rent, queued=True)
+        return self.submit(expand_runs(runs), pool, rent, queued=True)
 
     def launch(
         self,
@@ -748,7 +756,7 @@ class Scheduler:
         rent: str | None = None,
     ) -> tuple[str, ...]:
         """Place the runs that fit now and queue the rest; refuse if none fit."""
-        return self._submit(expand_runs(runs), pool, rent, queued=False)
+        return self.submit(expand_runs(runs), pool, rent, queued=False)
 
     def quote(
         self,
@@ -812,15 +820,16 @@ class Scheduler:
                 else sum((_limit_usd(r.launch.spec) for r in records), Decimal(0)),
             )
 
-    def _submit(
+    def submit(
         self,
         runs: Sequence[RunRequest],
         pool: str | None,
         rent: str | None,
         *,
         queued: bool,
+        max_usd: Decimal | None = None,
     ) -> tuple[str, ...]:
-        launch = self.prepare_launch(runs, pool, rent=rent)
+        launch = self.prepare_launch(runs, pool, rent=rent, max_usd=max_usd)
         return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
 
     def _address_requests(
@@ -841,21 +850,40 @@ class Scheduler:
         return requested
 
     def prepare_launch(
-        self, runs: Sequence[RunRequest], pool: str | None = None, *, rent: str | None = None
+        self,
+        runs: Sequence[RunRequest],
+        pool: str | None = None,
+        *,
+        rent: str | None = None,
+        max_usd: Decimal | None = None,
+        require_ceiling: bool = False,
     ) -> Launch:
         """Retain valid intent before the submitting client publishes source."""
         target = self._target(pool, rent)
         requested = self._address_requests(runs, target)
+        experiment = None
+        ceiling = None
+        now = self._clock()
+        if max_usd is not None or require_ceiling:
+            experiment = requested[0].job.experiment
+            if experiment is None or any(run.job.experiment != experiment for run in requested):
+                raise LauncherError("a spending ceiling needs one experiment label")
+            _validate_experiment(experiment)
+            if max_usd is not None:
+                ceiling = ExperimentCeiling(experiment=experiment, max_usd=max_usd, set_at=now)
         launch = Launch(
             id=_id(),
-            created_at=self._clock(),
+            created_at=now,
             target=target,
+            ceiling=ceiling,
             requests=tuple(
                 _launch_request(run, target, self._resumed(run) if run.resume else None)
                 for run in requested
             ),
         )
-        launch = self._store.claim_launch(launch, self._clock, self._check_limits)
+        launch = self._store.claim_launch(
+            launch, self._clock, self._check_limits, require_ceiling=experiment
+        )
         self._diagnose(
             "preparation", "awaiting prepared source; job command not started", launch=launch.id
         )

@@ -5,7 +5,7 @@ rented machines; [training](training.md) and [evaluation](evaluation.md) own
 the job functions.
 
 ```text
-$ export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+$ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude check experiment.py
 $ uv run etude run experiment.py --gpu L4 --max-usd 2
 gpu L4
@@ -51,6 +51,10 @@ file's own training flags.
   and stored results. If every declared run and eval match is already finished,
   it writes the report and exits `0` with no provider call. If runs are already
   standing, it re-attaches and follows them without probing or renting.
+- **Choose a records directory for local work.** `--source DIR` puts training,
+  eval and the report in that directory. If one seed fails, the command
+  finishes the other seeds and runs the evals it can, then exits `1`. A saved
+  stop ends the pass before the next seed.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
   retained job output as `ADDRESS | line`. When an attempt ends before its job
@@ -77,8 +81,9 @@ file's own training flags.
   or match failed, or admission was refused; `2` unusable file or options; `75`
   stopped with work left (a local saved stop, `--timeout`, `--detach`, or
   Ctrl-C on re-attached work). A failed training run prints `etude launch`'s
-  `--job/--seed/--resume` hint with the resolved `--rent NAME`; a failed eval
-  pass prints `--retry-failed`.
+  `--job/--seed/--resume` hint for a launched run, with its target and
+  experiment label. The command includes the source when one was supplied.
+  A failed eval pass prints `--retry-failed`.
 
 ## Typed jobs
 
@@ -253,7 +258,7 @@ The fastest path uses `etude run --gpu NAME` with provider and bucket
 credentials in the environment:
 
 ```sh
-export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/launch
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/launch
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude run experiment.py --gpu L4 --max-usd 2
 ```
@@ -261,11 +266,12 @@ uv run etude run experiment.py --gpu L4 --max-usd 2
 - **Canonical GPU names.** `--gpu` accepts `T4`, `L4`, `A10`, `3090`, `4090`,
   `5090`, `L40S`, `A100` and `H100` (matched case-insensitively, ignoring `RTX`,
   spaces and hyphens, so `rtx4090` matches `4090`).
-- **Source.** Resolved from `--source`, else `ETUDE_SOURCE`, else the sole
+- **Source.** Resolved from `--source`, else `ETUDE_STORAGE`, else the sole
   stored storage. Pass either a stored storage name or an `s3://bucket/prefix`
   or `r2://bucket/prefix` URI. An S3 region comes from `AWS_REGION` or
-  `AWS_DEFAULT_REGION`. Set up bucket credentials as described in
-  [tracking](tracking.md#storage).
+  `AWS_DEFAULT_REGION`. `ETUDE_STORAGE` applies only to `etude run --gpu`.
+  Configured targets deliver to their configured storage. Set up bucket
+  credentials as described in [tracking](tracking.md#storage).
 - **Provider selection.** When new work needs a machine, `etude run --gpu`
   queries every provider that carries that GPU, has credentials set in the
   environment, and supports spot when `--spot` is given. It prints one line per
@@ -495,9 +501,10 @@ Lower a ceiling or revise a bill to affect future admissions. A zero ceiling
 freezes new commitments. `etude limit unset EXPERIMENT` restores unlimited
 admission.
 
-`etude run --gpu` requires a spending limit for the experiment label. When none
-is stored, `etude run --max-usd D` stores that first ceiling (the same write as
-`etude limit set`). When one is already stored, an equal `--max-usd` is
+`etude run --gpu` requires a spending limit for the experiment label. With
+`--gpu`, `--rent` or `--pool`, `etude run --max-usd D` can set the first
+ceiling. A successful admission stores it with the runs. When a ceiling
+is already stored, an equal `--max-usd` is
 accepted and any different value is refused with the `etude limit set` message,
 so the flag never changes a stored ceiling. `etude launch` and `etude queue`
 continue to refuse `--max-usd`.

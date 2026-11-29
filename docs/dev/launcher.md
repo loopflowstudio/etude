@@ -180,9 +180,11 @@ experiment limit stays on `Scheduler` and the CLI. An explicitly constructed
 Launch reads the experiment file and config on the client and runs the
 controller's pass there. The server reserves the requests in `prepare_launch`
 before the client freezes and publishes source and sends the frozen runs
-and one source archive per repository/commit. The server stores archives
-under `ETUDE_HOME/sources` and can launch or continue without a repository
-checkout. A pass reads the experiment's standing from the server. For an
+and one source archive per repository/commit. An initial `run --max-usd`
+travels with that reservation and is applied by the server at admission.
+The server stores archives under `ETUDE_HOME/sources` and can launch or
+continue without a repository checkout. A pass reads the experiment's
+standing from the server. For an
 on-demand or a default target, one further read returns the applicable spending
 limit. With a server selected, `--source` locates the stored experiment data.
 Logs stream back over SSH. Fetch copies to the client's chosen directory and
@@ -840,8 +842,10 @@ provisioning and execution, while provisioners and workers remain independent.
   An unsettled rental acquired by the launch retains the reservation even
   after lease expiry. Logs recognize an abandoned launch at expiry and the
   scheduler records its failure on the next tick. The transaction that writes
-  admitted runs replaces the reservation with their commitment. `quote`
-  checks the same limit on a read snapshot.
+  admitted runs replaces the reservation with their commitment and stores any
+  first ceiling proposed by that admission. While the proposal is live,
+  concurrent reservations check against it. `quote` checks the same limit
+  on a read snapshot.
   `costs.py` holds dollar arithmetic and `placement.py`
   holds placement values; neither owns lifecycle state. `executor.py` composes
   startup (`startup.py`, `ssh.py`) with directory, SSH or bucket journals.

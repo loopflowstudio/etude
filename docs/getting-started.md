@@ -35,7 +35,8 @@ The file defines `training_jobs()` (training config and independent run seeds),
 writes the report (or run `etude train`, `etude eval` and `etude report` one
 at a time). Run it again to skip completed runs and delivered matches.
 Increase the seating's `games` to add seed indices without replaying its
-prefix.
+prefix. To keep the local training records, eval results and report together
+in a directory you choose, pass `--source DIR`.
 
 `track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable
@@ -50,14 +51,14 @@ baseline. See [evaluation](evaluation.md) for wrappers and model libraries.
 
 ## Rent a GPU for the same file
 
-Export your bucket URI in `ETUDE_SOURCE` and inject a provider key (for example
+Export your bucket URI in `ETUDE_STORAGE` and inject a provider key (for example
 `RUNPOD_API_KEY`, `VAST_API_KEY`, or `AWS_*`) and bucket credentials through
 your secret store. Substitute your bucket name below; the prototype already
 caps each job at $0.50 and 0.01 hours. Quotes rent nothing; the second command
 can spend money.
 
 ```text
-$ export ETUDE_SOURCE=s3://YOUR_BUCKET/etude/demo
+$ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude run examples/prototype.py --gpu L4 --quote
 $ uv run etude run examples/prototype.py --gpu L4 --max-usd 2 --open
 gpu L4
