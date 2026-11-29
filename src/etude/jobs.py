@@ -36,7 +36,7 @@ from pydantic import (
 )
 
 from etude.cache import Artifact, Content, ContentMismatch, Corrupt
-from etude.call import Function, changed_config, config_type, validation_message
+from etude.call import Function, _locate_function, changed_config, config_type, validation_message
 from etude.carriage import CHECKPOINTS, OUT_PRESENT, checkpoint_file_name, checkpoint_key
 from etude.checkpoints import (
     CheckpointId,
@@ -746,7 +746,7 @@ class EvalJob(Job):
         spec = Evaluation(
             tournament=bound.model_copy(update={"seated": resolved.seated}),
             experiment=experiment,
-            play=_function(game, repo),
+            play=_locate_function(game, repo),
             batch=self.play_batch is not None,
             workers=self.workers,
             matches=selected,
@@ -778,7 +778,7 @@ def _options(job: Job) -> JobOptions:
 def evaluation_group(job: Job) -> EvalGroup:
     """Read an eval command, including retained single-tournament launcher records."""
     job = job.plain()
-    if job.config is None or _called(_function(_hold, None)) not in job.command:
+    if job.config is None or _called(_locate_function(_hold, None)) not in job.command:
         raise EtudeError("not_an_evaluation_job", 422)
     return EvalGroup.model_validate_json(job.config)
 
@@ -877,12 +877,15 @@ def hold_group(
         report.write()
         outcomes = play_together(plays, workers=group.evaluations[0].workers, checkout=checkout)
         for member, outcome in zip(members, outcomes, strict=True):
-            if isinstance(outcome, (EtudeError, RetryRequested)):
-                member.__exit__(type(outcome), outcome, outcome.__traceback__)
-                failures.append(outcome)
-            else:
-                member.close()
-                results.append(outcome)
+            try:
+                if isinstance(outcome, (EtudeError, RetryRequested)):
+                    failures.append(outcome)
+                    member.__exit__(type(outcome), outcome, outcome.__traceback__)
+                else:
+                    member.close()
+                    results.append(outcome)
+            except RetryRequested as error:
+                failures.append(error)
         if failures:
             # Stops determine the group's status. Otherwise, retryable failures take priority.
             raise max(
@@ -1224,7 +1227,7 @@ def _job(
     """The job that calls `function(config)`; `origin` is the author's function it brings."""
     text = _config_text(function, config)
     repo = _repo(origin, options)
-    called = _function(function, repo)
+    called = _locate_function(function, repo)
     sourced: JobOptions = {**options, "repo": None if repo is None else str(repo)}
     if "prepare" not in options and options.get("runtime") is None and repo is not None:
         derived = _uv_preparation(repo, extras)
@@ -1322,45 +1325,3 @@ def _repo(origin: Callable[..., object], options: JobOptions) -> Path | None:
         parts = origin.__module__.split(".")
         return file.parents[len(parts) if file.name == "__init__.py" else len(parts) - 1]
     return file.parent
-
-
-def _function(function: Callable[..., object], repo: Path | None) -> Function:
-    """Name `function` by import path, from where its module sits in `repo`.
-
-    A module installed in this environment is imported by name alone, as in
-    the job's; one in the checkout is imported from the folder its name starts in.
-    """
-    module, name = function.__module__, function.__qualname__
-    if module == "<run_path>" and "<" not in name:
-        # CLI files are executed by runpy. Their top-level functions are still
-        # importable from the source checkout under the actual file's name.
-        where = Path(inspect.getfile(inspect.unwrap(function))).resolve()
-        if repo is not None and where.is_relative_to(repo) and where.stem.isidentifier():
-            return Function(
-                module=where.stem,
-                name=name,
-                path=where.parent.relative_to(repo).as_posix().removesuffix("."),
-            )
-    if module in ("__main__", "<run_path>") or "<" in name:
-        raise LauncherError(
-            f"{name} must be defined at the top of an importable module, so the job can import it",
-            fix="move the function to the top level of an importable Python module",
-            at=function,
-        )
-    file = getattr(sys.modules.get(module), "__file__", None)
-    if repo is None or file is None:
-        return Function(module=module, name=name)
-    where = Path(file).resolve()
-    if where.is_relative_to(Path(sys.prefix).resolve()) or not where.is_relative_to(repo):
-        return Function(module=module, name=name)
-    relative = where.relative_to(repo).parts
-    named = (*module.split("."), "__init__.py") if where.name == "__init__.py" else None
-    expected = named or (*module.split(".")[:-1], module.split(".")[-1] + ".py")
-    if relative[-len(expected) :] != expected:
-        raise LauncherError(
-            f"{module} is at {'/'.join(relative)} in {repo}, where the job cannot import it"
-            f" as {module}",
-            fix=f"make the module importable as {module} from the job's checkout",
-            at=function,
-        )
-    return Function(module=module, name=name, path="/".join(relative[: -len(expected)]))

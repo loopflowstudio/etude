@@ -15,7 +15,7 @@ from pydantic import BaseModel, ValidationError
 from etude.call import Function
 from etude.checkpoints import CheckpointRef
 from etude.controller.check import check_file
-from etude.errors import EtudeError, RetryRequested
+from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import pool
 from etude.eval.block import Block
 from etude.eval.match import environment
@@ -34,6 +34,8 @@ from etude.eval.schedule import Batch, Router, Scheduled, bucket_matches
 from etude.eval.tournament import evaluating
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, evaluation_group, hold_group
 from etude.records import ArtifactRef
+from etude.storage import DirectoryStorage
+from tests.run.storage import MeasuredStorage
 
 _WORLD = environment("routed")
 _PLAY = Function(module=__name__, name="play_batch")
@@ -104,9 +106,10 @@ def _route(router: Router, workers: int) -> _Routed:
         ((2, 2, 2), 2, 3, [2, 2, 2]),
         ((32, 32, 32), 2, 3, [32, 32, 32]),
         ((64, 64, 64, 64), 4, 4, [64] * 4),
-        ((128, 128, 128, 128), 2, 4, [128] * 4),
-        ((180, 170), 2, 2, [170, 180]),
+        ((128, 128, 128, 128), 2, 4, [64] * 8),
+        ((180, 170), 2, 2, [42, 52, *([64] * 4)]),
         ((512,), 4, 4, [64] * 8),
+        ((512, 512), 2, 2, [64] * 16),
     ],
 )
 def test_router_plans_checkpoint_ownership_and_waves(
@@ -124,7 +127,7 @@ def test_router_never_steals_balanced_owned_buckets(batched: bool) -> None:
     matches = _matches([((f"c{index}",), 128) for index in range(4)])
     routed = _route(_router(matches, 2, batched=batched), 2)
     assert routed.loads == 4
-    assert routed.sizes == ([128] * 4 if batched else [1] * 512)
+    assert routed.sizes == ([64] * 8 if batched else [1] * 512)
     # An owned single-match bucket remains visible while a peer drains it.
     assert routed.idled_while_owned is not batched
 
@@ -139,7 +142,7 @@ def test_a_dominant_bucket_is_shared_without_starving_smaller_buckets() -> None:
     matches = _matches([(("large",), 10_000), (("a",), 10), (("b",), 10), (("c",), 10)])
     routed = _route(_router(matches, 4, batched=True), 4)
     assert routed.loads == 7
-    assert Counter(routed.sizes) == {10: 3, 1254: 7, 1222: 1}
+    assert Counter(routed.sizes) == {10: 3, 16: 1, 64: 156}
     assert not routed.initially_idle and not routed.idled_while_owned
 
 
@@ -344,6 +347,21 @@ def test_play_accepts_a_typed_match_and_optional_keyword(tmp_path: Path) -> None
         assert run.play(_play_rules, workers=1).played == 1
 
 
+def test_direct_play_refuses_a_nested_function_before_recording_matches(tmp_path: Path) -> None:
+    def nested(match: Match) -> Tables:
+        return {"scores": [{"seat": 0, "score": match.games}]}
+
+    with evaluating(
+        _WORLD, experiment="routed", matches=_matches([((), 1)]), directory=tmp_path
+    ) as run:
+        with pytest.raises(LauncherError, match="top of an importable module") as refused:
+            run.play(nested)
+        assert (
+            refused.value.fix == "move the function to the top level of an importable Python module"
+        )
+    assert not run._stored()
+
+
 def _batched_rules(matches: Sequence[Match[Deal]], emit: Emit[Deal], *, slots: int = 64) -> None:
     for match in matches:
         emit(match, {"scores": [{"seat": 0, "score": match.config.score + slots}]})
@@ -372,6 +390,54 @@ def test_a_batch_returning_early_fails_only_missing_matches(tmp_path: Path) -> N
         assert recorded[matches[0].key].state == "done"
         assert recorded[matches[1].key].state == "failed"
         assert not recorded[matches[1].key].retry
+
+
+def _fail_first_wave(matches: Sequence[Match], emit: Emit) -> None:
+    if matches[0].index == 0:
+        raise ValueError("bad first wave")
+    for match in matches:
+        emit(match, {"scores": [{"seat": 0, "score": 1}]})
+
+
+def test_batch_error_in_an_owned_bucket_fails_at_most_one_wave(tmp_path: Path) -> None:
+    matches = _matches([(("a",), 512)])
+    with (
+        pytest.raises(EtudeError, match="bad first wave"),
+        evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run,
+    ):
+        run.play_batch(_fail_first_wave, workers=1)
+    records = run._stored()
+    assert len(records) == len(matches)
+    failed = {key for key, record in records.items() if record.state == "failed"}
+    assert len(failed) == 64
+    assert failed == {match.key for match in matches[:64]}
+
+
+def _emit_failed_matches(matches: Sequence[Match], emit: Emit) -> None:
+    for match in matches:
+        emit(match, ValueError("bad deal"))
+
+
+def test_emitted_match_errors_share_one_uploaded_block(tmp_path: Path) -> None:
+    matches = _matches([((), 20)])
+    storage = MeasuredStorage(DirectoryStorage(tmp_path / "bucket"))
+    with (
+        pytest.raises(EtudeError, match="bad deal"),
+        evaluating(
+            _WORLD,
+            experiment="routed",
+            matches=matches,
+            directory=tmp_path / "local",
+            storages=[storage],
+        ) as run,
+    ):
+        run.play_batch(_emit_failed_matches, workers=1)
+    blocks = [key for key in storage.uploaded if key.endswith("/block.json")]
+    assert len(blocks) == 1
+    kept = Block.model_validate_json(storage.get(blocks[0]))
+    assert {record.match.key for record in kept.matches if record.state == "failed"} == {
+        match.key for match in matches
+    }
 
 
 def _tuple_deals(matches: tuple[Match[Deal], ...], emit: Emit[Deal]) -> None:

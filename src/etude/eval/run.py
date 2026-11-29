@@ -7,7 +7,6 @@ what play completed. Tournament scheduling lives in eval.tournament.
 
 from __future__ import annotations
 
-import inspect
 import os
 import secrets
 import signal
@@ -25,7 +24,7 @@ from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Literal, NoReturn
 
-from etude.call import Function
+from etude.call import Function, _locate_function
 from etude.errors import EtudeError, RetryRequested, explain, sanitize
 from etude.eval.block import (
     Block,
@@ -79,6 +78,7 @@ ETUDE_TABLES = (
 # The seat's name before etude-sdk 0.2.7. Refused in rows, so a stored table with
 # a `player` column is an older one (`etude.eval.query` reads it as such).
 OLD_SEAT = "player"
+_DELIVERY_FAILED = "evaluation delivery failed; results remain in the local run"
 
 
 class EvalRun(Run):
@@ -141,15 +141,9 @@ class EvalRun(Run):
         if workers is not None and workers < 1:
             raise EtudeError("eval_workers_must_be_positive", 422)
         _match_type(play, batch=batch)
-        authored = inspect.unwrap(play)
-        module = authored.__module__
-        checkout = None
-        if module == "__main__":
-            file = Path(inspect.getfile(authored)).resolve()
-            module, checkout = file.stem, str(file.parent)
-        function = Function(module=module, name=authored.__qualname__)
+        function = _locate_function(play, None, direct=True)
         tournament = Playing(run=self, play=function, tournament=self.name, batch=batch)
-        (result,) = play_together((tournament,), workers=workers, checkout=checkout)
+        (result,) = play_together((tournament,), workers=workers)
         if isinstance(result, (EtudeError, RetryRequested)):
             raise result
         return result
@@ -185,8 +179,6 @@ class EvalRun(Run):
             if match.key not in self.done and match.key not in self._failed:
                 self._stage_failure(match, str(error), retry=True)
                 affected = True
-        if affected:
-            self._seal()
         return affected
 
     @property
@@ -194,7 +186,6 @@ class EvalRun(Run):
         return len(self._failed)
 
     def _stage_failure(self, match: Match, detail: str, *, retry: bool = False) -> None:
-        self._failed.add(match.key)
         self.staging.stage(
             MatchRecord(
                 match=match,
@@ -204,30 +195,19 @@ class EvalRun(Run):
                 wall_ms=_now_ms(),
             )
         )
+        self._failed.add(match.key)
 
     def fail(self, scheduled: Match, error: BaseException) -> NoReturn:
-        raise self._record_failure((scheduled,), error)
-
-    def _record_failure(
-        self, scheduled: Sequence[Match], error: BaseException
-    ) -> EtudeError | RetryRequested:
-        if isinstance(error, subprocess.SubprocessError):
-            detail = explain(error)
-        else:
-            detail = f"{type(error).__name__}: {error}"
-        retry = isinstance(error, RetryRequested)
-        for match in scheduled:
-            self._stage_failure(match, detail, retry=retry)
-        if scheduled:
-            self._seal()
-        failure: EtudeError | RetryRequested = (
-            RetryRequested(sanitize(detail))
-            if retry
-            else EtudeError("match_failed", 500, detail=sanitize(detail))
+        detail = (
+            explain(error)
+            if isinstance(error, subprocess.SubprocessError)
+            else sanitize(f"{type(error).__name__}: {error}")
         )
-        # In-flight outcomes may be retained before this failure is raised.
-        failure.__cause__ = error
-        return failure
+        retry = isinstance(error, RetryRequested)
+        self._stage_failure(scheduled, detail, retry=retry)
+        if retry:
+            raise RetryRequested(detail) from error
+        raise EtudeError("match_failed", 500, detail=detail) from error
 
     def store(
         self, scheduled: Match, outcome: Tables | Result, *, seconds: float | None = None
@@ -274,10 +254,7 @@ class EvalRun(Run):
             seconds=seconds,
         )
         self.staging.stage(record, result.blobs)
-        # The match is recoverable locally even if the next delivery fails.
         self.done.add(scheduled.key)
-        if self.staging.due():
-            self._seal()
 
     def _write(
         self, target: Path, columns: dict[str, ColumnType], rows: Sequence[Row], match: str
@@ -295,26 +272,34 @@ class EvalRun(Run):
         partial.replace(target)
 
     def _seal(self) -> None:
-        """Seal what is staged into a block and offer it to every destination."""
+        """Seal what is staged into a local block."""
         with self.files.lock:
             self.staging.seal(self.db)
-        if not self._delivery.ship():
-            raise RetryRequested("evaluation delivery failed; results remain in the local run")
 
     def finish(self, state: Literal["finished", "failed", "stopped"]) -> None:
-        with self.files.lock:
-            self.staging.seal(self.db)
+        self._seal()
         self.staging.close()
-        self._write_outcome(state, counters=RunCounters(), writer=self.id)
         self.db.close()
-        if not self._delivery.ship():
-            self._write_outcome("failed", counters=RunCounters(), writer=self.id)
-            print(
-                f"etude: not delivered: {self._delivery.problems}. Files are in {self._delivery.files.root}; "
-                "deliver them with `etude sync`.",
-                file=sys.stderr,
-            )
-            raise RetryRequested("evaluation delivery failed; results remain in the local run")
+        # A launched group delivers its members together when the group closes.
+        _finish_run(self, state, self.id, deliver=self._delivery is self)
+
+
+def _finish_run(
+    run: Run, state: Literal["finished", "failed", "stopped"], writer: str, *, deliver: bool = True
+) -> None:
+    run._write_outcome(state, counters=RunCounters(), writer=writer)
+    if not deliver or run.ship():
+        return
+    print(
+        f"etude: not delivered: {run.problems}. Files are in {run.files.root}; "
+        "deliver them with `etude sync`.",
+        file=sys.stderr,
+    )
+    if state == "stopped":
+        return
+    if state == "finished":
+        run._write_outcome("failed", counters=RunCounters(), writer=writer)
+    raise RetryRequested(_DELIVERY_FAILED)
 
 
 def _now_ms() -> int:
@@ -424,10 +409,7 @@ def _group_progress(
         state = "stopped"
         raise
     finally:
-        run._write_outcome(state, counters=RunCounters(), writer=writer.writer)
-        if not run.ship():
-            run._write_outcome("failed", counters=RunCounters(), writer=writer.writer)
-            raise RetryRequested("evaluation delivery failed; results remain in the local run")
+        _finish_run(run, state, writer.writer)
 
 
 class _Report:
@@ -516,16 +498,17 @@ class Playing:
         ):
             self.failure = error
 
-    def retry_matches(self, matches: Iterable[Match], error: RetryRequested) -> None:
+    def retry_matches(self, matches: Iterable[Match], error: RetryRequested) -> bool:
         if not self.aborted and self.run.fail_pending(error, matches):
             self.remember_failure(error)
+            return True
+        return False
 
-    def fail_matches(self, matches: Sequence[Match], fault: Fault, *, code: str) -> None:
+    def fail_matches(self, matches: Sequence[Match], fault: Fault, *, code: str) -> bool:
         if self.aborted:
-            return
+            return False
         if fault.retry:
-            self.retry_matches(matches, RetryRequested(fault.detail))
-            return
+            return self.retry_matches(matches, RetryRequested(fault.detail))
         affected = [
             match
             for match in matches
@@ -534,11 +517,17 @@ class Playing:
         if affected:
             for match in affected:
                 self.run._stage_failure(match, fault.detail)
-            self.run._seal()
             self.aborted = fault.refused
             self.remember_failure(
                 EtudeError(code, 500, detail=fault.detail, fix=fault.fix), terminal=fault.refused
             )
+        return bool(affected)
+
+    def deliver(self) -> None:
+        if not self.run._delivery.ship():
+            error = RetryRequested(_DELIVERY_FAILED)
+            self.remember_failure(error)
+            raise error
 
     def accept(self, match: Match, outcome: Outcome, started: float) -> None:
         if self.aborted or match.key in self.run._failed:
@@ -573,12 +562,9 @@ def play_together(
             play_pool(plays, workers=workers, checkout=checkout)
     except RetryRequested as error:
         for each in plays:
-            try:
-                each.retry_matches(each.run.matches, error)
-            except RetryRequested:
-                # The failures were sealed locally. Continue recording the other tournaments.
-                each.remember_failure(error)
-        # Let each tournament close with its own outcome after the pool has drained.
+            if each.retry_matches(each.run.matches, error):
+                each.run._seal()
+        # A lane can lose every worker after all of its outcomes arrived.
         if (
             not isinstance(error, Terminated)
             and plays

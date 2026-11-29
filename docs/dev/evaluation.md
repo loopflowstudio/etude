@@ -207,9 +207,10 @@ with evaluating(
   their original outcomes.
 - **Progress.** Each stored match prints one line to stderr:
   `etude: RUN: 12/36 matches played, 220s elapsed`.
-- **Storage.** Stored matches are sealed into blocks every five minutes (or
-  256 MiB of blobs), on a failure and on finish, and each block is delivered
-  once sealed; `etude sync` finishes delivery later. A block is a folder
+- **Storage.** Successful matches and ordinary match errors share staged
+  blocks. Etude seals them every five minutes (or 256 MiB of blobs), at a batch
+  or worker failure, on refusal, and at close. Delivery follows local sealing.
+  `etude sync` can finish delivery later. A block is a folder
   written once, `RUN/blocks/WRITTEN.WRITER/`: `blobs.zip` (uncompressed
   members named by SHA256), `TABLE.parquet` per table, `ROLLUP.parquet` per
   rollup, then `block.json` with each match's record. A table's rows are
@@ -253,6 +254,11 @@ worker. On unexpected exit it drains complete messages before marking the
 remaining tickets retryable and releasing that worker's owned buckets. The
 pool continues with survivors. With none left, it marks undispatched matches
 retryable and raises `RetryRequested`.
+
+During shutdown the pool drains replies into local storage before delivery.
+While the pool is running, a delivery failure belongs to the tournament that
+sealed the block. At close a launched group delivers its members together.
+A delivery failure leaves a stopped run's outcome intact.
 
 ## Tournaments
 

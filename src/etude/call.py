@@ -36,6 +36,7 @@ class Function(BaseModel):
     name: str  # its qualified name in the module
     # The folder below the checkout its module is imported from: "" for the
     # checkout itself, "src" for a src layout, an experiment file's folder for its neighbours.
+    # A direct eval script uses its absolute directory because it has no job checkout.
     path: str = ""
 
     def __str__(self) -> str:
@@ -55,6 +56,54 @@ class Function(BaseModel):
         if not callable(found):
             raise TypeError(f"{self} is not a function")
         return found
+
+
+def _locate_function(
+    function: Callable[..., object], repo: Path | None, *, direct: bool = False
+) -> Function:
+    """Name an author's function by the import path a fresh interpreter can load."""
+    authored = inspect.unwrap(function)
+    module, name = authored.__module__, authored.__qualname__
+    script = module in ("__main__", "<run_path>")
+    if "<" not in name and (module == "<run_path>" or (direct and script)):
+        where = Path(inspect.getfile(authored)).resolve()
+        if where.stem.isidentifier():
+            if direct and where.is_file():
+                return Function(module=where.stem, name=name, path=str(where.parent))
+            if repo is not None and where.is_relative_to(repo):
+                return Function(
+                    module=where.stem,
+                    name=name,
+                    path=where.parent.relative_to(repo).as_posix().removesuffix("."),
+                )
+    imported = sys.modules.get(module)
+    found: object = imported if getattr(imported, "__spec__", None) is not None else None
+    if direct:
+        for part in name.split("."):
+            found = inspect.getattr_static(found, part, None)
+    if script or "<" in name or (direct and not callable(found)):
+        raise LauncherError(
+            f"{name} must be defined at the top of an importable module, so the job can import it",
+            fix="move the function to the top level of an importable Python module",
+            at=function,
+        )
+    file = getattr(imported, "__file__", None)
+    if repo is None or file is None:
+        return Function(module=module, name=name)
+    where = Path(file).resolve()
+    if where.is_relative_to(Path(sys.prefix).resolve()) or not where.is_relative_to(repo):
+        return Function(module=module, name=name)
+    relative = where.relative_to(repo).parts
+    named = (*module.split("."), "__init__.py") if where.name == "__init__.py" else None
+    expected = named or (*module.split(".")[:-1], module.split(".")[-1] + ".py")
+    if relative[-len(expected) :] != expected:
+        raise LauncherError(
+            f"{module} is at {'/'.join(relative)} in {repo}, where the job cannot import it"
+            f" as {module}",
+            fix=f"make the module importable as {module} from the job's checkout",
+            at=function,
+        )
+    return Function(module=module, name=name, path="/".join(relative[: -len(expected)]))
 
 
 def config_type(function: Callable[..., object]) -> type[BaseModel]:

@@ -316,9 +316,11 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 ```
 
 A successful match is reused across an experiment's tournaments in the same
-environment. Etude seals and delivers staged matches after five minutes or
-256 MiB of blobs, and on failure, finish or `SIGTERM`. Reopening the run in
-the same directory recovers matches staged before an abrupt exit.
+environment. Etude stages successful matches and ordinary per-match errors
+together on disk. It seals them into blocks after five minutes or 256 MiB of
+blobs, at a batch or worker failure, on refusal, and when the run stops or
+finishes. Reopening the run in the same directory recovers matches staged
+before an abrupt exit. If delivery fails, `etude sync` can upload the local blocks.
 
 - **Per-match errors (`retry=False`).** An ordinary exception raised by
   `play(match)` or passed to `emit(match, exc)` fails only that match; the eval
@@ -348,8 +350,9 @@ the same directory recovers matches staged before an abrupt exit.
   marks unfinished matches `retry=True`. `SIGTERM` or the run deadline stops
   dispatch, sends a clean stop message, waits up to 2 seconds within the
   remaining deadline before killing workers, drains buffered outcomes and seals
-  blocks. Unfinished tournaments record retryable matches and raise
-  `Terminated`. Finished and failed tournaments keep their outcomes.
+  blocks before attempting delivery. Unfinished tournaments record retryable
+  matches and raise `Terminated` even if delivery fails. Finished and failed
+  tournaments keep their outcomes.
 
 [Limits](limits.md) covers process isolation and API side effects.
 

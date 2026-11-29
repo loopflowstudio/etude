@@ -203,12 +203,23 @@ class _Pool:
             )
         )
 
-    def _failed(self, entries: Iterable[Scheduled], fault: Fault, code: str) -> None:
+    def _failed(self, entries: Iterable[Scheduled], fault: Fault, code: str) -> list[Playing]:
         grouped: dict[int, list[Scheduled]] = {}
         for item in entries:
             grouped.setdefault(item.tournament, []).append(item)
+        affected: list[Playing] = []
         for tournament, items in grouped.items():
-            self.plays[tournament].fail_matches([item.match for item in items], fault, code=code)
+            playing = self.plays[tournament]
+            if playing.fail_matches([item.match for item in items], fault, code=code):
+                affected.append(playing)
+        return affected
+
+    @staticmethod
+    def _publish(plays: Sequence[Playing], *, deliver: bool = True) -> None:
+        for playing in plays:
+            playing.run._seal()
+            if deliver:
+                playing.deliver()
 
     def _receive(self, child: _Child, message: object, *, stopping: bool = False) -> None:
         if isinstance(message, Outcome):
@@ -229,6 +240,8 @@ class _Pool:
             if playing.aborted:
                 for router in self.routers:
                     router.abort(item.tournament)
+            if not stopping and (playing.aborted or playing.run.staging.due()):
+                self._publish((playing,))
             return
         if not isinstance(message, BatchEnd) or child.batch is None:
             raise RuntimeError("unsolicited message from eval worker")
@@ -241,18 +254,21 @@ class _Pool:
                     self.plays[item.tournament].remember_failure(error)
                 raise error
             return
+        affected = []
         if message.startup:
             assert fault is not None
             entries = [item for router in self.routers for item in router.drop(batch.key.play)]
             for other in self.live.values():
                 if other.batch is not None and other.batch.key.play == batch.key.play:
                     entries.extend(other.pending.values())
-            self._failed(entries, fault, "eval_startup_failed")
+            affected = self._failed(entries, fault, "eval_startup_failed")
         elif fault is not None:
-            self._failed(child.pending.values(), fault, "match_failed")
+            affected = self._failed(child.pending.values(), fault, "match_failed")
         child.pending.clear()
         child.batch = None
         self.router.finish(child.index, startup_failed=message.startup)
+        if not stopping:
+            self._publish(affected)
         if fault is not None and not message.startup and not stopping:
             self._retire(child)
             self.router.release(child.index)
@@ -270,10 +286,13 @@ class _Pool:
         error = RetryRequested(f"eval worker {child.index} crashed ({why}){where}")
         self.router.release(child.index)
         fault = Fault(str(error), retry=True)
-        self._failed(child.pending.values(), fault, "match_failed")
+        entries = list(child.pending.values())
+        if not self.live:
+            entries.extend(self.router.drain())
+        affected = self._failed(entries, fault, "match_failed")
+        self._publish(affected, deliver=bool(self.live))
         if self.live:
             return
-        self._failed(self.router.drain(), fault, "match_failed")
         raise error
 
     def _retire(self, child: _Child) -> None:
@@ -287,6 +306,7 @@ class _Pool:
         del self.live[child.index]
 
     def _shutdown(self) -> None:
+        # Keep replies local until every pipe is drained and child reaped.
         children = tuple(self.live.values())
         pipes = {child.pipe: child for child in children}
         deadline = time.monotonic() + _stop_allowance()

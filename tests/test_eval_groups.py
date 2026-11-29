@@ -4,7 +4,9 @@ import json
 import os
 import signal
 import tempfile
+from collections.abc import Iterable, Sequence
 from decimal import Decimal
+from multiprocessing.connection import Connection
 from pathlib import Path
 
 import duckdb
@@ -21,7 +23,7 @@ from etude.eval.pool import Terminated
 from etude.eval.query import _kept_path, statsdb
 from etude.eval.records import Code, Match, RoundRobin
 from etude.eval.resources import available_cpus, memory_bytes
-from etude.eval.result import Tables
+from etude.eval.result import Emit, Tables
 from etude.eval.tournament import evaluating, played
 from etude.experiment import observe, state_of
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
@@ -516,6 +518,50 @@ class OfflineStorage(DirectoryStorage):
         raise OSError("fixture storage is offline")
 
 
+class BlockOutage(DirectoryStorage):
+    def __init__(self, root: Path, address: str) -> None:
+        super().__init__(root)
+        self.address = address
+
+    def _check(self, key: str) -> None:
+        if key.startswith(f"{self.address}/blocks/") and key.endswith("/block.json"):
+            raise OSError("fixture block delivery failed")
+
+    def put(self, key: str, data: bytes) -> None:
+        self._check(key)
+        super().put(key, data)
+
+    def put_file(self, key: str, path: Path) -> None:
+        self._check(key)
+        super().put_file(key, path)
+
+
+@pytest.mark.parametrize("launched", [False, True])
+def test_final_match_delivery_failure_belongs_to_its_tournament(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launched: bool
+) -> None:
+    monkeypatch.setattr(block, "SEAL_SECONDS", 0.0)
+    selected = group(job("first", workers=1), job("second", workers=1))
+    first, second = selected.evaluations
+    local = tmp_path / "local"
+    prefix = Path("grouped/attempt") if launched else Path()
+    if launched:
+        monkeypatch.setenv("ETUDE_RUN_ADDRESS", prefix.as_posix())
+        monkeypatch.setenv("ETUDE_RUN", prefix.name)
+        monkeypatch.setenv("ETUDE_ATTEMPT", "first")
+        monkeypatch.setenv("ETUDE_OUT", str(local / prefix / "out"))
+    storage = BlockOutage(tmp_path / "bucket", (prefix / second.address).as_posix())
+    with pytest.raises(RetryRequested, match="delivery failed"):
+        hold_group(selected, directory=local, storages=[storage])
+    outcomes = [local / prefix / spec.address / "outcome.json" for spec in (first, second)]
+    assert [RunOutcome.model_validate_json(path.read_bytes()).state for path in outcomes] == [
+        "finished",
+        "failed",
+    ]
+    with statsdb("grouped", local) as db:
+        assert db.sql("select state from matches").fetchall() == [("done",), ("done",)]
+
+
 def test_launched_group_delivers_members_then_the_next_pass_plays_nothing(
     tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -603,6 +649,69 @@ def test_sigterm_drains_and_reaps_the_worker_and_records_retry(
             ("done", False),
             ("done", False),
             ("failed", False),
+            ("failed", True),
+        ]
+
+
+def emit_one_then_retry(matches: Sequence[Match], emit: Emit) -> None:
+    pids = Path(os.environ["EVAL_TEST_PIDS"])
+    (pids / os.environ["ETUDE_EVAL_WORKER_INDEX"]).write_text(str(os.getpid()))
+    emit(matches[0], plain(matches[0]))
+    raise RetryRequested("fixture leaves the second match unfinished")
+
+
+def test_sigterm_drains_both_workers_and_records_stopped_during_storage_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pids = tmp_path / "workers"
+    pids.mkdir()
+    monkeypatch.setenv("EVAL_TEST_PIDS", str(pids))
+    monkeypatch.setattr(block, "SEAL_SECONDS", 0.0)
+    waiting = pool._ready
+    signalled = False
+
+    def interrupt_with_buffered_outcomes(
+        pipes: Iterable[Connection], timeout: float
+    ) -> list[Connection]:
+        nonlocal signalled
+        if not signalled:
+            for pipe in pipes:
+                assert pipe.poll(5), "worker did not emit its result"
+            signalled = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return waiting(pipes, timeout)
+
+    monkeypatch.setattr(pool, "_ready", interrupt_with_buffered_outcomes)
+    selected = group(
+        *(
+            job(name, games=2, workers=2).model_copy(
+                update={"play": None, "play_batch": emit_one_then_retry}
+            )
+            for name in ("first", "second")
+        )
+    )
+    address = "grouped/interrupted"
+    monkeypatch.setenv("ETUDE_RUN_ADDRESS", address)
+    monkeypatch.setenv("ETUDE_RUN", "interrupted")
+    monkeypatch.setenv("ETUDE_ATTEMPT", "first")
+    local = tmp_path / "local"
+    root = local / address
+    monkeypatch.setenv("ETUDE_OUT", str(root / "out"))
+    with pytest.raises(Terminated, match="SIGTERM"):
+        hold_group(selected, directory=local, storages=[OfflineStorage(tmp_path / "offline")])
+    for index in ("0", "1"):
+        with pytest.raises(ChildProcessError):
+            os.waitpid(int((pids / index).read_text()), os.WNOHANG)
+    for folder in (root, *(root / spec.address for spec in selected.evaluations)):
+        assert (
+            RunOutcome.model_validate_json((folder / "outcome.json").read_bytes()).state
+            == "stopped"
+        )
+    with statsdb("grouped", local) as db:
+        assert db.sql("select state, retry from matches order by state").fetchall() == [
+            ("done", False),
+            ("done", False),
+            ("failed", True),
             ("failed", True),
         ]
 

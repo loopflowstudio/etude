@@ -155,11 +155,10 @@ class Router:
                 not bucket.key.checkpoints or len(buckets) < workers or count > fair + _WAVE
             )
             if bucket.key.batch:
+                share = count
                 if bucket.shared:
                     share = self._share(count, workers) if len(buckets) < workers else fair
-                    bucket.wave = share if share <= _WAVE else self._share(share, 2)
-                else:
-                    bucket.wave = count
+                bucket.wave = min(share, _WAVE)
 
     @staticmethod
     def _share(total: int, workers: int) -> int:
