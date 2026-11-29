@@ -136,18 +136,19 @@ with evaluating(
 - **Game processes and placement.** `Placement` owns the group's process
   layout, checkpoint process count, bytes per cache and startup line. The
   checkpoint reservation is `Agents.memory_gb` or half of host memory.
-  - Shared inference (`bus="socket"`) requires a declared, detected CUDA or
-    Metal accelerator and more than one checkpoint game process. Each
+  - Shared inference (`inference="shared"`) requires a declared, detected CUDA
+    or Metal accelerator and more than one checkpoint game process. Each
     checkpoint game process gets one thread. The agent process gets the
     remaining cores and the full checkpoint reservation. `max_batch` caps the
     number of checkpoint game processes.
-  - In direct inference (`bus="local"`), checkpoint-capable processes keep
-    their caches across streams and share the checkpoint reservation. Their
+  - In direct inference (`inference="direct"`), checkpoint-capable processes
+    keep their caches across streams and share the checkpoint reservation. Their
     count is capped so each cache can fit the largest pending match's known
     checkpoint bytes, with a one-process floor. They divide the remaining
     cores for inference, with at least one thread per process.
   - Dedicated code-only processes use `max(1, cpus // processes)` threads.
-    A group with no checkpoint work (`bus=None`) skips the accelerator probe.
+    A group with no checkpoint work (`inference=None`) skips the accelerator
+    probe.
 
   Each game process has one event loop and serves one assigned tournament
   stream at a time. Async `play` flushes forwards on a zero-delay loop
@@ -176,23 +177,31 @@ with evaluating(
   stream's requests locally while held matches finish.
   Both play modes share the agent process for checkpoint inference.
   Per-process diagnostics go to `artifacts/agents/game-{pid}.json`
-  (`GameReport` with `tournaments: tuple[str, ...]`), keeping a game-thread-filtered
-  `builtins.__import__` hook active from module load through player wrapper
-  loading and play until process exit (with `"mlx"` alongside `"torch"`,
-  `"jax"`, `"tensorflow"` in `_HEAVY`) so inference-thread imports are ignored
-  while wrapper and lazy game imports stay visible. Import warnings print once
-  on stderr for heavy ML libraries when a bus is active. Socket `play` also
-  warns when the module count exceeds `MAX_GAME_IMPORTS`. `GameReport` embeds a
-  frozen `BusReport` (`calls`, `answers`, `arrays`, `arrays_copied`, `pickled`,
-  `pickled_bytes`, `copied_bytes`, `wire_bytes`, `handoff_seconds`,
-  `round_trip_seconds`).
+  (`GameReport` with `tournaments: tuple[str, ...]` and
+  `inference: Literal["direct", "shared"] | None`), keeping a
+  game-thread-filtered `builtins.__import__` hook active from module load
+  through player wrapper loading and play until process exit (with `"mlx"`
+  alongside `"torch"`, `"jax"`, `"tensorflow"` in `_HEAVY`) so inference-thread
+  imports are ignored while wrapper and lazy game imports stay visible. Import
+  warnings print once on stderr for heavy ML libraries when a bus is active.
+  Shared `play` also warns when the module count exceeds `MAX_GAME_IMPORTS`.
+  `GameReport` embeds a frozen `BusReport` (`calls`, `answers`, `arrays`,
+  `arrays_copied`, `pickled`, `pickled_bytes`, `copied_bytes`, `wire_bytes`,
+  `shared_bytes`, `fallback_calls`, `handoff_seconds`, `round_trip_seconds`).
+  `shared_bytes` counts shared-memory payload bytes in both directions (matching
+  `wire_bytes`); `fallback_calls` counts calls whose inputs or reply went in
+  band for lack of shared memory or reservation; `arrays_copied` counts
+  avoidable layout/conversion copies on direct inference and the one input copy
+  into shared memory on shared inference.
   Batch row counts and stage timings use one `Batch` record:
   `artifacts/agents/batches-{pid}.json` per direct game process and
-  `artifacts/agents/batches.json` for the shared agent process. The shared
-  agent has up to two seconds within the run deadline to close its report
-  and closes it on SIGTERM. Both reports keep the last complete append when
-  exiting after an interrupted write. Game reports count all outcomes sent,
-  including failed and refused outcomes. `evaluating` has no setting for process count.
+  `artifacts/agents/batches.json` for the shared agent process. Both
+  `LocalForwardBus` and the shared agent print `etude: agents: stopped; ...`
+  on shutdown. The shared agent has up to two seconds within the run deadline
+  to close its report and closes it on SIGTERM. Both reports keep the last
+  complete append when exiting after an interrupted write. Game reports count
+  all outcomes sent, including failed and refused outcomes. `evaluating` has no
+  setting for process count.
 - **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
   so consecutive matches reuse the checkpoints kept loaded: first those
   loading the fewest checkpoints not yet used, then those reusing the most
@@ -264,11 +273,20 @@ with evaluating(
   failure to record uses `eval_stream_failed`. An escaped checkpoint load
   error fails the stream's held matches and leaves healthy pending matches
   available to the group.
-  A game process that exits without reporting, an inference retry or an
-  escaping `RetryRequested` interrupts the group and keeps unfinished matches
-  eligible for retry. Game processes report inference retries and checkpoint
-  load failures with the next outcome or at stream exit, including errors
-  caught by the game.
+  A game process that exits unexpectedly, or fails an `Assign`, `Stop` or
+  `Grant` send, goes through `handle_game_exit`: only its held matches are
+  failed with `retry=True` while sibling game processes keep playing and the
+  shared agent keeps its loaded checkpoints up. `stream.held` updates only
+  after `Grant` succeeds, so undelivered matches return to pending instead of
+  being failed. A crash with no held matches (import, `build()`, setup), or a
+  second crash for a tournament with no match completed since the last crash,
+  stops assigning that tournament and fails its remaining pending matches as
+  `retry=True` instead of respawning indefinitely. A teardown crash never
+  downgrades a permanent tournament failure. An agent process exit, an
+  inference retry or an escaping `RetryRequested` still interrupts the group
+  and keeps unfinished matches eligible for retry. Game processes report
+  inference retries and checkpoint load failures with the next outcome or at
+  stream exit, including errors caught by the game.
   Completed outcomes remain available for resumption.
 - **Environments are never pooled.** An eval run has one environment;
   resuming with another is refused, and a report shows each drawn value from the
@@ -317,6 +335,19 @@ loaded checkpoints (`ForwardBus` and `ForwardCall`). It imports no
 batching or loader code; NumPy is imported when an array is first seen, and
 Etude never imports a model library.
 
+| Module | Owns |
+| --- | --- |
+| `etude.eval.agents` | Author surface (`Forward`, `ModelForward`, `ForwardError`), `LoadFailure`, `LoaderImportError` |
+| `etude.eval.bus` | `ForwardBus`, `ForwardCall`, `ForwardOutcome`, `BusReport`, `Flight`, `_FlightBook`, array codec |
+| `etude.eval.batching` | Transport-neutral `_Batches` (per-request replies, `drop_peer`), `Batch`, `_BatchReport`, `_resolve_loader` |
+| `etude.eval.local_bus` | `LocalForwardBus`, `_inference_loop`, local codec, direct game spawn target |
+| `etude.eval.shm_bus` | `Arena`, frames, `ShmForwardBus`, shared game spawn target (never imports `batching`) |
+| `etude.eval.agent_process` | `AgentProcess`, `running_agents`, `_run_agents` |
+| `etude.eval.game` | Event loop and `MatchStream`; depends only on the `ForwardBus` protocol |
+
+Each mode's spawn target owns its bus import, keeping `batching` and model
+libraries out of shared game processes without function-level imports.
+
 <!-- implementation-reference -->
 ```python
 @dataclass(frozen=True)
@@ -343,31 +374,64 @@ slice of the reply. The forwarder records loading failures even when a match
 abandons its awaitable.
 
 Both transports use `_FlightBook` to bind checkpoint keys, lock inputs and
-resolve each submitted call. Each transport packs the normalized inputs and
+resolve each submitted call. `_FlightBook._prepare` runs a release hook when
+packing aborts so blocks or other per-call resources claimed by earlier calls
+in a batch return cleanly. Each transport packs the normalized inputs and
 reports the bytes it moved. The ledger sends the batch of successfully packed
-calls and returns encoding errors to their callers. The barrier holds a reference in the same lock ledger
-until submission acquires its own. A writable NumPy input stays locked
-through the last reply using it, including after cancellation. Batching uses
-`_Batches` to merge ready requests up to `max_batch` and `Forwards` to load
-and evict checkpoints. It encodes each reply independently so a serialization
-failure applies only to its caller.
+calls and returns encoding errors to their callers. The barrier holds a
+reference in the same lock ledger until submission acquires its own. A writable
+NumPy input stays locked through the last reply using it, including after
+cancellation. Batching uses `_Batches` to merge ready requests up to
+`max_batch` and `Forwards` to load and evict checkpoints. `_Batches` tags
+pending entries with a peer token so `drop_peer(peer)` removes a dead peer's
+queued requests before its mappings close, and runs reply encoding per request
+to keep per-caller error attribution.
 
-**Direct inference.** `LocalForwardBus` queues requests to a non-daemon
-inference thread. Only that thread holds the loaded models. Plain
-C-contiguous, non-object NumPy inputs travel as read-only views. Pickle
-protocol 5 carries containers with eligible array buffers sent out of band.
-The thread copies NumPy outputs before replying, so the model can reuse its
-buffers. It posts replies to the game loop with `call_soon_threadsafe`.
-Closing the bus signals the thread and joins within the evaluation deadline.
-If the join expires, outstanding calls keep their inputs locked. An unexpected
-thread exit fails pending and later calls with `RetryRequested`.
+**Direct inference.** `LocalForwardBus` (`etude.eval.local_bus`) queues
+requests to a non-daemon inference thread. Only that thread holds the loaded
+models. Plain C-contiguous, non-object NumPy inputs travel as read-only views.
+Pickle protocol 5 carries containers with eligible array buffers sent out of
+band. The thread copies NumPy outputs before replying, so the model can reuse
+its buffers. It posts replies to the game loop with `call_soon_threadsafe`.
+Closing the bus signals the thread, prints the `etude: agents: stopped` summary
+and joins within the evaluation deadline. If the join expires, outstanding
+calls keep their inputs locked. An unexpected thread exit fails pending and
+later calls with `RetryRequested`.
 
-**Shared inference.** `SocketForwardBus` sends length-prefixed frames to the
-agent process over a private Unix socket. Serialization copies the NumPy
-outputs. Each request and reply carries its call ID and checkpoint key in
-the header. An undecodable body fails that call with a permanent
-`ForwardError`. The reserved ID zero carries a peer-wide framing error.
-An unexpected disconnect or truncated frame requests a retry.
+**Shared inference.** `ShmForwardBus` (`etude.eval.shm_bus`) talks to
+`AgentProcess` (`etude.eval.agent_process`) over a private Unix socket control
+channel (`loop.add_reader`/`add_writer` on the game side, `socket.recv_fds` on
+the agent side) while array bytes travel through a per-process `Arena` of
+anonymous shared-memory segments: Linux `os.memfd_create` +
+`os.posix_fallocate` (falling back to an immediately unlinked file under
+`Resources.scratch` if `memfd_create` raises `ENOSYS`/`EPERM`), or macOS
+immediately unlinked `SharedMemory`. Nothing named crosses the wire and the
+kernel frees pages when the last mapping closes, including after `SIGKILL`.
+Each new segment is passed once with `Segment(id, size)` and an `SCM_RIGHTS`
+fd; the agent `mmap`s it and closes the fd. Segments grow geometrically
+(`max(2 MiB, next_pow2(2 * needed))`) with a coalescing free list, and idle
+undersized segments are retired with `DropSegment(id)` (the agent suppresses
+`BufferError` if a model retained a view, letting the mapping die with the
+process).
+
+Each call claims one block from the free list: 64-byte-aligned input buffers
+followed by a page-rounded reply reservation sized from the largest reply bytes
+per row seen for that checkpoint. Ownership makes one round trip with no
+acknowledgement; the block returns when the reply arrives, the bus closes or
+packing aborts. `Bind` sends each `CheckpointRef` once per connection, lazily
+before that checkpoint's first request inside `submit()`. Inputs that are all
+plain C-contiguous arrays (`dtype.names is None`, no `subdtype`, not
+`hasobject`) send a typed descriptor table (dtype, shape, offset) with no
+pickle; other shapes send pickle protocol 5 control bytes plus a buffer table.
+The agent reads inputs as read-only views, materializes lazy outputs on the
+inference thread, and writes replies into the block using the same two layouts.
+The first reply per checkpoint per game process, any reply that outgrows its
+reservation, and any call whose allocation raises `ENOSPC` travel as an in-band
+pickle (and `ENOSPC` prints one stderr line). An undecodable body fails that
+call with a permanent `ForwardError`. When a game process disconnects, the
+agent sees EOF, calls `_Batches.drop_peer(peer)`, lets any in-flight forward
+finish, then unmaps that peer's segments; an unexpected agent disconnect or
+truncated frame requests a retry.
 
 On both transports, the array codec walks lists, tuples, dictionary values and
 dataclass fields. It retains containers with unchanged leaves and reconstructs
@@ -376,7 +440,7 @@ It tries the buffer protocol before CPU DLPack so lazy MLX outputs materialize
 on the inference thread. It copies the resulting arrays and releases buffer
 views on the producing thread. A device array that cannot export CPU data
 fails its call with `ForwardError`. The shared contract suite in
-`tests/eval/test_bus.py` exercises both transports.
+`tests/eval/test_bus.py` exercises both direct and shared transports.
 
 ## Tournaments
 
@@ -543,8 +607,9 @@ fails its call with `ForwardError`. The shared contract suite in
 
 ## Measuring CUDA evaluation
 
-Read `game-*.json` for outcomes sent by each game process and `batches.json` for
-rows per forward and time spent waiting for requests.
+Read `game-*.json` for inference mode, outcomes sent and shared-memory/fallback
+counts per game process, and `batches.json` for rows per forward and time spent
+waiting for requests.
 `max_batch` defaults to 32 rows and bounds how much the agent process merges.
 An oversized pre-collated request runs alone.
 

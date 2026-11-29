@@ -214,6 +214,17 @@ Run the [vectorized example](../examples/vectorized.py):
 ETUDE_TRACK_DIR=/tmp/vectorized uv run etude eval examples/vectorized.py
 ```
 
+```text
+etude: agents: direct inference for vector (cpu-only loader); 2 game processes, slots requested by play_many (initial target_matches=4); ...
+etude: agents: shared inference for vector_shared (metal); 4 game processes, slots requested by play_many (initial target_matches=2); ...
+etude: agents: stopped; 1 checkpoints loaded, ...
+```
+
+On an Apple Silicon Mac or a host with a visible NVIDIA GPU, the example's
+default-`devices` job uses shared inference with arrays in shared memory;
+inspect `artifacts/agents/game-*.json` for each process's `inference` mode and
+`bus` byte counts (`shared_bytes`, `wire_bytes`, `fallback_calls`).
+
 Etude can run several copies of `play_many` in separate game processes. Each
 generator asks for matches from the same tournament queue. Etude plans one
 process per pending code-only match. For checkpoint tournaments it plans one
@@ -350,26 +361,48 @@ the end of the event-loop turn.
   dataclass instances also move without copying their payload bytes.
   Non-C-contiguous arrays, non-NumPy array leaves, mutable `bytearray`s and
   plain Python containers are copied. Unpicklable inputs raise `ForwardError`.
+- **Shared-memory arrays on shared inference.** Each game process allocates an
+  anonymous shared-memory arena (`memfd_create` on Linux, unlinked POSIX shared
+  memory on macOS) and sends only control descriptors over its private Unix
+  socket. Each call copies its input arrays once into the arena—with no pickle
+  for plain C-contiguous arrays and pickle protocol 5 control bytes for nested
+  containers—so payload bytes stay off the socket. The agent reads read-only
+  views of the arena and writes replies into a per-call reservation, which the
+  game copies into owned writable arrays. Arena segments grow geometrically and
+  retire when idle, keeping host memory proportional to in-flight calls. If an
+  allocation hits the container memory limit (`ENOSPC`) or a reply exceeds its
+  reservation (including a checkpoint's first reply on a game process before
+  its reply size is known), that call travels in band over the socket and
+  returns the same outputs.
 - **Read-only in flight, no aliasing.** In both `play` and `play_many`, a
   writeable NumPy array handed to `forward(...)` is marked read-only on the call
   until its answer arrives—writing to it while in flight raises `ValueError`—and
   restored afterwards; an array already read-only on entry stays read-only.
   Cancelling the await does not unlock the array early: it unlocks once the
-  inference thread finishes that forward. The model receives a read-only view,
-  so an in-place mutation such as `x /= 255` inside `load`'s forward raises
-  `ValueError` (delivered to the game as `ForwardError`) without modifying the
-  game's array. A loader calling `torch.from_numpy(x)` on CPU sees PyTorch's
-  one-time read-only warning; copying to a device or calling `torch.tensor(x)`
-  avoids it. Model outputs are copied into owned writable arrays before crossing
-  back to the game loop, so outputs never alias an in-flight input array or a
-  reused buffer inside `load`.
+  forward finishes. The model receives a read-only view, so an in-place
+  mutation such as `x /= 255` inside `load`'s forward raises `ValueError`
+  (delivered to the game as `ForwardError`) without modifying the game's array.
+  A loader calling `torch.from_numpy(x)` on CPU sees PyTorch's one-time
+  read-only warning; copying to a device or calling `torch.tensor(x)` avoids
+  it. Model outputs are copied into owned writable arrays before crossing back
+  to the game loop, so outputs never alias an in-flight input array or a reused
+  buffer inside `load`.
+
+Each game process writes `artifacts/agents/game-{pid}.json` with its
+`inference` mode (`"direct"` or `"shared"`) and `bus` counts: `shared_bytes`
+(bidirectional shared-memory payload bytes), `wire_bytes` (bidirectional socket
+bytes), `fallback_calls` (calls whose inputs or reply went in band when shared
+memory or a reply reservation was unavailable), and `arrays_copied` (avoidable
+layout/conversion copies on direct inference, or the input copy into shared
+memory on shared inference). Both modes print an `etude: agents: stopped`
+summary to stderr on shutdown.
 
 Grouped `play` and `play_many` tournaments share a process budget and the
 `Agents.memory_gb` checkpoint allowance.
 
 | Placement | Inference transport |
 |---|---|
-| Declared CUDA or Metal accelerator detected and more than one checkpoint game process | One shared agent process over a private Unix socket. Its checkpoint cache serves every checkpoint tournament. |
+| Declared CUDA or Metal accelerator detected and more than one checkpoint game process | One shared agent process with a private Unix socket for control and per-process anonymous shared memory for arrays. Its checkpoint cache serves every checkpoint tournament. |
 | One checkpoint game process or no matching accelerator | A direct inference thread and cache in each process assigned checkpoint work. It can reuse loaded checkpoints across tournament queues. |
 | No checkpoint loader or no checkpoints | Game processes only. |
 
@@ -387,11 +420,15 @@ return {"scores": [{"seat": 0, "won": True}, {"seat": 1, "won": False}]}
 ```
 
 A successful match is reused across an experiment's tournaments in the same
-environment. If a game process exits unexpectedly or a wait for results expires,
-queued and in-flight matches can retry. A process failure is attributed to
-its current tournament. A failure during teardown makes successful tournaments
-the process served eligible for retry. Permanent failures keep their original
-errors, and stored results are reused.
+environment. If a game process exits unexpectedly during play, only the matches
+it held are recorded as retryable failures (`retry=True`): sibling game
+processes keep playing, and the shared agent keeps its loaded checkpoints up.
+If a game process crashes with no held matches (for example during import or
+setup), or crashes a second time for the same tournament without completing a
+match since the last crash, Etude stops assigning that tournament and marks its
+remaining pending matches retryable instead of respawning indefinitely. A
+teardown crash never downgrades a permanent tournament failure, and stored
+results are reused.
 A stop that interrupts work records `stopped` for the group and the affected
 tournaments.
 Tournaments that already finished or failed keep their status. An ordinary
@@ -405,10 +442,11 @@ Etude reports `eval_startup_failed` for setup errors and `eval_stream_failed`
 for stream errors with no match failure to record. Ungranted matches remain
 available on resume.
 
-A lost agent connection, an inference deadline, or a `RetryRequested` from
-`load` or the model forward interrupts the group and leaves unfinished matches
-eligible for retry, even if game code catches the inference retry. A
-`RetryRequested` that escapes game code also interrupts the group.
+A wait expiry, a lost agent connection or agent process exit, an inference
+deadline, or a `RetryRequested` from `load` or the model forward interrupts the
+group and leaves unfinished matches eligible for retry, even if game code
+catches the inference retry. A `RetryRequested` that escapes game code also
+interrupts the group.
 
 An ordinary forward failure raises `ForwardError` at the awaiting call, with
 the checkpoint key on `.checkpoint`. On either transport, a serialization
