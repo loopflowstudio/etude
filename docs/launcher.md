@@ -59,10 +59,11 @@ file's own training flags.
   the command finishes the other seeds, later stages their results unlock, and
   eligible evals before exiting `1`.
   A saved stop ends the pass before the next seed. Repeat the command to
-  resume the stopped seed and finish the pass. A failed or possibly live
-  seed prints an explicit `etude train FILE --resume --source DIR` command
-  for use after the previous process has exited. Then use the printed
-  `etude run` command to finish any declared eval and write the report.
+  resume the stopped seed and finish the pass. A failed seed prints an
+  explicit `etude train FILE --resume --source DIR` command, followed by
+  the `etude run` command that finishes any declared eval and writes the
+  report. For a possibly live seed, wait for the previous process to exit,
+  use the printed `etude train` command, then repeat the original `etude run`.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
   retained job output as `ADDRESS | line`. When an attempt ends before its job
@@ -99,7 +100,8 @@ file's own training flags.
   target and experiment label. Automatic rentals recover from the recorded
   target's bucket and region. Resume on the launcher that holds the run record.
   `etude launch` returns after submission. Follow it with the printed
-  `etude run` command to finish eval, write the report and clean up.
+  `etude run` command to finish any declared eval, write the report and
+  clean up.
   A failed eval pass prints `--retry-failed`.
 
 ## Typed jobs

@@ -121,8 +121,7 @@ def complete(
             if not launched:
                 if definition.train is None:
                     require_jobs(definition)
-                command = reattach()
-                status = _complete_here(
+                return _complete_here(
                     file,
                     definition,
                     given,
@@ -130,11 +129,8 @@ def complete(
                     experiment,
                     open_,
                     retry_failed,
-                    reattach=command,
+                    reattach=reattach(),
                 )
-                if status == _UNFINISHED:
-                    print(f"continue with {command}", flush=True)
-                return status
             require_jobs(definition)
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
@@ -223,7 +219,7 @@ def _complete_here(
             definition=definition,
             given=given,
             experiment=experiment,
-            complete=True,
+            reattach=reattach,
             directory=directory,
         )
         if training == _UNFINISHED:
@@ -362,9 +358,12 @@ def _follow(
                 )
                 print(shlex.join(["etude", "launch", str(file), *flags, *given]))
             if result.failed_training:
+                work = "write the report and clean up"
+                if definition.eval is not None:
+                    work = f"finish eval, {work}"
                 print(
                     "After etude launch returns from submission, run the following command to "
-                    "finish eval, write the report and clean up."
+                    f"{work}."
                 )
                 print(reattach, flush=True)
             report.show(seen, final=True)

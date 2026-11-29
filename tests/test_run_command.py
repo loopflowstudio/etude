@@ -260,9 +260,10 @@ def test_local_saved_stop_resumes_at_its_saved_step(
     assert "local_stop/coin@1" not in out
     assert "eval prediction:" not in out
     (resume,) = [line for line in out.splitlines() if line.startswith("continue with ")]
-    assert shlex.split(resume)[3:] == args
+    resume_args = shlex.split(resume.removeprefix("continue with "))
+    assert resume_args == ["etude", *args]
 
-    assert main(args) == 0
+    assert main(resume_args[1:]) == 0
     out = capsys.readouterr().out
     assert "step 0:3" in out and "step 0:1\n" not in out
     if declared:
@@ -313,27 +314,41 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     assert "4 played" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["plain-recipe", "declared-seed"])
 def test_local_run_gives_a_resume_hint_without_entering_a_possibly_live_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], declared: bool
 ) -> None:
     file = tmp_path / "live_recipe.py"
-    file.write_text(
+    recipe = (
+        "from etude.jobs import TrainingJob\n"
         "from pydantic import BaseModel\n"
-        "def train(config: BaseModel) -> None:\n"
+        "class Config(BaseModel):\n"
+        "    pass\n"
+        "def train(config: Config) -> None:\n"
         "    raise RuntimeError('called a possibly live run')\n"
     )
+    if declared:
+        recipe += (
+            "\ndef training_jobs() -> list[TrainingJob[Config]]:\n"
+            "    return [TrainingJob(name='base', train=train, config=Config(), seeds=(0,))]\n"
+        )
+    file.write_text(recipe)
+    job = "base" if declared else "live_recipe"
+    run = "base@0" if declared else "live_recipe"
+    address = "live_recipe/base@0" if declared else "live_recipe"
     records = tmp_path / "records with spaces"
-    with open_run(experiment="live_recipe", run="live_recipe", directory=records):
+    with open_run(experiment="live_recipe", run=run, directory=records, job=job, seed=0):
         assert main(["run", str(file), "--source", str(records)]) == 75
         out = capsys.readouterr()
-        assert "live_recipe  running" in out.out
+        assert f"{address}  running" in out.out
         assert "resume only after the previous training process exits" in out.out
+        assert "continue with" not in out.out
         (resume,) = [
             shlex.split(line) for line in out.out.splitlines() if line.startswith("etude train ")
         ]
         assert resume[:5] == ["etude", "train", str(file), "--source", str(records)]
         assert "--resume" in resume
-        assert resume[-4:] == ["--job", "live_recipe", "--seed", "0"]
+        assert resume[-4:] == ["--job", job, "--seed", "0"]
         assert "called a possibly live run" not in out.err
 
 
@@ -753,7 +768,7 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
         "--seeds",
         "1",
     ]
-    assert "After etude launch returns from submission" in output
+    assert "finish eval, write the report and clean up." in output
     (follow,) = [line for line in output.splitlines() if line.startswith("etude run ")]
     assert shlex.split(follow) == ["etude", "run", *args, "--experiment", "study", "--seeds", "1"]
 
@@ -1380,6 +1395,8 @@ def test_gpu_resume_hint_preserves_target_storage(
     automatic.service.outcome = lambda work: "failed"
     assert main(automatic.args) == 1
     out = capsys.readouterr().out
+    assert "command to write the report and clean up." in out
+    assert "finish eval" not in out
     (resume,) = [
         shlex.split(line)[1:] for line in out.splitlines() if line.startswith("etude launch ")
     ]

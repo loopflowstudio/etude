@@ -72,12 +72,13 @@ def train(
     seconds: float | None = None,
     json_output: bool = False,
     given: Sequence[str] = (),
-    complete: bool = False,
+    reattach: str | None = None,
     directory: Path | None = None,
 ) -> int:
     """Train the selected jobs' seeds here, stopping the selection after a saved stop.
 
-    A complete invocation rereads declarations after each training pass.
+    With a re-attach command, reread declarations after each training pass and
+    print that command on a saved stop.
     Files with only `train(config)` define one job with seed 0. Files with
     `training_jobs()` use exactly the same declarations and addresses as a launch.
     """
@@ -88,6 +89,7 @@ def train(
     file = definition.file
     assert file is not None
     require_training_options(given, definition)
+    complete = reattach is not None
     label = definition.name
     base = directory if directory is not None else default_root()
     if definition.training is not None:
@@ -185,7 +187,7 @@ def train(
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
                 status = _train_each(
-                    prepared, path=path, given=given, json_output=json_output, complete=complete
+                    prepared, path=path, given=given, json_output=json_output, reattach=reattach
                 )
             if status == 75 or not complete:
                 return status
@@ -235,7 +237,7 @@ def train(
         path=path,
         given=given,
         json_output=json_output,
-        complete=complete,
+        reattach=reattach,
     )
 
 
@@ -376,14 +378,18 @@ def _train_each(
     path: Path,
     given: Sequence[str],
     json_output: bool,
-    complete: bool,
+    reattach: str | None,
 ) -> int:
     """End at a saved stop; an experiment run can continue after a recipe fails."""
+    complete = reattach is not None
     failed = False
     for attempt in attempts:
         if isinstance(attempt, _Training):
             status = _train(attempt, json_output=json_output, complete=complete)
             if status == 75:
+                if reattach is not None:
+                    remaining()
+                    print(f"continue with {reattach}", flush=True)
                 return 75
             if status != 0 and complete:
                 _show_resume(
