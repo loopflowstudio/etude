@@ -34,6 +34,7 @@ from etude.eval.worker import Assign, BatchEnd, Fault, Outcome, Stop, Ticket
 
 if TYPE_CHECKING:
     from etude.eval.run import Playing
+    from etude.run import Run
 
 _CHECKPOINT_PROCESS_BYTES = 2 * 1024**3
 _STOP_SECONDS = 2.0
@@ -216,10 +217,17 @@ class _Pool:
 
     @staticmethod
     def _publish(plays: Sequence[Playing], *, deliver: bool = True) -> None:
+        deliveries: dict[Run, Playing] = {}
         for playing in plays:
             playing.run._seal()
             if deliver:
-                playing.deliver()
+                deliveries.setdefault(playing.run._delivery, playing)
+        for playing in deliveries.values():
+            playing.deliver()
+
+    def _remember_batch_failure(self, batch: Batch, error: RetryRequested) -> None:
+        for tournament in {item.tournament for item in batch.matches}:
+            self.plays[tournament].remember_failure(error)
 
     def _receive(self, child: _Child, message: object, *, stopping: bool = False) -> None:
         if isinstance(message, Outcome):
@@ -250,8 +258,7 @@ class _Pool:
         if fault is not None and fault.retry:
             if not stopping:
                 error = RetryRequested(fault.detail)
-                for item in batch.matches:
-                    self.plays[item.tournament].remember_failure(error)
+                self._remember_batch_failure(batch, error)
                 raise error
             return
         affected = []
@@ -288,6 +295,9 @@ class _Pool:
         fault = Fault(str(error), retry=True)
         entries = list(child.pending.values())
         if not self.live:
+            if batch is not None and not entries:
+                # The assignment can lose its worker after all tickets arrive, before BatchEnd.
+                self._remember_batch_failure(batch, error)
             entries.extend(self.router.drain())
         affected = self._failed(entries, fault, "match_failed")
         self._publish(affected, deliver=bool(self.live))
@@ -350,8 +360,7 @@ class _Pool:
             while self.router.buckets or any(
                 child.batch is not None for child in self.live.values()
             ):
-                if any(playing.run.should_stop for playing in self.plays):
-                    raise Terminated("evaluation stopped before its execution deadline")
+                _check_stop(self.plays)
                 for child in tuple(self.live.values()):
                     if child.batch is None and (batch := self.router.take(child.index)) is not None:
                         try:
@@ -383,6 +392,11 @@ def _stop_allowance() -> float:
     return _STOP_SECONDS if left is None else min(left, _STOP_SECONDS)
 
 
+def _check_stop(plays: Sequence[Playing]) -> None:
+    if any(playing.run.should_stop for playing in plays):
+        raise Terminated("evaluation stopped before its execution deadline")
+
+
 def play_pool(plays: Sequence[Playing], *, workers: int | None, checkout: str | None) -> None:
     buckets = bucket_matches(
         (playing.play, playing.batch, playing.run.environment.identity, Scheduled(index, match))
@@ -392,8 +406,7 @@ def play_pool(plays: Sequence[Playing], *, workers: int | None, checkout: str | 
     )
     if not buckets:
         return
-    if any(playing.run.should_stop for playing in plays):
-        raise Terminated("evaluation stopped before its execution deadline")
+    _check_stop(plays)
     lanes = _lanes(buckets, workers)
     routers = tuple(router for _, router in lanes)
     fast = Path("/dev/shm")
@@ -402,6 +415,7 @@ def play_pool(plays: Sequence[Playing], *, workers: int | None, checkout: str | 
         for lane, router in lanes:
             if not router.buckets:
                 continue
+            _check_stop(plays)
             names = ", ".join(plays[index].tournament for index in router.tournaments)
             worker_unit = "worker" if lane.workers == 1 else "workers"
             bucket_unit = "bucket" if router.buckets == 1 else "buckets"

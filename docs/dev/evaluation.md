@@ -257,8 +257,10 @@ retryable and raises `RetryRequested`.
 
 During shutdown the pool drains replies into local storage before delivery.
 While the pool is running, a delivery failure belongs to the tournament that
-sealed the block. At close a launched group delivers its members together.
-A delivery failure leaves a stopped run's outcome intact.
+sealed the block. When one failure affects several tournaments, the parent
+seals all affected blocks before shipping once per delivery run. At close a
+launched group delivers its members together. A delivery failure leaves a
+stopped run's outcome intact.
 
 ## Tournaments
 

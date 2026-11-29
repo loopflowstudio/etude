@@ -564,7 +564,7 @@ def play_together(
         for each in plays:
             if each.retry_matches(each.run.matches, error):
                 each.run._seal()
-        # A lane can lose every worker after all of its outcomes arrived.
+        # A pool-wide retry can arrive without a tournament or unfinished tickets.
         if (
             not isinstance(error, Terminated)
             and plays

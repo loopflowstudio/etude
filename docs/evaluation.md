@@ -268,7 +268,8 @@ Accelerator memory is left to your loader.
 **Mixed groups.** When a group contains both checkpoint and code-only matches,
 one CPU pool serves all matches on a CPU-only host and uses the checkpoint
 memory budget. When Etude detects an accelerator, the checkpoint lane runs
-first, followed by a separately sized code-only CPU lane.
+first, followed by a separately sized code-only CPU lane. A stop request during
+the checkpoint lane leaves any remaining code-only matches for the next pass.
 
 **Worker environment.** Before importing author modules, Etude sets:
 
@@ -344,7 +345,10 @@ before an abrupt exit. If delivery fails, `etude sync` can upload the local bloc
   while the remaining workers finish the rest of the group, including any
   bucket the crashed worker owned. A worker that exits without being stopped,
   even with status `0`, counts as crashed. When no worker survives, every
-  undispatched match is marked `retry=True` too.
+  undispatched match is marked `retry=True` too. If the last worker exits after
+  emitting its whole batch but before acknowledging completion, the batch's
+  tournaments report a retryable run failure. The next pass skips their stored
+  results.
 - **Explicit retries and stops.** Raising or emitting
   `etude.errors.RetryRequested` interrupts the group, seals completed work and
   marks unfinished matches `retry=True`. `SIGTERM` or the run deadline stops

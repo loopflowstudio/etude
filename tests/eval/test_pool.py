@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import signal
 from collections import Counter, defaultdict
@@ -496,6 +497,64 @@ def test_stop_after_the_final_outcome_keeps_the_evaluation_finished(
     with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
         assert run.play(_request_stop, workers=1).played == 1
     assert run._stored()[matches[0].key].state == "done"
+
+
+def _request_stop_on_exit(match: Match[Config]) -> Tables:
+    atexit.register(Path(os.environ["ETUDE_STOP_FILE"]).touch)
+    return {"scores": [{"seat": 0, "score": 1}]}
+
+
+def test_stop_in_checkpoint_lane_does_not_spawn_code_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_STOP_FILE", str(tmp_path / "stop"))
+    monkeypatch.setattr(pool, "detect_accelerator", lambda: "metal")
+    spawned: list[str] = []
+    spawn = pool._spawn
+
+    def record_spawn(
+        lane: pool._Lane, index: int, scratch: Path, checkout: str | None
+    ) -> pool._Child:
+        child = spawn(lane, index, scratch, checkout)
+        spawned.append(lane.device)
+        return child
+
+    monkeypatch.setattr(pool, "_spawn", record_spawn)
+    (checkpoint_match,) = _matches([(("a",), 1)])
+    (code_match,) = _matches([((), 1)])
+    with (
+        evaluating(
+            _WORLD,
+            experiment="routed",
+            matches=[checkpoint_match],
+            directory=tmp_path,
+            run="checkpoint",
+        ) as checkpoint,
+        evaluating(
+            _WORLD, experiment="routed", matches=[code_match], directory=tmp_path, run="code"
+        ) as code,
+    ):
+        completed, stopped = play_together(
+            (
+                Playing(
+                    run=checkpoint,
+                    play=Function(module=__name__, name="_request_stop_on_exit"),
+                    tournament="checkpoint",
+                    batch=False,
+                ),
+                Playing(
+                    run=code,
+                    play=Function(module=__name__, name="_play_rules"),
+                    tournament="code",
+                    batch=False,
+                ),
+            ),
+            workers=1,
+        )
+        assert isinstance(completed, EvalResult) and completed.played == 1
+        assert isinstance(stopped, pool.Terminated)
+        assert code._stored()[code_match.key].retry
+    assert spawned == ["metal"]
 
 
 def test_lowered_tournaments_share_a_pool_and_resume(tmp_path: Path) -> None:

@@ -31,7 +31,7 @@ from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.page import build as build_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
-from etude.run import sync
+from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
 from etude.storage import DirectoryStorage, default_root
 from etude.train.read import read_all
@@ -369,6 +369,44 @@ def test_a_released_queued_stream_fails_at_startup_and_siblings_still_play(
         ]
 
 
+def test_startup_failure_delivers_all_affected_group_members_in_one_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "broken_group_startup.py").write_text(
+        'raise ImportError("fixture startup error")\n'
+    )
+    broken = Function(module="broken_group_startup", name="play")
+    members = group(*(job(name, workers=1) for name in ("one", "two", "three")))
+    selected = EvalGroup(
+        evaluations=tuple(spec.model_copy(update={"play": broken}) for spec in members.evaluations)
+    )
+    address = "grouped/startup"
+    local = tmp_path / "local"
+    monkeypatch.setenv("ETUDE_RUN_ADDRESS", address)
+    monkeypatch.setenv("ETUDE_RUN", "startup")
+    monkeypatch.setenv("ETUDE_ATTEMPT", "first")
+    monkeypatch.setenv("ETUDE_OUT", str(local / address / "out"))
+    bucket = DirectoryStorage(tmp_path / "bucket")
+    deliveries: list[tuple[set[str], bool]] = []
+    ship = StorageDestination.ship
+
+    def record_delivery(destination: StorageDestination, files: RunFiles, run: str) -> None:
+        ship(destination, files, run)
+        keys = bucket.keys(f"{address}/")
+        deliveries.append(
+            (
+                {key.split("/blocks/")[0] for key in keys if key.endswith("/block.json")},
+                f"{address}/outcome.json" in keys,
+            )
+        )
+
+    monkeypatch.setattr(StorageDestination, "ship", record_delivery)
+    with pytest.raises(EtudeError, match="eval_startup_failed.*fixture startup error"):
+        hold_group(selected, directory=local, checkout=str(tmp_path), storages=[bucket])
+    member_paths = {f"{address}/{spec.address}" for spec in selected.evaluations}
+    assert deliveries == [(member_paths, False), (member_paths, True)]
+
+
 def test_worker_sets_resources_before_author_import_and_cleans_up_after_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -617,6 +655,36 @@ def stop_parent(match: Match) -> Tables:
 
 def fails_game(match: Match) -> Tables:
     raise ValueError("fixture game error")
+
+
+def emit_then_exit(matches: Sequence[Match], emit: Emit) -> None:
+    for match in matches:
+        emit(match, plain(match))
+    os._exit(0)
+
+
+def test_last_worker_crash_after_final_emit_belongs_to_its_tournament(tmp_path: Path) -> None:
+    finished = job("finished", workers=1)
+    crashed = job("crashed", games=2, workers=1).model_copy(
+        update={"play": None, "play_batch": emit_then_exit}
+    )
+    selected = group(finished, crashed)
+
+    with pytest.raises(RetryRequested, match=r"eval worker 0 crashed \(exit status 0\)"):
+        hold_group(selected, directory=tmp_path)
+
+    assert [
+        RunOutcome.model_validate_json(
+            (tmp_path / spec.address / "outcome.json").read_bytes()
+        ).state
+        for spec in selected.evaluations
+    ] == ["finished", "failed"]
+    assert [
+        (result.played, result.skipped) for result in hold_group(selected, directory=tmp_path)
+    ] == [
+        (0, 1),
+        (0, 2),
+    ]
 
 
 def test_sigterm_drains_and_reaps_the_worker_and_records_retry(
