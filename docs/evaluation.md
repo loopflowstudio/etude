@@ -245,8 +245,7 @@ played=0 skipped=96
 
 ## Workers and routing
 
-Etude starts one persistent pool of `K` spawned eval workers shared across all
-compatible tournaments in a group.
+Compatible tournaments in a group share persistent eval workers.
 
 **Pool size (`K`).** When no pending match seats a checkpoint, Etude skips
 hardware probing and sizes for CPU. Otherwise Etude probes hardware without
@@ -265,11 +264,10 @@ largest bucket's checkpoint bytes per checkpoint worker and 256 MiB per
 code-only worker); an explicit `workers=N` or `ETUDE_EVAL_WORKERS=N` is not.
 Accelerator memory is left to your loader.
 
-**Mixed groups.** When a group contains both checkpoint and code-only matches
-and their lanes resolve to different devices, worker counts or thread budgets,
-Etude runs two lanes in sequence: checkpoint buckets on the accelerator-sized
-pool, then code-only buckets on a CPU-sized pool. When both resolve to the same
-settings (a CPU-only host or an explicit `workers=`), one pool serves both.
+**Mixed groups.** When a group contains both checkpoint and code-only matches,
+Etude sizes checkpoint and code-only lanes separately. If both resolve to CPU
+with the same worker count, one pool serves both. Otherwise the checkpoint
+lane runs first, followed by the code-only CPU lane.
 
 **Worker environment.** Before importing author modules, Etude sets:
 
@@ -373,6 +371,6 @@ of large raw tables. [Tracking](tracking.md#reports) covers report declarations;
 For explicit match lists outside declarations, open
 `evaluating(environment, experiment=..., matches=matches)` and call
 `run.play(play, workers=...)` or `run.play_batch(play_batch, workers=...)`
-under `if __name__ == "__main__":`. Eval workers run in fresh spawned processes;
-`play`, `play_batch` and wrapper records must be importable module-level
-definitions.
+under `if __name__ == "__main__":`. Each eval worker starts a fresh interpreter
+and imports the play function's module. Define `play`, `play_batch` and wrapper
+records at module level.
