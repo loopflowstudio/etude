@@ -74,10 +74,10 @@ ETUDE_TRACK_DIR=/tmp/demo uv run python examples/curriculum.py
 
 ```text
 # first run: trains each stage and plays 64 matches against fair
-win_rate=0.625 interval=(0.50, 0.75) played=64 reused=0
+win_rate=0.484375 interval=(0.359375, 0.609375) played=64 reused=0
 
 # second run: finished runs and delivered matches are reused
-win_rate=0.625 interval=(0.50, 0.75) played=0 reused=64
+win_rate=0.484375 interval=(0.359375, 0.609375) played=0 reused=64
 ```
 
 `experiment.train` assigns run addresses locally and skips finished runs with

@@ -88,7 +88,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue, ValidationError
 
-from etude.controller.experiment import Experiment, declared_report, read_experiment
+from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
 from etude.eval.records import Gap, Scheduled, Tournament, find_line_experiments
 from etude.experiment_file import experiment_named
@@ -588,10 +588,10 @@ class Pages:
         self._built: dict[tuple[Path | None, str], _BuiltPage] = {}
         self._known: set[Path] = set()
 
-    def build(self, file: Path | Experiment | None, *, experiment: str | None = None) -> Page:
+    def build(self, file: Path | ExperimentFile | None, *, experiment: str | None = None) -> Page:
         """`build`'s page, kept from the last call while its inputs are the same."""
         runs = self._listings()
-        if isinstance(file, Experiment):
+        if isinstance(file, ExperimentFile):
             # Smoke has already executed the file for this pass.
             sources = _source_versions(file.file, ())
             return _build_page(file.name, _ReportFile(file.file, sources, file), runs).page
@@ -697,7 +697,10 @@ def _experiment_name(file: Path | None, experiment: str | None) -> str:
 
 
 def build(
-    source: Storage | Path | str, file: Path | Experiment | None, *, experiment: str | None = None
+    source: Storage | Path | str,
+    file: Path | ExperimentFile | None,
+    *,
+    experiment: str | None = None,
 ) -> Page:
     """The page of the experiment `file` names, from the runs under `source`.
 
@@ -1047,7 +1050,7 @@ class _ReportFile:
     """The authored declarations for this build and the sources they used."""
 
     def __init__(
-        self, path: Path | None, before: SourceVersions, definition: Experiment | None = None
+        self, path: Path | None, before: SourceVersions, definition: ExperimentFile | None = None
     ) -> None:
         self.path = path
         self._before = before
@@ -1320,7 +1323,7 @@ def _without_hours(trained: Sequence[RunData]) -> tuple[str, ...]:
     )
 
 
-def _run_file(file: Path) -> Experiment:
+def _run_file(file: Path) -> ExperimentFile:
     """Refresh imported source before reading the experiment for a page."""
     # A neighbour edited since the last build is imported afresh, as the file itself is run.
     for name, source in _neighbours(file).items():

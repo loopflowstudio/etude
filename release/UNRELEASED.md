@@ -25,6 +25,31 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 Play code can use `await forward.one(observation)` and
 `await forward.batch(array)` to receive a single result directly.
 
+## Local training and evaluation from Python
+
+```python
+import etude
+
+
+if __name__ == "__main__":
+    experiment = etude.Experiment("coin")
+    run = experiment.train(train, Config())
+    assert run.final is not None
+    arena = experiment.arena(
+        play=play,
+        agents=etude.Agents(load=load),
+        measure=etude.Score(table="scores", value="won"),
+        games=64,
+    )
+    scored = arena.score(run.final, vs=etude.Code(name="fair", fn=fair))
+    print(scored.value, scored.interval, scored.played, scored.reused)
+```
+
+`Experiment.train` returns a finished run at the same address and config.
+`Arena.score` reuses delivered matches in the same environment and plays
+missing matches. See [examples/curriculum.py](../examples/curriculum.py) for
+a warm-started second stage.
+
 ## One experiment-file model
 
 An experiment file declares its work in three functions with fixed names, and

@@ -30,7 +30,7 @@ from typing import Literal
 
 from etude.controller.declarations import asked, read_training_jobs, require_training_options
 from etude.controller.diagnostics import causes, declaration
-from etude.controller.experiment import Experiment, read_experiment
+from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import Benchmark, RoundRobin
 from etude.eval.tournament import played
@@ -53,7 +53,7 @@ STEPS: tuple[Step, ...] = ("train", "eval", "report")
 
 
 def smoke_file(
-    file: Path | Experiment,
+    file: Path | ExperimentFile,
     runs: Sequence[RunRequest] | None = None,
     *,
     given: Sequence[str] = (),
@@ -121,7 +121,9 @@ def _saved(store: Storage, experiment: str, run: str) -> str:
     return f"{count} checkpoint{'' if count == 1 else 's'}"
 
 
-def _evaluate(definition: Experiment, source: Storage, store: DirectoryStorage) -> list[SmokeStep]:
+def _evaluate(
+    definition: ExperimentFile, source: Storage, store: DirectoryStorage
+) -> list[SmokeStep]:
     """Each evaluation `eval_jobs(state)` asks for on `source`, held tiny into `store`."""
     function = definition.eval
     if function is None:
@@ -231,7 +233,9 @@ def _tiny_tournament(tournament: Benchmark | RoundRobin) -> Benchmark | RoundRob
     return tournament.model_copy(update={"seatings": seatings})
 
 
-def _report(definition: Experiment, source: Storage | None, store: DirectoryStorage) -> SmokeStep:
+def _report(
+    definition: ExperimentFile, source: Storage | None, store: DirectoryStorage
+) -> SmokeStep:
     """`report()` drawn from `source`, written beside the temporary store."""
     if all(each is None for each in (definition.training, definition.eval, definition.report)):
         return SmokeStep(

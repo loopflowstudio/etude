@@ -19,7 +19,7 @@ from pydantic import BaseModel
 import etude.launch.client as client
 from etude.checkpoints import CheckpointRecord
 from etude.controller.advance import advance
-from etude.controller.experiment import Experiment, read_experiment, require_jobs
+from etude.controller.experiment import ExperimentFile, read_experiment, require_jobs
 from etude.controller.local import _place_inputs
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval.match import environment
@@ -200,7 +200,7 @@ def arena(config: ArenaConfig) -> Benchmark:
     return Benchmark(name="ladder", environment=WORLD, seatings=config.seatings)
 
 
-def design(tmp_path: Path) -> Experiment:
+def design(tmp_path: Path) -> ExperimentFile:
     """Every second checkpoint against the heuristic, each against the previous one, and
     the final checkpoint against the first once training has finished."""
     anchor = heuristic(tmp_path)
@@ -232,7 +232,7 @@ def design(tmp_path: Path) -> Experiment:
             max_hours=0.1,
         )
 
-    return Experiment(name="ppo", eval=eval_)
+    return ExperimentFile(name="ppo", eval=eval_)
 
 
 def test_each_pass_plays_what_the_checkpoints_saved_so_far_call_for(tmp_path: Path) -> None:
@@ -279,7 +279,7 @@ def test_each_pass_plays_what_the_checkpoints_saved_so_far_call_for(tmp_path: Pa
         return EvalJob(tournament=sweep, play=play, checkpoints=state.run("ppo-1").checkpoints,
                           max_hours=0.1)  # fmt: skip
 
-    (later,) = advance(Experiment(name="ppo", eval=post_hoc), source=bucket, directory=local)
+    (later,) = advance(ExperimentFile(name="ppo", eval=post_hoc), source=bucket, directory=local)
     assert (later.new, later.played) == (3 * len(DEALS), 3 * len(DEALS))
     with statsdb("ppo", bucket) as db:
         (swept,) = scores(db, "sweep", table="plays", value="won")
@@ -299,13 +299,13 @@ def test_a_pass_plays_only_what_eval_returns_now(tmp_path: Path) -> None:
         Seating(name="vs greedy", players=(HELD, greedy), configs=DEALS, games=2),
     )
 
-    def design(seatings: tuple[Seating, ...]) -> Experiment:
+    def design(seatings: tuple[Seating, ...]) -> ExperimentFile:
         def eval_(state: ExperimentState) -> Job:
             ladder = Benchmark(name="ladder", environment=WORLD, seatings=seatings)
             return EvalJob(tournament=ladder, play=play, checkpoints=state.run("ppo-1").checkpoints,
                               max_hours=0.1)  # fmt: skip
 
-        return Experiment(name="ppo", eval=eval_)
+        return ExperimentFile(name="ppo", eval=eval_)
 
     local = tmp_path / "evaluator"
     (first,) = advance(design(both), source=bucket, directory=local)
@@ -331,7 +331,7 @@ def test_a_failed_match_is_counted_and_not_replayed_unless_asked(
         return EvalJob(tournament=ladder, play=play_failing_deal_one,
                           checkpoints=state.run("ppo-1").checkpoints, max_hours=0.1)  # fmt: skip
 
-    ppo, local = Experiment(name="ppo", eval=eval_), tmp_path / "evaluator"
+    ppo, local = ExperimentFile(name="ppo", eval=eval_), tmp_path / "evaluator"
     with pytest.raises(EtudeError, match="match_failed"):
         advance(ppo, source=bucket, directory=local)
     # Deal 1 is counted as failed and left alone; the rest is played.
@@ -358,7 +358,7 @@ def test_a_retryable_failure_is_replayed_by_the_next_pass_and_not_counted_failed
         return EvalJob(tournament=ladder, play=games["play"], checkpoints=state.run("ppo-1").checkpoints,
                           max_hours=0.1)  # fmt: skip
 
-    ppo, local = Experiment(name="ppo", eval=eval_), tmp_path / "evaluator"
+    ppo, local = ExperimentFile(name="ppo", eval=eval_), tmp_path / "evaluator"
     with pytest.raises(RetryRequested):
         advance(ppo, source=bucket, directory=local)
     games["play"] = play
@@ -386,7 +386,7 @@ def test_a_pass_whose_matches_all_return_no_rows_fails_and_a_retry_replays_them(
         return EvalJob(tournament=ladder, play=games["play"], checkpoints=state.run("ppo-1").checkpoints,
                           max_hours=0.1)  # fmt: skip
 
-    ppo, local = Experiment(name="ppo", eval=eval_), tmp_path / "evaluator"
+    ppo, local = ExperimentFile(name="ppo", eval=eval_), tmp_path / "evaluator"
     with pytest.raises(EtudeError, match="match_failed") as stopped:
         advance(ppo, source=bucket, directory=local)
     cause = stopped.value.__cause__
@@ -420,10 +420,12 @@ def test_an_eval_job_belongs_to_the_experiment_of_its_file(tmp_path: Path) -> No
     progress = Benchmark(name="ladder", environment=WORLD, seatings=(anchors,))
 
     def elsewhere(state: ExperimentState) -> Job:
-        return EvalJob(tournament=progress, experiment="another", play=play, max_hours=0.1)
+        return EvalJob.model_validate(
+            {"tournament": progress, "experiment": "another", "play": play, "max_hours": 0.1}
+        )
 
     with pytest.raises(LauncherError, match="EvalJob belongs to its file"):
-        advance(Experiment(name="ppo", eval=elsewhere), source=bucket, directory=tmp_path / "e")
+        advance(ExperimentFile(name="ppo", eval=elsewhere), source=bucket, directory=tmp_path / "e")
 
 
 def test_an_experiment_file_defines_eval(tmp_path: Path) -> None:
@@ -623,7 +625,7 @@ def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
             for cp in state.run("ppo-1").checkpoints
         ]
 
-    experiment = Experiment(name="ppo", eval=choose)
+    experiment = ExperimentFile(name="ppo", eval=choose)
     local = tmp_path / "evaluator"
     first = advance(
         experiment,

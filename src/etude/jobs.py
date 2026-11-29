@@ -72,7 +72,7 @@ from etude.eval.records import (
     digest,
     folder_name,
     player_checkpoints,
-    relocate_player,
+    relocate_match,
     select_policy,
 )
 from etude.eval.result import EvalResult
@@ -83,7 +83,7 @@ from etude.eval.run import (
     _terminable,
     play_together,
 )
-from etude.eval.tournament import _open_evaluation
+from etude.eval.tournament import _open_play
 from etude.experiment_file import git_checkout
 from etude.identity import run_address, stored_owner
 from etude.launch.records import Standing, Status
@@ -356,7 +356,7 @@ class ExperimentState:
 
 def checkpoint_inputs(
     matches: Iterable[Match],
-    state: ExperimentState,
+    state: ExperimentState | None,
     checkpoints: Sequence[CheckpointRecord] = (),
 ) -> dict[str, CheckpointRecord | CheckpointRef]:
     """The checkpoints seated, keeping producer records where available.
@@ -370,7 +370,7 @@ def checkpoint_inputs(
         for ref in (c for player in match.players for c in player_checkpoints(player)):
             if ref.key in found:
                 continue
-            record = declared.get(ref.key) or state.checkpoint(ref.key)
+            record = declared.get(ref.key) or (state.checkpoint(ref.key) if state else None)
             # Compact checkpoint keys can coincide across experiments. The
             # seated artifact, not this experiment's matching spelling, owns the bytes.
             saved = record if record is not None and record.artifact == ref.artifact else ref
@@ -382,7 +382,7 @@ def checkpoint_inputs(
 
 def fetch_checkpoints(
     matches: Sequence[Match],
-    state: ExperimentState,
+    state: ExperimentState | None,
     checkpoints: Sequence[CheckpointRecord],
     folder: Path,
 ) -> dict[str, str]:
@@ -596,14 +596,7 @@ class Evaluation(Record):
     def relocate(self, files: Mapping[str, str]) -> Evaluation:
         """Locate checkpoint leaves without changing scientific match identity."""
         return self.model_copy(
-            update={
-                "matches": tuple(
-                    match.model_copy(
-                        update={"players": tuple(relocate_player(p, files) for p in match.players)}
-                    )
-                    for match in self.matches
-                )
-            }
+            update={"matches": tuple(relocate_match(match, files) for match in self.matches)}
         )
 
 
@@ -997,10 +990,23 @@ def hold_group(
     A launch owns the aggregate tally and closes its root after every tournament
     and shared resource closes. Each tournament keeps its scientific result files.
     """
-    results: list[EvalResult] = []
-    failures: list[EtudeError | RetryRequested] = []
     # A launched attempt's courier collects only below its assigned track folder.
     launched = os.environ.get("ETUDE_RUN_ADDRESS") or os.environ.get("ETUDE_RUN")
+    return _hold_group(
+        group, launched=launched, checkout=checkout, directory=directory, storages=storages
+    )
+
+
+def _hold_group(
+    group: EvalGroup,
+    *,
+    launched: str | None,
+    checkout: str | None,
+    directory: Path | str | None,
+    storages: Sequence[Storage],
+) -> tuple[EvalResult, ...]:
+    results: list[EvalResult] = []
+    failures: list[EtudeError | RetryRequested] = []
     base = Path(directory) if directory is not None else default_root()
     with _terminable(), ExitStack() as lifetime:
         progress = None
@@ -1034,29 +1040,24 @@ def hold_group(
             if spec.experiment is None:
                 raise EtudeError("evaluation_names_no_experiment", 422)
             member = lifetime.enter_context(ExitStack())
-            active = member.enter_context(
-                _open_evaluation(
-                    spec.tournament,
-                    experiment=spec.experiment,
-                    matches=spec.matches,
-                    run=spec.address,
-                    directory=base,
-                    storages=() if launched else storages,
-                    progress=progress,
-                    resume=True,
+            plays.append(
+                member.enter_context(
+                    _open_play(
+                        spec.tournament,
+                        experiment=spec.experiment,
+                        matches=spec.matches,
+                        run=spec.address,
+                        play=spec.play,
+                        streaming=spec.streaming,
+                        agents=spec.agents,
+                        code=spec.code,
+                        directory=base,
+                        storages=() if launched else storages,
+                        progress=progress,
+                    )
                 )
             )
             members.append(member)
-            plays.append(
-                Playing(
-                    run=active,
-                    play=spec.play,
-                    streaming=spec.streaming,
-                    tournament=spec.definition.name,
-                    agent_loader=spec.agents,
-                    code=spec.code,
-                )
-            )
         report = progress or plays[0].run._report
         report.total = sum(len(each.run.matches) for each in plays)
         report.done = sum(each.skipped for each in plays)

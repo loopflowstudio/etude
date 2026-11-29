@@ -1376,6 +1376,12 @@ def player_checkpoint(player: Player) -> CheckpointRef | None:
     return next(iter(found.values())) if len(found) == 1 else None
 
 
+def relocate_match(match: Match, here: Mapping[str, str]) -> Match:
+    return match.model_copy(
+        update={"players": tuple(relocate_player(player, here) for player in match.players)}
+    )
+
+
 def relocate_player(player: Player, here: Mapping[str, str]) -> Player:
     if isinstance(player, Composition):
         return player.model_copy(

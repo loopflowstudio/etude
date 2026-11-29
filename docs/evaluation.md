@@ -482,12 +482,14 @@ import etude
 if __name__ == "__main__":
     experiment = etude.Experiment("coin")
     stage1 = experiment.train(train, Config(updates=20), job="stage1")
+    assert stage1.final is not None
     stage2 = experiment.train(
-        train,
+        train_from_start,
         Config(updates=40),
         job="stage2",
         start=stage1.final,
     )
+    assert stage2.final is not None
     arena = experiment.arena(
         play=play,
         agents=etude.Agents(load=load),
@@ -496,17 +498,20 @@ if __name__ == "__main__":
     )
     scored = arena.score(stage2.final, vs=etude.Code(name="fair", fn=fair))
     print(scored.value, scored.interval, scored.played, scored.reused)
-    print(experiment.db().sql("select seat, avg(won::int) from scores group by seat").fetchall())
+    with experiment.db() as db:
+        print(
+            db.sql("select seat, avg(won::int) from scores group by seat order by seat").fetchall()
+        )
 ```
 
 ```text
 # first run
-0.625 (0.5, 0.75) 64 0
-[(0, 0.625), (1, 0.484375)]
+0.484375 (0.359375, 0.609375) 64 0
+[(0, 0.484375), (1, 0.515625)]
 
 # second run: finished runs and delivered matches are reused without spawning
-0.625 (0.5, 0.75) 0 64
-[(0, 0.625), (1, 0.484375)]
+0.484375 (0.359375, 0.609375) 0 64
+[(0, 0.484375), (1, 0.515625)]
 ```
 
 - **`etude.Experiment(name, *, directory=None)`** binds an experiment to local
@@ -519,8 +524,9 @@ if __name__ == "__main__":
   returned without training again; a different config raises `run_name_taken`.
   A stopped or failed run requires explicit `resume=True`, and Ctrl-C
   propagates `etude.Stopped`. Pass `start=checkpoint` to hand a previous
-  checkpoint in as the `"start"` input (`run.input("start")`).
-- **`experiment.state()`** returns the current `ExperimentState`.
+  checkpoint in as the `"start"` input (`run.input("start")`). Supply the
+  same checkpoint when resuming that stage.
+- **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
   **`experiment.db()`** opens the DuckDB match database reusing the
   experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
   installed by default for `.df()`.

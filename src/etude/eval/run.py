@@ -71,6 +71,7 @@ from etude.eval.records import (
     code_functions,
     outcomes,
     player_checkpoints,
+    relocate_match,
 )
 from etude.eval.resources import Resources, TournamentQueue, place, resources, seconds_left
 from etude.eval.result import EvalResult as EvalResult
@@ -534,6 +535,7 @@ class Playing:
     tournament: str
     agent_loader: AgentLoader
     code: dict[str, Function] = field(default_factory=dict)
+    checkpoint_paths: Mapping[str, str] = field(default_factory=dict)
     streaming: bool = False
     pending: deque[Match] = field(init=False)
     skipped: int = field(init=False)
@@ -976,7 +978,13 @@ def play_together(
                     try:
                         child.pipe.send(
                             Grant(
-                                matches=granted,
+                                # Keep original checkpoint locators in the parent's durable rows.
+                                matches=tuple(
+                                    relocate_match(match, each.checkpoint_paths)
+                                    for match in granted
+                                )
+                                if each.checkpoint_paths
+                                else granted,
                                 drained=stopping or grant_error is not None or not each.pending,
                             )
                         )

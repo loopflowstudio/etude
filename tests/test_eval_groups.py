@@ -29,7 +29,7 @@ from etude.call import Function
 from etude.carriage import put_back, restore_set
 from etude.checkpoints import CheckpointRef
 from etude.controller.advance import advance
-from etude.controller.experiment import Experiment, read_experiment
+from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.controller.smoke import Step, smoke_file
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import resources as eval_resources
@@ -205,7 +205,7 @@ def test_a_pass_groups_by_agents_and_keeps_group_limits(
         return jobs
 
     decisions = advance(
-        Experiment(name="grouped", eval=declare),
+        ExperimentFile(name="grouped", eval=declare),
         source=DirectoryStorage(tmp_path / "source"),
         pool="waiting",
         mode="queue",
@@ -245,7 +245,7 @@ def test_pending_group_queues_during_training_within_budget(
             ) as active:
                 for match in active.matches:
                     active.store(match, asyncio.run(plain(match, [])), seconds=0.01)
-    definition = Experiment(name="grouped", eval=declare)
+    definition = ExperimentFile(name="grouped", eval=declare)
     measured = MeasuredStorage(source)
     counts = Counting(b.store, b.service)
     with open_run(experiment="grouped", run="train@0", directory=source.root):
@@ -302,7 +302,7 @@ def test_pending_group_uses_existing_room_or_one_rental(
         return [job("one", None), job("two", None)]
 
     source = DirectoryStorage(tmp_path / "source")
-    definition = Experiment(name="grouped", eval=declare)
+    definition = ExperimentFile(name="grouped", eval=declare)
     with open_run(experiment="grouped", run="training", directory=source.root):
         decisions = advance(
             definition,
@@ -381,7 +381,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     def declare(state: ExperimentState) -> list[EvalJob]:
         return jobs
 
-    definition = Experiment(name="grouped", eval=declare)
+    definition = ExperimentFile(name="grouped", eval=declare)
     decisions = advance(definition, source=source, pool="waiting", mode="queue")
     if not transient:
         assert all(d.new == 0 and d.failed == 1 for d in decisions)
@@ -455,7 +455,10 @@ def test_unknown_durations_rent_instead_of_stranding_new_tournaments(
 
     with open_run(experiment="grouped", run="training", directory=source.root):
         decisions = advance(
-            Experiment(name="grouped", eval=declare), source=source, pool="waiting", mode="queue"
+            ExperimentFile(name="grouped", eval=declare),
+            source=source,
+            pool="waiting",
+            mode="queue",
         )
         assert decisions[0].launched is not None
         assert len(b.scheduler.runs()) == 1

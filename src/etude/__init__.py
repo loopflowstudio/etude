@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from etude.checkpoints import CheckpointRecord as CheckpointRecord
     from etude.checkpoints import CheckpointRef as CheckpointRef
+    from etude.controller.inline import Arena as Arena
+    from etude.controller.inline import Experiment as Experiment
+    from etude.controller.inline import MatchScore as MatchScore
     from etude.errors import RetryRequested as RetryRequested
     from etude.eval.agents import Forward as Forward
     from etude.eval.agents import ForwardError as ForwardError
@@ -40,6 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "Agents",
+    "Arena",
     "Benchmark",
     "CheckpointPlayer",
     "CheckpointRecord",
@@ -48,10 +52,12 @@ __all__ = (
     "Code",
     "Estimate",
     "EvalJob",
+    "Experiment",
     "ExperimentState",
     "Forward",
     "ForwardError",
     "Match",
+    "MatchScore",
     "MatchStream",
     "ModelForward",
     "Record",
@@ -76,6 +82,7 @@ __all__ = (
 
 _EXPORTS = {
     "Agents": "etude.jobs",
+    "Arena": "etude.controller.inline",
     "Benchmark": "etude.eval.records",
     "CheckpointPlayer": "etude.eval.records",
     "CheckpointRecord": "etude.checkpoints",
@@ -84,10 +91,12 @@ _EXPORTS = {
     "Code": "etude.eval.records",
     "Estimate": "etude.eval.query",
     "EvalJob": "etude.jobs",
+    "Experiment": "etude.controller.inline",
     "ExperimentState": "etude.jobs",
     "Forward": "etude.eval.agents",
     "ForwardError": "etude.eval.agents",
     "Match": "etude.eval.records",
+    "MatchScore": "etude.controller.inline",
     "MatchStream": "etude.eval.game",
     "ModelForward": "etude.eval.agents",
     "Record": "etude.records",

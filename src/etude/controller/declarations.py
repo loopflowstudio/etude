@@ -18,7 +18,7 @@ import typer
 from typer.main import get_command
 
 from etude.controller.diagnostics import declaration
-from etude.controller.experiment import EvalFunction, Experiment, read_experiment
+from etude.controller.experiment import EvalFunction, ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
 from etude.experiment import observe
 from etude.experiment_file import git_checkout
@@ -258,7 +258,7 @@ def with_queued_runs(state: ExperimentState, requests: Sequence[RunRequest]) -> 
 
 
 def require_training_options(
-    given: Sequence[str], experiment: Experiment, *, read_training: bool = True
+    given: Sequence[str], experiment: ExperimentFile, *, read_training: bool = True
 ) -> None:
     """File options must reach the training declaration for this invocation."""
     if not given:

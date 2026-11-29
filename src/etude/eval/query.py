@@ -1884,6 +1884,48 @@ class _MatchScores:
             )
 
 
+def _score_columns(table: str, value: str, per: str | None, by: Sequence[str] = ()) -> None:
+    for name in (table, value, *([per] if per else []), *by):
+        if not IDENTIFIER.match(name):
+            raise EtudeError("column_name_refused", 422) from ValueError(name)
+    if table in ETUDE_TABLES:
+        raise EtudeError("compare_needs_an_author_table", 422)
+
+
+def _score_matches(
+    db: duckdb.DuckDBPyConnection,
+    matches: Mapping[Digest, str],
+    *,
+    table: str,
+    value: str,
+    per: str | None,
+) -> Estimate:
+    """Seat zero's estimate for the exact rows chosen by environment discovery."""
+    _score_columns(table, value, per)
+    per_expr = f'r."{per}"' if per else "1"
+    totals = db.execute(
+        f"""
+        with selected as (
+            select unnest(?::VARCHAR[]) as match, unnest(?::VARCHAR[]) as run
+        )
+        select r.match, sum(cast(r."{value}" as DOUBLE)),
+            coalesce(sum(cast({per_expr} as DOUBLE)), 0)
+        from "{table}" r join selected using (run, match)
+        where r.seat = 0 and r."{value}" is not null
+        group by r.match
+        """,
+        [list(matches), list(matches.values())],
+    ).fetchall()
+    (result,) = estimate(
+        [key for key, _, _ in totals],
+        np.asarray([num for _, num, _ in totals]).reshape(-1, 1),
+        np.asarray([den for _, _, den in totals]).reshape(-1, 1),
+    )
+    if result is None:
+        raise EtudeError("match_score_has_no_value", 422, detail=f"{table}.{value} for seat 0")
+    return result
+
+
 def _match_scores(
     db: duckdb.DuckDBPyConnection,
     *,
@@ -1895,11 +1937,7 @@ def _match_scores(
     has_groups: bool | None = None,
 ) -> _MatchScores:
     """Aggregate the author's rows by match and seat before expanding subjects and opponents."""
-    for name in (table, value, *([per] if per else []), *by):
-        if not IDENTIFIER.match(name):
-            raise EtudeError("column_name_refused", 422) from ValueError(name)
-    if table in ETUDE_TABLES:
-        raise EtudeError("compare_needs_an_author_table", 422)
+    _score_columns(table, value, per, by)
     if has_groups is None:
         has_groups = db.execute('select 1 from "groups" limit 1').fetchone() is not None
     by_cols = "".join(f', "{name}"' for name in by)

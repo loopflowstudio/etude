@@ -21,7 +21,7 @@ from etude.controller.declarations import (
     with_queued_runs,
 )
 from etude.controller.diagnostics import declaration
-from etude.controller.experiment import Experiment
+from etude.controller.experiment import ExperimentFile
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import digest, find_line_experiments
@@ -34,10 +34,10 @@ from etude.jobs import (
     Evaluation,
     ExperimentState,
     _group_key,
+    _hold_group,
     evaluation_group,
     fetch_checkpoints,
     group_evaluations,
-    hold_group,
 )
 from etude.launch import client
 from etude.launch.listing import show_quote
@@ -100,7 +100,7 @@ def source_for(pool: str | None, rent: str | None, source: str | None = None) ->
 
 
 def advance(
-    experiment: Experiment,
+    experiment: ExperimentFile,
     *,
     source: Storage,
     pool: str | None = None,
@@ -353,8 +353,9 @@ def _play_here(
             (),
             Path(folder),
         )
-        return hold_group(
+        return _hold_group(
             EvalGroup(evaluations=tuple(spec.relocate(here) for spec in specs)),
+            launched=None,
             checkout=executable.repo,
             directory=directory,
             storages=[source],
