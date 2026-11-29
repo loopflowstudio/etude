@@ -258,7 +258,9 @@ tournament drawn as `Curve(matches=tuple(Matches(seating=...) ...))` for the
 caption. Put `time.sleep(float(os.environ.get("QA_PAUSE", "0")))` in `play`, and
 interrupt `etude eval` from a Python driver that reads output on a thread. Serve
 `home/track/reports` with `uv run python -m http.server PORT`, since the browse
-extension does not open `file://`. Hover the columns between points: a stub
+extension does not open `file://`. When the extension is not connected, headless Chrome
+(`--headless=new --user-data-dir=TMP --virtual-time-budget=4000 --screenshot=FILE URL`)
+runs the charts. Hover the columns between points: a stub
 toward a break, or `not in these matches` drawn as a line end, is a defect.
 To compare with main, `git archive main | tar -x -C DIR`, copy the lab and point
 its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
@@ -266,7 +268,7 @@ its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
 ## Etude: evaluation recovery and placement
 
 Copy `examples/{agents.py,agent_game.py,agent_models.py,agent.txt}` into another
-committed lab to exercise wrappers and shared checkpoint leaves. Keep one
+committed lab (`vectorized.py` also needs `vector_game.py` and `vector_models.py`) to exercise wrappers and shared checkpoint leaves. Keep one
 `config={"lane": name}` per seating and indexed matches. Increasing `games`
 keeps the completed prefix; changing config or base seed changes match keys.
 
