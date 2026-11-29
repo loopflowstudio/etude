@@ -69,10 +69,10 @@ from tests.eval.arithmetic import checkpoint
 from tests.eval.playing import wait_for_games
 from tests.test_eval_groups import group, job, wire_failures
 
-type _Transport = Literal["local", "socket"]
+type _Transport = Literal["direct", "shared"]
 
 
-@pytest.fixture(params=("local", "socket"))
+@pytest.fixture(params=("direct", "shared"))
 def transport(request: pytest.FixtureRequest) -> _Transport:
     return cast(_Transport, request.param)
 
@@ -86,7 +86,7 @@ async def _open_bus(
     memory: int = 1024 * 1024,
     artifacts: Path | None = None,
 ) -> AsyncIterator[ForwardBus]:
-    if transport == "local":
+    if transport == "direct":
         bus: ForwardBus = LocalForwardBus(
             load, max_batch=max_batch, memory=memory, artifacts=artifacts
         )
@@ -362,7 +362,7 @@ def test_direct_bus_snapshots_a_view_whose_writeable_flag_cannot_be_restored() -
         return lambda inputs: [int(cast(np.ndarray, inputs[0]).sum())]
 
     async def run() -> BusReport:
-        async with _open_bus("local", load) as bus:
+        async with _open_bus("direct", load) as bus:
             bus.bind(cp)
             backing = np.arange(4)
             view = np.lib.stride_tricks.as_strided(backing, backing.shape, backing.strides)
@@ -804,7 +804,7 @@ def test_play_locks_inputs_immediately_on_call_before_barrier_flush(
 
             report = await bus.close()
             assert report.calls == report.answers == 2
-            if transport == "local":
+            if transport == "direct":
                 assert report.arrays == 3
                 assert report.arrays_copied == report.copied_bytes == 0
                 assert report.pickled == report.pickled_bytes == report.wire_bytes == 0
@@ -853,7 +853,7 @@ def test_play_barrier_keeps_in_flight_inputs_locked_if_close_cannot_join(
         return forward
 
     async def run() -> None:
-        async with _open_bus("local", load) as bus:
+        async with _open_bus("direct", load) as bus:
             forwarder = _Forwarder(bus, max_batch=8)
             forward = forwarder.bind(cp)
             running = np.arange(8, dtype=np.float32)
@@ -978,7 +978,7 @@ def test_raising_forward_fails_play_match_even_when_caught(
 ) -> None:
     monkeypatch.setattr(
         "etude.eval.resources._detect_accelerator",
-        lambda: "cuda" if transport == "socket" else "no accelerator detected",
+        lambda: "cuda" if transport == "shared" else "no accelerator detected",
     )
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
     cp = checkpoint("boom")
@@ -1027,7 +1027,7 @@ def test_unpicklable_input_in_play_fails_match_even_when_caught(
 ) -> None:
     monkeypatch.setattr(
         "etude.eval.resources._detect_accelerator",
-        lambda: "cuda" if transport == "socket" else "no accelerator detected",
+        lambda: "cuda" if transport == "shared" else "no accelerator detected",
     )
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
     cp = checkpoint("unpicklable")
@@ -1083,10 +1083,10 @@ def test_cancelled_load_failure_fails_unstarted_matches(
 ) -> None:
     monkeypatch.setattr(
         "etude.eval.resources._detect_accelerator",
-        lambda: "cuda" if transport == "socket" else "no accelerator detected",
+        lambda: "cuda" if transport == "shared" else "no accelerator detected",
     )
     monkeypatch.setattr(
-        "etude.eval.resources.available_cpus", lambda: 2 if transport == "socket" else 1
+        "etude.eval.resources.available_cpus", lambda: 2 if transport == "shared" else 1
     )
     broken = checkpoint("broken")
     healthy = checkpoint("healthy")
@@ -1487,22 +1487,22 @@ def _load_example_group(path: Path) -> EvalGroup:
     )
 
 
-def test_local_and_socket_store_identical_rows(
+def test_direct_and_shared_store_identical_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Seeded mirror panel under local vs socket.
+    # 1. Seeded mirror panel under direct and shared inference.
     small = checkpoint("small")
     mirror = mirror_panel.Mirror(over=small)
     greedy = mirror.model_copy(update={"choice": "greedy"})
     mirror_results: dict[_Transport, list[tuple[object, ...]]] = {}
-    transports: tuple[_Transport, ...] = ("local", "socket")
+    transports: tuple[_Transport, ...] = ("direct", "shared")
     for transport in transports:
         monkeypatch.setattr(
             "etude.eval.resources._detect_accelerator",
-            lambda t=transport: "cuda" if t == "socket" else "no accelerator detected",
+            lambda t=transport: "cuda" if t == "shared" else "no accelerator detected",
         )
         monkeypatch.setattr(
-            "etude.eval.resources.available_cpus", lambda t=transport: 3 if t == "socket" else 1
+            "etude.eval.resources.available_cpus", lambda t=transport: 3 if t == "shared" else 1
         )
         root = tmp_path / f"mirror-{transport}"
         selected = job(
@@ -1519,7 +1519,7 @@ def test_local_and_socket_store_identical_rows(
         )
         assert hold_group(group(selected), directory=root)[0].played == 2
         artifacts = root / "grouped/artifacts/agents"
-        assert (artifacts / "batches.json").exists() == (transport == "socket")
+        assert (artifacts / "batches.json").exists() == (transport == "shared")
         db = statsdb("grouped", root)
         try:
             mirror_results[transport] = db.sql(
@@ -1527,19 +1527,19 @@ def test_local_and_socket_store_identical_rows(
             ).fetchall()
         finally:
             db.close()
-    assert mirror_results["local"] == mirror_results["socket"]
-    assert len(mirror_results["local"]) == 8
+    assert mirror_results["direct"] == mirror_results["shared"]
+    assert len(mirror_results["direct"]) == 8
 
-    # 2. examples/agents.py under local vs socket.
+    # 2. examples/agents.py under direct and shared inference.
     eval_group = _load_example_group(Path("examples/agents.py"))
     example_results: dict[_Transport, list[tuple[object, ...]]] = {}
     for transport in transports:
         monkeypatch.setattr(
             "etude.eval.resources._detect_accelerator",
-            lambda t=transport: "cuda" if t == "socket" else "no accelerator detected",
+            lambda t=transport: "cuda" if t == "shared" else "no accelerator detected",
         )
         monkeypatch.setattr(
-            "etude.eval.resources.available_cpus", lambda t=transport: 3 if t == "socket" else 1
+            "etude.eval.resources.available_cpus", lambda t=transport: 3 if t == "shared" else 1
         )
         root = tmp_path / f"agents-{transport}"
         results = hold_group(eval_group, directory=root)
@@ -1550,7 +1550,7 @@ def test_local_and_socket_store_identical_rows(
             for path in artifacts.glob("game-*.json")
         ]
         assert reports
-        if transport == "local":
+        if transport == "direct":
             assert all(r.bus.wire_bytes == 0 for r in reports)
             assert list(artifacts.glob("batches-*.json"))
         else:
@@ -1563,8 +1563,8 @@ def test_local_and_socket_store_identical_rows(
             ).fetchall()
         finally:
             db.close()
-    assert example_results["local"] == example_results["socket"]
-    assert len(example_results["local"]) == 12
+    assert example_results["direct"] == example_results["shared"]
+    assert len(example_results["direct"]) == 12
 
 
 def test_play_many_submits_eagerly_and_merges_queued_calls_without_a_clock(
@@ -1882,7 +1882,7 @@ def test_shared_batch_report_is_retained_on_retry(
     assert batches and sum(batch["rows"] for batch in batches) >= 1
 
 
-def test_socket_decode_error_stops_only_its_tournament(
+def test_shared_decode_error_stops_only_its_tournament(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 3)
@@ -1974,7 +1974,7 @@ def test_shared_array_layouts_preserve_values_and_ownership() -> None:
     ]
 
     async def run() -> None:
-        async with _open_bus("socket", _readonly_echo_load) as bus:
+        async with _open_bus("shared", _readonly_echo_load) as bus:
             bus.bind(ref)
             for value in values:
                 for _ in range(2):
@@ -2008,7 +2008,7 @@ def test_shared_allocation_refusal_keeps_one_serialization_and_counts_inline_byt
         return lambda inputs: [_CountedValue(cast(list[np.ndarray], item)[0]) for item in inputs]
 
     async def run() -> BusReport:
-        async with _open_bus("socket", load) as bus:
+        async with _open_bus("shared", load) as bus:
             bus.bind(ref)
             [answer] = bus.submit([ForwardCall(ref.key, [_CountedValue(value)], 1)])
             [output] = await asyncio.wait_for(answer, 5)
@@ -2046,7 +2046,7 @@ def test_shared_reply_overflow_learns_size_up_to_cap(
     ref = checkpoint("growing").checkpoint
 
     async def run() -> BusReport:
-        async with _open_bus("socket", _growing_reply_load) as bus:
+        async with _open_bus("shared", _growing_reply_load) as bus:
             bus.bind(ref)
             for size in (10, 3000, 3000):
                 [answer] = bus.submit([ForwardCall(ref.key, [size], 1)])
@@ -2223,7 +2223,7 @@ def test_shared_failed_pack_releases_tentative_span(monkeypatch: pytest.MonkeyPa
         raise ValueError("fixture packing error")
 
     async def run() -> None:
-        async with _open_bus("socket", _identity_load) as bus:
+        async with _open_bus("shared", _identity_load) as bus:
             assert isinstance(bus, ShmForwardBus)
             bus.bind(ref)
             value = np.arange(16)
@@ -2397,7 +2397,7 @@ def test_shared_pickle_reply_detaches_buffers_hidden_in_opaque_objects() -> None
         return lambda inputs: [_OpaqueReply(float(str(value))) for value in inputs]
 
     async def run() -> None:
-        async with _open_bus("socket", load) as bus:
+        async with _open_bus("shared", load) as bus:
             bus.bind(ref)
             retained = []
             for index in (0, 1, 2):
