@@ -21,7 +21,6 @@ import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
 from functools import cache
 from pathlib import Path
 
@@ -59,7 +58,6 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.server import (
-    LaunchInput,
     LimitsRequest,
     PythonClient,
     read_limit,
@@ -267,25 +265,6 @@ def launch(
     rent: str | None = None,
 ) -> tuple[str, ...]:
     return _client().launch(runs, pool, rent=rent)
-
-
-def submit_configured(
-    runs: list[RunRequest],
-    pool: str | None,
-    rent: str | None,
-    *,
-    queued: bool,
-    max_usd: Decimal | None,
-) -> tuple[str, ...]:
-    if max_usd is None:
-        submit = queue if queued else launch
-        return submit(runs, pool, rent=rent)
-    backend = _client()
-    if isinstance(backend, PythonClient):
-        return backend.submit(
-            LaunchInput(runs=tuple(runs), pool=pool, rent=rent, queued=queued, max_usd=max_usd)
-        )
-    return backend.submit(runs, pool, rent, queued=queued, max_usd=max_usd)
 
 
 def quote(

@@ -131,6 +131,7 @@ def training_jobs() -> list[TrainingJob]:
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 
+    assert main(["limit", "set", "rented", "--max-usd", "1"]) == 0
     attachment = [
         "run",
         str(file),
@@ -140,8 +141,6 @@ def training_jobs() -> list[TrainingJob]:
         str(tmp_path / "tracking"),
         "--experiment",
         "rented",
-        "--max-usd",
-        "1",
         "--detach",
     ]
     assert main(attachment) == 75
@@ -417,7 +416,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     assert not launcher_file(client).exists()
 
 
-def test_run_on_the_server_pool_sets_a_zero_ceiling_for_owned_work(
+def test_run_on_the_server_pool_admits_owned_work_under_a_zero_ceiling(
     server: tuple[Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -430,6 +429,7 @@ def training_jobs() -> list[TrainingJob]:
     return [TrainingJob(name="base", train=train_command, runtime=RUNTIME,
                         config=Command(command="true"), repo=None, max_hours=1, max_usd=1)]
 """)
+    assert command("limit", "set", "owned", "--max-usd", "0").returncode == 0
     result = command(
         "run",
         str(path),
@@ -437,8 +437,6 @@ def training_jobs() -> list[TrainingJob]:
         "server",
         "--source",
         str(remote / "track"),
-        "--max-usd",
-        "0",
         "--detach",
     )
     assert result.returncode == 75, result.stderr

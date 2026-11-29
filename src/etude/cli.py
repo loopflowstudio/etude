@@ -150,6 +150,14 @@ def train_recipe(
     )
 
 
+def _reject_max_usd(file: Path | None, args: Sequence[str]) -> None:
+    # Click can bind an unknown option before FILE to the positional argument.
+    if any(arg.partition("=")[0] == "--max-usd" for arg in (str(file), *args)):
+        raise LauncherError(
+            "experiment spending limits are stored; run `etude limit set EXPERIMENT --max-usd D`"
+        )
+
+
 def _submit(
     ctx: typer.Context,
     file: Path | None,
@@ -169,11 +177,7 @@ def _submit(
     watch: float | None = None,
     retry_failed: bool = False,
 ) -> None:
-    # Click can bind an unknown option before FILE to the positional argument.
-    if any(arg.partition("=")[0] == "--max-usd" for arg in (str(file), *ctx.args)):
-        raise LauncherError(
-            "experiment spending limits are stored; run `etude limit set EXPERIMENT --max-usd D`"
-        )
+    _reject_max_usd(file, ctx.args)
     file = _experiment_file(ctx, file, help)
     # File help only needs the declaration parser.
     if help:
@@ -186,9 +190,9 @@ def _submit(
     from etude.controller.advance import advance
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
+    from etude.launch.storage.source import open_source
     from etude.launch.target import ConfiguredTarget, source_for
     from etude.spec import Until
-    from etude.storage import storage_from_uri
 
     definition = read_experiment(file, experiment=experiment)
     require_training_options(ctx.args, definition)
@@ -200,7 +204,7 @@ def _submit(
     if resume and watch is not None:
         raise LauncherError("--resume cannot be combined with --watch")
     target = ConfiguredTarget(pool=pool, rent=rent)
-    storage = storage_from_uri(source_for(target, source))
+    storage = open_source(source_for(target, source))
     try:
         while True:
             result = advance(
@@ -250,7 +254,9 @@ JobOption = Annotated[str | None, typer.Option(help="select a declared job")]
 SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
 UntilOption = Annotated[str | None, typer.Option(help="absolute target for the resumed run")]
-SourceOption = Annotated[str | None, typer.Option(help="where experiment runs are delivered")]
+SourceOption = Annotated[
+    str | None, typer.Option(help="a bucket URI, stored storage name or runs directory")
+]
 RetryFailedOption = Annotated[bool, typer.Option(help="retry failed eval matches")]
 WatchOption = Annotated[
     float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
@@ -277,9 +283,6 @@ def run_experiment(
     quote: Annotated[
         bool, typer.Option(help="show placement and planned cost without renting")
     ] = False,
-    max_usd: Annotated[
-        str | None, typer.Option(help="set this experiment's first spending limit in dollars")
-    ] = None,
     experiment: ExperimentOption = None,
     retry_failed: RetryFailedOption = False,
     detach: Annotated[bool, typer.Option(help="submit the first pass and exit")] = False,
@@ -288,6 +291,7 @@ def run_experiment(
     help: FileHelp = False,
 ) -> None:
     """Train, evaluate and write the report here or on another machine."""
+    _reject_max_usd(file, ctx.args)
     file = _experiment_file(ctx, file, help)
     # Entry points load only the command being run.
     if help:
@@ -313,7 +317,6 @@ def run_experiment(
             spot=spot,
             provider=provider,
             quote=quote,
-            max_usd=max_usd,
         )
     )
 
@@ -459,19 +462,17 @@ def view(
     path: Annotated[
         Path | None, typer.Argument(exists=True, readable=True, help="an experiment file or folder")
     ] = None,
-    source: Annotated[
-        str | None,
-        typer.Option(help="a runs directory or bucket URI"),
-    ] = None,
+    source: SourceOption = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
 ) -> None:
     """Serve live run charts and experiment reports from the selected source."""
     # This command alone loads the live index and HTTP server.
-    from etude.storage import default_root, storage_from_uri
+    from etude.launch.storage.source import open_source, resolve_source
     from etude.view import serve
 
-    serve(storage_from_uri(source or default_root()), path, (host, port))
+    storage = open_source(resolve_source(source))
+    serve(storage, path, (host, port))
 
 
 @app.command()
@@ -487,13 +488,7 @@ def report(
     experiment: Annotated[
         str | None, typer.Option(help="override the file’s experiment name")
     ] = None,
-    source: Annotated[
-        str | None,
-        typer.Option(
-            help="a runs directory, s3://bucket/prefix or r2://bucket/prefix, searched at any "
-            "depth; default: where runs are written on this computer"
-        ),
-    ] = None,
+    source: SourceOption = None,
     out: Annotated[
         Path | None,
         typer.Option(
@@ -519,12 +514,12 @@ def report(
     import time
     import webbrowser
 
+    from etude.launch.storage.source import open_source, resolve_source
     from etude.page import Page, Pages, index, render, render_index, target, write
-    from etude.storage import default_root, storage_from_uri
 
     if experiment is not None and path.is_dir():
         raise ValueError("--experiment needs one Python file")
-    storage = storage_from_uri(source or default_root())
+    storage = open_source(resolve_source(source))
     shown: object = None
     pages = Pages(storage)
     try:
@@ -577,13 +572,7 @@ def eval_experiment(
         ),
     ],
     experiment: ExperimentOption = None,
-    source: Annotated[
-        str | None,
-        typer.Option(
-            help="where training and eval runs are: s3://bucket/prefix or a runs directory; "
-            "default: where runs are written on this computer"
-        ),
-    ] = None,
+    source: SourceOption = None,
     watch: WatchOption = None,
     retry_failed: Annotated[
         bool,
@@ -600,11 +589,11 @@ def eval_experiment(
 
     from etude.controller.advance import advance
     from etude.controller.experiment import read_experiment, require_eval
-    from etude.storage import default_root, storage_from_uri
+    from etude.launch.storage.source import open_source, resolve_source
 
     definition = read_experiment(file, experiment=experiment)
     require_eval(definition)
-    storage = storage_from_uri(source or default_root())
+    storage = open_source(resolve_source(source))
     try:
         while True:
             advance(

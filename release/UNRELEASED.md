@@ -9,7 +9,8 @@ uv run etude run examples/prototype.py --open
 
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
-uv run etude run experiment.py --gpu L4 --max-usd 2
+uv run etude limit set experiment --max-usd 2
+uv run etude run experiment.py --gpu L4
 ```
 
 `etude run FILE.py` trains, evaluates and writes the experiment report in one
@@ -26,7 +27,9 @@ the same loop against hand-configured targets.
 - **Records.** `--source DIR` puts local training, eval and the report in
   one directory. A failed local seed leaves the remaining seeds and eval
   eligible to run. The command reports the failure and exits `1` after the
-  pass. `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`.
+  pass. `ETUDE_STORAGE` supplies the bucket for `etude run --gpu`. A bucket URI,
+  stored storage name, or local path works as `--source` on `run`, `launch`,
+  `queue`, `report`, `view` and `eval`.
 - **Observe first.** Re-running a finished experiment writes the report and
   exits `0` without calling any provider; re-running while runs are standing
   re-attaches without probing or renting.
@@ -37,17 +40,14 @@ the same loop against hand-configured targets.
   cleanup. `--timeout SECONDS` bounds the whole invocation without
   cancelling. Exit status `75` marks work still remaining (local saved stop,
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
-- **Initial spending limit on `run`.** `--gpu` requires an experiment spending
-  limit. With `--gpu`, `--rent` or `--pool`, a successful admission can store a
-  first ceiling from `--max-usd D`. When a limit already exists, the flag accepts
-  an equal value. Changing the value requires `etude limit set`. Shell
-  permission rules gating `etude limit set` must gate `etude run --max-usd` too.
-  `launch` and `queue` still refuse `--max-usd`.
-- **Automatic initial database creation.** Any write command (`run` with a
-  launched target, `limit set`, `storage add`, `provider set`, `ondemand add`,
-  `pool add`, `launch`, `queue`) creates a missing `launcher.sqlite`
-  automatically. Reads never create a database, and existing databases still
-  require an explicit `etude database upgrade`.
+- **Spending limits.** Set the experiment spending ceiling with
+  `etude limit set` before using `--gpu`. When the ceiling prevents a seed
+  from starting, `run` still evaluates results from the other seeds and
+  exits `1`.
+- **Automatic database creation.** Commands that add launcher records, such
+  as `etude limit set` or `etude launch`, can create a missing
+  `launcher.sqlite`. Commands that change existing records require a
+  database. Schema changes require an explicit `etude database upgrade`.
 - **`examples/prototype.py` job budgets.** Each job's `max_usd` is raised from
   `$0.10` to `$0.50` so it covers setup on a rented L4.
 

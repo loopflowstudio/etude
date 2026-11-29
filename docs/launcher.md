@@ -7,7 +7,8 @@ the job functions.
 ```text
 $ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude check experiment.py
-$ uv run etude run experiment.py --gpu L4 --max-usd 2
+$ uv run etude limit set experiment --max-usd 2
+$ uv run etude run experiment.py --gpu L4
 gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
   ec2     L4         $0.8226/hour  rentable now
@@ -36,8 +37,8 @@ temporary access.
 
 ## Running an experiment
 
-`etude run FILE [--gpu NAME] [--spot] [--provider KIND] [--source URI]
-[--max-usd D] [--quote] [--rent NAME] [--pool NAME] [--detach]
+`etude run FILE [--gpu NAME] [--spot] [--provider KIND] [--source SOURCE]
+[--quote] [--rent NAME] [--pool NAME] [--detach]
 [--timeout SECONDS] [--open] [--experiment NAME] [--retry-failed]` plus the
 file's own training flags.
 
@@ -64,8 +65,10 @@ file's own training flags.
   waits until every machine rented for its runs reads `deleted`. After training
   ends, it waits for deletion before trying to launch a new eval pass. If the
   pass cannot start, the command exits with the admission error. If queued work
-  cannot start once the last rental is deleted, the command prints why and exits
-  with status `1`. The queued runs stay in the launcher.
+  cannot start once the last rental is deleted, the command prints why and
+  gives an `etude cancel RUN` command for each queued run, then exits `1`.
+  A seed refused by the spending ceiling leaves other runs and eligible
+  eval passes active. The command exits `1` after they finish.
 - **Stop, detach or bound time.** Ctrl-C cancels only runs *this invocation
   submitted* and waits for their machines to be deleted; runs it found already
   standing keep running, with the re-attach command (including its target flags)
@@ -260,7 +263,8 @@ credentials in the environment:
 ```sh
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/launch
 uv run etude run experiment.py --gpu L4 --quote
-uv run etude run experiment.py --gpu L4 --max-usd 2
+uv run etude limit set experiment --max-usd 2
+uv run etude run experiment.py --gpu L4
 ```
 
 - **Canonical GPU names.** `--gpu` accepts `T4`, `L4`, `A10`, `3090`, `4090`,
@@ -282,10 +286,11 @@ uv run etude run experiment.py --gpu L4 --max-usd 2
   selected on-demand's rules. Colab bills in compute units and needs
   `--usd-per-unit`, so use `--rent NAME`.
 - **Zero-config persistence.** `--quote` and unrentable probes write nothing to
-  the database. When a provider wins and work is admitted, `etude run` creates
-  `launcher.sqlite` if absent and reuses or creates the storage, provider row
-  and a `max_machines=1` on-demand named `KIND-GPU[-spot]` (or
-  `KIND-GPU[-spot]-STORAGE` when that name is already taken by other settings).
+  the database. Before asking the winning provider to create a machine,
+  `etude run` records its storage, provider and on-demand so the launcher
+  can reconcile the request. These rows stay if creation is refused. The run
+  is recorded on admission. A new on-demand has `max_machines=1` and is named
+  `KIND-GPU[-spot]` (or `KIND-GPU[-spot]-STORAGE` when that name is taken).
   Reusable on-demands must match the default single-GPU template with one
   slot per machine, default setup and polling allowances, and no hourly
   ceiling. The probe names a matching on-demand when all its machines are
@@ -501,19 +506,10 @@ Lower a ceiling or revise a bill to affect future admissions. A zero ceiling
 freezes new commitments. `etude limit unset EXPERIMENT` restores unlimited
 admission.
 
-`etude run --gpu` requires a spending limit for the experiment label. With
-`--gpu`, `--rent` or `--pool`, `etude run --max-usd D` can set the first
-ceiling. A successful admission stores it with the runs. When a ceiling
-is already stored, an equal `--max-usd` is
-accepted and any different value is refused with the `etude limit set` message,
-so the flag never changes a stored ceiling. `etude launch` and `etude queue`
-continue to refuse `--max-usd`.
-
-A limit across separate databases, or one an agent sharing the same shell
-cannot raise, requires a hosted service. Raising a stored ceiling has its own
-command (`etude limit set`), and because `etude run --max-usd` can write a
-first ceiling for a new experiment label, shell permission rules that restrict
-`etude limit set` must restrict `etude run --max-usd` too.
+`etude run --gpu` requires a stored spending limit for the experiment label.
+`etude limit set` is the only command that writes a ceiling, so shell
+permission rules can restrict it. A limit across separate databases, or one
+an agent sharing the same shell cannot raise, requires a hosted service.
 
 ## Queue, launch and wait
 
@@ -538,7 +534,13 @@ They differ only in whether capacity is required right away (`launch`, plus
 with `--watch` or `--quote`. `--watch SECONDS` repeats passes until Ctrl-C so
 newly landed checkpoints queue or launch their eval matches automatically.
 
-When `--source` is omitted on `launch`, `queue` or `etude eval`, Etude derives
+`run`, `launch`, `queue`, `report`, `view` and `eval` accept a URI, a storage
+name from this computer’s launcher, or a local directory for `--source`. A
+stored name keeps its configured region. If the same argument names a stored
+bucket and an existing path, give the bucket URI or an explicit path such as
+`./results`.
+
+When `--source` is omitted on `launch` or `queue`, Etude derives
 the target's delivery storage and lists only this experiment's prefixes (plus
 any other experiment named by a cross-experiment relative slot), avoiding a
 full scan of historical experiments in a shared bucket. Passing `--source`
@@ -631,9 +633,11 @@ The server holds the provider credentials. Jobs receive only scoped grants.
 
 ## Upgrading Etude
 
-Any write command (`run` with a launched target, `limit set`, `storage add`,
-`provider set`, `ondemand add`, `pool add`, `launch`, `queue`) creates a
-missing `launcher.sqlite` automatically. Run `etude database upgrade`
+Commands that add launcher records can create a missing `launcher.sqlite`,
+including `limit set`, `storage add`, `provider set`, `ondemand add`,
+`pool add`, `machine add`, `server run`, `launch`, `queue` and `run` with a
+launched target. Other commands that operate on existing records require an
+existing database. Run `etude database upgrade`
 explicitly when installing a newer release against an existing database.
 The live machine inventory adds indexes to the launcher database, and stored
 experiment limits add a breaking migration that raises the reader floor so

@@ -180,8 +180,7 @@ experiment limit stays on `Scheduler` and the CLI. An explicitly constructed
 Launch reads the experiment file and config on the client and runs the
 controller's pass there. The server reserves the requests in `prepare_launch`
 before the client freezes and publishes source and sends the frozen runs
-and one source archive per repository/commit. An initial `run --max-usd`
-travels with that reservation and is applied by the server at admission.
+and one source archive per repository/commit.
 The server stores archives under `ETUDE_HOME/sources` and can launch or
 continue without a repository checkout. A pass reads the experiment's
 standing from the server. For an
@@ -285,10 +284,10 @@ etude status
 ```
 
 Package installation and database upgrade are separate actions. Reads never
-create a database; ordinary opens never migrate or select a different database;
-a write command (`run` with a launched target, `limit set`, `storage add`,
-`provider set`, `ondemand add`, `pool add`, `launch`, `queue`) may create an
-absent `launcher.sqlite`. All compatible clients and experiments share
+create a database. Ordinary opens never migrate or select a different database.
+Commands that add launcher records may initialize an absent `launcher.sqlite`.
+Commands that change existing records open the database directly.
+All compatible clients and experiments share
 `$ETUDE_HOME/launcher.sqlite` (default `~/.etude`). Workers and their deadline
 guardians keep running during an upgrade.
 
@@ -842,10 +841,9 @@ provisioning and execution, while provisioners and workers remain independent.
   An unsettled rental acquired by the launch retains the reservation even
   after lease expiry. Logs recognize an abandoned launch at expiry and the
   scheduler records its failure on the next tick. The transaction that writes
-  admitted runs replaces the reservation with their commitment and stores any
-  first ceiling proposed by that admission. While the proposal is live,
-  concurrent reservations check against it. `quote` checks the same limit
-  on a read snapshot.
+  admitted runs replaces the reservation with their commitment. Automatic
+  GPU rentals require a stored ceiling in the reservation transaction.
+  `quote` checks any stored ceiling on a read snapshot.
   `costs.py` holds dollar arithmetic and `placement.py`
   holds placement values; neither owns lifecycle state. `executor.py` composes
   startup (`startup.py`, `ssh.py`) with directory, SSH or bucket journals.

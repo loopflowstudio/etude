@@ -60,7 +60,8 @@ can spend money.
 ```text
 $ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude run examples/prototype.py --gpu L4 --quote
-$ uv run etude run examples/prototype.py --gpu L4 --max-usd 2 --open
+$ uv run etude limit set prototype --max-usd 2
+$ uv run etude run examples/prototype.py --gpu L4 --open
 gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
   ec2     L4         $0.8226/hour  rentable now
@@ -78,10 +79,9 @@ prototype: $0.14 of $2.00 committed
 ```
 
 `etude run --gpu L4` checks each provider whose key is in the environment,
-picks the cheapest rentable offer, and creates the local launcher database,
-storage, provider and one-machine on-demand configuration for the winner.
-`--max-usd` sets the `prototype` experiment's initial spending limit when none
-is stored; to change a stored limit later, use `etude limit set`.
+picks the cheapest rentable offer, and records its storage, provider and
+one-machine on-demand configuration. `etude limit set` sets the spending
+ceiling for the experiment and creates the launcher database on first use.
 
 While attached, `etude run` streams job output, queues eval matches as
 checkpoints land and rewrites the report. After training, it waits for the

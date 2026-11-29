@@ -23,7 +23,8 @@ limit):
 ```sh
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
-uv run etude run experiment.py --gpu L4 --max-usd 5
+uv run etude limit set experiment --max-usd 5
+uv run etude run experiment.py --gpu L4
 ```
 
 To drive configured pools, on-demands or separate passes explicitly:
@@ -47,8 +48,8 @@ uv run etude wait
   land and waits for rented machines to be deleted. Add `--quote` to check
   prices without writing or renting, `--spot` for spot instances, `--provider
   KIND` to pin a provider, `--detach` to submit the first pass and exit, or
-  `--timeout SECONDS` to bound the wait. Use `--max-usd` to set the first
-  spending ceiling on a successful launch with `--gpu`, `--rent` or `--pool`.
+  `--timeout SECONDS` to bound the wait. Set the experiment spending ceiling
+  with `etude limit set` before renting with `--gpu`.
 - `etude train`, `etude eval` and `etude report` run those local steps
   individually.
 - `etude launch` starts what fits and queues the rest (`--quote` prices the

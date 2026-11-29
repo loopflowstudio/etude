@@ -62,6 +62,7 @@ def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, lis
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "default", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     return b, [str(file), "--rent", "l4", "--source", str(tmp_path / "source")]
 
@@ -204,22 +205,27 @@ def test_configured_detach_submits_once_and_wait_finishes_the_rental(
     assert len(b.scheduler.standing("attached")) == 2
 
 
-def test_configured_rental_uses_its_storage_and_sets_a_first_ceiling_only_on_admission(
+def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
-    records = {b.scheduler.storages()[0].uri: DirectoryStorage(tmp_path / "delivery")}
-    monkeypatch.setattr("etude.controller.complete.storage_from_uri", records.__getitem__)
+    (stored,) = b.scheduler.storages()
+    records = {(stored.uri, stored.region): DirectoryStorage(tmp_path / "delivery")}
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri",
+        lambda uri, *, region=None: records[uri, region],
+    )
     monkeypatch.setenv("ETUDE_STORAGE", "r2://unrelated/bucket")
-    command = ["run", *args[:-2], "--max-usd", "1"]
+    ceiling = b.scheduler.set_limit("attached", Decimal(1))
+    command = ["run", *args[:-2]]
     assert main([*command, "--quote"]) == 0
     assert "would launch" in capsys.readouterr().out
-    assert b.scheduler.limit("attached") is None
+    assert b.scheduler.limit("attached") == ceiling
     b.service.refuse = 1
     assert main(command) == 1
     assert "no capacity" in capsys.readouterr().err
     assert b.scheduler.standing("attached") == ()
-    assert b.scheduler.limit("attached") is None
+    assert b.scheduler.limit("attached") == ceiling
 
     assert main([*command, "--detach"]) == 75
     (reattach,) = [
@@ -230,23 +236,31 @@ def test_configured_rental_uses_its_storage_and_sets_a_first_ceiling_only_on_adm
     assert shlex.split(reattach) == ["etude", *command]
     assert (limit := b.scheduler.limit("attached")) is not None
     assert limit.max_usd == limit.committed_usd == 1
-    assert main([*command[:-1], "2"]) == 1
-    assert "differs from the stored spending limit" in capsys.readouterr().err
-    assert (unchanged := b.scheduler.limit("attached")) is not None
-    assert unchanged.max_usd == limit.max_usd
-    assert unchanged.set_at == limit.set_at
+    assert limit.set_at == ceiling.set_at
     assert b.service.creates == 2
     assert main(["wait", "--experiment", "attached"]) == 0
 
 
-@pytest.mark.parametrize("attached", [True, False], ids=["run", "launch-wait"])
+@pytest.mark.parametrize("mode", ["run", "refused-seed", "launch-wait"])
 def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    attached: bool,
+    mode: str,
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
+    if mode == "refused-seed":
+        file = Path(args[0])
+        file.write_text(
+            FILE.replace(
+                "max_usd=Decimal(1))]",
+                """max_usd=Decimal(1)),
+                    TrainingJob(name="extra", train=train_command, config=Command(command="true"),
+                                repo=None, max_hours=1, max_usd=Decimal(3))]""",
+                1,
+            )
+        )
+        _set_limit("attached")
     root = tmp_path / "source"
     storage = DirectoryStorage(root)
     observe = b.service.observe
@@ -280,25 +294,30 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     monkeypatch.setattr(b.service, "observe", with_delivery)
     counting = Counting(b.store, b.service)
     with counting.record():
-        if attached:
-            assert main(["run", *args]) == 0
-        else:
+        if mode == "launch-wait":
             for _ in range(2):
                 assert main(["launch", *args]) == 0
                 assert main(["wait"]) == 0
+        else:
+            assert main(["run", *args]) == int(mode == "refused-seed")
     counts = counting.snapshot()
-    output = capsys.readouterr().out
-    assert b.service.creates == 2
+    captured = capsys.readouterr()
+    output = captured.out
+    assert b.service.creates == 2, captured.err
     assert b.service.most_live == 1
     assert len(delivered) == 2
     assert all(item.status.rental_ended for item in b.scheduler.standing("attached"))
     assert (counts.provider, counts.bucket, counts.ssh) == (38, 32, 0)
-    if not attached:
+    if mode == "launch-wait":
         return
     assert output.count("attached/base@0 | log of ") == 1
     assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
     assert output.count("report: ") == 1
     assert (root / "reports/attached.html").is_file()
+    if mode == "refused-seed":
+        assert "attached/extra@0  new, not queued: limit" in output
+        assert all(item.record.id != "attached/extra@0" for item in b.scheduler.standing())
+        return
     with counting.record():
         assert main(["run", *args]) == 0
     reread = counting.snapshot()
@@ -333,6 +352,7 @@ def test_run_reports_an_underfunded_eval_after_training_cleanup(
     if during_training:
         assert "queued attached/evals-" in output.out
         assert len(rows) == 2 and rows[1].status.phase == "queued"
+        assert f"etude cancel {rows[1].record.id}" in output.err
     else:
         assert len(rows) == 1
 
@@ -382,6 +402,7 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
+    args[0] = Path(args[0]).name
     args[-1] = str(tmp_path / "records with spaces")
     observe, logs = b.service.observe, b.service.logs
     b.service.outcome = lambda work: "failed"
@@ -450,7 +471,7 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture")
     monkeypatch.delenv("VAST_API_KEY", raising=False)
     monkeypatch.setattr(
-        "etude.controller.complete.storage_from_uri",
+        "etude.storage.storage_from_uri",
         lambda uri, *, region=None: DirectoryStorage(bucket),
     )
     offers: list[tuple[str, bool]] = []
@@ -518,6 +539,91 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
     return _Automatic(home, ["run", str(file), "--gpu", "l-4"], offers, service)
 
 
+def _set_limit(experiment: str, amount: str = "2") -> None:
+    assert main(["limit", "set", experiment, "--max-usd", amount]) == 0
+
+
+def _save_bucket() -> None:
+    assert (
+        main(
+            [
+                "storage",
+                "add",
+                "saved",
+                "--provider",
+                "s3",
+                "--bucket",
+                "bucket",
+                "--prefix",
+                "prefix",
+                "--region",
+                "us-west-2",
+            ]
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("run",),
+        ("run", "--gpu", "L4"),
+        ("run", "--pool", "local"),
+        ("launch",),
+        ("queue",),
+        ("report",),
+        ("view",),
+        ("eval",),
+    ],
+)
+def test_source_rejects_a_name_shared_by_local_path_and_stored_bucket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: tuple[str, ...],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    file = tmp_path / "source_collision.py"
+    file.write_text(FILE)
+    (tmp_path / "saved").mkdir()
+    _save_bucket()
+    capsys.readouterr()
+
+    assert main([*command, str(file), "--source", "saved"]) == 1
+    error = capsys.readouterr().err
+    assert "stored storage s3://bucket/prefix" in error
+    assert f"local path {tmp_path / 'saved'}" in error
+
+
+def test_eval_and_report_open_a_named_bucket_using_its_region(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    file = tmp_path / "named_source.py"
+    imports, _, body = FILE.partition("def training_jobs")
+    file.write_text(
+        imports
+        + body[body.index("def eval_jobs") :].replace(
+            '    if not any(run.state == "finished" for run in state.runs):\n        return []\n',
+            "",
+        )
+    )
+    _save_bucket()
+    records = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path / "delivery")}
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri",
+        lambda uri, *, region=None: records[uri, region],
+    )
+    capsys.readouterr()
+
+    assert main(["eval", str(file), "--source", "saved"]) == 0
+    assert "1 played" in capsys.readouterr().out
+    assert main(["report", str(file), "--source", "saved"]) == 0
+    assert (tmp_path / "delivery/reports/named_source.html").is_file()
+
+
 def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
@@ -540,7 +646,9 @@ def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
     capsys: pytest.CaptureFixture[str],
     detach: bool,
 ) -> None:
-    first = [*automatic.args, "--max-usd", "2"]
+    _set_limit("automatic")
+    capsys.readouterr()
+    first = automatic.args
     if detach:
         assert main([*first, "--detach"]) == 75
         output = capsys.readouterr().out
@@ -580,9 +688,6 @@ def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
     assert main([*automatic.args, "--detach"]) == 0
     assert automatic.offers == []
     assert automatic.service.calls == calls
-    assert main([*automatic.args, "--max-usd", "3"]) == 1
-    assert "etude limit set automatic --max-usd D" in capsys.readouterr().err
-    assert scheduler.limit("automatic") == limit
 
 
 def test_spot_probe_skips_on_demand_only_providers(
@@ -597,19 +702,36 @@ def test_spot_probe_skips_on_demand_only_providers(
     assert not launcher_file(automatic.home).exists()
 
 
-def test_gpu_without_rentable_offers_leaves_no_records(
+def test_gpu_without_rentable_offers_leaves_no_rental_settings(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("RUNPOD_API_KEY")
-    assert main([*automatic.args, "--provider", "runpod", "--max-usd", "2"]) == 1
+    _set_limit("automatic")
+    assert main([*automatic.args, "--provider", "runpod"]) == 1
     captured = capsys.readouterr()
     assert "runpod  no key: RUNPOD_API_KEY is not set" in captured.out
     assert "ec2" not in captured.out
     assert "no provider can rent L4 now" in captured.err
-    assert not launcher_file(automatic.home).exists()
+    scheduler = client.default()
+    assert not (scheduler.storages() or scheduler.providers() or scheduler.ondemands())
     assert automatic.offers == []
+
+
+def test_gpu_create_refusal_keeps_the_winning_settings_without_a_run(
+    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_limit("automatic")
+    automatic.service.refuse = 1
+    assert main([*automatic.args, "--provider", "runpod"]) == 1
+    assert "no capacity" in capsys.readouterr().err
+    scheduler = client.default()
+    assert [storage.name for storage in scheduler.storages()] == ["bucket-prefix"]
+    assert [provider.name for provider in scheduler.providers()] == ["runpod"]
+    assert [ondemand.name for ondemand in scheduler.ondemands()] == ["runpod-l4"]
+    assert scheduler.standing("automatic") == ()
+    assert automatic.service.creates == 1
 
 
 def test_gpu_reselects_for_a_new_seed_after_its_previous_provider_loses_credentials(
@@ -617,7 +739,8 @@ def test_gpu_reselects_for_a_new_seed_after_its_previous_provider_loses_credenti
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert main([*automatic.args, "--provider", "runpod", "--max-usd", "2"]) == 0
+    _set_limit("automatic")
+    assert main([*automatic.args, "--provider", "runpod"]) == 0
     capsys.readouterr()
     monkeypatch.delenv("RUNPOD_API_KEY")
     automatic.offers.clear()
@@ -639,7 +762,8 @@ def test_gpu_probe_names_the_occupied_supply(
     automatic: _Automatic, capsys: pytest.CaptureFixture[str]
 ) -> None:
     args = [*automatic.args, "--provider", "runpod"]
-    assert main([*args, "--max-usd", "2", "--detach"]) == 75
+    _set_limit("automatic")
+    assert main([*args, "--detach"]) == 75
     capsys.readouterr()
     automatic.offers.clear()
     assert main([*args, "--experiment", "another", "--quote"]) == 1
@@ -648,7 +772,8 @@ def test_gpu_probe_names_the_occupied_supply(
 
 
 def test_gpu_queues_new_work_on_the_live_target_without_probing(automatic: _Automatic) -> None:
-    args = [*automatic.args, "--max-usd", "2", "--detach"]
+    _set_limit("automatic")
+    args = [*automatic.args, "--detach"]
     assert main([*args, "--provider", "runpod"]) == 75
     automatic.offers.clear()
     assert main([*args, "--seeds", "2"]) == 75
@@ -659,7 +784,7 @@ def test_gpu_queues_new_work_on_the_live_target_without_probing(automatic: _Auto
     assert automatic.service.creates == 1
 
 
-def test_gpu_preflight_without_r2_grant_credentials_leaves_no_launcher(
+def test_gpu_preflight_without_r2_grant_credentials_leaves_no_rental_settings(
     automatic: _Automatic,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -669,15 +794,17 @@ def test_gpu_preflight_without_r2_grant_credentials_leaves_no_launcher(
     monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture")
     monkeypatch.delenv("R2_API_TOKEN", raising=False)
     args = [*automatic.args, "--provider", "runpod", "--source", "r2://bucket/prefix"]
-    assert main([*args, "--max-usd", "2"]) == 1
+    _set_limit("automatic")
+    assert main(args) == 1
     assert "R2_API_TOKEN is not set" in capsys.readouterr().err
-    assert not launcher_file(automatic.home).exists()
+    scheduler = client.default()
+    assert not (scheduler.storages() or scheduler.providers() or scheduler.ondemands())
     assert automatic.service.creates == 0
     assert automatic.offers == []
 
 
 @pytest.mark.parametrize("target", ["gpu", "default"])
-def test_run_source_freeze_failure_leaves_no_launcher(
+def test_run_source_freeze_failure_leaves_no_rental_settings(
     automatic: _Automatic,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -686,14 +813,19 @@ def test_run_source_freeze_failure_leaves_no_launcher(
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
     file = Path(automatic.args[1])
     file.write_text(file.read_text().replace("repo=None", f"repo={str(tmp_path)!r}"))
+    if target == "gpu":
+        _set_limit("automatic")
     command = (
-        [*automatic.args, "--max-usd", "2"]
+        automatic.args
         if target == "gpu"
         else ["launch", str(file), "--source", str(tmp_path / "source")]
     )
     assert main(command) == 1
     assert "HEAD" in capsys.readouterr().err
-    assert not launcher_file(automatic.home).exists()
+    if target == "gpu":
+        assert client.default().ondemands() == ()
+    else:
+        assert not launcher_file(automatic.home).exists()
     assert automatic.service.creates == 0
 
 
@@ -707,15 +839,19 @@ def test_run_requires_existing_named_rental_before_creating_launcher(
         assert not launcher_file(automatic.home).exists()
 
 
-def test_gpu_needs_an_initial_limit_before_probing_or_creating(
+def test_gpu_needs_a_stored_limit_before_probing_or_creating(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert main(automatic.args) == 1
-    assert "renting with --gpu requires a spending limit" in capsys.readouterr().err
-    assert main([*automatic.args, "--max-usd", "0.50"]) == 1
-    assert "new, not queued: limit $0.50" in capsys.readouterr().out
+    error = capsys.readouterr().err
+    assert "renting with --gpu requires a spending limit" in error
+    assert "etude limit set automatic --max-usd D" in error
     assert not launcher_file(automatic.home).exists()
+    _set_limit("automatic", "0.50")
+    assert main(automatic.args) == 1
+    assert "new, not queued: limit $0.50" in capsys.readouterr().out
+    assert client.default().runs() == ()
     assert automatic.offers == []
 
 
@@ -724,7 +860,8 @@ def test_gpu_reattachment_checks_the_ceiling_again_when_reserving(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert main([*automatic.args, "--max-usd", "2"]) == 0
+    _set_limit("automatic")
+    assert main(automatic.args) == 0
     scheduler = client.default()
     capsys.readouterr()
 
@@ -744,7 +881,8 @@ def test_detach_reports_a_spending_refusal_when_some_work_was_submitted(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main([*automatic.args, "--detach", "--seeds", "2", "--max-usd", "1"]) == 1
+    _set_limit("automatic", "1")
+    assert main([*automatic.args, "--detach", "--seeds", "2"]) == 1
     output = capsys.readouterr().out
     assert "automatic/base@1  new, not queued: limit" in output
     assert "continue with etude run" in output
@@ -767,29 +905,22 @@ def test_a_first_limit_command_initializes_but_a_read_does_not(
     assert "initialized " not in capsys.readouterr().out
 
 
+def test_terminate_does_not_initialize_a_fresh_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "fresh"
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    assert main(["terminate", "pod-1"]) == 1
+    assert "not initialized" in capsys.readouterr().err
+    assert not launcher_file(home).exists()
+
+
 def test_gpu_reuses_named_storage_and_matched_on_demand(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert (
-        main(
-            [
-                "storage",
-                "add",
-                "saved",
-                "--provider",
-                "s3",
-                "--bucket",
-                "bucket",
-                "--prefix",
-                "prefix",
-                "--region",
-                "us-west-2",
-            ]
-        )
-        == 0
-    )
+    _save_bucket()
     assert main(["provider", "set", "aws", "--kind", "ec2", "--storage", "saved"]) == 0
     assert main(["ondemand", "add", "existing", "--provider", "aws", "--gpu", "L4"]) == 0
     capsys.readouterr()
@@ -804,7 +935,8 @@ def test_gpu_reuses_named_storage_and_matched_on_demand(
     assert automatic.offers == [("L4", False)]
     assert automatic.service.creates == 0
     automatic.offers.clear()
-    assert main([*args, "--max-usd", "2"]) == 0
+    _set_limit("automatic")
+    assert main(args) == 0
     assert automatic.offers == [("L4", False)]
     scheduler = client.default()
     assert [item.name for item in scheduler.storages()] == ["saved"]
@@ -822,34 +954,19 @@ def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
     file.write_text(
         FILE.partition("def eval_jobs")[0].replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")')
     )
-    assert main(["run", str(file), "--gpu", "L4", "--max-usd", "2"]) == 1
+    _set_limit("underfunded")
+    assert main(["run", str(file), "--gpu", "L4"]) == 1
     assert "job dollars do not cover the hours" in capsys.readouterr().err
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert automatic.service.creates == 0
-    assert not launcher_file(automatic.home).exists()
+    scheduler = client.default()
+    assert not (scheduler.storages() or scheduler.providers() or scheduler.ondemands())
 
 
 def test_gpu_does_not_adopt_an_eight_gpu_on_demand_with_the_canonical_name(
     automatic: _Automatic,
 ) -> None:
-    assert (
-        main(
-            [
-                "storage",
-                "add",
-                "saved",
-                "--provider",
-                "s3",
-                "--bucket",
-                "bucket",
-                "--prefix",
-                "prefix",
-                "--region",
-                "us-west-2",
-            ]
-        )
-        == 0
-    )
+    _save_bucket()
     assert main(["provider", "set", "runpod", "--kind", "runpod", "--storage", "saved"]) == 0
     assert (
         main(
@@ -867,7 +984,8 @@ def test_gpu_does_not_adopt_an_eight_gpu_on_demand_with_the_canonical_name(
         )
         == 0
     )
-    assert main([*automatic.args, "--provider", "runpod", "--max-usd", "2"]) == 0
+    _set_limit("automatic")
+    assert main([*automatic.args, "--provider", "runpod"]) == 0
     scheduler = client.default()
     assert {item.name: item.template.gpu_count for item in scheduler.ondemands()} == {
         "runpod-l4": 8,

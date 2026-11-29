@@ -61,7 +61,7 @@ from etude.launch.records import (
     Storage,
     Supply,
     Target,
-    check_ceiling,
+    require_spending_limit,
 )
 from etude.launch.usage import Transfer
 from etude.records import RunRecord, RunWriter, Tally
@@ -381,15 +381,6 @@ _HAS_LAUNCH_RENTAL = f"""EXISTS (
     JOIN machines m ON m.name = w.machine
     WHERE s.launch = l.id AND {_UNSETTLED_LAUNCH_RENTAL}
 )"""
-_RESERVING_LAUNCHES = f"""WITH live AS (
-    SELECT l.id FROM launches l WHERE {_LIVE_LAUNCH_LEASE}
-    UNION
-    SELECT l.id FROM sessions w INDEXED BY sessions_open_machines
-    CROSS JOIN machines m ON m.name = w.machine
-    CROSS JOIN launch_sessions s ON s.session = w.id
-    CROSS JOIN launches l ON l.id = s.launch
-    WHERE {_UNSETTLED_LAUNCH_RENTAL}
-)"""
 
 
 def _utc_wall_time(at: datetime) -> str:
@@ -512,7 +503,7 @@ class Database:
         self,
         launch: Launch,
         clock: Callable[[], datetime],
-        check: Callable[[Sequence[LaunchRequest], datetime, ExperimentCeiling | None], None],
+        check: Callable[[Sequence[LaunchRequest], datetime], None],
         *,
         require_ceiling: str | None = None,
     ) -> Launch:
@@ -540,27 +531,9 @@ class Database:
                         f"run {request.run!r}: reconciling existing request {previous[0]}"
                     )
             try:
-                ceiling = launch.ceiling
-                experiment = ceiling.experiment if ceiling is not None else require_ceiling
-                if experiment is not None:
-                    stored = self.limit(experiment)
-                    if ceiling is not None:
-                        check_ceiling(experiment, ceiling.max_usd, stored)
-                        if (
-                            stored is None
-                            and (pending := self._pending_ceiling(experiment, now)) is not None
-                            and pending.max_usd != ceiling.max_usd
-                        ):
-                            raise LauncherError(
-                                f"{experiment}: --max-usd differs from the pending spending limit; "
-                                "retry after its admission settles"
-                            )
-                    else:
-                        check_ceiling(experiment, None, stored, required=True)
-                    if stored is not None:
-                        launch = launch.model_copy(update={"ceiling": None})
-                    ceiling = stored or ceiling
-                check(launch.requests, now, ceiling)
+                if require_ceiling is not None:
+                    require_spending_limit(require_ceiling, self.limit(require_ceiling))
+                check(launch.requests, now)
             except LauncherError as error:
                 refused = error
                 self._record_admission_failure(launch, now, str(error))
@@ -685,7 +658,15 @@ class Database:
         return tuple(
             LaunchRequest.model_validate_json(row[0])
             for row in self._db.execute(
-                f"""{_RESERVING_LAUNCHES}
+                f"""WITH live AS (
+                       SELECT l.id FROM launches l WHERE {_LIVE_LAUNCH_LEASE}
+                       UNION
+                       SELECT l.id FROM sessions w INDEXED BY sessions_open_machines
+                       CROSS JOIN machines m ON m.name = w.machine
+                       CROSS JOIN launch_sessions s ON s.session = w.id
+                       CROSS JOIN launches l ON l.id = s.launch
+                       WHERE {_UNSETTLED_LAUNCH_RENTAL}
+                   )
                     SELECT request.value FROM live
                     JOIN launches l ON l.id = live.id, json_each(l.body, '$.requests') request
                     WHERE json_extract(request.value, '$.experiment') = :experiment""",
@@ -693,36 +674,12 @@ class Database:
             )
         )
 
-    def _ceiling_launches(self, experiment: str, at: datetime) -> Iterator[Launch]:
-        rows = self._db.execute(
-            f"""{_RESERVING_LAUNCHES}
-                SELECT l.body FROM live JOIN launches l USING (id)
-                WHERE {_PENDING_LAUNCH}
-                  AND json_extract(l.body, '$.ceiling.experiment') = :experiment""",
-            {"now": _utc_wall_time(at), "experiment": experiment},
-        )
-        for row in rows:
-            yield Launch.model_validate_json(row[0])
-
-    def _pending_ceiling(self, experiment: str, at: datetime) -> ExperimentCeiling | None:
-        launch = next(self._ceiling_launches(experiment, at), None)
-        return None if launch is None else launch.ceiling
-
-    def admission_limit(self, experiment: str, at: datetime) -> ExperimentCeiling | None:
-        """A first ceiling holds concurrent admissions while its owner prepares."""
-        return self.limit(experiment) or self._pending_ceiling(experiment, at)
-
     def set_limit(self, limit: ExperimentCeiling) -> None:
-        with self._together():
-            self._write(
-                """INSERT INTO experiment_limits(experiment, max_usd, set_at) VALUES (?,?,?)
-                   ON CONFLICT(experiment) DO UPDATE SET max_usd=excluded.max_usd, set_at=excluded.set_at""",
-                (limit.experiment, str(limit.max_usd), limit.set_at.isoformat()),
-            )
-            # Once the label has a ceiling, an older proposal must not restore it
-            # after an explicit unset. Outstanding reservations retain their funding.
-            for launch in tuple(self._ceiling_launches(limit.experiment, limit.set_at)):
-                self._save_launch(launch.model_copy(update={"ceiling": None}))
+        self._write(
+            """INSERT INTO experiment_limits(experiment, max_usd, set_at) VALUES (?,?,?)
+               ON CONFLICT(experiment) DO UPDATE SET max_usd=excluded.max_usd, set_at=excluded.set_at""",
+            (limit.experiment, str(limit.max_usd), limit.set_at.isoformat()),
+        )
 
     def unset_limit(self, experiment: str) -> None:
         if not self._write(
@@ -925,11 +882,15 @@ class Database:
         if self.storage(storage.name) != storage:
             raise LauncherError(f"storage {storage.name!r} already exists with other settings")
 
-    def storage(self, name: str) -> Storage:
+    def find_storage(self, name: str) -> Storage | None:
         row = self._db.execute("SELECT * FROM storages WHERE name = ?", (name,)).fetchone()
-        if row is None:
+        return None if row is None else Storage.model_validate(dict(row))
+
+    def storage(self, name: str) -> Storage:
+        storage = self.find_storage(name)
+        if storage is None:
             raise LauncherError(f"no storage named {name!r}")
-        return Storage.model_validate(dict(row))
+        return storage
 
     def storages(self) -> tuple[Storage, ...]:
         return tuple(
@@ -1183,8 +1144,6 @@ class Database:
                 )
 
             self._place(attempts)
-            if evidence.ceiling is not None and self.limit(evidence.ceiling.experiment) is None:
-                self.set_limit(evidence.ceiling.model_copy(update={"set_at": clock()}))
             self._save_launch(evidence.model_copy(update={"state": "admitted"}))
 
     def cancel(self, run: RunRecord, at: datetime) -> None:

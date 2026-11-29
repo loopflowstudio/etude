@@ -397,27 +397,22 @@ class Scheduler:
         account: Provider,
         ondemand: OnDemand,
         *,
-        max_usd: Decimal | None,
         queued: bool,
     ) -> tuple[str, ...]:
         """Configure a rental target and enforce its ceiling while claiming a launch."""
         with self._store.configuring_rental(storage, account, ondemand):
-            launch = self.prepare_launch(
-                runs, rent=ondemand.name, max_usd=max_usd, require_ceiling=True
-            )
+            launch = self.prepare_launch(runs, rent=ondemand.name, require_ceiling=True)
         return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
 
     def rental_counts(self) -> Counter[str]:
         """Unsettled rentals by supply, for choosing among automatic targets."""
         return Counter(session.supply for session in self._store.unsettled_sessions())
 
-    def limit(self, experiment: str, *, initial: Decimal | None = None) -> ExperimentLimit | None:
-        """Read committed dollars, optionally previewing a ceiling for an unlimited label."""
+    def limit(self, experiment: str) -> ExperimentLimit | None:
+        """Read a stored spending ceiling and its committed dollars."""
         with self._store.reading():
             now = self._clock()
             limit = self._store.limit(experiment)
-            if limit is None and initial is not None:
-                limit = ExperimentCeiling(experiment=experiment, max_usd=initial, set_at=now)
             return None if limit is None else self._measure_limit(limit, now)
 
     def limits(
@@ -474,19 +469,13 @@ class Scheduler:
         self,
         requests: Sequence[LaunchRequest],
         now: datetime,
-        ceiling: ExperimentCeiling | None = None,
     ) -> None:
         experiments: dict[str, list[LaunchRequest]] = {}
         for request in requests:
             if request.experiment and request.ask_usd > 0:
                 experiments.setdefault(request.experiment, []).append(request)
         for experiment, asks in experiments.items():
-            limit = (
-                ceiling
-                if ceiling is not None and ceiling.experiment == experiment
-                else self._store.admission_limit(experiment, now)
-            )
-            if limit is not None:
+            if limit := self._store.limit(experiment):
                 self._measure_limit(limit, now, asks)
 
     def set_startup(self, name: str, seconds: float | None) -> None:
@@ -827,9 +816,8 @@ class Scheduler:
         rent: str | None,
         *,
         queued: bool,
-        max_usd: Decimal | None = None,
     ) -> tuple[str, ...]:
-        launch = self.prepare_launch(runs, pool, rent=rent, max_usd=max_usd)
+        launch = self.prepare_launch(runs, pool, rent=rent)
         return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
 
     def _address_requests(
@@ -855,27 +843,21 @@ class Scheduler:
         pool: str | None = None,
         *,
         rent: str | None = None,
-        max_usd: Decimal | None = None,
         require_ceiling: bool = False,
     ) -> Launch:
         """Retain valid intent before the submitting client publishes source."""
         target = self._target(pool, rent)
         requested = self._address_requests(runs, target)
         experiment = None
-        ceiling = None
-        now = self._clock()
-        if max_usd is not None or require_ceiling:
+        if require_ceiling:
             experiment = requested[0].job.experiment
             if experiment is None or any(run.job.experiment != experiment for run in requested):
                 raise LauncherError("a spending ceiling needs one experiment label")
             _validate_experiment(experiment)
-            if max_usd is not None:
-                ceiling = ExperimentCeiling(experiment=experiment, max_usd=max_usd, set_at=now)
         launch = Launch(
             id=_id(),
-            created_at=now,
+            created_at=self._clock(),
             target=target,
-            ceiling=ceiling,
             requests=tuple(
                 _launch_request(run, target, self._resumed(run) if run.resume else None)
                 for run in requested

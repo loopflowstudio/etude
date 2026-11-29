@@ -63,14 +63,12 @@ failure recovery requires.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2
   bucket) pays AWS for that transfer, outside the quote.
-  An experiment spending limit (`etude limit set`, or initial
-  `etude run --max-usd`) bounds paid runs under that
+  An experiment spending limit (`etude limit set`) bounds paid runs under that
   label within one launcher database (this computer, or clients sharing one
   `etude server`). Owned-pool launches add no commitment. Unlabelled runs,
   idle time on hand-rented machines (`etude rent`), and runs in other databases
   fall outside the limit. A limit spanning separate launcher databases, or one
-  an agent sharing the same shell cannot raise, requires a hosted service; shell
-  permission rules gating `etude limit set` must gate `etude run --max-usd` too.
+  an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
   on S3). Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep

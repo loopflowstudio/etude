@@ -16,7 +16,6 @@ import time
 import webbrowser
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import FrameType
 
@@ -34,12 +33,14 @@ from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import Standing
+from etude.launch.records import Storage as BucketLocation
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, _pace_state
 from etude.launch.server import selected
+from etude.launch.storage.source import open_source, resolve_source
 from etude.launch.target import ConfiguredTarget, source_for
 from etude.page import Page, Pages, render, target, write
-from etude.storage import DirectoryStorage, Storage, default_root, storage_from_uri
+from etude.storage import DirectoryStorage, Storage
 from etude.storage_timeout import StorageUnavailable
 
 _PASS_SECONDS = 60.0
@@ -62,7 +63,6 @@ def complete(
     gpu: str | None,
     provider: ProviderKind | None,
     spot: bool,
-    max_usd: str | None,
     quote: bool,
 ) -> int:
     """Run declared work through cleanup, or return after its first pass."""
@@ -74,8 +74,6 @@ def complete(
         raise BadParameter("--gpu cannot be combined with --pool or --rent")
     if gpu is None and (provider is not None or spot):
         raise BadParameter("--provider and --spot require --gpu")
-    if max_usd is not None and not launched:
-        raise BadParameter("--max-usd needs --gpu, --rent or --pool")
     if provider == "colab":
         raise BadParameter("configure Colab as an on-demand and use --rent NAME")
     if quote and not launched:
@@ -87,7 +85,6 @@ def complete(
             "--gpu uses this computer's launcher; configure an on-demand on the server "
             "and use --rent NAME"
         )
-    ceiling = _ceiling(max_usd)
     if source is None and gpu is not None:
         source = os.environ.get("ETUDE_STORAGE")
 
@@ -107,8 +104,6 @@ def complete(
         ]
         if spot:
             flags.append("--spot")
-        if max_usd is not None and (configured or not submitted):
-            flags.extend(("--max-usd", max_usd))
         if retry_failed:
             flags.append("--retry-failed")
         if open_:
@@ -133,21 +128,19 @@ def complete(
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
-                launch_target = ConfiguredTarget(
-                    pool=pool, rent=rent, refresh_quote=False, max_usd=ceiling
-                )
-                storage = storage_from_uri(source_for(launch_target, source))
+                launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
+                storage = open_source(source_for(launch_target, source))
             else:
                 automatic = AutomaticRental(
                     gpu,
                     provider=provider,
                     spot=spot,
                     source=source,
-                    max_usd=ceiling,
                 )
                 launch_target = automatic
-                source = automatic.storage.uri
-                storage = storage_from_uri(source, region=automatic.storage.region)
+                if source is None:
+                    source = automatic.storage.uri
+                storage = open_source(automatic.storage)
             if quote:
                 if isinstance(launch_target, AutomaticRental):
                     launch_target.follow(seen)
@@ -165,6 +158,7 @@ def complete(
                 return int(bool(result.refused))
             report = _Report(definition, storage, open_=open_)
             return _follow(
+                file,
                 definition,
                 given,
                 storage,
@@ -190,18 +184,6 @@ def complete(
         return _interrupt(label, submitted, reattach(), launched=launched and not quote)
 
 
-def _ceiling(max_usd: str | None) -> Decimal | None:
-    if max_usd is None:
-        return None
-    try:
-        amount = Decimal(max_usd)
-    except InvalidOperation:
-        raise BadParameter("must be a dollar amount", param_hint="--max-usd") from None
-    if not amount.is_finite() or amount < 0:
-        raise BadParameter("must be nonnegative and finite", param_hint="--max-usd")
-    return amount
-
-
 def _complete_here(
     definition: Experiment,
     given: Sequence[str],
@@ -211,9 +193,12 @@ def _complete_here(
     retry_failed: bool,
 ) -> int:
     trains = definition.training is not None or definition.train is not None
-    if trains and source is not None and source.startswith(("s3://", "r2://")):
+    resolved = resolve_source(source)
+    if trains and (
+        isinstance(resolved, BucketLocation) or str(resolved).startswith(("s3://", "r2://"))
+    ):
         raise BadParameter("local training needs a directory", param_hint="--source")
-    storage = storage_from_uri(source or default_root())
+    storage = open_source(resolved)
     directory: Path | None = None
     if isinstance(storage, DirectoryStorage):
         directory = storage.root.resolve()
@@ -252,6 +237,7 @@ def _complete_here(
 
 
 def _follow(
+    file: Path,
     definition: Experiment,
     given: Sequence[str],
     source: Storage,
@@ -269,6 +255,7 @@ def _follow(
     pacer = Pacer()
     stream = _RunStream()
     result: Pass | None = None
+    refused = False
     pass_at = time.monotonic()
     error: str | None = None
     active = _active(seen)
@@ -280,7 +267,6 @@ def _follow(
         submitted_now = False
         finishing = any(item.status.rental_ended is False for item in seen)
         passed = (bool(active) or not finishing) and time.monotonic() >= pass_at
-        passed = passed and (result is None or not result.refused)
         if passed and isinstance(target, AutomaticRental):
             target.follow(seen)
             passed = not active or target.rent is not None
@@ -300,6 +286,7 @@ def _follow(
                 unfinished.extend(result.submitted)
                 stream.watch.update(result.submitted)
                 submitted_now = bool(result.submitted)
+                refused |= bool(result.refused)
             pass_at = time.monotonic() + _PASS_SECONDS
         running = bool(active or submitted_now)
         if reattach_after_pass is not None and (running or finishing):
@@ -339,14 +326,14 @@ def _follow(
                     str(request.seed),
                     "--resume",
                 )
-                print(shlex.join(["etude", "launch", str(definition.file), *flags, *given]))
+                print(shlex.join(["etude", "launch", str(file), *flags, *given]))
             report.show(seen, final=True)
             if limit := client.limit(definition.name):
                 print(f"{definition.name}: {limit.format_committed(show_limit=True)}", flush=True)
             result.require_eval_delivery()
             return int(
                 bool(
-                    result.refused
+                    refused
                     or result.failed_training
                     or any(each.new or each.running or each.failed for each in result.tournaments)
                 )
@@ -379,8 +366,13 @@ def _follow(
             and [item.record.id for item in active] == [item.record.id for item in next_active]
         ):
             for item in next_active:
+                run = item.record.id
                 print(
-                    sanitize(f"{item.record.id}: {item.status.phase_and_clock()}"), file=sys.stderr
+                    sanitize(
+                        f"{run}: {item.status.phase_and_clock()}\n"
+                        f"cancel with {shlex.join(['etude', 'cancel', run])}"
+                    ),
+                    file=sys.stderr,
                 )
             report.show(fresh, final=True)
             return 1

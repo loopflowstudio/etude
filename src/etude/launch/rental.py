@@ -27,13 +27,14 @@ from etude.launch.records import (
     Quote,
     Standing,
     Storage,
-    check_ceiling,
     refusal,
+    require_spending_limit,
 )
 from etude.launch.scheduler.placement import quote_new_rental
-from etude.launch.server import read_limit, retained_scheduler
+from etude.launch.server import retained_scheduler
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
+from etude.launch.storage.source import Source, resolve_source
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
 
@@ -74,12 +75,12 @@ class AutomaticRental:
         provider: ProviderKind | None,
         spot: bool,
         source: str | None,
-        max_usd: Decimal | None,
     ) -> None:
         self.gpu = canonical_gpu(gpu)
-        self.provider, self.spot, self.max_usd = provider, spot, max_usd
+        self.provider, self.spot = provider, spot
+        resolved = resolve_source(source) if source is not None else None
         with retained_scheduler() as reader:
-            self.storage = _storage(source, reader.storages() if reader else ())
+            self.storage = _storage(resolved, reader.storages() if reader else ())
         self._bound: _RentalSetup | None = None
 
     def follow(self, seen: Sequence[Standing]) -> None:
@@ -111,9 +112,7 @@ class AutomaticRental:
         return None if self._bound is None else self._bound.ondemand.name
 
     def limit(self, experiment: str) -> ExperimentLimit | None:
-        limit = read_limit(experiment, initial=self.max_usd)
-        check_ceiling(experiment, self.max_usd, limit)
-        return limit
+        return client.limit(experiment)
 
     def preview(self, runs: list[RunRequest]) -> Quote:
         if self._bound is not None:
@@ -129,7 +128,7 @@ class AutomaticRental:
         queued: bool,
     ) -> tuple[str, ...]:
         remaining()
-        check_ceiling(experiment, self.max_usd, client.limit(experiment), required=True)
+        require_spending_limit(experiment, client.limit(experiment))
         require_grant_credentials(self.storage)
         if self._bound is not None:
             rental = self._bound
@@ -153,7 +152,6 @@ class AutomaticRental:
             self.storage,
             rental.account,
             rental.ondemand,
-            max_usd=self.max_usd,
             queued=queued,
         )
 
@@ -296,16 +294,16 @@ class AutomaticRental:
         )
 
 
-def _storage(source: str | None, known: Sequence[Storage]) -> Storage:
+def _storage(source: Source | None, known: Sequence[Storage]) -> Storage:
     fix = "fix: export ETUDE_STORAGE=s3://YOUR_BUCKET/prefix or use --source NAME"
     if source is None:
         if len(known) == 1:
             return known[0]
         raise LauncherError(f"--gpu needs one delivery source\n{fix}")
-    for item in known:
-        if item.name == source:
-            return item
-    service, _, address = source.partition("://")
+    if isinstance(source, Storage):
+        return source
+    uri = str(source)
+    service, _, address = uri.partition("://")
     bucket, _, prefix = address.partition("/")
     prefix = prefix.strip("/")
     if service not in ("s3", "r2") or not bucket or not prefix:
@@ -332,7 +330,7 @@ def _storage(source: str | None, known: Sequence[Storage]) -> Storage:
     names = {item.name for item in known}
     name = stem
     if name in names:
-        suffix = sha256(source.encode()).hexdigest()[:8]
+        suffix = sha256(uri.encode()).hexdigest()[:8]
         name = f"{stem}-{suffix}"
     return Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
 
