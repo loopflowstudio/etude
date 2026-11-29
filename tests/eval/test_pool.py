@@ -5,6 +5,8 @@ from __future__ import annotations
 import atexit
 import os
 import signal
+import subprocess
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -345,6 +347,47 @@ def test_play_accepts_a_typed_match_and_optional_keyword(tmp_path: Path) -> None
     matches = [Match(players=(_BASELINE,), config={"score": 3})]
     with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
         assert run.play(_play_rules, workers=1).played == 1
+
+
+def test_direct_play_preserves_the_package_of_a_module_entry_point(tmp_path: Path) -> None:
+    package = tmp_path / "eval_package_cli"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "scoring.py").write_text("SCORE = 3\n")
+    (package / "panel.py").write_text(
+        """\
+from pathlib import Path
+
+from etude.eval.match import environment
+from etude.eval.records import Code, Match
+from etude.eval.result import Tables
+from etude.eval.tournament import evaluating
+from .scoring import SCORE
+
+
+def play(match: Match) -> Tables:
+    return {"scores": [{"seat": 0, "score": SCORE}]}
+
+
+if __name__ == "__main__":
+    with evaluating(
+        environment("panel"),
+        experiment="routed",
+        matches=[Match(players=(Code(name="baseline"),))],
+        directory=Path.cwd() / "runs",
+    ) as run:
+        print(run.play(play, workers=1).played)
+"""
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "eval_package_cli.panel"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "1"
 
 
 def test_direct_play_refuses_a_nested_function_before_recording_matches(tmp_path: Path) -> None:

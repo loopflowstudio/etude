@@ -64,8 +64,13 @@ def _locate_function(
     """Name an author's function by the import path a fresh interpreter can load."""
     authored = inspect.unwrap(function)
     module, name = authored.__module__, authored.__qualname__
+    imported = sys.modules.get(module)
+    spec = None if imported is None else imported.__spec__
     script = module in ("__main__", "<run_path>")
     if "<" not in name and (module == "<run_path>" or (direct and script)):
+        if direct and spec is not None:
+            # Running with -m preserves the qualified import name in __spec__.
+            return Function(module=spec.name, name=name)
         where = Path(inspect.getfile(authored)).resolve()
         if where.stem.isidentifier():
             if direct and where.is_file():
@@ -76,8 +81,7 @@ def _locate_function(
                     name=name,
                     path=where.parent.relative_to(repo).as_posix().removesuffix("."),
                 )
-    imported = sys.modules.get(module)
-    found: object = imported if getattr(imported, "__spec__", None) is not None else None
+    found: object = imported if spec is not None else None
     if direct:
         for part in name.split("."):
             found = inspect.getattr_static(found, part, None)
