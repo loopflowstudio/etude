@@ -909,7 +909,7 @@ def test_checkpoint_process_cap_leaves_room_for_code_only_streams(
     ) == (0, 1, 0) + (1,) * (processes - 3)
     assert placement.describe(["ckpt"], play_targets={2}, stream_targets={1}) == (
         f"etude: agents: shared inference for ckpt ({placement.reason}); "
-        f"{processes} game processes (2 with checkpoints), up to 2 games each, "
+        f"{processes} game processes (2 with checkpoints), up to 2 matches each, "
         f"slots requested by play_many (initial target_matches=1); "
         f"{inference_threads} inference thread{'s' if inference_threads > 1 else ''}"
     )
@@ -1114,7 +1114,7 @@ def test_group_execution_respects_declared_agent_memory(
     mode = "shared" if shared else "direct"
     assert (
         f"{mode} inference for one, two, three ({device}); "
-        f"{expected_processes} {process}, 1 game each; "
+        f"{expected_processes} {process}, 1 match each; "
         f"{expected_threads} inference {thread}" in capfd.readouterr().err
     )
     artifacts = tmp_path / "grouped/artifacts/agents"
@@ -1197,7 +1197,7 @@ def test_agent_devices_control_grouping_and_execution(
     ] == [1, 1]
     assert (
         "etude: agents: direct inference for tuned, tuned_peer (cpu-only loader); "
-        "2 game processes, 1 game each; 1 inference thread each" in capfd.readouterr().err
+        "2 game processes, 1 match each; 1 inference thread each" in capfd.readouterr().err
     )
     assert not (direct_dir / "grouped/artifacts/agents/batches.json").exists()
 
@@ -3184,7 +3184,7 @@ def test_mixed_play_functions_share_checkpoint_inference(
     mode = "shared" if shared else "direct"
     processes = "3 game processes" if shared else "1 game process"
     threads = "1 inference thread" if shared else "3 inference threads"
-    play_target = ", 1 game each" if shared else ""
+    play_target = ", 1 match each" if shared else ""
     assert startup == [
         f"etude: agents: {mode} inference for first, second, ordinary ({accelerator}); "
         f"{processes}{play_target}, slots requested by play_many (initial target_matches=2); "
@@ -4660,7 +4660,7 @@ def test_async_startup_grants_keep_every_shared_game_process_busy(
     )
     assert [r.played for r in hold_group(group(small_job), directory=small_root)] == [5]
     small_err = capfd.readouterr().err
-    assert "4 game processes, up to 2 games each; 1 inference thread" in small_err
+    assert "4 game processes, up to 2 matches each; 1 inference thread" in small_err
     reports = _game_reports(small_root / "grouped/artifacts/agents")
     assert sorted(report.matches for report in reports) == [1, 1, 1, 2]
 

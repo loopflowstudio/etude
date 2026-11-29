@@ -192,7 +192,9 @@ checkpoint up to `max_batch` rows and writes observations to
 Both modes split oversized requests with one input per row and return one
 ordered reply. With direct inference, each game process that uses checkpoints
 keeps its own cache and gets a share of the checkpoint allowance (half of host
-memory by default). Direct inference threads are sized from the process count.
+memory by default) and writes its observations to
+`artifacts/agents/batches-{pid}.json`. Direct inference threads are sized from
+the process count.
 
 Pending matches, CPUs and available host memory bound the game process count.
 An async `play` panel can use multiple game processes even when its pending

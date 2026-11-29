@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from numpy import ndarray
 
     from etude.checkpoints import CheckpointRef
+    from etude.eval.batching import LocalForwardBus
 
 MAX_GAME_IMPORTS = 256
 _HEAVY = frozenset({"torch", "jax", "tensorflow", "mlx"})
@@ -655,6 +656,7 @@ async def _serve_streams(
     started = time.monotonic()
     loop = asyncio.get_running_loop()
     bus: ForwardBus | None = None
+    direct: LocalForwardBus | None = None
     inference_started = False
     bus_report = BusReport()
     forwarder: _Forwarder | None = None
@@ -667,7 +669,7 @@ async def _serve_streams(
     parent_closed = False
 
     async def close_bus() -> None:
-        nonlocal bus, bus_report
+        nonlocal bus, bus_report, direct
         if forwarder is not None:
             forwarder.clear_pending()
         if bus is not None:
@@ -676,6 +678,12 @@ async def _serve_streams(
             # Let `fail_all` callbacks run so inference failures drain and unawaited
             # futures settle before process exit.
             await asyncio.sleep(0)
+        if direct is not None:
+            # A direct inference thread that failed after startup (or outlived the
+            # deadline) fails the process, as the shared agent's exit status does.
+            owner, direct = direct, None
+            if owner.failure is not None:
+                raise owner.failure
 
     def drain_failures() -> tuple[InferenceFailure, ...]:
         return forwarder.drain_failures() if forwarder else ()
@@ -774,7 +782,7 @@ async def _serve_streams(
                         memory=checkpoint_bytes,
                         artifacts=artifacts,
                     )
-                    bus = local
+                    bus = direct = local
                     try:
                         await local.wait_until_ready()
                     except LoaderImportError as failure:

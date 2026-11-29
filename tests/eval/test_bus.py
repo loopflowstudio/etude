@@ -804,6 +804,8 @@ def test_play_barrier_keeps_in_flight_inputs_locked_if_close_cannot_join(
                 assert report.calls == 1
                 assert report.answers == 0
                 assert not running.flags.writeable
+                assert isinstance(bus, LocalForwardBus)
+                assert bus.failure is not None
             finally:
                 release.set()
 
@@ -1371,14 +1373,20 @@ def test_local_batch_report_keeps_complete_rows_after_a_partial_append(
 
     monkeypatch.setattr(_BatchReport, "append", write_partial)
 
-    async def run() -> None:
-        async with _open_bus("local", _identity_load, artifacts=tmp_path) as bus:
-            bus.bind(cp)
-            for inputs in ([1], [2, 3]):
-                [call] = bus.submit([ForwardCall(cp.key, list(inputs), len(inputs))])
-                assert await call == inputs
+    async def run() -> RetryRequested | None:
+        bus = LocalForwardBus(_identity_load, max_batch=8, memory=1024 * 1024, artifacts=tmp_path)
+        await bus.wait_until_ready()
+        bus.bind(cp)
+        for inputs in ([1], [2, 3]):
+            [call] = bus.submit([ForwardCall(cp.key, list(inputs), len(inputs))])
+            assert await call == inputs
+        await bus.close()
+        return bus.failure
 
-    asyncio.run(run())
+    # The last reply arrived before the append failed; closing still reports the loss.
+    failure = asyncio.run(run())
+    assert failure is not None
+    assert "fixture append interrupted" in str(failure)
     (path,) = tmp_path.glob("batches-*.json")
     (first,) = json.loads(path.read_text())
     assert Batch.model_validate(first).rows == 1

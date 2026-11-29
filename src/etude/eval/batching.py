@@ -23,6 +23,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -507,8 +508,11 @@ def _inference_loop(
         if report is not None:
             try:
                 report.close()
-            except OSError:
-                pass  # A full disk must not keep callers from failing fast.
+            except OSError as error:
+                # Callers already failed fast; the closing bus still reports the loss.
+                failure = RetryRequested(f"inference report could not be closed: {explain(error)}")
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(status, failure)
 
 
 class LocalForwardBus:
@@ -529,6 +533,9 @@ class LocalForwardBus:
         )
         self._inbox: queue.SimpleQueue[list[_LocalCall] | None] = queue.SimpleQueue()
         self._book = _FlightBook(ForwardError)
+        self.failure: RetryRequested | None = None
+        """Set by `close` when the thread failed after startup or outlived the deadline."""
+        self._crash: RetryRequested | None = None
         report_path = None if artifacts is None else artifacts / f"batches-{os.getpid()}.json"
         self._thread = threading.Thread(
             target=_inference_loop,
@@ -551,6 +558,8 @@ class LocalForwardBus:
     def _update_status(self, error: LoaderImportError | RetryRequested | None) -> None:
         if error is not None:
             self._book.fail_all(error)
+            if self._startup.done() and isinstance(error, RetryRequested):
+                self._crash = self._crash or error
         if not self._startup.done():
             self._startup.set_result(error)
 
@@ -594,8 +603,11 @@ class LocalForwardBus:
         self._inbox.put(None)
         await asyncio.to_thread(self._thread.join, seconds_left())
         await asyncio.sleep(0)  # Let replies posted just before thread exit settle on the loop.
-        if not self._thread.is_alive():
+        if self._thread.is_alive():
+            self.failure = RetryRequested("inference thread did not stop before the deadline")
+        else:
             self._book.fail_all(self._book.closed_error)
+            self.failure = self._crash
         return self._book.report()
 
 
