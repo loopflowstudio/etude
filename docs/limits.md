@@ -21,11 +21,15 @@ failure recovery requires.
 - Code and environment source versions are provenance. Change identifying
   config or names when new behavior should be a new scientific condition.
   Keep published checkpoint contents fixed under their keys.
-- Game functions (`play`, `play_many`), loaders, build hooks and wrapper records
-  must be importable top-level definitions. Games run in spawned processes.
+- Game functions (`play`, `play_many`), loaders, `Code(fn=...)` baselines,
+  build hooks and wrapper records must be importable top-level definitions from
+  a `.py` module (not a notebook cell or file-less `__main__`). Games run in
+  spawned processes.
   Multiple `async def play` matches share one `asyncio` event loop per game
-  process; blocking the loop without awaiting stalls the other games in that
-  process until the run deadline. Checkpoint workloads with a declared,
+  process; blocking the loop without awaiting—including with a slow synchronous
+  `Code(fn=...)` baseline—stalls the other games in that process until the run
+  deadline. Keep synchronous `Code(fn=...)` functions cheap or use `async def`.
+  Checkpoint workloads with a declared,
   detected CUDA or Metal accelerator and multiple checkpoint game processes
   use one shared agent process. Other checkpoint workloads use direct inference
   in the game processes assigned checkpoint work. Your loader must honor the
@@ -33,6 +37,12 @@ failure recovery requires.
   game process crashes during play, queued and in-flight matches are recorded
   as retryable failures.
   Tournaments that already finished or failed keep their status.
+- `Experiment` and `Arena` run locally against a directory (`default_root()` or
+  `directory=`). `Experiment` cannot launch or queue remote runs; use
+  `etude launch` or `etude.launch.client`. Calling `arena.score` inside a local
+  `with etude.track()` run writes a separate eval run, but eval runs written
+  inside a *launched* remote training job are not delivered by the worker
+  courier and are lost when the rented machine terminates.
 - Direct inference isolates loaded models on the inference thread, but a game
   module that defines `load` (or imports the same stateful module) still shares
   Python module globals with it inside one interpreter. The in-flight read-only

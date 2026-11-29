@@ -42,51 +42,56 @@ uv run etude report experiment.py --open
 
 ## Conventions
 
-- **Python 3.12 and uv.** Run commands with `uv run etude ...`. Import
-  supported names from their defining modules (`__all__`).
+- **Python 3.12 and uv.** Run commands with `uv run etude ...`. Use
+  `import etude` for common author names; import report panels, relative seats,
+  storage and launcher helpers from their defining modules (`__all__`).
 - **Experiment files.** Define `training_jobs()` (optionally taking
-  `state: ExperimentState`), `eval_jobs(state: ExperimentState)` and optionally
-  `report() -> Report`. A plain file with only `train(config)` is a local
-  recipe for `etude train`. A file with only `report()` can be used with
-  `etude report`.
+  `state: etude.ExperimentState`), `eval_jobs(state: etude.ExperimentState)`
+  and optionally `report() -> etude.Report`. For local iteration, a file with
+  `train(config)` and `eval_jobs(state)` works without `training_jobs()` or
+  `report()`. A plain file with only `train(config)` is a local recipe for
+  `etude train`. A file with only `report()` can be used with `etude report`.
+- **Imperative scripts.** To own `main()` locally (curricula, self-play loops,
+  notebooks), hold `experiment = etude.Experiment(name)` and
+  `arena = experiment.arena(...)`, calling `experiment.train(...)` and
+  `arena.score(player, vs=...)` under `if __name__ == "__main__":`.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an
   independent run. Eval `games=N` generates match indices `0..N-1` from
   `base_seed`; raising `N` preserves completed matches.
 - **Training.** `train(config: Config) -> None` takes a Pydantic config model
-  and opens `with track(config=config) as run:`. Call `run.resume(...)` and
-  `run.save()` to survive retries and spot preemption, and `run.checkpoint(...)`
-  to publish immutable models for evaluation. Give every launched job a finite
-  `max_hours` (and `max_usd` for rentals) and a `smoke=` config for
-  `etude smoke`.
-- **Evaluation.** Write `async def play(match, agents) -> Tables` (or an async
-  generator `play_many(matches)` for vectorized engines), never a synchronous
-  `def play`. Game functions, loaders, `build` hooks and player wrapper records
-  must be importable top-level definitions. Put `load(checkpoint)` and heavy
-  model-library imports (such as `torch`) in a separate module from `play` so
-  shared-inference game processes stay light.
-- **Checkpoints and players.** `load(checkpoint: CheckpointRef) -> ModelForward`
+  and opens `with etude.track(config=config) as run:`. Call `run.resume(...)`
+  and `run.save()` to survive retries and spot preemption, and
+  `run.checkpoint(...)` to publish immutable models for evaluation. Give every
+  launched job a finite `max_hours` (and `max_usd` for rentals) and a `smoke=`
+  config for `etude smoke`.
+- **Evaluation.** Write `async def play(match, agents) -> etude.Tables` (or an
+  async generator `play_many(matches)` for vectorized engines), never a
+  synchronous `def play`. Await `agent.one(x)` for a single input or
+  `forward.batch(array)` for a pre-collated array. Use
+  `etude.Code(name=..., fn=...)` for an inline baseline without `build`, and
+  `etude.EvalJob(play=..., agents=..., checkpoints=state.checkpoints, vs=..., games=...)`
+  for a benchmark without explicit `Benchmark`/`Seating`. Game functions,
+  loaders, `Code(fn=...)` baselines, `build` hooks and player wrapper records
+  must be importable top-level definitions in a `.py` module. Put
+  `load(checkpoint)` and heavy model-library imports (such as `torch`) in a
+  separate module from `play` so shared-inference game processes stay light.
+- **Checkpoints and players.** `load(checkpoint: etude.CheckpointRef) -> etude.ModelForward`
   returns a deterministic list-in/list-out callable. Sampling belongs in game
-  code, seeded from `match.seed`.
+  code, seeded from `match.seed`. Checkpoints coerce directly wherever a seat
+  is accepted (`vs=`, `arena.score`, `Seating.players`).
 
 ## Minimal experiment
 
 ```python
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from decimal import Decimal
 from random import Random
 
 from pydantic import BaseModel, Field
 
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward, ModelForward
-from etude.eval.match import environment
-from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
-from etude.eval.result import Tables
-from etude.jobs import Agents, EvalJob, ExperimentState, TrainingJob
-from etude.report import Curve, Report, Score
-from etude.train.tracking import track
+import etude
 
 
 class Config(BaseModel):
@@ -104,7 +109,7 @@ class Counts(BaseModel):
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         counts = run.resume(extra=Counts())
         for update in run.steps("updates", to=config.updates, save_every=1):
             counts.heads += Random(f"{run.seed}:{update}").random() < config.heads
@@ -117,7 +122,7 @@ def train(config: Config) -> None:
 
 
 # Keep heavy model-library imports (e.g. torch) in load's own module, not play's.
-def load(checkpoint: CheckpointRef) -> ModelForward:
+def load(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
     counts = Counts.model_validate_json(checkpoint.path.read_text())
     probability = counts.heads / counts.tosses
 
@@ -127,71 +132,41 @@ def load(checkpoint: CheckpointRef) -> ModelForward:
     return forward
 
 
-async def _fair(inputs: list[object], *, rows: int | None = None) -> list[object]:
+def fair(inputs: list[object]) -> list[object]:
     return [0.5 for _ in inputs]
 
 
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward:
-    if isinstance(player, CheckpointPlayer):
-        return leaves[player.checkpoint.key]
-    if isinstance(player, Code):
-        return _fair
-    raise TypeError(f"unknown player {type(player).__name__}")
-
-
-async def play(match: Match[Rules], agents: Sequence[Forward]) -> Tables:
+async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
     target = Random(f"{match.seed}:game").random() < match.config.heads
     scores: list[dict[str, bool | int | float | str | None]] = []
     for seat, agent in enumerate(agents):
-        [probability] = await agent([None])
+        probability = await agent.one(None)
         guess = Random(f"{match.seed}:player:{seat}").random() < float(str(probability))
         scores.append({"seat": seat, "won": guess == target})
     return {"scores": scores}
 
 
-PANEL = Benchmark(
-    name="prediction",
-    environment=environment("coin-prediction"),
-    seatings=(
-        Seating(
-            name="fair baseline",
-            players=(CheckpointSlot(), Code(name="fair")),
-            config=Rules(),
-            base_seed=42,
-            games=8,
-        ),
-    ),
-)
+def training_jobs() -> etude.TrainingJob[Config]:
+    return etude.TrainingJob(
+        name="coin",
+        train=train,
+        config=Config(),
+        smoke=Config(updates=1),
+        seeds=(0, 1),
+        max_hours=0.1,
+        max_usd=Decimal("0.50"),
+    )
 
 
-def training_jobs() -> list[TrainingJob[Config]]:
-    return [
-        TrainingJob(
-            name="coin",
-            train=train,
-            config=Config(),
-            smoke=Config(updates=1),
-            seeds=(0, 1),
-            max_hours=0.1,
-            max_usd=Decimal("0.50"),
-        )
-    ]
-
-
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
-    saved = [c for run in state.runs for c in run.checkpoints]
-    return [
-        EvalJob(
-            tournament=PANEL,
-            play=play,
-            agents=Agents(load=load, build=build, devices=("cpu",)),
-            checkpoints=saved,
-            max_hours=0.1,
-            max_usd=Decimal("0.50"),
-        )
-    ]
-
-
-def report() -> Report:
-    return Report(score=Score(table="scores", value="won", reference=0.5), evals=(Curve(),))
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        agents=etude.Agents(load=load, devices=("cpu",)),
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair", fn=fair),
+        games=8,
+        base_seed=42,
+        max_hours=0.1,
+        max_usd=Decimal("0.50"),
+    )
 ```

@@ -4,11 +4,11 @@ This guide is for authors adding saves, checkpoints and clocks to their own
 learning loop; [the first experiment](getting-started.md) runs without a model library.
 
 ```python
-from etude.train.tracking import track
+import etude
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         model, optimizer = build(config, seed=run.seed)
         run.resume(model=model, optimizer=optimizer)
         for update in run.steps("updates", to=config.updates, save_every=25):
@@ -33,12 +33,12 @@ uv run etude train train.py --resume --until updates=2000
 ```python
 from decimal import Decimal
 
-from etude.jobs import TrainingJob
+import etude
 
 
-def training_jobs() -> list[TrainingJob]:
+def training_jobs() -> list[etude.TrainingJob]:
     return [
-        TrainingJob(
+        etude.TrainingJob(
             name="base",
             train=train,
             config=Config(),
@@ -58,8 +58,12 @@ use and register random state when continuation must preserve a random stream.
 
 `etude train FILE.py --job base --seed 0` runs here. `etude launch FILE.py`
 reconciles every declaration with retained results and allocates machines; see
-[the launcher](launcher.md). Config and seed must agree when resuming a run.
-Changing the target with `--until` preserves absolute coordinates.
+[the launcher](launcher.md). To drive training from your own local Python
+script or notebook, call `etude.Experiment("experiment").train(train, Config(),
+job="base", seed=0)` (see
+[Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena)).
+Config and seed must agree when resuming a run. Changing the target with
+`--until` (or `until=`) preserves absolute coordinates.
 
 ## Carrying on
 
@@ -78,7 +82,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from etude.train.tracking import track
+import etude
 
 
 class Counts(BaseModel):
@@ -86,7 +90,7 @@ class Counts(BaseModel):
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         learner = build_learner(config, seed=run.seed)
 
         def export(folder: Path) -> None:
@@ -156,7 +160,8 @@ policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`
 
 ## Starting from another run
 
-A declaration can use `TrainingJob(start=checkpoint, ...)`; it supplies the
+A declaration can use `TrainingJob(start=checkpoint, ...)` (or locally,
+`experiment.train(train, config, start=checkpoint)`); it supplies the
 checkpoint as the named start input. Read inputs with `run.input("name")`.
 Declare other files through `Input` on the job, including their SHA256 and byte
 length; an `Input.run` names the producer for relay, while `uri` locates bytes.

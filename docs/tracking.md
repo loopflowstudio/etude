@@ -5,16 +5,17 @@ and choosing a report; [training](training.md) owns learning state and
 checkpoints.
 
 ```python
-from etude.train.tracking import track
+import etude
 
-with track(config=config) as run:
+with etude.track(config=config) as run:
     run.log({"loss": 0.42, "entropy": 1.3}, updates=1, learner_transitions=128)
     run.log_table("episodes", [{"reward": 4.0}, {"reward": 7.0}])
 ```
 
-Call track inside `train(config)`. Etude supplies experiment, job, seed and
-output paths. A process without an Etude assignment is refused; standalone
-tracking is not a supported entry point.
+Call `track` inside `train(config)`, run through `etude train`, `etude launch`,
+or `Experiment.train`. Etude supplies experiment, job, seed and output paths. A
+process without an Etude assignment is refused; standalone tracking is not a
+supported entry point.
 
 ## Rows and clocks
 
@@ -145,7 +146,7 @@ uv run etude view examples/prototype.py
 ```
 
 In a second terminal, run `uv run etude train examples/prototype.py`. Open the
-link it prints, `http://127.0.0.1:8765/runs/prototype/coin@0`, to see the
+link it prints, `http://127.0.0.1:8765/runs/prototype`, to see the
 coin's training curve, config and checkpoint.
 
 `etude view [PATH] [--source SOURCE] [--host HOST] [--port PORT]` serves a
@@ -178,8 +179,9 @@ selects its report code and still discovers runs across the source.
 
 While the view advertises its address in `ETUDE_HOME/view`, `train`, `launch`,
 `queue` and `status RUN` print a `view:` link for each run. A declared run
-uses `EXPERIMENT/JOB@SEED`, such as `prototype/coin@0`. For a file defining
-only `train(config)`, the address is the experiment name. `train --json`
+uses `EXPERIMENT/JOB@SEED`, such as `experiment/base@0`. For a file defining
+only `train(config)` (and optional `eval_jobs`), the address is the experiment
+name, such as `prototype`. `train --json`
 prints the link on stderr. Starting a second view redirects links to it. When
 it closes, a surviving view advertises again at its next index pass. A link
 opened before the run appears names the source the view is watching.
@@ -246,7 +248,7 @@ A panel without a curve leaves the run summary on its own. Each dot links to
 a run and names its state. Dollars sum the launcher’s recorded run costs,
 with `~` when any share is estimated.
 
-Open `/experiments/prototype?run=coin@0&tab=curves` to see the coin’s curves
+Open `/experiments/prototype?run=prototype&tab=curves` to see the coin’s curves
 beside the run table. Each row shows the run and job, state or queue reason,
 clock, last file write, **Latest metric** from training, machine and dollars.
 **Not loaded** in the Clock column means the run’s charts have yet to load.
@@ -272,7 +274,7 @@ that interval from the last write to the start of the listing that supplied
 the run’s file facts. During a storage outage, the run keeps its last
 observed file state.
 
-**Runs.** Open `/runs/prototype/coin@0` for **Overview**. It shows the
+**Runs.** Open `/runs/prototype` for **Overview**. It shows the
 clock, **Latest metric**, mean pace, dollars spent, occupied machine’s
 rental rate and last file write. The first two report panels with data sit
 beside the console tail and saved checkpoints. A dashed line marks the

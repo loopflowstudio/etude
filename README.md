@@ -17,7 +17,8 @@ The smallest training file (`experiment.py`) is:
 
 ```python
 from pydantic import BaseModel
-from etude.train.tracking import track
+
+import etude
 
 
 class Config(BaseModel):
@@ -25,14 +26,15 @@ class Config(BaseModel):
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         for update in run.steps("updates", to=config.updates):
             run.log({"example": update})
 ```
 
 Replace the logged example with your learning step. Etude supplies identity,
 checkpoints, deterministic match seeds and storage; your code supplies models
-and games.
+and games. When you want to own `main()`—for a curriculum, a self-play loop or
+a notebook—use `etude.Experiment` and `Arena` directly from Python.
 
 Leave the view running in one terminal. In another, `etude train` prints a link
 to the run's curves, config and checkpoints.
@@ -41,9 +43,10 @@ Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),
 [tracking, live view and reports](docs/tracking.md), [renting machines](docs/launcher.md),
 and [limits](docs/limits.md). [Hanabi](docs/hanabi.md) is a cooperative PyTorch
-example. Import supported names from their defining modules; each module's
-`__all__` lists its public surface. Run `uv run etude guide` for an offline
-summary of conventions, a minimal experiment file and the command list.
+example. Use `import etude` for common author names; import report panels,
+relative seats, storage and launcher helpers from their defining modules
+(`__all__`). Run `uv run etude guide` for an offline summary of conventions, a
+minimal experiment file and the command list.
 
 For Etude development, read [the architecture](docs/dev/launcher.md#layout-and-dependency-rules),
 [testing](TESTING.md) and [conventions](AGENTS.md). Licensed under [MIT](LICENSE).

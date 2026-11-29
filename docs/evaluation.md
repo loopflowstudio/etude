@@ -4,16 +4,47 @@ This guide is for authors defining players, matches and the game that produces
 results; [the first experiment](getting-started.md) supplies a runnable file.
 
 ```python
-from etude.eval.match import environment
-from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating
+import etude
 
-PANEL = Benchmark(
+
+def fair(inputs: list[object]) -> list[object]:
+    return [0.5 for _ in inputs]
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        agents=etude.Agents(load=load),
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair", fn=fair),
+        games=100,
+        base_seed=42,
+        max_hours=0.5,
+    )
+```
+
+A **match** is the unit: players in, tables out, counted once by its key.
+The short `EvalJob` form above takes `vs=` (one opponent or a sequence of
+opponents), `games=`, optional `config=` (defaulting to the default instance of
+`play`'s `Match[Rules]` annotation), `base_seed=` (default `0`) and optional
+`name=` (defaulting to the experiment's name). It builds a `Benchmark` in
+`environment(<play's module>)` with one `(CheckpointSlot(), opponent)` seating
+per opponent. `state.checkpoints` lists every training run's checkpoints in run
+order.
+
+Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
+custom seat orders, seating tags, a custom environment name, or a round robin:
+
+```python
+import etude
+
+PANEL = etude.Benchmark(
     name="prediction",
-    environment=environment("coin-prediction"),
+    environment=etude.environment("coin-prediction"),
     seatings=(
-        Seating(
+        etude.Seating(
             name="fair baseline",
-            players=(CheckpointSlot(), Code(name="fair")),
+            players=(etude.CheckpointSlot(), etude.Code(name="fair", fn=fair)),
             config={"heads": 0.7},
             base_seed=42,
             games=100,
@@ -22,16 +53,15 @@ PANEL = Benchmark(
 )
 ```
 
-A **match** is the unit: players in, tables out, counted once by its key.
 `Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
-checkpoint. `RoundRobin` generates matches for every unordered pair of entrants.
-Neither designates a player as the subject: both sides contribute results, and
-your report chooses whose score to show.
+checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
+(pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
+as the subject: both sides contribute results, and your report chooses whose
+score to show. Passing `tournament=` together with `vs`, `games`, `config` or
+`name` is refused.
 
-An `EvalJob(tournament=PANEL, play=play, agents=Agents(load=load, build=build),
-checkpoints=saved)` declares the match generator and how to play
-(`play=` for `async def play(match, agents)`, or `play_many=` for a vectorized
-engine). For a round robin, pass `enter=(a, b, c)` instead of checkpoints.
+An `EvalJob` declares the match generator and how to play (`play=` for
+`async def play(match, agents)`, or `play_many=` for a vectorized engine).
 Local `etude eval` can run with `max_hours` omitted. Set a positive, finite
 `max_hours` for `etude check`, `etude launch`, `etude queue` and `etude smoke`.
 Compatible jobs share compute automatically. The launcher prints one run address
@@ -56,21 +86,19 @@ base seed and index; the total panel size does not.
 from collections.abc import Sequence
 from random import Random
 
-from etude.eval.agents import Forward
-from etude.eval.records import Match
-from etude.eval.result import Tables
+import etude
 
 
-async def play(match: Match, agents: Sequence[Forward]) -> Tables:
+async def play(match: etude.Match, agents: Sequence[etude.Forward]) -> etude.Tables:
     config_random = Random(f"{match.seed}:config")
     engine_random = Random(f"{match.seed}:engine")
     player_random = [Random(f"{match.seed}:player:{i}") for i in range(len(agents))]
-    # Resolve random decks from config_random, then await agents[seat]([obs])
+    # Resolve random decks from config_random, then await agents[seat].one(obs)
     # using engine_random and each player's independent stream.
     return await run_game(match.config, agents, config_random, engine_random, player_random)
 ```
 
-Use `Match[Rules]` to receive your Pydantic config as a typed model. Otherwise
+Use `etude.Match[Rules]` to receive your Pydantic config as a typed model. Otherwise
 `match.config` is JSON data. There is no separate deal convention: random config
 choices and engine draws follow the match index. The game owns seat swapping;
 reseed its streams when playing the reverse order to reuse the same draws.
@@ -84,26 +112,38 @@ new declarations use `config`.
 ## Players and composition
 
 ```python
-from etude.eval.records import checkpoint_player, compose
-from etude.records import Record
+import etude
 from etude.eval.records import Seat
 
 
-class Sampled(Record):
+class Sampled(etude.Record):
     over: Seat
     temperature: float = 1.0
 
 
-fixed = checkpoint_player(saved.ref)
-sampled = compose(Sampled(over=CheckpointSlot(), temperature=0.5))
+fixed = saved  # CheckpointRecord or CheckpointRef coerces directly in any seat
+sampled = etude.compose(Sampled(over=etude.CheckpointSlot(), temperature=0.5))
 ```
 
-A slot belongs to a generator. `checkpoint_player(ref)` directly seats a fixed
-checkpoint; there is no placeholder factory. `Code(name=..., config=...)` names
-code or API players. An author's frozen Pydantic record can wrap checkpoints,
-code and other records, including multiple model leaves in search or ensembles.
-Use `compose(record)` for a portable resolved player, such as a round-robin entrant.
-Seatings also accept the author record itself.
+A slot belongs to a generator. Anywhere a seat is accepted (`vs=`,
+`arena.score`, `Seating.players`), pass a `CheckpointRecord` or `CheckpointRef`
+directly; `etude.checkpoint_player(ref)` also builds a `CheckpointPlayer`
+explicitly.
+
+`etude.Code(name="fair", fn=fair)` defines an inline code baseline without
+writing a `build` hook. `fn` is an importable top-level `def` or `async def`
+with `ModelForward`'s contract (a list of inputs in, a list of outputs of the
+same length and order out). `fn` is excluded from serialization, identity and
+equality; `Code.version` defaults from `fn`'s defining file. Passing
+`Code(config=..., fn=...)`, putting `Code(fn=...)` inside `compose()`, or
+binding two different functions to the same `Code` key is refused at
+declaration. Use `Code(name=..., config=...)` with `Agents(build=...)` for
+parameterized code, API clients or composed wrappers.
+
+An author's frozen Pydantic record can wrap checkpoints, code and other records,
+including multiple model leaves in search or ensembles. Use `etude.compose(record)`
+for a portable resolved player, such as a round-robin entrant. Seatings also
+accept the author record itself.
 
 The qualified record type and its fields identify a composition; checkpoint
 leaves contribute their keys, not byte locations. Results attach to the whole
@@ -112,21 +152,21 @@ change the player or match. Source versions are provenance; change an identifyin
 field when a code change should describe a different player.
 
 Relative slots `Earlier(clock="updates", by=200)`, `Fraction(clock="updates",
-value=0.5)`, `At(clock="updates", value=400)`, `Final()` and `Aligned()` select
-checkpoints relative to the generator's current checkpoint. Give `policy=` to
-name another experiment/job/seed/role. They need experiment training lines to
-resolve, supplied automatically by experiment declarations. Missing checkpoints
-show as coverage gaps instead of fabricated scores.
+value=0.5)`, `At(clock="updates", value=400)`, `Final()` and `Aligned()` (from
+`etude.eval.records`) select checkpoints relative to the generator's current
+checkpoint. Give `policy=` to name another experiment/job/seed/role. They need
+experiment training lines to resolve, supplied automatically by experiment
+declarations. Missing checkpoints show as coverage gaps instead of fabricated
+scores.
 
 ## Agents
 
 ```python
 # models.py: may import Torch and choose the model's device
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import ModelForward
+import etude
 
 
-def load(checkpoint: CheckpointRef) -> ModelForward:
+def load(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
     model = load_weights(checkpoint.path)
 
     def forward(inputs: list[object]) -> list[object]:
@@ -140,14 +180,12 @@ def load(checkpoint: CheckpointRef) -> ModelForward:
 from collections.abc import Sequence
 from random import Random
 
-from etude.eval.agents import Forward
-from etude.eval.records import Match
-from etude.eval.result import Tables
+import etude
 
 
-async def play(match: Match, agents: Sequence[Forward]) -> Tables:
+async def play(match: etude.Match, agents: Sequence[etude.Forward]) -> etude.Tables:
     rng = Random(match.seed)
-    [logits] = await agents[0]([initial_observation(match.config)])
+    logits = await agents[0].one(initial_observation(match.config))
     action = sample(logits, rng)
     return {"scores": [{"seat": 0, "score": score(action)}]}
 ```
@@ -160,15 +198,27 @@ when the job is declared.
   inputs to a list of outputs, preserving length and order independently of
   batch composition. Load model weights from `checkpoint.path`; a named-object
   checkpoint is a folder with `checkpoint.json`.
+- A `Forward` accepts three call forms, each returning an awaitable immediately:
+  - `await agent.one(x)` sends one input and returns its single output
+    (equivalent to `[y] = await agent([x])`).
+  - `await agent.batch(array, rows=None)` sends one pre-collated batch and
+    returns its single output. For objects with a non-empty `.shape` (such as
+    `numpy.ndarray`), `rows` defaults to `array.shape[0]`; dicts, tuples, lists
+    and scalars require an explicit `rows=` (and otherwise raise `ValueError`).
+  - `await agent(inputs, rows=...)` sends a list of inputs and returns a list of
+    outputs.
 - `build(player, leaves)` returns what the game uses. `leaves` maps each
   checkpoint key to its awaitable `Forward`. Within a game process, every match
   seating a checkpoint shares that checkpoint's `Forward` object. Sampling and
   action choice belong in game code, seeded from `match.seed`.
-- A bare checkpoint with no build hook receives its `Forward` directly. Code and
-  API players use `build` too. A `play` tournament with no checkpoint leaves
-  runs one match at a time per game process and bypasses the shared agent.
-  A group with no checkpoint leaves skips GPU detection. Your build hook
-  owns API credentials and clients.
+- Bare checkpoints and `Code(name=..., fn=...)` seats receive a `Forward`
+  directly without a `build` hook. A `Code(fn=...)` seat runs locally in the
+  game process with no agent bus; keep synchronous `fn` cheap or use `async def`
+  so it does not block other matches on the event loop. `Code` without `fn`,
+  API players and composed wrappers use `Agents(build=...)`. A `play` tournament
+  with no checkpoint leaves runs one match at a time per game process and
+  bypasses the shared agent. A group with no checkpoint leaves skips GPU
+  detection. Your build hook owns API credentials and clients.
 
 [`agent_game.py`](../examples/agent_game.py) shows `Sampled(temperature=...)`
 as identity and `Sampler.choose` as the action method.
@@ -242,16 +292,12 @@ write an async generator `play_many(matches)` instead of `play(match, agents)`:
 ```python
 from collections.abc import AsyncIterator
 
-from etude.eval.agents import ForwardError
-from etude.eval.game import MatchStream
-from etude.eval.records import Match
-from etude.eval.result import Tables
-from etude.jobs import Agents, EvalJob
+import etude
 
 
 async def play_many(
-    matches: MatchStream[Rules],
-) -> AsyncIterator[tuple[Match[Rules], Tables | Exception]]:
+    matches: etude.MatchStream[Rules],
+) -> AsyncIterator[tuple[etude.Match[Rules], etude.Tables | Exception]]:
     pool = RolloutPool(slots=min(256, matches.target_matches))
     while True:
         if pool.free:
@@ -261,8 +307,8 @@ async def play_many(
             return
         for forward, batch, rows, slots in pool.ready_batches():
             try:
-                [outputs] = await forward([batch], rows=rows)
-            except ForwardError as error:
+                outputs = await forward.batch(batch, rows=rows)
+            except etude.ForwardError as error:
                 for match in pool.drop(slots):
                     yield match, error
                 continue
@@ -270,10 +316,10 @@ async def play_many(
                 yield match, tables
 
 
-job = EvalJob(
+job = etude.EvalJob(
     tournament=PANEL,
     play_many=play_many,
-    agents=Agents(load=load, max_batch=256),
+    agents=etude.Agents(load=load, max_batch=256),
     checkpoints=saved,
     max_hours=1,
 )
@@ -292,15 +338,18 @@ the generator yields it.
   those matches. An empty grant for a positive request ends the stream when
   you hold no matches. Once the final grant arrives, all further takes return
   immediately.
-- `await forward(inputs, rows=...)` defaults `rows` to `len(inputs)`. Pass
-  `rows=` for a pre-collated batch so batching never merges calls past
-  `max_batch` rows and reports real row counts. An oversized pre-collated call
-  runs alone. Engines that need a hard limit should collate fewer rows per
-  call. Because every match in the process shares one `Forward`
-  object per checkpoint, engines can group ready rows by forward identity.
-  A merged call can pass several pre-collated inputs to `ModelForward`, which
-  returns one output per input in the same order. Grouped `play` and
-  `play_many` tournaments use the same loader and must pass compatible inputs.
+- Use `await forward.batch(array)` for a pre-collated array (taking `rows` from
+  `array.shape[0]`), `await forward.batch(batch, rows=rows)` for a non-array
+  pre-collated container, or `await forward(inputs, rows=...)` when passing
+  multiple inputs in one call (`rows` defaults to `len(inputs)`). Reporting
+  real row counts keeps batching within `max_batch` rows and accurate in batch
+  reports. An oversized pre-collated call runs alone. Engines that need a hard
+  limit should collate fewer rows per call. Because every match in the process
+  shares one `Forward` object per checkpoint, engines can group ready rows by
+  forward identity. A merged call can pass several pre-collated inputs to
+  `ModelForward`, which returns one output per input in the same order. Grouped
+  `play` and `play_many` tournaments use the same loader and must pass
+  compatible inputs.
 - Yield `(match, tables)` or `(match, Result(...))` with the match from `take`
   or a copy whose key identifies exactly one held match. Yield as each slot
   finishes so it can backfill without waiting for stragglers.
@@ -311,29 +360,29 @@ the generator yields it.
 
 ## How a forward travels
 
-In `play_many`, calling `forward(...)` submits immediately without waiting for
-an event-loop barrier, so a vectorized engine can split its pool in two and
-overlap stepping one half with the other half's forward:
+In `play_many`, calling `forward.batch(...)` or `forward(...)` submits
+immediately without waiting for an event-loop barrier, so a vectorized engine
+can split its pool in two and overlap stepping one half with the other half's
+forward:
 
 ```python
 import numpy as np
 
-from etude.eval.agents import Forward
+import etude
 
 
 async def advance_halves(
-    forward: Forward,
+    forward: etude.Forward,
     half_a: np.ndarray,
     half_b: np.ndarray,
-    rows: int,
 ) -> tuple[object, object]:
     # half_a stays read-only until its reply arrives.
-    pending_a = forward([half_a], rows=rows)
+    pending_a = forward.batch(half_a)
     step_half(half_b)  # overlaps inference on the local thread or shared agent
-    [out_a] = await pending_a  # half_a is writable again; out_a holds NumPy leaves
-    pending_b = forward([half_b], rows=rows)
+    out_a = await pending_a  # half_a is writable again; out_a holds NumPy leaves
+    pending_b = forward.batch(half_b)
     step_half(half_a)
-    [out_b] = await pending_b
+    out_b = await pending_b
     return out_a, out_b
 ```
 
@@ -421,15 +470,99 @@ fallback tables. If the load error escapes, it also fails the stream's other
 held matches and healthy pending matches can still play.
 [Limits](limits.md) covers process, event-loop and API side effects.
 
+## Owning the loop with Experiment and Arena
+
+When your script owns `main()`—for a curriculum, a self-play promotion loop or
+a notebook—use `etude.Experiment` and `Arena` directly:
+
+```python
+import etude
+
+
+if __name__ == "__main__":
+    experiment = etude.Experiment("coin")
+    stage1 = experiment.train(train, Config(updates=20), job="stage1")
+    stage2 = experiment.train(
+        train,
+        Config(updates=40),
+        job="stage2",
+        start=stage1.final,
+    )
+    arena = experiment.arena(
+        play=play,
+        agents=etude.Agents(load=load),
+        measure=etude.Score(table="scores", value="won"),
+        games=64,
+    )
+    scored = arena.score(stage2.final, vs=etude.Code(name="fair", fn=fair))
+    print(scored.value, scored.interval, scored.played, scored.reused)
+    print(experiment.db().sql("select seat, avg(won::int) from scores group by seat").fetchall())
+```
+
+```text
+# first run
+0.625 (0.5, 0.75) 64 0
+[(0, 0.625), (1, 0.484375)]
+
+# second run: finished runs and delivered matches are reused without spawning
+0.625 (0.5, 0.75) 0 64
+[(0, 0.625), (1, 0.484375)]
+```
+
+- **`etude.Experiment(name, *, directory=None)`** binds an experiment to local
+  storage (`directory` defaults to `~/.etude/track` / `ETUDE_TRACK_DIR`). It
+  runs locally and never launches or queues remote machines; use `etude launch`
+  or `etude.launch.client` for remote runs.
+- **`experiment.train(fn, config, *, seed=0, job=None, start=None, resume=False, until=None)`**
+  assigns run address `NAME/JOB@SEED` (`job` defaults to `fn.__name__`) and
+  returns a `TrainingRunSummary`. A finished run with the same config is
+  returned without training again; a different config raises `run_name_taken`.
+  A stopped or failed run requires explicit `resume=True`, and Ctrl-C
+  propagates `etude.Stopped`. Pass `start=checkpoint` to hand a previous
+  checkpoint in as the `"start"` input (`run.input("start")`).
+- **`experiment.state()`** returns the current `ExperimentState`.
+  **`experiment.db()`** opens the DuckDB match database reusing the
+  experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
+  installed by default for `.df()`.
+- **`experiment.arena(*, play=... | play_many=..., agents=..., measure=..., config=..., games=..., base_seed=0, environment=None)`**
+  binds the game and an `Environment` (default `etude.environment(<play's module>)`)
+  to the experiment. `config` defaults to the default instance of `play`'s
+  `Match[Rules]` annotation. The arena lists storage once and updates its
+  in-memory index as it plays, so repeated calls do not re-list storage.
+- **`arena.score(player, vs, *, games=None, measure=None, retry_failed=False)`**
+  accepts a checkpoint (`run.final`), `Code` or composed player in either seat,
+  with `vs` as one opponent or a sequence of opponents. It builds explicit
+  matches `(player, opponent)` for indices `0..games-1`, reuses any already
+  delivered in that environment (including matches played by `Benchmark` or
+  `RoundRobin` tournaments), plays only the missing matches in a standalone
+  eval run, and returns `etude.MatchScore(value, interval, matches, played, reused)`
+  measuring seat 0 with a whole-match bootstrap interval. When nothing is new,
+  it returns with `played=0` without spawning game processes. If any requested
+  match failed, it raises with the failure count and first error; pass
+  `retry_failed=True` to replay failed matches. Because no tournament is
+  written, changing `vs` across iterations schedules only the exact pairings
+  requested and never causes a `seating_conflict`; results appear in
+  `etude report` under matches outside tournaments.
+- **Inside `with etude.track()`:** calling `arena.score` during a local training
+  run writes its own eval run rather than colliding with the training run's
+  `ETUDE_RUN`. Eval runs created inside a *launched* remote training job are
+  not delivered by the worker courier; see [limits](limits.md).
+- **Scripts and notebooks:** games run in fresh spawned processes, so guard
+  `arena.score` under `if __name__ == "__main__":`. In a notebook or
+  interactive session, put `play`, `play_many`, `load`, `build`, `Code(fn=...)`
+  and wrapper records in a `.py` module imported by the notebook; Etude refuses
+  cell-defined game/loader functions before spawning. `experiment.train` runs
+  in process, so a cell-defined `train` works.
+
 ## Querying
 
 ```python
-from etude.eval.query import compare, statsdb
+import etude
 from etude.storage import default_root
 
-db = statsdb("prototype", default_root())
+db = etude.statsdb("prototype", default_root())
 print(db.sql("select seat, avg(won::int) from scores group by seat").fetchall())
-print(compare(db, table="scores", value="won"))
+print(etude.compare(db, table="scores", value="won"))
 ```
 
 The database exposes your tables alongside `matches`, `seats`, `players`,
@@ -439,9 +572,7 @@ rows within one match are correlated. Define `Rollup` for additive summaries
 of large raw tables. [Tracking](tracking.md#reports) covers report declarations;
 [the developer reference](dev/evaluation.md) owns table schemas and persistence.
 
-For explicit match lists outside declarations, open
-`evaluating(environment, experiment=..., matches=matches)` and call
-`run.play(play, agents=Agents(...))` or `run.play_many(play_many,
-agents=Agents(...))` under `if __name__ == "__main__":`. Games run in fresh
-spawned processes; `play`, `play_many`, `load`, `build` and wrapper records must
-be importable module-level definitions.
+For low-level control over hand-built match lists, `evaluating(environment,
+experiment=..., matches=matches)` from `etude.eval.tournament` exposes
+`run.play(...)` and `run.play_many(...)` directly under
+`if __name__ == "__main__":`.
