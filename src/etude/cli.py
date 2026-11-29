@@ -79,9 +79,9 @@ def check_experiment(
     if source is not None:
         import shlex
 
-        from etude.controller.source import open_directory, resolve_source
+        from etude.controller.source import open_directory
 
-        storage = open_directory(resolve_source(source))
+        storage = open_directory(source)
         if storage is None:
             command = shlex.join(["etude", "run", str(file), "--gpu", "NAME", "--quote"])
             raise typer.BadParameter(
@@ -164,7 +164,6 @@ def train_recipe(
         show_training_options(file)
         return
     from etude.controller.local import train, training_source
-    from etude.controller.source import resolve_source
     from etude.spec import Until
 
     target = Until.model_validate(until) if until is not None else None
@@ -180,7 +179,7 @@ def train_recipe(
             seconds=seconds,
             json_output=json_output,
             given=ctx.args,
-            directory=training_source(resolve_source(source)).root if source is not None else None,
+            directory=training_source(source).root if source is not None else None,
         )
     )
 

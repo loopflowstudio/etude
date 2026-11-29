@@ -12,7 +12,7 @@ import pytest
 
 from etude.cli import main
 from etude.jobs import evaluation_group, hold_group
-from etude.launch import client
+from etude.launch import client, server
 from etude.launch.database import Database, launcher_file
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer
@@ -153,6 +153,8 @@ def training_jobs(state: ExperimentState, *, fail_seed: bool = False) -> list[Tr
     if fail_seed:
         assert "local_stages/player@1 failed: RuntimeError: player failed" in out.err
         assert "resume with:" in out.out
+        assert "write the report with:\netude run " in out.out
+        assert "finish eval" not in out.out
     assert (records / "reports/local_stages.html").is_file()
 
 
@@ -216,13 +218,17 @@ def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
     assert "eval prediction: nothing to play" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("command", ["run", "train"])
 def test_local_training_rejects_a_bucket_source(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
     monkeypatch.delenv("R2_ACCOUNT_ID", raising=False)
     file = tmp_path / "local.py"
     file.write_text(FILE)
-    assert main(["run", str(file), "--source", "r2://bucket/prefix"]) == 2
+    assert main([command, str(file), "--source", "r2://bucket/prefix"]) == 2
     assert "local training needs a directory" in capsys.readouterr().err
 
 
@@ -295,6 +301,7 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     out = capsys.readouterr().out
     assert "local_retry/coin@0  failed" in out
     assert "resume with:\netude train " in out
+    assert "finish eval and write the report with:\netude run " in out
     (resume,) = [line for line in out.splitlines() if line.startswith("etude train ")]
     resume_args = shlex.split(resume)[1:]
     assert resume_args[:4] == ["train", relative_file, "--source", str(records)]
@@ -399,6 +406,37 @@ def test_detach_waits_for_rental_deletion_before_its_first_pass(
         assert rows[0].status.rental_ended is True
         assert rows[1].record.id == "attached/base@1" and not rows[1].status.done
         assert b.service.creates == 2 and b.service.most_live == 1
+
+
+def test_automatic_detach_leaves_pool_active_work_without_submitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    file, _, _, _, directory = args
+    Path(file).write_text(FILE.partition("def eval_jobs")[0])
+    b.scheduler.add_machine("shared", "owned")
+    assert main(["launch", file, "--pool", "shared", "--source", directory]) == 0
+    (before,) = b.scheduler.standing("attached")
+    assert not before.status.done and before.record.launch.pool == "shared"
+    (stored,) = b.scheduler.storages()
+    records = {(stored.uri, stored.region): DirectoryStorage(directory)}
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri", lambda uri, *, region=None: records[uri, region]
+    )
+    capsys.readouterr()
+
+    command = ["run", file, "--gpu", "L4", "--source", stored.name, "--seeds", "2"]
+    counting = Counting(b.store, b.service)
+    with counting.record():
+        assert main([*command, "--detach", "--timeout", "1"]) == 75
+    counts = counting.snapshot()
+    assert (counts.provider, counts.bucket, counts.ssh) == (0, 0, 0)
+    assert b.scheduler.standing("attached") == (before,)
+    assert b.service.creates == 0
+    output = capsys.readouterr().out
+    assert "attached: detached" in output and "no new runs submitted" in output
+    (reattach,) = [line for line in output.splitlines() if line.startswith("continue with ")]
+    assert shlex.split(reattach)[2:] == ["etude", *command]
 
 
 def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
@@ -876,7 +914,6 @@ def _save_bucket() -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        ("run",),
         ("run", "--gpu", "L4"),
         ("run", "--pool", "local"),
         ("launch",),
@@ -884,8 +921,6 @@ def _save_bucket() -> None:
         ("report",),
         ("view",),
         ("eval",),
-        ("train",),
-        ("check",),
     ],
 )
 def test_source_rejects_a_name_shared_by_local_path_and_stored_bucket(
@@ -933,6 +968,9 @@ def test_eval_and_report_open_a_named_bucket_using_its_region(
     assert "1 played" in capsys.readouterr().out
     assert main(["report", str(file), "--source", "saved"]) == 0
     assert (tmp_path / "delivery/reports/named_source.html").is_file()
+    assert main(["run", str(file), "--source", "saved", "--experiment", "eval_only"]) == 0
+    assert "1 played" in capsys.readouterr().out
+    assert (tmp_path / "delivery/reports/eval_only.html").is_file()
     assert main(["smoke", str(file), "--step", "eval", "--source", "saved"]) == 0
     assert "smoke eval duel: passed" in capsys.readouterr().err
 
@@ -946,15 +984,78 @@ def test_eval_and_report_open_a_named_bucket_using_its_region(
     assert "named_source/training\t" in capsys.readouterr().out
 
 
-def test_local_training_explains_a_stored_storage_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("command", ["check", "train", "run"])
+def test_directory_source_takes_precedence_for_directory_only_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    file = tmp_path / "local.py"
-    file.write_text(FILE)
+    file = tmp_path / "local_source.py"
+    file.write_text(FILE.partition("def eval_jobs")[0])
+    (tmp_path / "saved").mkdir()
     _save_bucket()
-    assert main(["run", str(file), "--source", "saved"]) == 2
-    assert "'saved' names a stored bucket. For a local path, use ./saved" in capsys.readouterr().err
+    assert main([command, str(file), "--source", "saved"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("command", "source"),
+    [(command, source) for command in ("check", "train", "run") for source in ("runs", ".")]
+    + [("report", "."), ("report", "..")],
+)
+def test_local_source_paths_stay_offline_with_a_selected_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, source: str
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "server").write_text("unreachable.invalid")
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    (work / "runs").mkdir()
+    file = work / "offline_source.py"
+    file.write_text("""from pydantic import BaseModel
+
+from etude.jobs import TrainingJob
+from etude.train.tracking import track
+
+
+class Config(BaseModel):
+    pass
+
+
+def train(config: Config) -> None:
+    with track(config=config) as run:
+        run.log({"loss": 0.25}, updates=1)
+
+
+def training_jobs() -> list[TrainingJob[Config]]:
+    return [TrainingJob(name="base", train=train, config=Config(), max_hours=1)]
+""")
+    records = work / source
+    if command == "check":
+        (work / ".git").mkdir()
+    elif command == "report":
+        with open_run(experiment="offline_source", run="offline_source", directory=records):
+            pass
+    exchanges = 0
+
+    def unreachable(
+        address: str, argv: list[str], **options: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal exchanges
+        exchanges += 1
+        return subprocess.CompletedProcess(argv, 255, stderr=b"server unreachable")
+
+    monkeypatch.setattr(server, "_ssh", unreachable)
+    status = main([command, str(file), "--source", source])
+    assert exchanges == 0
+    assert status == 0
+    if command in ("train", "run"):
+        assert (records / "offline_source/base@0/run.json").is_file()
+    if command in ("report", "run"):
+        assert (records / "reports/offline_source.html").is_file()
+    assert not launcher_file(home).exists()
 
 
 def test_launched_commands_refuse_an_unknown_source_before_provider_or_storage_calls(

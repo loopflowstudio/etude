@@ -35,7 +35,7 @@ from etude.controller.declarations import (
     select_runs,
 )
 from etude.controller.experiment import Experiment, read_experiment
-from etude.controller.source import Source, open_directory
+from etude.controller.source import open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
@@ -52,14 +52,11 @@ from etude.train.state import saved_states
 from etude.view_link import print_view
 
 
-def training_source(source: Source) -> DirectoryStorage:
+def training_source(source: str | None) -> DirectoryStorage:
     """Local training writes to a directory, which can be given explicitly."""
     if (directory := open_directory(source)) is not None:
         return DirectoryStorage(directory.root.resolve())
-    detail = "local training needs a directory"
-    if source is not None and not isinstance(source, (str, Path)):
-        detail += f"; {source.name!r} names a stored bucket. For a local path, use ./{source.name}"
-    raise BadParameter(detail, param_hint="--source")
+    raise BadParameter("local training needs a directory", param_hint="--source")
 
 
 def train(
@@ -99,7 +96,7 @@ def train(
         failed = False
         while True:
             remaining()
-            state = observe(base, label, retained=() if complete else None)
+            state = observe(base, label, retained=())
             requests = read_training_jobs(
                 file,
                 given,

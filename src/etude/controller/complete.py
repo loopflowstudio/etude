@@ -210,8 +210,7 @@ def _complete_here(
     reattach: str,
 ) -> int:
     trains = definition.training is not None or definition.train is not None
-    resolved = resolve_source(source)
-    storage = training_source(resolved) if trains else open_source(resolved)
+    storage = training_source(source) if trains else open_source(resolve_source(source))
     directory = storage.root.resolve() if isinstance(storage, DirectoryStorage) else None
     if directory is not None and not trains:
         storage = DirectoryStorage(directory)
@@ -232,7 +231,8 @@ def _complete_here(
             remaining()
             return training
         if training:
-            print("finish eval and write the report with:", flush=True)
+            work = "finish eval and write" if definition.eval is not None else "write"
+            print(f"{work} the report with:", flush=True)
             print(reattach, flush=True)
     if definition.eval is not None:
         try:
@@ -308,9 +308,10 @@ def _follow(
                 submitted_now = bool(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
         running = bool(active or submitted_now)
-        if detach and passed and running:
-            assert result is not None
+        if detach and running:
             print(f"{definition.name}: detached", flush=True)
+            if not submitted_now:
+                print("no new runs submitted", flush=True)
             print(f"continue with {reattach}", flush=True)
             wait = shlex.join(["etude", "wait", "--experiment", definition.name])
             print(
@@ -318,9 +319,10 @@ def _follow(
                 "Otherwise, rentals can stay up until their deadlines.",
                 flush=True,
             )
-            result.require_eval_delivery()
-            if result.refused or result.failed_training:
-                return 1
+            if result is not None:
+                result.require_eval_delivery()
+                if result.refused or result.failed_training:
+                    return 1
             return _UNFINISHED
         if not running and not finishing:
             assert result is not None

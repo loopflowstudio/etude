@@ -35,6 +35,8 @@ the same loop against hand-configured targets.
   including `smoke --step eval`, `checkpoints`, `continue`, `convert-eval`
   and `delete-eval-files`. Storage names come from the selected launcher.
   Launched targets refuse unknown bare names before submitting work.
+  `check`, `train` and local `run` with training read `--source` as a local
+  directory, including bare names such as `runs`.
 - **Training options.** `etude train FILE --help` shows the file's flags.
   Rename declaration parameters named `config`, `seconds` or `json` to free
   those names for the command's own options.
@@ -44,8 +46,9 @@ the same loop against hand-configured targets.
 - **Stopping and exit codes.** Ctrl-C cancels only runs submitted by the
   current invocation and waits for their machines to be deleted; standing work
   is left running with the re-attach command. `--detach` returns after the
-  first pass on a launched target, waiting for a finishing rental's deletion
-  if needed, and prints how to resume eval passes and cleanup.
+  first pass on a launched target or immediately if active work on another
+  target prevents the pass. If only rental cleanup remains, it first waits for
+  deletion. It prints how to resume eval passes and cleanup.
   `--timeout SECONDS` bounds the whole invocation without
   cancelling. Exit status `75` marks work still remaining (local saved stop,
   possibly live local run, `--timeout`, `--detach`, or Ctrl-C on re-attached work).

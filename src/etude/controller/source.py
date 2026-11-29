@@ -19,7 +19,7 @@ type Source = str | Path | BucketLocation | None
 
 def resolve_source(source: str | Path | None, *, launching: bool = False) -> Source:
     """Resolve bare names on the selected launcher before they can be used as paths."""
-    if not isinstance(source, str) or "/" in source:
+    if not isinstance(source, str) or "/" in source or source in (".", ".."):
         return source
     root = home()
     if (root / SERVER_FILE).is_file() or (root / LAUNCHER_DATABASE).is_file():
@@ -53,11 +53,9 @@ def open_source(source: Source) -> Storage:
     return etude.storage.storage_from_uri(source.uri, region=source.region)
 
 
-def open_directory(source: Source) -> DirectoryStorage | None:
+def open_directory(source: str | None) -> DirectoryStorage | None:
     """Open only local sources without constructing a bucket client."""
-    if source is not None and (
-        not isinstance(source, (str, Path)) or str(source).startswith(("s3://", "r2://"))
-    ):
+    if source is not None and source.startswith(("s3://", "r2://")):
         return None
     storage = open_source(source)
     assert isinstance(storage, DirectoryStorage)

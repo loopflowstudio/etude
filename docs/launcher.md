@@ -62,7 +62,7 @@ file's own training flags.
   resume the stopped seed and finish the pass. A failed or possibly live
   seed prints an explicit `etude train FILE --resume --source DIR` command
   for use after the previous process has exited. Then use the printed
-  `etude run` command to finish eval and write the report.
+  `etude run` command to finish any declared eval and write the report.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
   retained job output as `ADDRESS | line`. When an attempt ends before its job
@@ -81,9 +81,10 @@ file's own training flags.
   submitted* and waits for their machines to be deleted; runs it found already
   standing keep running, with the re-attach command (including its target flags)
   and `etude cancel --experiment NAME`. A second Ctrl-C exits at once and
-  prints `etude wait`. `--detach` (launched targets only) submits the first
-  pass and returns. If the previous rental is still being deleted, it waits
-  for deletion within `--timeout` before starting the pass. Use the printed
+  prints `etude wait`. `--detach` (launched targets only) returns after the first
+  pass. If active work on another target prevents the pass, it returns with
+  no new runs submitted. If only rental cleanup remains, it waits for deletion
+  within `--timeout` before starting the pass. Use the printed
   `etude run` command to submit further eval passes and clean up, or
   `etude wait` to finish submitted work and clean up.
   Otherwise, rentals can stay up until their own deadlines.
@@ -550,14 +551,14 @@ They differ only in whether capacity is required right away (`launch`, plus
 with `--watch` or `--quote`. `--watch SECONDS` repeats passes until Ctrl-C so
 newly landed checkpoints queue or launch their eval matches automatically.
 
-`--source` takes a bucket URI, a stored storage name or a path to a runs
-directory. Names use the selected launcher's storage records and keep their
-configured region. Paths are read where the command runs. If the same
-argument names a stored bucket and an existing path, give the bucket URI or
-an explicit path such as `./results`. On `launch`, `queue` and configured
-`run` targets, a bare name must identify a stored bucket or an existing
-directory. Local training and offline `check` require a directory. Use an
-explicit path with `check` to keep the check offline under a selected server.
+On commands that can read a bucket, `--source` takes a bucket URI, a stored
+storage name or a path to a runs directory. Names use the selected launcher's
+storage records and keep their configured region. Paths are read where the
+command runs. If the same argument names a stored bucket and an existing
+path, give the bucket URI or an explicit path such as `./results`.
+On `launch`, `queue` and configured `run` targets, a bare name must identify a
+stored bucket or an existing directory. Local training and offline `check` read
+`--source` as a local directory, including bare names such as `runs`.
 
 When `--source` is omitted on `launch` or `queue`, Etude derives
 the target's delivery storage and lists only this experiment's prefixes (plus
