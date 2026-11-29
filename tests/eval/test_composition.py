@@ -42,6 +42,9 @@ from tests.test_eval_groups import (
 from tests.test_eval_groups import (
     shared_agents as shared_agents,
 )
+from tests.test_eval_groups import (
+    tournament as round_robin,
+)
 
 
 def test_nested_players_keep_identity_while_sharing_checkpoint_bytes() -> None:
@@ -62,7 +65,7 @@ def test_nested_players_keep_identity_while_sharing_checkpoint_bytes() -> None:
 def test_relocated_entrants_resume_without_replaying(tmp_path: Path, wrapped: bool) -> None:
     small = checkpoint("small")
     player = compose(Ensemble(members=(small, compose(Shift(over=small))))) if wrapped else small
-    tournament = job("relocated", None).tournament
+    tournament = round_robin("relocated")
     with evaluating(
         tournament,
         experiment="trees",
@@ -90,7 +93,7 @@ def test_relocated_benchmark_leaves_and_pairings_resume_without_replaying(tmp_pa
     def benchmark(opponent: Composition) -> Benchmark:
         return Benchmark(
             name="relocated",
-            environment=job("unused", None).tournament.environment,
+            environment=round_robin("unused").environment,
             seatings=(
                 Seating(
                     name="relative",
@@ -130,7 +133,7 @@ def test_resume_rejects_changed_checkpoint_bytes_and_author_locations(
 ) -> None:
     small = checkpoint("small")
     tree = compose(Ensemble(members=(small,), options={"uri": "file:///authored"}))
-    tournament = job("same", None).tournament
+    tournament = round_robin("same")
     with evaluating(
         tournament,
         experiment="trees",
@@ -231,7 +234,10 @@ def test_loader_failure_follows_a_checkpoint_inside_every_player_tree(
         hold_group(group(*jobs), directory=tmp_path)
     for active in jobs:
         found = played(
-            active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+            active.recorded().tournament,
+            experiment="grouped",
+            enter=active.enter,
+            directory=tmp_path,
         )
         # A game that returned before the first load failed remains delivered.
         # Every other match containing the failed leaf must retain that failure.
@@ -298,7 +304,7 @@ def test_benchmark_scores_keep_players_with_one_or_several_checkpoint_leaves(
         )
     )
     tournament = Benchmark(
-        name="all", environment=job("unused", None).tournament.environment, seatings=seatings
+        name="all", environment=round_robin("unused").environment, seatings=seatings
     )
     with evaluating(tournament, experiment="trees", checkpoint=small, directory=tmp_path) as active:
         assert active.play(plain).played == 4
@@ -351,7 +357,9 @@ def test_checkpoint_inputs_deduplicate_and_relocate_every_tree_leaf() -> None:
 
 def test_author_kind_fields_do_not_impersonate_checkpoint_records() -> None:
     small = checkpoint("small")
-    tree = compose(Tagged(over=small))
+    match = Match.model_validate({"players": (Tagged(over=small), small)})
+    tree = match.players[0]
+    assert isinstance(tree, Composition)
     assert tree.key != small.key
     assert [c.key for c in player_checkpoints(tree)] == ["small"]
     restored = _restore(tree)
@@ -362,7 +370,7 @@ def test_a_composed_player_needs_its_build_hook_at_declaration() -> None:
     active = job("wrapped", Agents(load=load))
     with pytest.raises(LauncherError, match="build"):
         EvalJob(
-            tournament=active.tournament,
+            tournament=active.recorded().tournament,
             play=active.play,
             agents=active.agents,
             enter=(checkpoint("small"), compose(Shift(over=checkpoint("small")))),
@@ -429,7 +437,7 @@ def test_composed_policy_seats_resolve_each_experiment_and_role() -> None:
         games=3,
     )
     benchmark = Benchmark(
-        name="policies", environment=job("unused", None).tournament.environment, seatings=(seating,)
+        name="policies", environment=round_robin("unused").environment, seatings=(seating,)
     )
     assert benchmark.experiments == frozenset({"rival", "belief"})
     lines = (

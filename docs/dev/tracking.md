@@ -219,13 +219,15 @@ for named objects, `run.checkpoint(path)` for a file of your own format.
 model = run.checkpoint(
     "out/latest.pt", updates=63_000, learner_transitions=n, training_seconds=t, tags=["periodic"]
 )
-run.tag(model, "best")  # tags can be added later
+if model is not None:
+    run.tag(model, "best")  # tags can be added later
 ```
 
 - **A checkpoint is a published model**: a folder of named files, or one
   file, and where every declared clock stood, numbered within the run from
   one, across every attempt on every machine. `checkpoint` returns its
-  reference; pass that to whatever evaluates it.
+  record with a local path when the bytes are here. In non-strict mode,
+  a recording failure returns `None`.
 - **Etude stores it, in your storage.** Named objects are written to
   `out/checkpoints/CLOCK-VALUE/` with a `checkpoint.json`. A file already in
   `run.out` is recorded in place and must stay unchanged. Any other local file
@@ -235,7 +237,7 @@ run.tag(model, "best")  # tags can be added later
   as `s3://...` records a reference only. Removing stored files by rule is
   not built.
 - **Nothing recorded is replaced.** Recording the same model at the same
-  `at` again returns the existing reference and sends nothing. A
+  `at` again returns the existing checkpoint and sends nothing. A
   different model at a recorded `at` is a new checkpoint,
   `CLOCK-VALUE.ordinal-N.EXT` beside the first. A name some file already
   holds is never reused, even one an interrupted attempt kept without its

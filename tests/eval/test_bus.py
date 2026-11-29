@@ -1508,7 +1508,7 @@ def test_local_and_socket_store_identical_rows(
             update={
                 "play": mirror_panel.play,
                 "enter": (compose(mirror), compose(greedy)),
-                "tournament": selected.tournament.model_copy(
+                "tournament": selected.recorded().tournament.model_copy(
                     update={"config": {}, "configs": (), "games": 2}
                 ),
             }

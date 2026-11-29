@@ -37,25 +37,32 @@ order. Give each short job a distinct `name=` when one declaration returns
 several tournaments. One job can take the experiment's name by default.
 
 Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
-a custom game environment, seat orders, seating names or tags, or a round robin:
+a custom game environment, seat orders, seating names or tags, or a round robin.
+This example expands a short job named `prediction` with `games=100`,
+`base_seed=42` and the `fair` baseline as its opponent. Its `play` takes `Match[Rules]`.
 
 ```python
 import etude
 
 PANEL = etude.Benchmark(
     name="prediction",
-    environment=etude.environment("coin-prediction"),
+    environment=etude.environment(play.__module__),
     seatings=(
         etude.Seating(
-            name="fair baseline",
+            name="fair",
             players=(etude.CheckpointSlot(), etude.Code(name="fair", fn=fair)),
-            config={"heads": 0.7},
+            config=Rules(),
             base_seed=42,
             games=100,
         ),
     ),
 )
 ```
+
+To reuse results from the short form, keep the tournament name, environment,
+seating name, players and base seed. Set `config=Rules()` when the short job used
+the defaults from `Match[Rules]`. An explicit `Seating` defaults to an empty
+mapping. If the short job supplied a config, pass that config to the seating.
 
 `Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
 checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
@@ -73,6 +80,9 @@ for the group. Its directory holds the launch declaration, writer and outcome,
 with the tournaments’ result directories beneath it. A retry can reuse their
 sealed matches on a fresh machine. Queries and reports keep the original
 tournament and match identifiers.
+
+Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
+Re-run the same command to play the remaining matches.
 
 ## Config and seeds
 
@@ -563,8 +573,9 @@ if __name__ == "__main__":
   schedules the exact pairings requested. Results appear in `etude report`
   under matches outside tournaments.
 - **Inside `with etude.track()`:** calling `arena.score` during a local training
-  run writes a standalone eval run with its own identity and progress. A
-  Ctrl-C that interrupts scoring stops both runs. Re-running the script
+  run writes a standalone eval run with its own identity and progress. Pass
+  the checkpoint from `run.checkpoint(path)` directly to `arena.score` after
+  checking that it is present. Ctrl-C during scoring stops both runs. Re-running the script
   resumes training and reuses any matches that finished before the stop.
   Eval runs created inside a *launched* remote training job are
   not delivered by the worker courier; see [limits](limits.md).

@@ -48,10 +48,15 @@ from tests.train.tracking import open_run
 
 
 def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> None:
-    unnamed = EvalJob(play=play, vs=Code(name="fair"), games=1)
-    assert unnamed.tournament.name is None
+    unnamed = EvalJob(play=play, vs=Code(name="fair"), games=1, repo=None)
+    assert unnamed.tournament is None
     assert unnamed.recorded("experiment").tournament.name == "experiment"
+    (lowered,) = evaluation_group(unnamed.plain()).evaluations
+    assert isinstance(lowered.definition, Benchmark)
+    assert lowered.definition.name == "games"
+    assert [seating.name for seating in lowered.definition.seatings] == ["fair"]
     named = EvalJob(play=play, vs=Code(name="fair"), games=1, name="comparison")
+    assert isinstance(named.tournament, Benchmark)
     assert named.recorded("experiment").tournament.name == "comparison"
 
 

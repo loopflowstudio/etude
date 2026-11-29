@@ -59,6 +59,15 @@ retryable failures. Give `measure=` per call or set a default on the arena.
 `etude.Seat` are available from the author import.
 See [the curriculum example](../examples/curriculum.py).
 
+**Checkpoint return type change.** `run.checkpoint(...)` returns a
+`CheckpointRecord` that can be seated in `arena.score` during training or passed
+to `run.tag`. Replace `ref.uri` with `ref.artifact.uri` to read the byte location.
+The returned URI points to the local copy when available. Check for `None` when
+recording can fail in non-strict mode.
+
+Ctrl-C during `etude eval` now exits 75 and keeps completed matches available
+on the next run.
+
 ## One experiment-file model
 
 An experiment file declares training with `training_jobs()`, evaluation with

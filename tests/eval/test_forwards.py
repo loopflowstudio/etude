@@ -47,7 +47,7 @@ def test_mirror_sends_all_branches_once_per_ply_and_builds_author_objects(
         update={
             "play": play,
             "enter": (compose(mirror), compose(greedy)),
-            "tournament": selected.tournament.model_copy(
+            "tournament": selected.recorded().tournament.model_copy(
                 update={"config": {}, "configs": (), "games": games}
             ),
         }

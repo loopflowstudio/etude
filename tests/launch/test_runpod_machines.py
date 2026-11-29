@@ -1440,7 +1440,7 @@ def test_each_checkpoint_reaches_storage_while_the_attempt_runs(tmp_path: Path) 
         if (_saved_checkpoint := run._latest_record()) is not None
         else None
     )
-    assert latest is not None and (latest.ordinal, latest.artifact.sha256) == (3, again.sha256)
+    assert latest == again and latest is not None and latest.ordinal == 3
     weights.write_bytes(b"retrained")
     run.checkpoint(weights, steps=3)
     _kept(folder, 4)
@@ -1568,7 +1568,8 @@ def _retrained(courier: Courier, folder: Path, weights: Path) -> ArtifactRef:
     _kept(folder, 3)
     resumed.finish()
     courier.carry_out()
-    return reference
+    assert reference is not None
+    return reference.artifact
 
 
 def _intact(storage: Storage) -> None:

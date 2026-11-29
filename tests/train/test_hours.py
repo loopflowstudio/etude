@@ -100,7 +100,7 @@ def test_hours_continue_across_a_resume_and_a_continuation(
 
     clock.wait(1)
     record = data.checkpoints[-1]
-    assert record.artifact == parent
+    assert record == parent
     handed = ParentRun(
         parent=SourceKey(namespace="local", kind="run", source_id="r"),
         at=record.at,

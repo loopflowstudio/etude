@@ -673,7 +673,7 @@ class TrainingRun(Run):
         tags: Sequence[str] = (),
         role: str = "policy",
         **objects: object,
-    ) -> ArtifactRef:
+    ) -> CheckpointRecord | None:
         """Store a saved model and record where every declared clock stood.
 
         A file inside `out` is recorded by reference: keep it unchanged. Any
@@ -683,12 +683,12 @@ class TrainingRun(Run):
         recorded.
 
         Recording is idempotent and nothing recorded is replaced. The same
-        model at the same `at` returns the existing record's reference.
+        model at the same `at` returns the existing checkpoint.
         A different one at a recorded `at` is kept as a new version,
         `CLOCK-VALUE.ordinal-N`, beside the first.
 
-        Returns the model's reference: pass it to whatever evaluates the model.
-        Missing a clock, or an unreadable file, the checkpoint is not recorded.
+        The returned checkpoint points to local bytes when available.
+        In non-strict mode, an invalid checkpoint warns and returns None.
         """
         staged: Path | None = None
         try:
@@ -747,7 +747,7 @@ class TrainingRun(Run):
                 if same and known.role == role and _same_content(known.artifact, reference):
                     if staged is not None:
                         _remove(staged)
-                    return known.artifact
+                    return self._checkpoint_here(known)
             ordinal = max(self._checkpoints, default=0) + 1
             suffix = (
                 _suffix(Path(artifact))
@@ -785,11 +785,11 @@ class TrainingRun(Run):
                 raise
             self.incomplete += 1
             self._warn("checkpoint", f"a checkpoint was not recorded ({error})")
-            return artifact if isinstance(artifact, ArtifactRef) else ArtifactRef(uri=str(artifact))
+            return None
         kept = _Kept(name, record)
         self._checkpoints[ordinal] = kept
         self._offer(kept)
-        return record.artifact
+        return self._checkpoint_here(record)
 
     def _now(self) -> tuple[int, dict[str, float]]:
         """The wall time in milliseconds, and where Etude's clocks stand."""
@@ -938,13 +938,17 @@ class TrainingRun(Run):
         )
         return reference.model_copy(update={"uri": uri})
 
-    def tag(self, checkpoint: ArtifactRef | int, *tags: str) -> None:
-        """Add labels to a checkpoint this run recorded, by reference or ordinal."""
+    def tag(self, checkpoint: CheckpointRecord | ArtifactRef | int, *tags: str) -> None:
+        """Add labels to a checkpoint this run recorded."""
         try:
-            kept = (
-                self._checkpoints.get(checkpoint)
-                if isinstance(checkpoint, int)
-                else next(
+            if isinstance(checkpoint, CheckpointRecord):
+                kept = self._checkpoints.get(checkpoint.ordinal)
+                if kept is not None and kept.record.key != checkpoint.key:
+                    kept = None
+            elif isinstance(checkpoint, int):
+                kept = self._checkpoints.get(checkpoint)
+            else:
+                kept = next(
                     (
                         kept
                         for kept in self._checkpoints.values()
@@ -952,7 +956,6 @@ class TrainingRun(Run):
                     ),
                     None,
                 )
-            )
             if kept is None:
                 raise EtudeError("checkpoint_not_recorded", 404)
             record = kept.record

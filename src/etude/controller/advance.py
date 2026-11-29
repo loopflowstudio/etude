@@ -26,6 +26,7 @@ from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import digest, find_line_experiments
 from etude.eval.result import EvalResult
+from etude.eval.run import Terminated
 from etude.eval.tournament import StoredRuns, played
 from etude.experiment import TrainingRuns, observe, read_tournament_lines
 from etude.jobs import (
@@ -44,6 +45,7 @@ from etude.launch.listing import show_quote
 from etude.launch.server import read_limit, selected
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, Smoke, Until
+from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import Storage, default_root
 from etude.view_link import print_view
 
@@ -346,20 +348,24 @@ def _play_here(
     directory: Path | str | None,
 ) -> tuple[EvalResult, ...]:
     """Play with the same verified artifacts a launched run receives as inputs."""
-    with TemporaryDirectory(prefix="etude-eval-") as folder:
+    with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:
         here = fetch_checkpoints(
             tuple(match for spec in specs for match in spec.matches),
             state,
             (),
             Path(folder),
         )
-        return _hold_group(
-            EvalGroup(evaluations=tuple(spec.relocate(here) for spec in specs)),
-            launched=None,
-            checkout=executable.repo,
-            directory=directory,
-            storages=[source],
-        )
+        try:
+            return _hold_group(
+                EvalGroup(evaluations=tuple(spec.relocate(here) for spec in specs)),
+                launched=None,
+                checkout=executable.repo,
+                directory=directory,
+                storages=[source],
+                stop=stop,
+            )
+        except Terminated as error:
+            raise Stopped(str(error)) from error
 
 
 def _show_tournament(done: TournamentDecision) -> None:

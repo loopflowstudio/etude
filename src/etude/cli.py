@@ -529,13 +529,14 @@ def eval_experiment(
         ),
     ] = False,
 ) -> None:
-    """Play here the matches eval_jobs(state) wants that no run delivered."""
+    """Play undelivered matches from eval_jobs(state). A saved stop exits 75."""
     file = _experiment_file(ctx, file)
     # Experiments join tracking, evaluation and the launcher.
     import time
 
     from etude.controller.advance import advance
     from etude.controller.experiment import read_experiment, require_eval
+    from etude.stopping import Stopped
     from etude.storage import default_root, storage_from_uri
 
     definition = read_experiment(file, experiment=experiment)
@@ -552,8 +553,11 @@ def eval_experiment(
             if watch is None:
                 break
             time.sleep(watch)
+    except Stopped as error:
+        typer.echo(f"etude: {error}", err=True)
+        raise typer.Exit(75) from None
     except KeyboardInterrupt:
-        pass
+        raise typer.Exit(130) from None
 
 
 @app.command("convert-eval")

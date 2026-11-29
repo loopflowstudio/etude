@@ -233,9 +233,8 @@ class Arena:
             raise ValueError("give measure= on arena.score() or experiment.arena()")
         _score_columns(measurement.table, measurement.value, measurement.per)
         subject = self._player(player)
-        opponents = tuple(
-            self._player(given) for given in (vs if isinstance(vs, Sequence) else (vs,))
-        )
+        given = vs if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)) else (vs,)
+        opponents = tuple(self._player(opponent) for opponent in given)
         if not opponents:
             raise ValueError("vs= needs at least one opponent")
         code = _eval_code((subject, *opponents), self._agents)

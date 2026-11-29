@@ -285,7 +285,7 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
                     fix="return EvalJob(tournament=tournament, play=play, max_hours=1)",
                     at=function,
                 )
-            name = each.tournament.name or state.experiment
+            name = each.tournament.name if each.tournament is not None else state.experiment
             if name in names:
                 raise LauncherError(
                     f"{path.name}: eval_jobs() declares tournament {name!r} more than once",

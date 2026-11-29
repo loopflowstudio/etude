@@ -14,10 +14,11 @@ import pytest
 from pydantic import BaseModel
 
 import etude
+from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.eval.game import Play
 from etude.eval.tournament import evaluating
-from etude.records import RunRecord
+from etude.records import ArtifactRef, RunRecord
 from etude.storage import DirectoryStorage
 from etude.train.tracking import TrainingRun
 from tests.run.storage import MeasuredStorage
@@ -80,6 +81,15 @@ def unused_loader(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
     raise AssertionError("a code-only match has no checkpoints to load")
 
 
+def load_value(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
+    value = int(checkpoint.path.read_text())
+
+    def forward(inputs: list[object]) -> list[object]:
+        return [value] * len(inputs)
+
+    return forward
+
+
 MEASURE = etude.Score(table="scores", value="won")
 ONE = etude.Code(name="one", fn=one)
 ZERO = etude.Code(name="zero", fn=zero)
@@ -123,6 +133,77 @@ def test_experiment_trains_in_process_and_reuses_finished_runs(tmp_path: Path) -
     }
     with pytest.raises(EtudeError, match="run_name_taken"):
         experiment.train(train, TrainingConfig(value=8), seed=3)
+
+
+def test_checkpoint_is_seated_and_promoted_inside_training(tmp_path: Path) -> None:
+    experiment = etude.Experiment("promotion", directory=tmp_path)
+    arena = experiment.arena(
+        play=play, agents=etude.Agents(load=load_value), games=1, measure=MEASURE
+    )
+
+    def train(config: TrainingConfig) -> None:
+        with etude.track(config=config) as run:
+            model = run.out / "value.txt"
+            model.write_text(str(config.value))
+            saved = run.checkpoint(model)
+            assert saved is not None and saved.path == model
+            assert arena.score(saved, vs=ONE) == etude.MatchScore(
+                value=1, interval=None, matches=1, played=1, reused=0
+            )
+            run.tag(saved, "best")
+
+    stage = experiment.train(train, TrainingConfig())
+    assert stage.final is not None and stage.final.tags == ("best",)
+    assert arena.score(stage.final, vs=ONE) == etude.MatchScore(
+        value=1, interval=None, matches=1, played=0, reused=1
+    )
+
+
+def test_a_short_eval_graduates_to_explicit_seating_and_reuses_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "runs"
+    monkeypatch.setenv("ETUDE_TRACK_DIR", str(root))
+    experiment = etude.Experiment("graduation", directory=root)
+
+    def train(config: TrainingConfig) -> None:
+        with etude.track(config=config) as run:
+            model = run.out / "value.txt"
+            model.write_text(str(config.value))
+            run.checkpoint(model)
+
+    experiment.train(train, TrainingConfig())
+    file = tmp_path / "graduation.py"
+    imports = """\
+import etude
+from tests.test_inline import ONE, Rules, load_value, play
+
+def eval_jobs(state):
+    agents = etude.Agents(load=load_value)
+"""
+    file.write_text(
+        imports
+        + """\
+    return etude.EvalJob(play=play, agents=agents, checkpoints=state.checkpoints,
+                         vs=ONE, games=1, repo=None)
+"""
+    )
+    assert main(["eval", str(file)]) == 0
+    assert "1 played" in capsys.readouterr().out
+    explicit = """\
+    seating = etude.Seating(name="one", players=(etude.CheckpointSlot(), ONE), games=2{config})
+    benchmark = etude.Benchmark(name="graduation", environment=etude.environment(play.__module__),
+                                seatings=(seating,))
+    return etude.EvalJob(play=play, agents=agents, checkpoints=state.checkpoints,
+                         tournament=benchmark, repo=None)
+"""
+    file.write_text(imports + explicit.format(config=""))
+    assert main(["eval", str(file)]) == 1
+    assert "seating_conflict: seating 'one' differs in config" in capsys.readouterr().err
+
+    file.write_text(imports + explicit.format(config=", config=Rules()"))
+    assert main(["eval", str(file)]) == 0
+    assert "1 new, 0 running, 0 failed, 1 played" in capsys.readouterr().out
 
 
 def test_curriculum_resumes_after_ctrl_c_and_starts_its_second_stage(
@@ -283,27 +364,8 @@ if __name__ == "__main__":
     root = tmp_path / "runs"
     experiment = etude.Experiment("interrupted", directory=root)
 
-    def run_recipe() -> str:
-        with subprocess.Popen(
-            [sys.executable, str(script), str(root), mode],
-            env=os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        ) as process:
-            try:
-                stdout, stderr = process.communicate(timeout=20)
-            except BaseException:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.communicate()
-                raise
-        assert process.returncode == 0, (stdout, stderr)
-        return stdout
-
-    assert "stopped" in run_recipe()
+    interrupted = _run_isolated(script, str(root), mode)
+    assert interrupted.returncode == 0 and "stopped" in interrupted.stdout, interrupted.stderr
     partial = experiment.state()
     (stopped,) = partial.eval_runs
     assert stopped.state == "stopped"
@@ -312,13 +374,105 @@ if __name__ == "__main__":
 
     expected = {"startup": (2, 0), "last-match": (0, 1)}
     played, reused = expected.get(mode, (1, 1))
-    assert f"value=1.0 played={played} reused={reused}" in run_recipe()
+    resumed = _run_isolated(script, str(root), mode)
+    assert resumed.returncode == 0, resumed.stderr
+    assert f"value=1.0 played={played} reused={reused}" in resumed.stdout
     recovered = experiment.state()
     if mode == "during-training":
         assert recovered.run("train@0").state == "finished"
     assert sorted(run.state for run in recovered.eval_runs) == (
         ["finished", "stopped"] if played else ["stopped"]
     )
+
+
+def _run_isolated(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(script), *args]
+    with subprocess.Popen(
+        command,
+        env=os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=20)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+@pytest.mark.parametrize("games", [1, 2])
+def test_ctrl_c_during_cli_eval_seals_a_stop_and_reuses_matches(tmp_path: Path, games: int) -> None:
+    root = tmp_path / "runs"
+    recipe = tmp_path / "interrupt.py"
+    recipe.write_text(f"""\
+from multiprocessing import active_children
+from pathlib import Path
+import sys
+import etude
+from etude.cli import main
+from etude.eval import resources
+from tests.test_inline import InterruptRules, ONE, ZERO, play_with_interrupt
+
+def eval_jobs(state):
+    seating = etude.Seating(name="fixed", players=(ONE, ZERO), games={games},
+                           config=InterruptRules(marker=Path({str(tmp_path / "interrupted")!r})))
+    benchmark = etude.Benchmark(name="interrupt",
+                                environment=etude.environment(play_with_interrupt.__module__),
+                                seatings=(seating,))
+    return etude.EvalJob(play=play_with_interrupt, tournament=benchmark, repo=None)
+
+if __name__ == "__main__":
+    resources.available_cpus = lambda: 1
+    status = main(["eval", __file__, "--source", sys.argv[1]])
+    assert not active_children()
+    raise SystemExit(status)
+""")
+    root.mkdir()
+    interrupted = _run_isolated(recipe, str(root))
+    assert interrupted.returncode == 75, (interrupted.stdout, interrupted.stderr)
+    experiment = etude.Experiment("interrupt", directory=root)
+    (stopped,) = experiment.state().eval_runs
+    assert stopped.state == "stopped"
+
+    resumed = _run_isolated(recipe, str(root))
+    assert resumed.returncode == 0, resumed.stderr
+    assert ("1 played" if games == 2 else "nothing to play") in resumed.stdout
+    experiment.state()
+    with experiment.db() as db:
+        assert db.sql("select count(*) from matches where state = 'done'").fetchone() == (games,)
+
+
+@pytest.mark.parametrize("value", ["fair", b"fair"])
+def test_arena_reports_a_string_opponent_as_one_bad_value(tmp_path: Path, value: object) -> None:
+    arena = etude.Experiment("opponent", directory=tmp_path).arena(
+        play=play, games=1, measure=MEASURE
+    )
+    with pytest.raises(ValueError, match="fair"):
+        arena.score(ONE, vs=cast(etude.Code, value))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        etude.Until(clock="updates", value=1),
+        ArtifactRef(uri="weights"),
+    ],
+)
+def test_arena_refuses_etude_records_that_are_not_players(tmp_path: Path, value: object) -> None:
+    arena = etude.Experiment("opponent", directory=tmp_path).arena(
+        play=play, games=1, measure=MEASURE
+    )
+    with pytest.raises(LauncherError, match="cannot take a seat") as refused:
+        arena.score(ONE, vs=cast(etude.Code, value))
+    assert "run.checkpoints()" in (refused.value.fix or "")
+    assert not list(tmp_path.iterdir())
 
 
 def test_arena_refuses_a_missing_code_forward_before_opening_a_run(tmp_path: Path) -> None:

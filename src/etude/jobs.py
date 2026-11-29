@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Literal, SupportsIndex, TypedDict, Unpack, cas
 from pydantic import (
     BaseModel,
     Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
     TypeAdapter,
     ValidationError,
     field_validator,
@@ -66,7 +68,6 @@ from etude.eval.records import (
     Seat,
     Seating,
     TournamentRun,
-    _Benchmark,
     as_seat,
     assemble,
     code_functions,
@@ -103,6 +104,7 @@ from etude.spec import (
     Variable,
     number,
 )
+from etude.stopping import Stopped
 from etude.storage import Storage, default_root, place_artifact
 from etude.train.read import RunData, read_located
 from etude.train.records import ParentRun
@@ -669,16 +671,18 @@ class EvalJob(Job):
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
     play_many: PlayMany | None = Field(default=None, exclude=True)
-    tournament: Benchmark | RoundRobin | _Benchmark = Field(exclude=True)
+    tournament: Benchmark | RoundRobin | None = Field(default=None, exclude=True)
     checkpoint: CheckpointRecord | Input | None = Field(default=None, exclude=True)
     checkpoints: Sequence[CheckpointRecord] = Field(default=(), exclude=True)
     enter: Sequence[Player] = Field(default=(), exclude=True)
     agents: Agents = Field(default_factory=Agents, exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
+    # An unnamed short job has seatings before its experiment supplies a name.
+    _seatings: tuple[Seating, ...] = PrivateAttr(default=())
 
     if TYPE_CHECKING:
-        # The short form is validated into the same tournament field as the explicit form.
+
         def __init__(
             self,
             *,
@@ -699,11 +703,13 @@ class EvalJob(Job):
             **options: Unpack[_JobOptions],
         ) -> None: ...
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _short_form(cls, value: object) -> object:
-        if not isinstance(value, dict):
+    def _short_form(cls, value: object, validate: ModelWrapValidatorHandler[EvalJob]) -> EvalJob:
+        if isinstance(value, cls):
             return value
+        if not isinstance(value, dict):
+            return validate(value)
         short = {"vs", "games", "config", "base_seed", "name"}
         optional = short | {"environment"}
         value = {
@@ -715,7 +721,7 @@ class EvalJob(Job):
                     "tournament= already sets the game environment and seatings",
                     fix="put the game environment and seating options on the tournament",
                 )
-            return value
+            return validate(value)._validate_evaluation()
         opponents = value.get("vs")
         games = value.get("games")
         if not opponents or games is None:
@@ -735,20 +741,21 @@ class EvalJob(Job):
             if isinstance(opponents, Sequence) and not isinstance(opponents, (str, bytes))
             else (opponents,)
         )
-        benchmark = _Benchmark(
-            name=name,
-            environment=environment(function.module),
-            seatings=_seatings(
-                tuple(as_seat(player) for player in selected),
-                config=game_config(kind, config),
-                games=games,
-                base_seed=value.get("base_seed", 0),
-            ),
+        seatings = _seatings(
+            tuple(as_seat(player) for player in selected),
+            config=game_config(kind, config),
+            games=games,
+            base_seed=value.get("base_seed", 0),
         )
-        return {
-            **{key: item for key, item in value.items() if key not in short},
-            "tournament": benchmark,
-        }
+        options = {key: item for key, item in value.items() if key not in short}
+        if name is not None:
+            options["tournament"] = Benchmark(
+                name=name, environment=environment(function.module), seatings=seatings
+            )
+        job = validate(options)
+        if name is None:
+            job._seatings = seatings
+        return job._validate_evaluation()
 
     @field_validator("tournament", mode="before")
     @classmethod
@@ -760,14 +767,13 @@ class EvalJob(Job):
             )
         return value
 
-    @model_validator(mode="after")
     def _validate_evaluation(self) -> EvalJob:
         if self.experiment is not None:
             raise LauncherError(
                 "EvalJob belongs to its file's experiment; use experiment= or policy= on a seat",
                 fix="remove experiment= from EvalJob",
             )
-        if self.tournament.name is not None:
+        if self.tournament is not None:
             object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
         if not isinstance(self.tournament, RoundRobin) and self.enter:
@@ -792,34 +798,28 @@ class EvalJob(Job):
         return self
 
     def _players(self) -> tuple[Seat, ...]:
-        if isinstance(self.tournament, _Benchmark):
-            return tuple(
-                player for seating in self.tournament.seatings for player in seating.players
-            )
-        return tuple(self.enter)
+        if isinstance(self.tournament, RoundRobin):
+            return tuple(self.enter)
+        seatings = self.tournament.seatings if self.tournament is not None else self._seatings
+        return tuple(player for seating in seatings for player in seating.players)
 
     def _game(self) -> Play | PlayMany:
         return _game_function(self.play, self.play_many)
 
     def recorded(self, experiment: str = "") -> TournamentRun:
-        """The author's selection; no scheduling, source lookup or executable payload."""
+        """The selection before scheduling. An unnamed job defaults to the experiment or game name."""
         refs = tuple(each.ref for each in self.checkpoints)
         if isinstance(self.checkpoint, CheckpointRecord):
             refs = (self.checkpoint.ref,)
         elif isinstance(self.checkpoint, Input):
             refs = (_input_checkpoint(self.checkpoint),)
         tournament = self.tournament
-        if not isinstance(tournament, (Benchmark, RoundRobin)):
-            name = tournament.name or experiment
-            if not name:
-                raise LauncherError(
-                    "an unnamed EvalJob needs an experiment", fix='give name="eval"'
-                )
+        if tournament is None:
+            module = Function.named(self._game()).module
             tournament = Benchmark(
-                name=name,
-                environment=tournament.environment,
-                seatings=tournament.seatings,
-                rollups=tournament.rollups,
+                name=experiment or module.rsplit(".", 1)[-1],
+                environment=environment(module),
+                seatings=self._seatings,
             )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
@@ -1022,6 +1022,7 @@ def _hold_group(
     checkout: str | None,
     directory: Path | str | None,
     storages: Sequence[Storage],
+    stop: Path | None = None,
 ) -> tuple[EvalResult, ...]:
     results: list[EvalResult] = []
     failures: list[EtudeError | RetryRequested] = []
@@ -1083,6 +1084,13 @@ def _hold_group(
             each.run._report = report
         report.write()
         outcomes = play_together(plays, artifacts=artifacts, checkout=checkout)
+        # The final match can finish after Ctrl-C without leaving pending work.
+        if (
+            stop is not None
+            and stop.exists()
+            and all(isinstance(outcome, EvalResult) for outcome in outcomes)
+        ):
+            raise Stopped("evaluation stopped on request")
         for member, outcome in zip(members, outcomes, strict=True):
             if isinstance(outcome, (EtudeError, RetryRequested)):
                 member.__exit__(type(outcome), outcome, outcome.__traceback__)

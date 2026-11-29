@@ -414,7 +414,14 @@ def _player(data: Any) -> Any:
     """
     if isinstance(data, (CheckpointRef, CheckpointRecord)):
         return checkpoint_player(data)
-    if isinstance(data, BaseModel) and not isinstance(data, (CheckpointPlayer, Code, Composition)):
+    if isinstance(data, BaseModel) and not isinstance(
+        data, (CheckpointPlayer, Code, Composition, CheckpointSlot, *_RELATIVE)
+    ):
+        if type(data).__module__.startswith("etude."):
+            raise LauncherError(
+                f"{type(data).__name__} cannot take a seat",
+                fix="pass a checkpoint from run.checkpoints() or a player",
+            )
         return _encode_tree(data)
     if not isinstance(data, dict) or data.get("kind") == "model":
         return data
@@ -995,31 +1002,31 @@ class Seating(Record, Generic[_SeatingConfig]):
     @property
     def definition(self) -> Digest:
         """What two eval runs must agree on to share the name: keys, not versions."""
+        # Keep the released digest's ordered values.
+        return digest(list(self._definition_fields().values()))
+
+    def _definition_fields(self) -> dict[str, object]:
+        fields: dict[str, object] = {
+            "name": self.name,
+            "players": [_seat_definition(each) for each in self.players],
+        }
         if self.config is not None:
-            return digest(
-                [
-                    self.name,
-                    [_seat_definition(each) for each in self.players],
-                    as_config(self.config),
-                    self.base_seed,
-                    self.tags,
-                    self.seeds,
-                ]
+            fields.update(
+                config=as_config(self.config),
+                base_seed=self.base_seed,
+                tags=self.tags,
+                seeds=self.seeds,
             )
-        # Preserve the released definitions of held and relative seats.
-        players = [_seat_definition(each) for each in self.players]
-        # Default seeds leave the definition every seating was first held with.
-        seeds = [] if self.seeds == "every" else [self.seeds]
-        return digest(
-            [
-                self.name,
-                players,
-                [as_config(each) for each in self.configs],
-                self.games,
-                self.tags,
-                *seeds,
-            ]
-        )
+        else:
+            # Preserve the released definitions of held and relative seats.
+            fields.update(
+                configs=[as_config(each) for each in self.configs],
+                games=self.games,
+                tags=self.tags,
+            )
+            if self.seeds != "every":
+                fields["seeds"] = self.seeds
+        return fields
 
     def matches(
         self, checkpoint: CheckpointRef | None = None, seated: Seated | None = None
@@ -1476,10 +1483,16 @@ def _trained(checkpoint: CheckpointRef) -> bool:
     return any(value > 0 for value in declared or checkpoint.at.values())
 
 
-class _Benchmark(Record):
-    """A benchmark declaration that may still need its experiment's name."""
+class Benchmark(Record):
+    """Seatings a model's checkpoints are each held for, to follow it through training.
 
-    name: str | None = Field(default=None, min_length=1, max_length=200)
+    Its seatings are every seating any of its eval runs was held with. A
+    seating of fixed players is held once, such as one checkpoint against an
+    earlier one, so an experiment can name the pairs it wants as checkpoints
+    appear and a batch hold plays those not yet played.
+    """
+
+    name: str = Field(min_length=1, max_length=200)
     environment: Environment
     rollups: tuple[Rollup, ...] = Field(default=(), exclude_if=lambda rollups: not rollups)
     seatings: tuple[Seating, ...] = ()
@@ -1509,18 +1522,6 @@ class _Benchmark(Record):
         if len({each.name for each in self.seatings}) != len(self.seatings):
             raise ValueError("duplicate_seating_name")
         return self
-
-
-class Benchmark(_Benchmark):
-    """Seatings a model's checkpoints are each held for, to follow it through training.
-
-    Its seatings are every seating any of its eval runs was held with. A
-    seating of fixed players is held once, such as one checkpoint against an
-    earlier one, so an experiment can name the pairs it wants as checkpoints
-    appear and a batch hold plays those not yet played.
-    """
-
-    name: str = Field(min_length=1, max_length=200)
 
 
 class RoundRobin(Record, Generic[_SeatingConfig]):
@@ -1868,9 +1869,21 @@ def assemble(held: Iterable[TournamentRun]) -> Tournament:
             first = first.model_copy(update={"games": max(first.games, given.games)})
         if isinstance(given, Benchmark):
             for each in given.seatings:
-                if seatings.setdefault(each.name, each).definition != each.definition:
-                    raise EtudeError("seating_conflict", 409) from ValueError(each.name)
-                prior = seatings[each.name]
+                prior = seatings.setdefault(each.name, each)
+                if prior.definition != each.definition:
+                    before, after = prior._definition_fields(), each._definition_fields()
+                    changed = [
+                        field
+                        for field in before.keys() | after.keys()
+                        if field not in before
+                        or field not in after
+                        or digest(before[field]) != digest(after[field])
+                    ]
+                    raise EtudeError(
+                        "seating_conflict",
+                        409,
+                        detail=f"seating {each.name!r} differs in {', '.join(sorted(changed))}",
+                    )
                 seatings[each.name] = (
                     each.model_copy(update={"games": max(prior.games, each.games)})
                     if each.config is not None

@@ -60,15 +60,21 @@ uv run etude report experiment.py --open
   `etude.EvalJob(play=..., agents=..., checkpoints=state.checkpoints, vs=..., games=...)`
   for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
   to share an environment across evaluations or include the game's source files in its
-  identity. `vs=etude.CheckpointSlot()` creates a `self` seating. Game functions,
-  loaders, `Code(fn=...)` baselines, `build` hooks and player wrapper records
+  identity. When expanding a short job that took the defaults from `Match[Rules]`,
+  set `etude.Seating(..., config=Rules())` and keep the tournament name, environment,
+  seating name, players and base seed to reuse completed matches. Use the original
+  config if the short job supplied one. `vs=etude.CheckpointSlot()` creates a
+  `self` seating. Ctrl-C during `etude eval` exits 75 and keeps completed matches.
+  Game functions, loaders, `Code(fn=...)` baselines, `build` hooks and player wrapper records
   must be importable top-level definitions in a `.py` module. Put
   `load(checkpoint)` and heavy model-library imports (such as `torch`) in a
   separate module from `play` so shared-inference game processes stay light.
 - **Checkpoints and players.** `load(checkpoint: etude.CheckpointRef) -> etude.ModelForward`
   returns a deterministic list-in/list-out callable. Sampling belongs in game
   code, seeded from `match.seed`. Checkpoints coerce directly wherever a seat
-  is accepted (`vs=`, `arena.score`, `Seating.players`).
+  is accepted (`vs=`, `arena.score`, `Seating.players`). `run.checkpoint(path)`
+  returns the checkpoint record for immediate use and returns `None` when
+  recording fails in non-strict mode.
 
 ## Minimal experiment
 

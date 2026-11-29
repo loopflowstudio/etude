@@ -148,7 +148,9 @@ deletes saves: delivery owns acknowledgment and retention.
 ```python
 run.checkpoint(policy=model)
 run.checkpoint(policy=policy, belief=belief)
-run.checkpoint(path_to_your_file)
+saved = run.checkpoint(path_to_your_file)
+if saved is not None:
+    run.tag(saved, "candidate")
 ```
 
 State is for the run itself; a checkpoint is an immutable model for evaluation
@@ -157,6 +159,8 @@ or another run. Named objects use the framework's own files in a folder with
 An external file is copied; a file inside `run.out` is recorded in place and
 must not be changed after publication. For a custom directory export, pass a
 callable that writes into the provided empty folder.
+The returned `CheckpointRecord` can go directly into `arena.score` or a
+tournament seat. In non-strict mode, a recording failure warns and returns `None`.
 
 A checkpoint records every clock's current coordinate. Roles distinguish
 policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`.

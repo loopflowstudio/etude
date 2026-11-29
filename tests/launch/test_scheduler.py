@@ -1018,7 +1018,8 @@ def test_a_retry_on_another_owned_host_waits_for_and_continues_the_runs_folder(
     )
     assert latest is not None and latest.ordinal == 2
     weights.write_bytes(b"weights at 3")
-    assert resumed.checkpoint(weights, steps=3).sha256 is not None
+    checkpoint = resumed.checkpoint(weights, steps=3)
+    assert checkpoint is not None and checkpoint.artifact.sha256 is not None
     resumed.finish()
     record = json.loads((relayed / "steps-3.json").read_text())
     assert record["ordinal"] == 3
