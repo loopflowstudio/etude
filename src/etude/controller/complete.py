@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import webbrowser
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -54,6 +54,7 @@ def complete(
     pool: str | None,
     rent: str | None,
     source: str | None,
+    detach: bool,
     timeout: float | None,
     open_: bool,
     retry_failed: bool,
@@ -63,7 +64,7 @@ def complete(
     max_usd: str | None,
     quote: bool,
 ) -> int:
-    """Run all declared work and wait for its paid machines to be deleted."""
+    """Run declared work through cleanup, or return after its first pass."""
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise BadParameter("must be positive and finite", param_hint="--timeout")
     configured = pool is not None or rent is not None
@@ -76,6 +77,8 @@ def complete(
         raise BadParameter("configure Colab as an on-demand and use --rent NAME")
     if quote and not launched:
         raise BadParameter("--quote needs --gpu, --rent or --pool")
+    if detach and not launched:
+        raise BadParameter("--detach needs --gpu, --rent or --pool")
     if gpu is not None and selected():
         raise LauncherError(
             "--gpu uses this computer's launcher; configure an on-demand on the server "
@@ -105,6 +108,8 @@ def complete(
             flags.extend(("--max-usd", max_usd))
         if retry_failed:
             flags.append("--retry-failed")
+        if open_:
+            flags.append("--open")
         if quote:
             flags.append("--quote")
         return shlex.join(["etude", "run", str(file), *flags, *given])
@@ -170,6 +175,7 @@ def complete(
                 retry_failed=retry_failed,
                 scoped=scoped,
                 automatic=automatic,
+                reattach_after_pass=reattach if detach else None,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         if timeout is None:
@@ -245,6 +251,7 @@ def _follow(
     retry_failed: bool,
     scoped: bool,
     automatic: AutomaticRental | None,
+    reattach_after_pass: Callable[[], str] | None,
 ) -> int:
     pacer = Pacer()
     stream = _RunStream()
@@ -261,9 +268,10 @@ def _follow(
         if automatic is not None:
             rent = automatic.rent
         follow_only = bool(active and automatic is not None and rent is None)
-        if not follow_only and (
+        passed = not follow_only and (
             result is None or (time.monotonic() >= pass_at and not result.refused)
-        ):
+        )
+        if passed:
             # A finishing rental can still occupy the target's final slot.
             busy = active or any(
                 item.status.rental_ended is False and item.record.launch.rent == rent
@@ -287,9 +295,24 @@ def _follow(
                 stream.watch.update(result.submitted)
                 submitted_now = bool(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
-            if (active or submitted_now) and result.has_results:
-                report.show(seen, final=False)
-        if not (active or submitted_now):
+        running = bool(active or submitted_now)
+        if reattach_after_pass is not None and (
+            running or any(item.status.rental_ended is False for item in seen)
+        ):
+            print(f"{definition.name}: detached", flush=True)
+            print(f"continue with {reattach_after_pass()}", flush=True)
+            wait = shlex.join(["etude", "wait", "--experiment", definition.name])
+            print(
+                f"use {wait} to finish submitted work and clean up. "
+                "Otherwise, rentals can stay up until their deadlines.",
+                flush=True,
+            )
+            if result is not None:
+                result.require_eval_delivery()
+                if result.refused or result.failed_training:
+                    return 1
+            return _UNFINISHED
+        if not running:
             assert result is not None
             ids = tuple(item.record.id for item in seen)
             if ids:
@@ -317,6 +340,8 @@ def _follow(
                     or any(each.new or each.running or each.failed for each in result.tournaments)
                 )
             )
+        if passed and result is not None and result.has_results:
+            report.show(seen, final=False)
         while True:
             try:
                 fresh = client.refresh_standing(definition.name)

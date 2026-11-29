@@ -397,14 +397,15 @@ class Scheduler:
         account: Provider,
         ondemand: OnDemand,
         experiment: str,
-        max_usd: Decimal,
         *,
+        max_usd: Decimal | None,
         queued: bool,
     ) -> tuple[str, ...]:
-        """Configure a single rental target as part of claiming its first launch."""
+        """Configure a rental target and enforce its ceiling while claiming a launch."""
         _validate_experiment(experiment)
-        ceiling = ExperimentCeiling(experiment=experiment, max_usd=max_usd, set_at=self._clock())
-        with self._store.configuring_rental(storage, account, ondemand, ceiling):
+        with self._store.configuring_rental(
+            storage, account, ondemand, experiment, max_usd=max_usd, at=self._clock()
+        ):
             launch = self.prepare_launch(runs, rent=ondemand.name)
         return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
 

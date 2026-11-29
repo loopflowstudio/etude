@@ -21,7 +21,7 @@ experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
 report: reports/experiment.html
-experiment: done; $0.31 of $2.00 committed; machines deleted
+experiment: $0.31 of $2.00 committed
 ```
 
 `etude run` takes an experiment file from nothing to a report and stays
@@ -29,6 +29,10 @@ attached while it does. Validate offline with `etude check` and `etude smoke`
 first; `etude launch --smoke` runs the declared tiny `smoke=` config, eval and
 report locally before launching. No smoke rents compute, though your own game
 code can still call paid APIs.
+
+For an `r2://` delivery source, supply `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`
+and `R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` for granting rented machines
+temporary access.
 
 ## Running an experiment
 
@@ -59,9 +63,10 @@ file's own training flags.
   standing keep running, with the re-attach command (including its target flags)
   and `etude cancel --experiment NAME`. A second Ctrl-C exits at once and
   prints `etude wait`. `--detach` (launched targets only) submits the first
-  pass and returns; eval passes and cleanup happen when the printed re-attach
-  command (or `etude wait`) runs, and until then a machine idles to its own
-  deadline. `--timeout SECONDS` bounds the whole invocation (observation,
+  pass and returns. Use the printed `etude run` command to submit further eval
+  passes and clean up, or `etude wait` to finish submitted work and clean up.
+  Otherwise, rentals can stay up until their own deadlines.
+  `--timeout SECONDS` bounds the whole invocation (observation,
   probing, passes and final wait) without cancelling launched work on expiry.
   An in-process training recipe observes the allowance at Etude's stop points.
 - **Exit codes.** `0` everything declared is finished and delivered; `1` a run

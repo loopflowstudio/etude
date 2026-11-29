@@ -895,12 +895,15 @@ class Database:
         storage: Storage,
         account: Provider,
         ondemand: OnDemand,
-        ceiling: ExperimentCeiling,
+        experiment: str,
+        *,
+        max_usd: Decimal | None,
+        at: datetime,
     ) -> Iterator[None]:
         """Store a chosen rental when its launch reserves funds, preserving concurrent edits."""
         with self._together():
-            stored = self.limit(ceiling.experiment)
-            initial_ceiling(ceiling.experiment, ceiling.max_usd, stored)
+            stored = self.limit(experiment)
+            ceiling = initial_ceiling(experiment, max_usd, stored)
             self.add_storage(storage)
             provider = self.find_provider(account.name)
             if provider is None:
@@ -909,7 +912,7 @@ class Database:
                 raise LauncherError(f"provider {account.name!r} has kind {provider.kind}")
             self.add_ondemand(ondemand)
             if stored is None:
-                self.set_limit(ceiling)
+                self.set_limit(ExperimentCeiling(experiment=experiment, max_usd=ceiling, set_at=at))
             yield
 
     def _unnamed(self, name: str) -> None:

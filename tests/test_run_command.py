@@ -1,5 +1,6 @@
 """Exercise the attached command with real declarations, storage and scheduling."""
 
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -96,6 +97,43 @@ def test_run_plays_an_eval_only_file(
     output = capsys.readouterr().out
     assert "1 played" in output
     assert (Path(output.split("report: ")[-1].strip())).is_file()
+
+
+def test_local_run_cannot_detach(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    file = tmp_path / "local.py"
+    file.write_text(FILE)
+    assert main(["run", str(file), "--detach"]) == 2
+    assert "--detach needs --gpu, --rent or --pool" in capsys.readouterr().err
+
+
+def test_configured_detach_submits_once_and_wait_finishes_the_rental(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    file = Path(args[0]).rename(tmp_path / "file with spaces.py")
+    args[0] = str(file)
+    command = ["run", *args, "--experiment", "attached", "--seeds", "2"]
+    assert main([*command, "--detach"]) == 75
+    output = capsys.readouterr().out
+    assert "attached: detached" in output
+    resume = next(line for line in output.splitlines() if line.startswith("continue with "))
+    assert shlex.split(resume.removeprefix("continue with ")) == [
+        "etude",
+        *command,
+    ]
+    assert "etude wait --experiment attached" in output
+    assert "until their deadlines" in output
+    assert "report: " not in output
+    rows = b.scheduler.standing("attached")
+    assert [row.status.phase for row in rows] == ["setting_up", "queued"]
+    assert b.service.creates == 1
+    calls = b.service.calls.copy()
+    assert main([*command, "--detach"]) == 75
+    assert b.service.calls == calls
+    assert len(b.scheduler.standing("attached")) == 2
+    assert main(["wait", "--experiment", "attached"]) == 0
+    assert all(row.status.rental_ended for row in b.scheduler.standing("attached"))
+    assert len(b.scheduler.standing("attached")) == 2
 
 
 @pytest.mark.parametrize("attached", [True, False], ids=["run", "launch-wait"])
@@ -349,13 +387,26 @@ def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
     assert automatic.service.creates == 0
 
 
+@pytest.mark.parametrize("detach", [False, True], ids=["attached", "detached"])
 def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
     automatic: _Automatic,
     capsys: pytest.CaptureFixture[str],
+    detach: bool,
 ) -> None:
-    assert main([*automatic.args, "--max-usd", "2"]) == 0
+    first = [*automatic.args, "--max-usd", "2"]
+    if detach:
+        assert main([*first, "--detach"]) == 75
+        output = capsys.readouterr().out
+        assert f"etude {' '.join(automatic.args)} --source s3://bucket/prefix" in output
+        assert "--max-usd" not in output
+        (item,) = client.standing("automatic")
+        assert item.status.phase == "setting_up"
+        assert main(automatic.args) == 0
+        output += capsys.readouterr().out
+    else:
+        assert main(first) == 0
+        output = capsys.readouterr().out
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
-    output = capsys.readouterr().out
     assert "renting from ec2 at $0.39/hour; records in s3://bucket/prefix" in output
     assert "automatic/base@0 | log of " in output
     assert "report: " in output
@@ -379,6 +430,7 @@ def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
     calls = automatic.service.calls.copy()
     automatic.offers.clear()
     assert main(automatic.args) == 0
+    assert main([*automatic.args, "--detach"]) == 0
     assert automatic.offers == []
     assert automatic.service.calls == calls
     assert main([*automatic.args, "--max-usd", "3"]) == 1
@@ -423,6 +475,40 @@ def test_gpu_needs_an_initial_limit_before_probing_or_creating(
     assert "new, not queued: limit $0.50" in capsys.readouterr().out
     assert not launcher_file(automatic.home).exists()
     assert automatic.offers == []
+
+
+def test_gpu_reattachment_checks_the_ceiling_again_when_reserving(
+    automatic: _Automatic,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert main([*automatic.args, "--max-usd", "2"]) == 0
+    scheduler = client.default()
+    capsys.readouterr()
+
+    def after_limit_removal() -> Scheduler:
+        scheduler.unset_limit("automatic")
+        return scheduler
+
+    monkeypatch.setattr(client, "writable", after_limit_removal)
+    assert main([*automatic.args, "--seeds", "2"]) == 1
+    assert "renting with --gpu requires a spending limit" in capsys.readouterr().err
+    assert [row.record.id for row in scheduler.standing("automatic")] == ["automatic/base@0"]
+    assert scheduler.limit("automatic") is None
+    assert automatic.service.creates == 1
+
+
+def test_detach_reports_a_spending_refusal_when_some_work_was_submitted(
+    automatic: _Automatic,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main([*automatic.args, "--detach", "--seeds", "2", "--max-usd", "1"]) == 1
+    output = capsys.readouterr().out
+    assert "automatic/base@1  new, not queued: limit" in output
+    assert "continue with etude run" in output
+    (item,) = client.standing("automatic")
+    assert item.record.id == "automatic/base@0"
+    assert not item.status.done
 
 
 def test_a_first_limit_command_initializes_but_a_read_does_not(

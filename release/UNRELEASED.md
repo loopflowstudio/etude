@@ -29,7 +29,8 @@ the same loop against hand-configured targets.
 - **Stopping and exit codes.** Ctrl-C cancels only runs submitted by the
   current invocation and waits for their machines to be deleted; standing work
   is left running with the re-attach command. `--detach` returns after the
-  first pass; `--timeout SECONDS` bounds the whole invocation without
+  first pass on a launched target and prints how to resume eval passes and
+  cleanup. `--timeout SECONDS` bounds the whole invocation without
   cancelling. Exit status `75` marks work still remaining (local saved stop,
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
 - **Initial spending limit on `run`.** `--gpu` requires an experiment spending

@@ -1,7 +1,7 @@
 # Your first experiment
 
 This guide takes an author from a local training/eval prototype to the same
-experiment on one rented machine.
+experiment on rented GPUs.
 
 From this repository checkout, run:
 
@@ -48,7 +48,7 @@ that seed into config, engine and player streams. The prototype's `load`
 returns a deterministic list-in/list-out function; `build` supplies the
 baseline. See [evaluation](evaluation.md) for wrappers and model libraries.
 
-## Put the same file on one rental
+## Rent a GPU for the same file
 
 Export your bucket URI in `ETUDE_SOURCE` and inject a provider key (for example
 `RUNPOD_API_KEY`, `VAST_API_KEY`, or `AWS_*`) and bucket credentials through
@@ -73,7 +73,7 @@ prototype/coin@0  finished
 eval prediction: 8 new, 0 running, 0 failed, queued prototype/evals-a1b2c3d4e5f6
 ...
 report: reports/prototype.html
-prototype: done; $0.14 of $2.00 committed; machines deleted
+prototype: $0.14 of $2.00 committed
 ```
 
 `etude run --gpu L4` checks each provider whose key is in the environment,

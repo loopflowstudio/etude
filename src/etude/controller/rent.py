@@ -137,8 +137,7 @@ class AutomaticRental:
         queued: bool,
     ) -> tuple[str, ...]:
         remaining()
-        stored_limit = client.limit(experiment)
-        ceiling = initial_ceiling(experiment, self.max_usd, stored_limit)
+        initial_ceiling(experiment, self.max_usd, client.limit(experiment))
         if self._bound is not None:
             rental = self._bound
             offer = None
@@ -155,19 +154,15 @@ class AutomaticRental:
                 f"records in {self.storage.uri}",
                 flush=True,
             )
-        if offer is not None or stored_limit is None:
-            submitted = scheduler.submit_rental(
-                runs,
-                self.storage,
-                rental.account,
-                rental.ondemand,
-                experiment,
-                ceiling,
-                queued=queued,
-            )
-        else:
-            submit = scheduler.queue if queued else scheduler.launch
-            submitted = submit(runs, rent=rental.ondemand.name)
+        submitted = scheduler.submit_rental(
+            runs,
+            self.storage,
+            rental.account,
+            rental.ondemand,
+            experiment,
+            max_usd=self.max_usd,
+            queued=queued,
+        )
         self._bound = _RentalSetup(rental.account, rental.ondemand, stored=True)
         return submitted
 
