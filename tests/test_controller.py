@@ -114,7 +114,9 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     replacement = b"replacement games"
     source.put("packs/player@0/out/packs/0001.pack", replacement)
     with pytest.raises(EtudeError, match="input_undelivered"):
-        _place_inputs(consumer.launch.spec.inputs, tmp_path / "refused", tmp_path / "artifacts")
+        _place_inputs(
+            consumer.launch.spec.inputs, tmp_path / "refused", tmp_path / "artifacts", source.root
+        )
     # Inject the worker's delivery failure into the scheduler's controlled records.
     b.store.fail_before_start(attempt, "input_undelivered", b.clock())
     failed = b.scheduler.read(consumer.id)
@@ -158,7 +160,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     assert (given.sha256, given.size_bytes) == (sha256(replacement).hexdigest(), len(replacement))
     assert (measured.listings, measured.requests) == (1, 4)
     assert not any("/out/" in key for key in measured.got)
-    _place_inputs((given,), tmp_path / "resumed", tmp_path / "artifacts")
+    _place_inputs((given,), tmp_path / "resumed", tmp_path / "artifacts", source.root)
     assert (tmp_path / "resumed/source/packs/0001.pack").read_bytes() == replacement
 
 

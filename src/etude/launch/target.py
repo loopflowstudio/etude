@@ -9,13 +9,12 @@ from etude.home import home
 from etude.launch import client
 from etude.launch.database import launcher_file
 from etude.launch.records import ExperimentLimit, OnDemand, Quote
+from etude.launch.records import Storage as BucketLocation
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.server import read_limit, retained_scheduler, selected
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import require_grant_credentials
-from etude.launch.storage.source import Source, resolve_source
 from etude.spec import RunRequest
-from etude.storage import default_root
 
 
 class LaunchTarget(Protocol):
@@ -41,6 +40,38 @@ class ConfiguredTarget:
 
     def preview(self, runs: list[RunRequest]) -> Quote:
         return client.quote(runs, self.pool, rent=self.rent, refresh=self.refresh_quote)
+
+    def delivery_storage(self, *, explicit: bool) -> BucketLocation | None:
+        """Find the local target's delivery bucket when no explicit source is given."""
+        if selected():
+            if not explicit:
+                raise LauncherError("a server launch needs --source")
+            return None
+        if not launcher_file(home()).exists():
+            if self.rent is not None:
+                raise LauncherError(f"no on-demand {self.rent!r}")
+            if self.pool not in (None, "local"):
+                raise LauncherError(f"no pool {self.pool!r}")
+            return None
+        if explicit and self.rent is None:
+            return None
+        scheduler = client.default()
+        pool, rent = self.pool, self.rent
+        if pool is None and rent is None:
+            default = scheduler.default_target()
+            pool, rent = default.pool, default.rent
+        names: set[str | None] = set()
+        if rent is not None:
+            names.add(_ondemand(scheduler, rent).storage)
+        if explicit:
+            return None
+        if pool is not None:
+            names.update(machine.storage for machine in scheduler.machines(pool))
+        storages = {storage.name: storage for storage in scheduler.storages()}
+        by_uri = {storages[name].uri: storages[name] for name in sorted(n for n in names if n)}
+        if len(by_uri) + (None in names) > 1:
+            raise LauncherError("target has several storages; give --source")
+        return next(iter(by_uri.values()), None)
 
     def submit(self, runs: list[RunRequest], experiment: str, *, queued: bool) -> tuple[str, ...]:
         prepared = runs
@@ -70,40 +101,6 @@ class ConfiguredTarget:
                     storage = next(s for s in scheduler.storages() if s.name == ondemand.storage)
                     require_grant_credentials(storage)
                     return
-
-
-def source_for(target: ConfiguredTarget, source: str | None) -> Source:
-    """Find the target's delivery storage unless a source is supplied."""
-    explicit = resolve_source(source) if source is not None else None
-    if selected():
-        if explicit is None:
-            raise LauncherError("a server launch needs --source")
-        return explicit
-    if not launcher_file(home()).exists():
-        if target.rent is not None:
-            raise LauncherError(f"no on-demand {target.rent!r}")
-        if target.pool not in (None, "local"):
-            raise LauncherError(f"no pool {target.pool!r}")
-        return explicit if explicit is not None else default_root()
-    if explicit is not None and target.rent is None:
-        return explicit
-    scheduler = client.default()
-    pool, rent = target.pool, target.rent
-    if pool is None and rent is None:
-        default = scheduler.default_target()
-        pool, rent = default.pool, default.rent
-    names: set[str | None] = set()
-    if rent is not None:
-        names.add(_ondemand(scheduler, rent).storage)
-    if explicit is not None:
-        return explicit
-    if pool is not None:
-        names.update(machine.storage for machine in scheduler.machines(pool))
-    storages = {storage.name: storage for storage in scheduler.storages()}
-    by_uri = {storages[name].uri: storages[name] for name in sorted(n for n in names if n)}
-    if len(by_uri) + (None in names) > 1:
-        raise LauncherError("target has several storages; give --source")
-    return next(iter(by_uri.values())) if by_uri else default_root()
 
 
 def _ondemand(scheduler: Scheduler, name: str) -> OnDemand:

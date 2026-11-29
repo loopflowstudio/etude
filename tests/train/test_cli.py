@@ -127,6 +127,16 @@ def test_checkpoints_are_listed_at_their_storage_address_while_the_run_goes_on(
     run.finish()
 
 
+def test_explicit_tracking_path_bypasses_an_unreadable_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+    launcher_file(tmp_path).write_text("unreadable launcher fixture")
+    assert main(["checkpoints", "--source", "./records"]) == 1
+    assert "no runs in ./records" in capsys.readouterr().err
+
+
 def test_checkpoints_default_to_this_computers_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

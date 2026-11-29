@@ -150,6 +150,9 @@ def _training_command(
         "until",
         "job",
         "seed",
+        "config",
+        "seconds",
+        "json",
     }
 
     def options(**kwargs: object) -> dict[str, object]:
@@ -161,7 +164,7 @@ def _training_command(
             continue
         if name in reserved or "no_" + name in reserved:
             raise LauncherError(
-                f"{path.name}: training_jobs() parameter {name!r} clashes with launcher option --{name.replace('_', '-')}",
+                f"{path.name}: training_jobs() parameter {name!r} clashes with Etude option --{name.replace('_', '-')}",
                 fix=f"rename the parameter to train_{name}",
                 at=function,
             )

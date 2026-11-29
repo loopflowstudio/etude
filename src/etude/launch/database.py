@@ -33,6 +33,7 @@ from uuid import uuid4
 
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError
+from etude.home import LAUNCHER_DATABASE
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.logging import bounded
 from etude.launch.provenance import frontier
@@ -309,7 +310,7 @@ def _body(record: type[Record], row: sqlite3.Row) -> Record:
 
 def launcher_file(home: Path) -> Path:
     """The single operational launcher file shared by compatible clients."""
-    return home / "launcher.sqlite"
+    return home / LAUNCHER_DATABASE
 
 
 def _iso(at: datetime | None) -> str | None:

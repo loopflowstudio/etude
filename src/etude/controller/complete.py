@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import webbrowser
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
@@ -25,6 +25,7 @@ from etude.controller.advance import Pass, advance
 from etude.controller.declarations import require_training_options
 from etude.controller.experiment import Experiment, read_experiment, require_jobs
 from etude.controller.local import train, training_source
+from etude.controller.source import open_source, resolve_source, source_for
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, explain, sanitize
 from etude.launch import client
@@ -34,10 +35,9 @@ from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import Standing
 from etude.launch.rental import AutomaticRental
-from etude.launch.scheduler.loop import Pacer, _pace_state
+from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.server import selected
-from etude.launch.storage.source import open_source, resolve_source
-from etude.launch.target import ConfiguredTarget, source_for
+from etude.launch.target import ConfiguredTarget
 from etude.page import Page, Pages, render, target, write
 from etude.storage import DirectoryStorage, Storage
 from etude.storage_timeout import StorageUnavailable
@@ -170,7 +170,8 @@ def complete(
                 retry_failed=retry_failed,
                 scoped=scoped,
                 source_option=source,
-                reattach_after_pass=reattach if detach else None,
+                reattach=reattach(),
+                detach=detach,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         if timeout is None:
@@ -245,7 +246,8 @@ def _follow(
     retry_failed: bool,
     scoped: bool,
     source_option: str | None,
-    reattach_after_pass: Callable[[], str] | None,
+    reattach: str,
+    detach: bool,
 ) -> int:
     pacer = Pacer()
     stream = _RunStream()
@@ -282,9 +284,9 @@ def _follow(
                 submitted_now = bool(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
         running = bool(active or submitted_now)
-        if reattach_after_pass is not None and (running or finishing):
+        if detach and (running or finishing):
             print(f"{definition.name}: detached", flush=True)
-            print(f"continue with {reattach_after_pass()}", flush=True)
+            print(f"continue with {reattach}", flush=True)
             wait = shlex.join(["etude", "wait", "--experiment", definition.name])
             print(
                 f"use {wait} to finish submitted work and clean up. "
@@ -305,11 +307,20 @@ def _follow(
             records = {item.record.id: item.record.launch for item in seen}
             for request in result.failed_training:
                 launch = records.get(request.id) if request.id is not None else None
-                pool = launch.pool if launch is not None else None
-                rent = launch.rent if launch is not None else None
+                if launch is not None:
+                    pool, rent = launch.pool, launch.rent
+                elif isinstance(target, ConfiguredTarget):
+                    pool, rent = target.pool, target.rent
+                else:
+                    pool, rent = None, "NAME"
+                    print("Replace --rent NAME with the target originally used for this run.")
+                if launch is None:
+                    print(f"Resume {request.id} on the launcher that holds its run record.")
                 # The recorded automatic rental already selects its bucket and region.
                 resume_source = (
-                    None if isinstance(target, AutomaticRental) and rent else source_option
+                    None
+                    if isinstance(target, AutomaticRental) and rent is not None
+                    else source_option
                 )
                 flags = (
                     *(("--pool", pool) if pool is not None else ()),
@@ -324,6 +335,12 @@ def _follow(
                     "--resume",
                 )
                 print(shlex.join(["etude", "launch", str(file), *flags, *given]))
+            if result.failed_training:
+                print(
+                    "After etude launch returns from submission, run the following command to "
+                    "finish eval, write the report and clean up."
+                )
+                print(reattach, flush=True)
             report.show(seen, final=True)
             if limit := client.limit(definition.name):
                 print(f"{definition.name}: {limit.format_committed(show_limit=True)}", flush=True)
@@ -390,7 +407,7 @@ def _active(seen: Sequence[Standing]) -> tuple[Standing, ...]:
 
 
 def _pause(pacer: Pacer, active: Sequence[Standing]) -> None:
-    delay = pacer.delay(_pace_state([item.status for item in active], ()))
+    delay = pacer.delay(pace_state([item.status for item in active], ()))
     time.sleep(remaining(delay) or 0.0)
 
 

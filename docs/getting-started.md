@@ -31,9 +31,10 @@ The file defines `training_jobs()` (training config and independent run seeds),
 (the displayed score). The actual work lives in `train(config)`,
 `play(match, agents)`, `load(checkpoint)` and `build(player, leaves)`.
 
-`etude run` calls training, reads its saved checkpoints to call play, and
-writes the report (or run `etude train`, `etude eval` and `etude report` one
-at a time). Run it again to skip completed runs and delivered matches.
+`etude run` trains each stage declared by `training_jobs(state)`, plays
+matches from the saved checkpoints and writes the report. To run the steps
+one at a time, use `etude train`, `etude eval` and `etude report`. Run
+`etude run` again to skip completed runs and delivered matches.
 Increase the seating's `games` to add seed indices without replaying its
 prefix. To keep the local training records, eval results and report together
 in a directory you choose, pass `--source DIR`.

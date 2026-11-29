@@ -371,7 +371,7 @@ def test_launch_makes_machines_that_start_themselves(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.launch.target.source_for",
+        "etude.controller.source.source_for",
         lambda target, source: source or str(tmp_path / "track"),
     )
     monkeypatch.setattr(
@@ -407,10 +407,6 @@ def test_explicit_rent_uses_the_same_startup_rule(
     b = bench(tmp_path)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.target.source_for",
-        lambda target, source: source or str(tmp_path / "track"),
-    )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )

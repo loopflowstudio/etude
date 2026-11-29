@@ -24,7 +24,6 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from etude.errors import LauncherError
-from etude.stopping import Stopped
 
 
 class Function(BaseModel):
@@ -111,6 +110,8 @@ def changed_config(kind: type[BaseModel], changes: str, *, stored: str | None = 
 def main() -> None:
     # The call command owns its parser. Game processes only import Function.
     import typer  # noqa: PLC0415
+
+    from etude.stopping import Stopped  # noqa: PLC0415
 
     app = typer.Typer(add_completion=False, pretty_exceptions_enable=False, rich_markup_mode=None)
 

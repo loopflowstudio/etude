@@ -270,7 +270,7 @@ def test_cli_selects_the_stored_job_and_seed_from_hand_built_requests(
     monkeypatch.setattr("etude.launch.cli.default", lambda: b.scheduler)
     monkeypatch.setattr("etude.launch.client.default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.launch.target.source_for",
+        "etude.controller.source.source_for",
         lambda target, source: source or str(tmp_path / "track"),
     )
     monkeypatch.setattr(

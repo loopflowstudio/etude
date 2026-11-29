@@ -494,10 +494,6 @@ def test_continuation_moves_between_local_and_remote_disk(
     monkeypatch.setattr("etude.launch.cli.default", lambda: scheduler)
     monkeypatch.setattr("etude.launch.client.default", lambda: scheduler)
     monkeypatch.setattr(
-        "etude.launch.target.source_for",
-        lambda target, source: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: scheduler.standing(experiment)
     )
     monkeypatch.setattr("etude.launch.client._client", lambda: scheduler)
@@ -1342,7 +1338,7 @@ def test_ssh_launch_full_disk_failover_and_solo_refusal_cli(
         "etude.launch.client.standing", lambda experiment: scheduler.standing(experiment)
     )
     monkeypatch.setattr(
-        "etude.launch.target.source_for",
+        "etude.controller.source.source_for",
         lambda target, source: source or str(tmp_path / "track"),
     )
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))

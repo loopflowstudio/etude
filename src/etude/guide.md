@@ -67,7 +67,8 @@ uv run etude wait
   `state: ExperimentState`), `eval_jobs(state: ExperimentState)` and optionally
   `report() -> Report`. A plain file with only `train(config)` is a local
   recipe for `etude run` (or `etude train`). A file with only `report()` can be used with
-  `etude report`.
+  `etude report`. `etude train FILE --help` shows the file's training options.
+  Etude reserves `config`, `seconds` and `json` for `train` itself.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an

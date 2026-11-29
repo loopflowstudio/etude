@@ -35,14 +35,13 @@ from etude.controller.declarations import (
     select_runs,
 )
 from etude.controller.experiment import Experiment, read_experiment
+from etude.controller.source import Source, open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import load_job_function
-from etude.launch.records import Storage as BucketLocation
-from etude.launch.storage.source import Source, open_directory
 from etude.records import RunRecord
 from etude.run import RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
@@ -58,7 +57,7 @@ def training_source(source: Source) -> DirectoryStorage:
     if (directory := open_directory(source)) is not None:
         return DirectoryStorage(directory.root.resolve())
     detail = "local training needs a directory"
-    if isinstance(source, BucketLocation):
+    if source is not None and not isinstance(source, (str, Path)):
         detail += f"; {source.name!r} names a stored bucket. For a local path, use ./{source.name}"
     raise BadParameter(detail, param_hint="--source")
 
@@ -80,6 +79,7 @@ def train(
 ) -> int:
     """Train the selected jobs' seeds here, stopping the selection after a saved stop.
 
+    A complete invocation rereads declarations after each successful training pass.
     Files with only `train(config)` define one job with seed 0. Files with
     `training_jobs()` use exactly the same declarations and addresses as a launch.
     """
@@ -96,87 +96,105 @@ def train(
     label = definition.name
     base = directory if directory is not None else default_root()
     if definition.training is not None:
-        state = observe(base, label, retained=() if complete else None)
-        requests = read_training_jobs(
-            file,
-            given,
-            experiment=experiment,
-            local=True,
-            state=state,
-            function=definition.training,
-        )
-        known = TrainingRuns(state.runs, requested=(r.id for r in requests))
-        requests = select_runs(requests, job=job, seed=seed)
-        with TemporaryDirectory(prefix="etude-inputs-") as folder:
-            prepared: list[_Training | _Finished] = []
-            refusals: list[str] = []
-            failed = False
-            for request in requests:
-                assert request.id is not None  # read_training_jobs addresses every run
-                try:
-                    prior = known.find(request.id, request.job, request.seed)
-                    resume_stopped = complete and prior is not None and prior.state == "stopped"
-                    if (
-                        prior is not None
-                        and job is None
-                        and seed is None
-                        and not resume
-                        and not resume_stopped
-                    ):
-                        print(
-                            f"{request.id}  {prior.state}"
-                            if complete
-                            else format_known_run(request, prior),
-                            file=sys.stderr if json_output else sys.stdout,
-                        )
-                        print_view(prior.address, file=sys.stderr if json_output else sys.stdout)
-                        if complete:
-                            if prior.state in {"running", "failed"}:
-                                if prior.state == "running":
-                                    print("resume only after the previous training process exits")
-                                _show_resume(
-                                    file,
-                                    base,
-                                    label,
-                                    given,
-                                    job=request.job.name,
-                                    seed=request.seed,
-                                )
-                            if prior.state == "running":
-                                return 75
-                            failed |= prior.state != "finished"
+        # Recipes may complete without writing records, so remember addresses tried here.
+        attempted: set[str] = set()
+        while True:
+            remaining()
+            state = observe(base, label, retained=() if complete else None)
+            requests = read_training_jobs(
+                file,
+                given,
+                experiment=experiment,
+                local=True,
+                state=state,
+                function=definition.training,
+            )
+            known = TrainingRuns(state.runs, requested=(r.id for r in requests))
+            if not complete or job is not None or seed is not None:
+                requests = select_runs(requests, job=job, seed=seed)
+            addresses: set[str] = set()
+            with TemporaryDirectory(prefix="etude-inputs-") as folder:
+                prepared: list[_Training | _Finished] = []
+                refusals: list[str] = []
+                failed = False
+                for request in requests:
+                    assert request.id is not None  # read_training_jobs addresses every run
+                    if request.id in attempted:
                         continue
-                    identity = (prior.stored_address if prior else None) or request.id
-                    inputs = Path(folder) / "runs" / request.id
-                    attempt = _prepare(
-                        base,
-                        file,
-                        load_job_function(request.job, current=True),
-                        label=request.job.experiment or label,  # a job may name its own
-                        identity=identity,
-                        job=request.job.name,
-                        initial=request.job.config,
-                        config=config,
-                        seed=request.seed,
-                        resume=resume or resume_stopped,
-                        until=until or request.job.until,
-                        seconds=seconds,
-                        known=prior is not None,
-                        environment=request.job.environment,
-                        inputs_directory=inputs,
-                    )
-                    if isinstance(attempt, _Training):
-                        _place_inputs(request.job.inputs, inputs, Path(folder) / "artifacts", base)
-                    prepared.append(attempt)
-                except (EtudeError, LauncherError, ValueError, TypeError) as error:
-                    if len(requests) == 1:
-                        raise
-                    refusals.append(f"{request.id}: {error}")
-            if refusals:
-                raise EtudeError("selection_refused", detail="\n".join(refusals))
-            return _train_each(
-                prepared, given=given, json_output=json_output, complete=complete
-            ) or int(failed)
+                    try:
+                        prior = known.find(request.id, request.job, request.seed)
+                        resume_stopped = complete and prior is not None and prior.state == "stopped"
+                        if (
+                            prior is not None
+                            and job is None
+                            and seed is None
+                            and not resume
+                            and not resume_stopped
+                        ):
+                            print(
+                                f"{request.id}  {prior.state}"
+                                if complete
+                                else format_known_run(request, prior),
+                                file=sys.stderr if json_output else sys.stdout,
+                            )
+                            print_view(
+                                prior.address, file=sys.stderr if json_output else sys.stdout
+                            )
+                            if complete:
+                                if prior.state in {"running", "failed"}:
+                                    if prior.state == "running":
+                                        print(
+                                            "resume only after the previous training process exits"
+                                        )
+                                    _show_resume(
+                                        file,
+                                        base,
+                                        label,
+                                        given,
+                                        job=request.job.name,
+                                        seed=request.seed,
+                                    )
+                                if prior.state == "running":
+                                    return 75
+                                failed |= prior.state != "finished"
+                            continue
+                        identity = (prior.stored_address if prior else None) or request.id
+                        inputs = Path(folder) / "runs" / request.id
+                        attempt = _prepare(
+                            base,
+                            file,
+                            load_job_function(request.job, current=True),
+                            label=request.job.experiment or label,  # a job may name its own
+                            identity=identity,
+                            job=request.job.name,
+                            initial=request.job.config,
+                            config=config,
+                            seed=request.seed,
+                            resume=resume or resume_stopped,
+                            until=until or request.job.until,
+                            seconds=seconds,
+                            known=prior is not None,
+                            environment=request.job.environment,
+                            inputs_directory=inputs,
+                        )
+                        if isinstance(attempt, _Training):
+                            _place_inputs(
+                                request.job.inputs, inputs, Path(folder) / "artifacts", base
+                            )
+                        prepared.append(attempt)
+                        addresses.add(request.id)
+                    except (EtudeError, LauncherError, ValueError, TypeError) as error:
+                        if len(requests) == 1:
+                            raise
+                        refusals.append(f"{request.id}: {error}")
+                if refusals:
+                    raise EtudeError("selection_refused", detail="\n".join(refusals))
+                status = _train_each(
+                    prepared, given=given, json_output=json_output, complete=complete
+                ) or int(failed)
+            if status or not complete or not prepared:
+                return status
+            attempted.update(addresses)
     if job not in (None, file.stem) or seed not in (None, 0):
         raise ValueError(
             "select the file's sole job and seed 0; define training_jobs() for other jobs or seeds"
@@ -246,9 +264,7 @@ def _show_resume(
         command.extend(("--job", job))
     if seed is not None:
         command.extend(("--seed", str(seed)))
-    if given:
-        # Preserve authored flags even when their names overlap train's own options.
-        command.extend(("--", *given))
+    command.extend(given)
     print(sanitize(shlex.join(command)), flush=True)
 
 

@@ -177,7 +177,8 @@ class Pacer:
         return self._interval
 
 
-def _pace_state(statuses: Sequence[Status], ending: Sequence[Session]) -> _PaceState:
+def pace_state(statuses: Sequence[Status], ending: Sequence[Session]) -> _PaceState:
+    """Summarize placement and cleanup changes that affect the next poll."""
     return _PaceState(
         runs=tuple(
             (status.run, status.phase, status.outcome, status.attempt, status.machine)
@@ -1403,7 +1404,7 @@ class Scheduler:
 
     def _pace_snapshot(self, runs: Sequence[str] = ()) -> _PaceState:
         active = [self.read(run) for run in runs] if runs else self._unfinished_statuses()
-        return _pace_state(active, self._store.finishing_sessions(runs))
+        return pace_state(active, self._store.finishing_sessions(runs))
 
     def wait(
         self, *runs: str, every: float | None = None, timeout: float | None = None
@@ -1434,7 +1435,7 @@ class Scheduler:
                         "machines still finishing: " + ", ".join(s.machine for s in ending)
                     )
                 raise TimeoutError("runs still running: " + ", ".join(runs))
-            delay = pacer.delay(_pace_state(active, ending) if every is None else None)
+            delay = pacer.delay(pace_state(active, ending) if every is None else None)
             if give_up is not None:
                 delay = min(delay, max(0.0, (give_up - self._clock()).total_seconds()))
             self._sleep(remaining(delay) or 0.0)

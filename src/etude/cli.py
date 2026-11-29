@@ -79,7 +79,7 @@ def check_experiment(
     if source is not None:
         import shlex
 
-        from etude.launch.storage.source import open_directory, resolve_source
+        from etude.controller.source import open_directory, resolve_source
 
         storage = open_directory(resolve_source(source))
         if storage is None:
@@ -127,13 +127,17 @@ def _guide_commands(group: TyperGroup, prefix: str) -> Iterator[str]:
             yield from _guide_commands(subgroup, path)
 
 
-@app.command("train", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(
+    "train",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    add_help_option=False,
+)
 @kind(Kind.wait)
 def train_recipe(
     ctx: typer.Context,
     file: Annotated[
-        Path, typer.Argument(help="a Python file defining train(config) or training_jobs()")
-    ],
+        Path | None, typer.Argument(help="a Python file defining train(config) or training_jobs()")
+    ] = None,
     config: Annotated[
         str | None, typer.Option(help="JSON config fields; omitted on resume keeps stored config")
     ] = None,
@@ -149,12 +153,18 @@ def train_recipe(
         float | None, typer.Option(help="execution allowance before a saved stop")
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="print a JSON result")] = False,
+    help: FileHelp = False,
 ) -> None:
     """Train a recipe on this computer; 0 finished, 75 stopped, other failed."""
-    file = _experiment_file(ctx, file)
+    file = _experiment_file(ctx, file, help)
     # Entry points load only the command being run.
+    if help:
+        from etude.controller.declarations import show_training_options
+
+        show_training_options(file)
+        return
     from etude.controller.local import train, training_source
-    from etude.launch.storage.source import resolve_source
+    from etude.controller.source import resolve_source
     from etude.spec import Until
 
     target = Until.model_validate(until) if until is not None else None
@@ -215,8 +225,8 @@ def _submit(
     from etude.controller.advance import advance
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
-    from etude.launch.storage.source import open_source
-    from etude.launch.target import ConfiguredTarget, source_for
+    from etude.controller.source import open_source, source_for
+    from etude.launch.target import ConfiguredTarget
     from etude.spec import Until
 
     definition = read_experiment(file, experiment=experiment)
@@ -460,7 +470,7 @@ def smoke_experiment(
 
     from etude.controller.declarations import show_training_options
     from etude.controller.smoke import STEPS, Step, smoke_file
-    from etude.launch.storage.source import open_source, resolve_source
+    from etude.controller.source import open_source, resolve_source
 
     steps = step or list(STEPS)
     unknown = sorted(set(steps) - set(STEPS))
@@ -490,7 +500,7 @@ def view(
 ) -> None:
     """Serve live run charts and experiment reports from the selected source."""
     # This command alone loads the live index and HTTP server.
-    from etude.launch.storage.source import open_source, resolve_source
+    from etude.controller.source import open_source, resolve_source
     from etude.view import serve
 
     storage = open_source(resolve_source(source))
@@ -536,7 +546,7 @@ def report(
     import time
     import webbrowser
 
-    from etude.launch.storage.source import open_source, resolve_source
+    from etude.controller.source import open_source, resolve_source
     from etude.page import Page, Pages, index, render, render_index, target, write
 
     if experiment is not None and path.is_dir():
@@ -611,7 +621,7 @@ def eval_experiment(
 
     from etude.controller.advance import advance
     from etude.controller.experiment import read_experiment, require_eval
-    from etude.launch.storage.source import open_source, resolve_source
+    from etude.controller.source import open_source, resolve_source
 
     definition = read_experiment(file, experiment=experiment)
     require_eval(definition)
@@ -641,8 +651,8 @@ def convert_eval(
     experiment: ExperimentOption = None,
 ) -> None:
     """Write blocks holding an eval run's per-file records, beside them; nothing is deleted."""
+    from etude.controller.source import open_source, resolve_source
     from etude.eval.convert import convert
-    from etude.launch.storage.source import open_source, resolve_source
 
     done = convert(run, open_source(resolve_source(source)), experiment=experiment)
     print(
@@ -661,8 +671,8 @@ def delete_eval_files(
     experiment: ExperimentOption = None,
 ) -> None:
     """Delete an eval run's per-file records that its blocks in SOURCE replace; refuses before."""
+    from etude.controller.source import open_source, resolve_source
     from etude.eval.convert import delete_files
-    from etude.launch.storage.source import open_source, resolve_source
 
     removed = delete_files(run, open_source(resolve_source(source)), experiment=experiment)
     print(f"{run}: deleted {removed} files")
@@ -702,10 +712,10 @@ def continue_run(
     from contextlib import ExitStack
 
     from etude.carriage import put_back
+    from etude.controller.source import open_source, resolve_source
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
-    from etude.launch.storage.source import open_source, resolve_source
     from etude.run import RunListing
     from etude.storage import DirectoryStorage
     from etude.view_link import print_view

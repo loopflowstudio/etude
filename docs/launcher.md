@@ -53,8 +53,11 @@ file's own training flags.
   it writes the report and exits `0` with no provider call. If runs are already
   standing, it re-attaches and follows them without probing or renting.
 - **Choose a records directory for local work.** `--source DIR` puts training,
-  eval and the report in that directory. If one seed fails, the command
-  finishes the other seeds and runs the evals it can, then exits `1`.
+  eval and the report in that directory. Local `run` rereads
+  `training_jobs(state)` after each successful training pass, so stages that
+  depend on earlier results finish in the same invocation. If one seed fails,
+  the command finishes the other seeds in that pass and runs the evals it can,
+  then exits `1`.
   A saved stop ends the pass before the next seed. Repeat the command to
   resume the stopped seed and finish the pass. A failed or possibly live
   seed prints an explicit `etude train FILE --resume --source DIR` command
@@ -90,7 +93,9 @@ file's own training flags.
   `--timeout`, `--detach`, or Ctrl-C on re-attached work). A failed launched
   training run prints `etude launch`'s `--job/--seed/--resume` hint with its
   target and experiment label. Automatic rentals recover from the recorded
-  target's bucket and region.
+  target's bucket and region. Resume on the launcher that holds the run record.
+  `etude launch` returns after submission. Follow it with the printed
+  `etude run` command to finish eval, write the report and clean up.
   A failed eval pass prints `--retry-failed`.
 
 ## Typed jobs

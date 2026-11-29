@@ -102,6 +102,72 @@ def test_run_plays_an_eval_only_file(
     assert (Path(output.split("report: ")[-1].strip())).is_file()
 
 
+def test_local_run_completes_a_stage_declared_after_its_inputs_are_saved(tmp_path: Path) -> None:
+    file = tmp_path / "local_stages.py"
+    file.write_text("""from pydantic import BaseModel
+
+from etude.jobs import ExperimentState, TrainingJob
+from etude.train.tracking import track
+
+
+class Config(BaseModel):
+    learns: bool = False
+
+
+def train(config: Config) -> None:
+    with track(config=config) as run:
+        run.log({"loss": 0.25}, updates=1)
+        if config.learns:
+            (run.out / "learned.pack").write_bytes(run.input("start").read_bytes())
+        else:
+            packs = run.out / "first.pack"
+            packs.write_bytes(b"games")
+            run.checkpoint(packs, updates=1)
+
+
+def training_jobs(state: ExperimentState) -> list[TrainingJob[Config]]:
+    player = TrainingJob(name="player", train=train, config=Config())
+    if any(run.launch == "belief" and run.state == "finished" for run in state.runs):
+        return []
+    for run in state.runs:
+        if run.launch == "player" and run.final is not None:
+            return [player, TrainingJob(name="belief", train=train, config=Config(learns=True),
+                                        start=run.final)]
+    return [player]
+""")
+    records = tmp_path / "records"
+    args = ["run", str(file), "--source", str(records)]
+    assert main(args) == 0
+    assert (records / "local_stages/belief@0/out/learned.pack").read_bytes() == b"games"
+    assert (records / "reports/local_stages.html").is_file()
+    assert main(args) == 0
+
+
+def test_local_run_does_not_repeat_a_recipe_without_tracking(tmp_path: Path) -> None:
+    file = tmp_path / "untracked_recipe.py"
+    file.write_text("""from pathlib import Path
+
+from pydantic import BaseModel
+
+from etude.jobs import TrainingJob
+
+
+class Config(BaseModel):
+    pass
+
+
+def train(config: Config) -> None:
+    with Path(__file__).with_suffix(".done").open("x"):
+        pass
+
+
+def training_jobs() -> list[TrainingJob[Config]]:
+    return [TrainingJob(name="once", train=train, config=Config())]
+""")
+    assert main(["run", str(file), "--source", str(tmp_path / "records")]) == 0
+    assert file.with_suffix(".done").is_file()
+
+
 def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -193,8 +259,8 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     file.write_text(
         "import os\n"
         + prototype.read_text()
-        .replace("def training_jobs()", "def training_jobs(*, config: int)")
-        .replace("seeds=(0,)", "seeds=tuple(range(config))")
+        .replace("def training_jobs()", "def training_jobs(*, seeds: int)")
+        .replace("seeds=(0,)", "seeds=tuple(range(seeds))")
         .replace(
             "            run.save()",
             """            run.save()
@@ -203,7 +269,7 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
         )
     )
     records = tmp_path / "records with spaces"
-    args = ["run", str(file), "--source", str(records), "--config", "2"]
+    args = ["run", str(file), "--source", str(records), "--seeds", "2"]
     assert main(args) == 1
     first = capsys.readouterr()
     assert "fixture training failed" in first.err and "4 played" in first.out
@@ -211,7 +277,9 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     out = capsys.readouterr().out
     assert "local_retry/coin@0  failed" in out
     (resume,) = [line for line in out.splitlines() if line.startswith("etude train ")]
-    assert main(shlex.split(resume)[1:]) == 0
+    resume_args = shlex.split(resume)[1:]
+    assert "--" not in resume_args and resume_args[-2:] == ["--seeds", "2"]
+    assert main(resume_args) == 0
     assert main(args) == 0
     assert "4 played" in capsys.readouterr().out
 
@@ -589,6 +657,45 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
         "--resume",
         "--seeds",
         "1",
+    ]
+    assert "After etude launch returns from submission" in output
+    (follow,) = [line for line in output.splitlines() if line.startswith("etude run ")]
+    assert shlex.split(follow) == ["etude", "run", *args, "--experiment", "study", "--seeds", "1"]
+
+
+def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    (stored,) = b.scheduler.storages()
+    records = DirectoryStorage(tmp_path / "delivery")
+    sources = {(stored.uri, None): records}
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri", lambda uri, *, region=None: sources[uri, region]
+    )
+    args[-1] = stored.uri
+    with (
+        pytest.raises(RuntimeError, match="failed on the original launcher"),
+        open_run(experiment="attached", run="base@0", job="base", seed=0, directory=records.root),
+    ):
+        raise RuntimeError("failed on the original launcher")
+    assert main(["run", *args]) == 1
+    assert b.scheduler.standing("attached") == ()
+    assert b.service.creates == 0
+    output = capsys.readouterr().out
+    assert "Resume attached/base@0 on the launcher that holds its run record" in output
+    (resume,) = [line for line in output.splitlines() if line.startswith("etude launch ")]
+    assert shlex.split(resume) == [
+        "etude",
+        "launch",
+        *args,
+        "--experiment",
+        "attached",
+        "--job",
+        "base",
+        "--seed",
+        "0",
+        "--resume",
     ]
 
 
@@ -1090,6 +1197,10 @@ def test_gpu_resume_hint_preserves_target_storage(
         shlex.split(line)[1:] for line in out.splitlines() if line.startswith("etude launch ")
     ]
     assert "--rent" in resume and "--source" not in resume
+    (follow,) = [line for line in out.splitlines() if line.startswith("etude run ")]
+    assert shlex.split(follow)[1:] == (
+        [*automatic.args, "--source", "s3://bucket/prefix"] if use_environment else automatic.args
+    )
     automatic.service.outcome = lambda work: "succeeded"
     assert main(resume) == 0
     (row,) = client.standing("automatic")

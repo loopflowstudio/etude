@@ -15,7 +15,8 @@ uv run etude run experiment.py --gpu L4
 
 `etude run FILE.py` trains, evaluates and writes the experiment report in one
 command. With no target flags it runs in process on this computer with no
-database, keys, git or network. With `--gpu NAME` it probes providers whose
+database, keys, git or network and rereads `training_jobs(state)` after each
+successful pass to finish later stages. With `--gpu NAME` it probes providers whose
 credentials are in the environment (`T4`, `L4`, `A10`, `3090`, `4090`, `5090`,
 `L40S`, `A100`, `H100`, with optional `--spot` and `--provider KIND`), picks
 the cheapest rentable offer, persists only the winning storage/provider/on-demand
@@ -32,6 +33,9 @@ the same loop against hand-configured targets.
   commands accept a URI, stored storage name or local path for `--source`,
   including `smoke --step eval`, `checkpoints`, `continue`, `convert-eval`
   and `delete-eval-files`.
+- **Training options.** `etude train FILE --help` shows the file's flags.
+  Rename declaration parameters named `config`, `seconds` or `json` to free
+  those names for the command's own options.
 - **Observe first.** Re-running a finished experiment writes the report and
   exits `0` without calling any provider; re-running while runs are standing
   re-attaches without probing or renting.

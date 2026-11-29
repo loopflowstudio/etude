@@ -957,7 +957,7 @@ def test_check_help_shows_declaration_flags_without_running_them(
     )
     assert main(["check", "--help"]) == 0
     assert "--source" in capsys.readouterr().out
-    for command in ("check", "launch", "queue", "smoke"):
+    for command in ("check", "launch", "queue", "smoke", "train"):
         assert main([command, str(file), "--help"]) == 0
         captured = capsys.readouterr()
         assert "--width" in captured.out
@@ -973,7 +973,7 @@ def test_check_and_launch_locate_an_option_type_typer_cannot_parse(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = tmp_path / "exp.py"
-    file.write_text("\ndef training_jobs(config: dict[str, int]):\n    return []\n")
+    file.write_text("\ndef training_jobs(settings: dict[str, int]):\n    return []\n")
 
     assert main(["check", str(file), "--format", "json"]) == 1
     checked = json.loads(capsys.readouterr().out)
@@ -984,6 +984,18 @@ def test_check_and_launch_locate_an_option_type_typer_cannot_parse(
 
     assert main(["launch", str(file), "--quote", "--source", str(tmp_path / "runs")]) == 1
     assert f"{file}:2: {issue['message']}\n  fix: {issue['fix']}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["config", "seconds", "json"])
+def test_training_declarations_reserve_train_options(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    file = tmp_path / "reserved.py"
+    file.write_text(f"def training_jobs({option}: str = ''):\n    return []\n")
+    assert main(["check", str(file)]) == 1
+    assert f"training_jobs() parameter {option!r} clashes with Etude option --{option}" in (
+        capsys.readouterr().out
+    )
 
 
 def _save_checkpoint(source: DirectoryStorage, experiment: str, job: str, seed: int) -> None:

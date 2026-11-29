@@ -34,7 +34,6 @@ from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.server import retained_scheduler
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
-from etude.launch.storage.source import Source, resolve_source
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
 
@@ -78,9 +77,8 @@ class AutomaticRental:
     ) -> None:
         self.gpu = canonical_gpu(gpu)
         self.provider, self.spot = provider, spot
-        resolved = resolve_source(source) if source is not None else None
         with retained_scheduler() as reader:
-            self.storage = _storage(resolved, reader.storages() if reader else ())
+            self.storage = _storage(source, reader.storages() if reader else ())
         self._bound: _RentalSetup | None = None
 
     def follow(self, seen: Sequence[Standing]) -> None:
@@ -298,16 +296,18 @@ class AutomaticRental:
         )
 
 
-def _storage(source: Source | None, known: Sequence[Storage]) -> Storage:
+def _storage(source: str | None, known: Sequence[Storage]) -> Storage:
     fix = "fix: export ETUDE_STORAGE=s3://YOUR_BUCKET/prefix or use --source NAME"
     if source is None:
         if len(known) == 1:
             return known[0]
         raise LauncherError(f"--gpu needs one delivery source\n{fix}")
-    if isinstance(source, Storage):
-        return source
-    uri = str(source)
-    service, _, address = uri.partition("://")
+    if "/" not in source:
+        for item in known:
+            if item.name == source:
+                item.require_unambiguous_source()
+                return item
+    service, _, address = source.partition("://")
     bucket, _, prefix = address.partition("/")
     prefix = prefix.strip("/")
     if service not in ("s3", "r2") or not bucket or not prefix:
@@ -334,7 +334,7 @@ def _storage(source: Source | None, known: Sequence[Storage]) -> Storage:
     names = {item.name for item in known}
     name = stem
     if name in names:
-        suffix = sha256(uri.encode()).hexdigest()[:8]
+        suffix = sha256(source.encode()).hexdigest()[:8]
         name = f"{stem}-{suffix}"
     return Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
 

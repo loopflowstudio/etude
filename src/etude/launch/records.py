@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
@@ -161,6 +162,15 @@ class Storage(Record):
     def uri(self) -> str:
         """Where it is, as tracking names a bucket folder: `s3://BUCKET/PREFIX` or `r2://...`."""
         return f"{self.provider}://{self.bucket}/{self.prefix}"
+
+    def require_unambiguous_source(self) -> None:
+        """A CLI source name must identify either this bucket or a path."""
+        path = Path(self.name)
+        if path.exists():
+            raise LauncherError(
+                f"--source {self.name!r} names both the stored storage {self.uri} and "
+                f"the local path {str(path.absolute())}; use the URI or an explicit path"
+            )
 
 
 class Image(Record):

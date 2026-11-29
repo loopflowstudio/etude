@@ -574,7 +574,7 @@ def test_quote_prints_planned_first_wave_costs_and_rents_nothing(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.launch.target.source_for",
+        "etude.controller.source.source_for",
         lambda target, source: source or str(tmp_path / "track"),
     )
     monkeypatch.setattr(
@@ -614,10 +614,6 @@ def test_availability_asks_the_provider_once_and_rents_nothing(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.launch.target.source_for",
-        lambda target, source: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
@@ -642,10 +638,6 @@ def test_machines_shows_an_owned_machines_cost_and_expiry(
     b.scheduler.add_pool(Pool(name="lab"))
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.target.source_for",
-        lambda target, source: source or str(tmp_path / "track"),
-    )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )

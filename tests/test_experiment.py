@@ -127,7 +127,7 @@ def test_out_members_are_lazy_listed_and_verified(
     assert all(given.out is None and given.run == owner for given in inputs)
 
     placed = tmp_path / "inputs"
-    _place_inputs(inputs, placed, tmp_path / "artifacts")
+    _place_inputs(inputs, placed, tmp_path / "artifacts", storage.root)
     monkeypatch.setenv("ETUDE_INPUTS_DIR", str(placed))
     with open_run(experiment="consumer", directory=tmp_path / "consumer") as consumer:
         assert (consumer.input("packs") / "packs/0001.pack").read_bytes() == b"packs/0001.pack"
@@ -135,7 +135,7 @@ def test_out_members_are_lazy_listed_and_verified(
     assert single.name == "model" and single.key == "out/model"
     storage.put(folder + "/out/model", b"replacement")
     with pytest.raises(EtudeError, match="input_undelivered"):
-        _place_inputs((single,), tmp_path / "changed", tmp_path / "fresh-artifacts")
+        _place_inputs((single,), tmp_path / "changed", tmp_path / "fresh-artifacts", storage.root)
 
 
 def test_out_members_without_membership_read_no_files(tmp_path: Path) -> None:
