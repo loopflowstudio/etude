@@ -240,18 +240,18 @@ buckets. Its fixed ownership plan and checkpoint affinity are described in
 [worker sizing and routing](../evaluation.md#workers-and-routing).
 Tournament ordering also uses the checkpoint recency cost in `ordered`.
 
-The pool sends each assignment over a private socket with a parent-issued
-ticket for each match. One bucket can span tournaments, so identical match
-keys take separate batches and the ticket routes each outcome back to the
-right tournament. The eval worker decodes configs, calls the author function
-and sends each outcome immediately. The parent alone writes through `EvalRun`.
+Each worker receives one assignment at a time over its private connection.
+It decodes the configs, calls the author function and sends each outcome with
+the match's position in the assignment. The parent uses that position to
+write to the originating tournament's `EvalRun`. When tournaments share a
+match key, the router puts those matches in separate batches.
 Batch timing records the interval from the call's start or its previous emit
 to the current emit, in seconds.
 
 A `BatchEnd` message closes the assignment. If `play_batch` raises or leaves
 matches un-emitted, the parent fails those matches and recycles the eval
 worker. On unexpected exit it drains complete messages before marking the
-remaining tickets retryable and releasing that worker's owned buckets. The
+remaining matches retryable and releasing that worker's owned buckets. The
 pool continues with survivors. With none left, it marks undispatched matches
 retryable and raises `RetryRequested`.
 

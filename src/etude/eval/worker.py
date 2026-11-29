@@ -63,9 +63,9 @@ def _match_type(play: Callable[..., object], *, batch: bool) -> _MatchInput:
         message = "play_batch must take matches and emit" if batch else "play must take one match"
         raise LauncherError(message, fix=fix, at=play)
     hints = get_type_hints(authored)
-    kind = hints.get(required[0].name)
     if required[0].name not in hints:
         return _MatchInput(Match)
+    kind = hints[required[0].name]
     container = get_origin(kind)
     if batch:
         args = get_args(kind)
@@ -81,16 +81,10 @@ def _match_type(play: Callable[..., object], *, batch: bool) -> _MatchInput:
 
 
 @dataclass(frozen=True)
-class Ticket:
-    number: int
-    match: str
-
-
-@dataclass(frozen=True)
 class Assign:
     play: Function
     batch: bool
-    tickets: tuple[Ticket, ...]
+    matches: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -114,7 +108,7 @@ class Fault:
 
 @dataclass(frozen=True)
 class Outcome:
-    ticket: int
+    position: int
     result: Tables | Result | Fault
     seconds: float
 
@@ -137,13 +131,13 @@ def _play(
     # equal in game code. Such matches must still reach separate calls.
     rounds: list[dict[int, Match]] = []
     occurrences: Counter[str] = Counter()
-    for ticket in assignment.tickets:
-        match = given.kind.model_validate_json(ticket.match)
+    for number, encoded in enumerate(assignment.matches):
+        match = given.kind.model_validate_json(encoded)
         key = match.key
         wave = occurrences[key]
         if wave == len(rounds):
             rounds.append({})
-        rounds[wave][ticket.number] = match
+        rounds[wave][number] = match
         occurrences[key] += 1
     previous = time.monotonic()
     for matches in rounds:

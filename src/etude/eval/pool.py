@@ -1,27 +1,24 @@
-"""Persistent eval processes, their in-flight tickets and their shutdown.
+"""Persistent eval processes, their in-flight matches and their shutdown.
 
-The router owns undispatched matches. A child owns execution until it emits a
-ticket, and the parent alone writes outcomes through the tournament's Playing.
+The router tracks pending and assigned batches. Each child replies with the
+match's position in its batch. Only the parent writes tournament outcomes.
 """
 
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from itertools import count
-from multiprocessing.connection import Connection, wait
+from multiprocessing.connection import Connection, Pipe, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from etude.errors import EtudeError, RetryRequested
 from etude.eval.resources import (
-    GAME_BYTES,
     THREAD_VARIABLES,
     Device,
     available_cpus,
@@ -30,13 +27,15 @@ from etude.eval.resources import (
     seconds_left,
 )
 from etude.eval.schedule import Batch, Bucket, Router, Scheduled, bucket_matches
-from etude.eval.worker import Assign, BatchEnd, Fault, Outcome, Stop, Ticket
+from etude.eval.worker import Assign, BatchEnd, Fault, Outcome, Stop
 
 if TYPE_CHECKING:
+    from etude.eval.records import Match
     from etude.eval.run import Playing
     from etude.run import Run
 
 _CHECKPOINT_PROCESS_BYTES = 2 * 1024**3
+_CODE_PROCESS_BYTES = 256 * 1024**2
 _STOP_SECONDS = 2.0
 
 
@@ -52,11 +51,8 @@ class _Lane:
     memory_mb: int
     reason: str
 
-    @property
-    def threads(self) -> int:
-        return self.cpus if self.device == "cpu" else 1
-
     def environment(self, index: int, scratch: Path) -> dict[str, str]:
+        threads = self.cpus if self.device == "cpu" else 1
         return {
             **os.environ,
             "PYTHONPATH": os.pathsep.join(sys.path),
@@ -67,15 +63,14 @@ class _Lane:
             "ETUDE_EVAL_HOST_MEMORY_MB": str(self.memory_mb),
             "ETUDE_SCRATCH_DIR": str(scratch),
             "TMPDIR": str(scratch),
-            **dict.fromkeys(THREAD_VARIABLES, str(self.threads)),
+            **dict.fromkeys(THREAD_VARIABLES, str(threads)),
         }
 
 
 def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane, Router], ...]:
-    if not buckets:
-        return ()
-    override = os.environ.get("ETUDE_EVAL_WORKERS") if workers is None else None
-    if override is not None:
+    reason = "workers=" if workers is not None else "default"
+    if workers is None and (override := os.environ.get("ETUDE_EVAL_WORKERS")) is not None:
+        reason = "ETUDE_EVAL_WORKERS"
         try:
             workers = int(override)
         except ValueError:
@@ -84,22 +79,22 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
             ) from None
     if workers is not None and workers < 1:
         raise EtudeError("eval_workers_must_be_positive", 422)
-    reason = "ETUDE_EVAL_WORKERS" if override is not None else "workers=" if workers else "default"
     cpus, budget = available_cpus(), memory_bytes() * 4 // 5
 
     def size(
         group: Sequence[Bucket], device: Device, cost: int, *, fallback: str | None = None
     ) -> tuple[_Lane, Router]:
-        maximum = (
-            2 if device == "metal" else max(1, min(4, cpus // 3)) if device == "cuda" else cpus
-        )
-        requested = workers if workers is not None else maximum
-        count = min(requested, sum(len(bucket.matches) for bucket in group))
-        limit = max(1, budget // cost)
-        limited = workers is None and count > limit
-        if limited:
-            count = limit
-        sizing = "memory" if limited else reason
+        pending = sum(len(bucket.matches) for bucket in group)
+        sizing = reason
+        if workers is None:
+            defaults = {"cpu": cpus, "metal": 2, "cuda": max(1, min(4, cpus // 3))}
+            count = min(pending, defaults[device])
+            memory_limit = max(1, budget // cost)
+            if count > memory_limit:
+                count = memory_limit
+                sizing = "memory"
+        else:
+            count = min(pending, workers)
         if fallback is not None:
             sizing = f"{sizing}, {fallback}"
         lane = _Lane(
@@ -113,14 +108,14 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
 
     checkpoint = tuple(bucket for bucket in buckets if bucket.key.checkpoints)
     if not checkpoint:
-        return (size(buckets, "cpu", GAME_BYTES),)
+        return (size(buckets, "cpu", _CODE_PROCESS_BYTES),)
     detected = detect_accelerator()
     cost = _CHECKPOINT_PROCESS_BYTES + max(bucket.checkpoint_bytes for bucket in checkpoint)
     if detected != "metal" and detected != "cuda":
         return (size(buckets, "cpu", cost, fallback=detected),)
     accelerated = size(checkpoint, detected, cost)
     code = tuple(bucket for bucket in buckets if not bucket.key.checkpoints)
-    return (accelerated, size(code, "cpu", GAME_BYTES)) if code else (accelerated,)
+    return (accelerated, size(code, "cpu", _CODE_PROCESS_BYTES)) if code else (accelerated,)
 
 
 @dataclass
@@ -128,26 +123,32 @@ class _Child:
     index: int
     process: subprocess.Popen[bytes]
     pipe: Connection
-    batch: Batch | None = None
     pending: dict[int, Scheduled] = field(default_factory=dict)
 
-    def send(self, command: Assign | Stop) -> None:
-        self.pipe.send(command)
+    def assign(self, batch: Batch) -> None:
+        # Each pipe carries one assignment at a time, so its positions identify every reply.
+        self.pending = dict(enumerate(batch.matches))
+        self.pipe.send(
+            Assign(
+                batch.key.play,
+                batch.key.batch,
+                tuple(item.match.model_dump_json() for item in batch.matches),
+            )
+        )
 
     def stop(self) -> None:
         try:
-            self.send(Stop())
+            self.pipe.send(Stop())
         except OSError:
             pass
 
 
 def _spawn(lane: _Lane, index: int, scratch: Path, checkout: str | None) -> _Child:
     directory = Path(tempfile.mkdtemp(prefix=f"{index}-", dir=scratch))
-    left, right = socket.socketpair()
-    pipe = Connection(left.detach())
+    pipe, remote = Pipe()
     try:
-        with right:
-            fd = right.fileno()
+        with remote:
+            fd = remote.fileno()
             # A fresh interpreter runs no entry script before the thread
             # environment is set and the worker imports the assigned module.
             process = subprocess.Popen(
@@ -184,34 +185,19 @@ class _Pool:
         self.scratch = scratch
         self.checkout = checkout
         self.live: dict[int, _Child] = {}
-        self.tickets = count()
         self.started = time.monotonic()
 
     def _spawn(self, index: int) -> None:
         self.live[index] = _spawn(self.lane, index, self.scratch, self.checkout)
 
-    def _assign(self, child: _Child, batch: Batch) -> None:
-        child.batch = batch
-        child.pending = {next(self.tickets): match for match in batch.matches}
-        child.send(
-            Assign(
-                batch.key.play,
-                batch.key.batch,
-                tuple(
-                    Ticket(number, item.match.model_dump_json())
-                    for number, item in child.pending.items()
-                ),
-            )
-        )
-
     def _failed(self, entries: Iterable[Scheduled], fault: Fault, code: str) -> list[Playing]:
-        grouped: dict[int, list[Scheduled]] = {}
+        grouped: dict[int, list[Match]] = {}
         for item in entries:
-            grouped.setdefault(item.tournament, []).append(item)
+            grouped.setdefault(item.tournament, []).append(item.match)
         affected: list[Playing] = []
-        for tournament, items in grouped.items():
+        for tournament, matches in grouped.items():
             playing = self.plays[tournament]
-            if playing.fail_matches([item.match for item in items], fault, code=code):
+            if playing.fail_matches(matches, fault, code=code):
                 affected.append(playing)
         return affected
 
@@ -231,30 +217,30 @@ class _Pool:
 
     def _receive(self, child: _Child, message: object, *, stopping: bool = False) -> None:
         if isinstance(message, Outcome):
-            item = child.pending[message.ticket]
+            item = child.pending[message.position]
             playing = self.plays[item.tournament]
             if playing.aborted or item.match.key in playing.run._failed:
-                del child.pending[message.ticket]
+                del child.pending[message.position]
                 return
             if isinstance(message.result, Fault) and message.result.retry:
-                # Keep the ticket pending while shutdown drains the other results.
+                # Keep the match pending while shutdown drains the other results.
                 if not stopping:
                     error = RetryRequested(message.result.detail)
                     playing.remember_failure(error)
                     raise error
                 return
             playing.accept(item.match, message, self.started)
-            del child.pending[message.ticket]
+            del child.pending[message.position]
             if playing.aborted:
                 for router in self.routers:
                     router.abort(item.tournament)
             if not stopping and (playing.aborted or playing.run.staging.due()):
                 self._publish((playing,))
             return
-        if not isinstance(message, BatchEnd) or child.batch is None:
+        batch = self.router.active(child.index)
+        if not isinstance(message, BatchEnd) or batch is None:
             raise RuntimeError("unsolicited message from eval worker")
         fault = message.fault
-        batch = child.batch
         if fault is not None and fault.retry:
             if not stopping:
                 error = RetryRequested(fault.detail)
@@ -266,13 +252,13 @@ class _Pool:
             assert fault is not None
             entries = [item for router in self.routers for item in router.drop(batch.key.play)]
             for other in self.live.values():
-                if other.batch is not None and other.batch.key.play == batch.key.play:
+                active = self.router.active(other.index)
+                if active is not None and active.key.play == batch.key.play:
                     entries.extend(other.pending.values())
             affected = self._failed(entries, fault, "eval_startup_failed")
         elif fault is not None:
             affected = self._failed(child.pending.values(), fault, "match_failed")
         child.pending.clear()
-        child.batch = None
         self.router.finish(child.index, startup_failed=message.startup)
         if not stopping:
             self._publish(affected)
@@ -285,7 +271,7 @@ class _Pool:
     def _crashed(self, child: _Child) -> None:
         # EOF follows all complete messages. If the process closed its pipe but
         # is still alive, reap it within the same stop allowance.
-        batch = child.batch
+        batch = self.router.active(child.index)
         self._retire(child)
         status = child.process.returncode
         why = f"signal {-status}" if status is not None and status < 0 else f"exit status {status}"
@@ -296,7 +282,7 @@ class _Pool:
         entries = list(child.pending.values())
         if not self.live:
             if batch is not None and not entries:
-                # The assignment can lose its worker after all tickets arrive, before BatchEnd.
+                # The worker can exit after its final outcome and before BatchEnd.
                 self._remember_batch_failure(batch, error)
             entries.extend(self.router.drain())
         affected = self._failed(entries, fault, "match_failed")
@@ -357,14 +343,12 @@ class _Pool:
         try:
             for index in range(self.lane.workers):
                 self._spawn(index)
-            while self.router.buckets or any(
-                child.batch is not None for child in self.live.values()
-            ):
+            while self.router.buckets or any(self.router.active(index) for index in self.live):
                 _check_stop(self.plays)
                 for child in tuple(self.live.values()):
-                    if child.batch is None and (batch := self.router.take(child.index)) is not None:
+                    if (batch := self.router.take(child.index)) is not None:
                         try:
-                            self._assign(child, batch)
+                            child.assign(batch)
                         except OSError:
                             self._crashed(child)
                 pipes = {child.pipe: child for child in self.live.values()}
@@ -401,8 +385,7 @@ def play_pool(plays: Sequence[Playing], *, workers: int | None, checkout: str | 
     buckets = bucket_matches(
         (playing.play, playing.batch, playing.run.environment.identity, Scheduled(index, match))
         for index, playing in enumerate(plays)
-        for match in playing.run.matches
-        if match.key not in playing.run.done and match.key not in playing.run._failed
+        for match in playing.run._pending_matches()
     )
     if not buckets:
         return

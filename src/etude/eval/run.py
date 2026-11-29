@@ -171,14 +171,19 @@ class EvalRun(Run):
                 found += block.matches
         return outcomes(found)
 
+    def _pending_matches(self, matches: Iterable[Match] | None = None) -> Iterator[Match]:
+        """Skip stored successes and failures already recorded during this attempt."""
+        for match in self.matches if matches is None else matches:
+            key = match.key
+            if key not in self.done and key not in self._failed:
+                yield match
+
     def fail_pending(self, error: RetryRequested, matches: Iterable[Match] | None = None) -> bool:
         """Record retryable failures for unrecorded matches in the given set or the whole run."""
-        candidates = self.matches if matches is None else matches
         affected = False
-        for match in candidates:
-            if match.key not in self.done and match.key not in self._failed:
-                self._stage_failure(match, str(error), retry=True)
-                affected = True
+        for match in self._pending_matches(matches):
+            self._stage_failure(match, str(error), retry=True)
+            affected = True
         return affected
 
     @property
@@ -509,19 +514,16 @@ class Playing:
             return False
         if fault.retry:
             return self.retry_matches(matches, RetryRequested(fault.detail))
-        affected = [
-            match
-            for match in matches
-            if match.key not in self.run._failed and match.key not in self.run.done
-        ]
+        affected = False
+        for match in self.run._pending_matches(matches):
+            self.run._stage_failure(match, fault.detail)
+            affected = True
         if affected:
-            for match in affected:
-                self.run._stage_failure(match, fault.detail)
             self.aborted = fault.refused
             self.remember_failure(
                 EtudeError(code, 500, detail=fault.detail, fix=fault.fix), terminal=fault.refused
             )
-        return bool(affected)
+        return affected
 
     def deliver(self) -> None:
         if not self.run._delivery.ship():
@@ -530,8 +532,6 @@ class Playing:
             raise error
 
     def accept(self, match: Match, outcome: Outcome, started: float) -> None:
-        if self.aborted or match.key in self.run._failed:
-            return
         if isinstance(outcome.result, Fault):
             self.fail_matches((match,), outcome.result, code="match_failed")
             return
@@ -564,7 +564,7 @@ def play_together(
         for each in plays:
             if each.retry_matches(each.run.matches, error):
                 each.run._seal()
-        # A pool-wide retry can arrive without a tournament or unfinished tickets.
+        # A pool-wide retry can arrive without a tournament or unfinished matches.
         if (
             not isinstance(error, Terminated)
             and plays
@@ -574,8 +574,8 @@ def play_together(
     finally:
         for each in plays:
             each.run._report.failed += each.run.failed
-        for each in plays:
-            each.run._report.write()
+        for report in dict.fromkeys(each.run._report for each in plays):
+            report.write()
     return tuple(
         each.failure
         if each.failure is not None

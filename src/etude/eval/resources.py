@@ -63,9 +63,6 @@ def available_cpus() -> int:
     return max(1, count)
 
 
-GAME_BYTES = 256 * 1024**2
-
-
 def memory_bytes() -> int:
     """Host memory capped by the container's inherited memory limits."""
     physical = (

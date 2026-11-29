@@ -31,7 +31,7 @@ from etude.eval.records import (
 )
 from etude.eval.result import Emit, EvalResult, Tables
 from etude.eval.run import Playing, play_together
-from etude.eval.schedule import Batch, Router, Scheduled, bucket_matches
+from etude.eval.schedule import Router, Scheduled, bucket_matches
 from etude.eval.tournament import evaluating
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, evaluation_group, hold_group
 from etude.records import ArtifactRef
@@ -74,13 +74,13 @@ class _Routed:
 
 
 def _route(router: Router, workers: int) -> _Routed:
-    slots: dict[int, tuple[int, Batch]] = {}
+    finish_times: dict[int, int] = {}
     held: dict[int, set[str]] = defaultdict(set)
     result = _Routed(0, [], False, False)
     now = 0
-    while router.buckets or slots:
+    while router.buckets or finish_times:
         for index in range(workers):
-            if index in slots:
+            if index in finish_times:
                 continue
             if (batch := router.take(index)) is None:
                 result.idled_while_owned |= bool(router.buckets)
@@ -91,13 +91,12 @@ def _route(router: Router, workers: int) -> _Routed:
             size = len(batch.matches)
             result.sizes.append(size)
             # Give the slots different speeds to exercise competing finish orders.
-            slots[index] = (now + size * 10 + index, batch)
+            finish_times[index] = now + size * 10 + index
         if now == 0:
-            result.initially_idle = len(slots) < workers
-        if slots:
-            index = min(slots, key=lambda slot: slots[slot][0])
-            now, _ = slots.pop(index)
-            router.finish(index)
+            result.initially_idle = len(finish_times) < workers
+        index = min(finish_times, key=finish_times.__getitem__)
+        now = finish_times.pop(index)
+        router.finish(index)
     return result
 
 
@@ -377,7 +376,7 @@ def test_batch_accepts_a_typed_match_and_optional_keyword(tmp_path: Path) -> Non
 
 
 def _returns_early(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
-    emit(matches[0], {"scores": [{"seat": 0, "score": 1}]})
+    emit(matches[-1], {"scores": [{"seat": 0, "score": 1}]})
 
 
 def test_a_batch_returning_early_fails_only_missing_matches(tmp_path: Path) -> None:
@@ -388,9 +387,9 @@ def test_a_batch_returning_early_fails_only_missing_matches(tmp_path: Path) -> N
         with pytest.raises(EtudeError, match="1 matches un-emitted"):
             run.play_batch(_returns_early, workers=1)
         recorded = run._stored()
-        assert recorded[matches[0].key].state == "done"
-        assert recorded[matches[1].key].state == "failed"
-        assert not recorded[matches[1].key].retry
+        assert recorded[matches[1].key].state == "done"
+        assert recorded[matches[0].key].state == "failed"
+        assert not recorded[matches[0].key].retry
 
 
 def _fail_first_wave(matches: Sequence[Match], emit: Emit) -> None:

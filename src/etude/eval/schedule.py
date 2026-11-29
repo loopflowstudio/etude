@@ -141,8 +141,8 @@ _WAVE = 64
 class Router:
     """Plan a lane once, then route eligible buckets by checkpoint locality.
 
-    Owned buckets stay with their first taker until it exits. The router owns
-    only undispatched matches. The pool owns tickets until their replies arrive.
+    Owned buckets stay with their first taker until it exits. The router keeps
+    each active batch until completion. The pool tracks its outstanding replies.
     """
 
     def __init__(self, buckets: Sequence[Bucket], workers: int) -> None:
@@ -178,8 +178,13 @@ class Router:
             {item.tournament for bucket in self._buckets.values() for item in bucket.matches}
         )
 
+    def active(self, worker: int) -> Batch | None:
+        return self._seats[worker].active
+
     def take(self, worker: int) -> Batch | None:
         seat = self._seats[worker]
+        if seat.active is not None:
+            return None
         since = _distances(seat.used)
         peers = [peer for index, peer in enumerate(self._seats) if index != worker]
         peer_active = {peer.active.key for peer in peers if peer.active is not None}
