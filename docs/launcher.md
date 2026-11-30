@@ -100,8 +100,9 @@ file's own training flags.
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
 - **Resume training.** Run the printed `etude run --resume` command on the
   launcher that holds the run record. It retries unfinished training, then
-  streams remaining stages through eval, the report and cleanup. Use
-  `--job` and `--seed` to select runs for the first pass. Use
+  streams remaining stages through eval, the report and cleanup. With
+  `--resume`, `--job` and `--seed` select runs for the first pass; `run`
+  refuses them without `--resume`. Use
   `--until updates=4000` with `--resume` and one selected run to set its
   absolute target, including when continuing a finished run. On
   `--gpu`, Etude checks current offers when it needs a new rental.
