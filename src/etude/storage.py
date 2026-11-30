@@ -228,7 +228,7 @@ def _storage_request[T](operation: Callable[[], T]) -> T:
 
     try:
         return call(operation)
-    except (FileNotFoundError, TimeoutError):
+    except FileNotFoundError:
         raise
     except (
         CredentialRetrievalError,

@@ -137,7 +137,7 @@ def complete(
     unfinished: list[str] = []
     label = experiment or file.stem
     try:
-        with limit_time(timeout):
+        with limit_time(timeout), _check_storage_deadline():
             definition = read_experiment(file.resolve(), experiment=experiment)
             label = definition.name  # A symlink can have a different stem.
             require_training_options(given, definition)
@@ -218,6 +218,16 @@ def complete(
             reattach if submitted else selected_reattach,
             launched=launched and not quote,
         )
+
+
+@contextmanager
+def _check_storage_deadline() -> Iterator[None]:
+    """Report caller expiry even when a transport wraps it in a storage error."""
+    try:
+        yield
+    except StorageUnavailable:
+        remaining()
+        raise
 
 
 def _complete_here(

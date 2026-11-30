@@ -24,6 +24,7 @@ from etude.launch.scheduler.loop import Reach, Scheduler
 from etude.launch.schemas import Observation
 from etude.spec import Job
 from etude.storage import DirectoryStorage
+from etude.storage_timeout import StorageUnavailable
 from tests.launch.counting import Counting
 from tests.launch.fake import L4, Bench, Clock, FakeService, bench
 from tests.train.tracking import open_run
@@ -91,22 +92,24 @@ def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, lis
 def test_run_trains_and_evaluates_without_a_launcher(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    file = tmp_path / PROTOTYPE.name
+    file.write_bytes(PROTOTYPE.read_bytes())
     home = tmp_path / "fresh"
     records = tmp_path / "records"
     records.mkdir()
     home.symlink_to(records, target_is_directory=True)
     monkeypatch.setenv("ETUDE_HOME", str(home))
     monkeypatch.setenv("ETUDE_STORAGE", "s3://does-not-exist/offline")
-    assert main(["run", str(PROTOTYPE)]) == 0
+    assert main(["run", str(file)]) == 0
     out = capsys.readouterr().out
     assert "prototype/coin@0" in out
     assert "8 played" in out
     assert f"report: {home / 'track/reports/prototype.html'}" in out
     assert (home / "track/reports/prototype.html").is_file()
     assert not (home / "launcher.sqlite").exists()
-    assert main(["run", str(PROTOTYPE)]) == 0
+    assert main(["run", str(file)]) == 0
     assert "eval prediction: nothing to play" in capsys.readouterr().out
-    assert main(["report", str(PROTOTYPE)]) == 0
+    assert main(["report", str(file)]) == 0
     assert capsys.readouterr().out.strip() == str(home / "track/reports/prototype.html")
 
 
@@ -824,6 +827,31 @@ def test_run_exits_when_its_queued_rental_is_disabled(
     out = capsys.readouterr()
     assert "at its machine limit" in out.err
     assert "cancel with etude cancel attached/base@0" in out.err
+
+
+@pytest.mark.parametrize(("elapsed", "status"), [(0, 1), (2, 75)], ids=["outage", "expiry"])
+def test_run_distinguishes_a_storage_failure_from_caller_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    elapsed: int,
+    status: int,
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+
+    def unavailable(storage: DirectoryStorage, prefix: str) -> dict[str, str]:
+        b.clock.advance(elapsed)
+        raise StorageUnavailable("bucket did not answer")
+
+    monkeypatch.setattr(DirectoryStorage, "versions", unavailable)
+    assert main(["run", *args, "--timeout", "1"]) == status
+    out = capsys.readouterr()
+    if status == 75:
+        assert "operation time limit reached; work was left in place" in out.out
+        assert f"continue with etude run {args[0]} --rent l4 --source {args[-1]}" in out.out
+    else:
+        assert "bucket did not answer" in out.err
+    assert not b.scheduler.runs()
 
 
 def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
