@@ -299,11 +299,11 @@ def run_experiment(
         ProviderKind | None, typer.Option(help="only consider this rental provider")
     ] = None,
     quote: Annotated[
-        bool, typer.Option(help="show placement and planned cost without renting")
+        bool, typer.Option(help="preview experiment placement and cost without renting")
     ] = False,
     experiment: ExperimentOption = None,
-    job: JobOption = None,
-    seed: SeedOption = None,
+    job: Annotated[str | None, typer.Option(help="select a job with --resume")] = None,
+    seed: Annotated[int | None, typer.Option(help="select a seed with --resume")] = None,
     resume: Annotated[bool, typer.Option(help="resume interrupted or failed training")] = False,
     until: UntilOption = None,
     retry_failed: RetryFailedOption = False,

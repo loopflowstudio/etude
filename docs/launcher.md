@@ -62,6 +62,8 @@ file's own training flags.
   A saved stop ends the pass before the next seed. Repeat the command to
   resume the stopped seed and finish the pass. Use the printed
   `etude run --resume` command after a failure or a hard interruption.
+  A plain `train(config)` recipe that failed before `track()` starts fresh
+  when you retry it without `--until`.
   If a seed may still be active, wait for the previous training process to
   exit before running the command.
 - **Stream and advance.** While attached to a launched target, `etude run`
@@ -69,7 +71,9 @@ file's own training flags.
   retained job output as `ADDRESS | line`. With a selected SSH server, each
   poll reads statuses and new console output together. When an attempt ends
   before its job starts, it prints the tail of the bootstrap and worker logs.
-  It queues eval matches as checkpoints land (every 60 seconds during training
+  After `--resume`, the stream starts with the new attempts. Use
+  `etude logs --run ADDRESS` to read earlier attempts.
+  Etude queues eval matches as checkpoints land (every 60 seconds during training
   and whenever a run finishes), rewrites the report as results arrive (`--open`
   opens it), and waits until every machine rented for its runs reads `deleted`.
   After training ends, it waits for deletion before trying to launch a new eval pass. If the
@@ -100,11 +104,11 @@ file's own training flags.
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
 - **Resume training.** Run the printed `etude run --resume` command on the
   launcher that holds the run record. It retries unfinished training, then
-  streams remaining stages through eval, the report and cleanup. With
-  `--resume`, `--job` and `--seed` select runs for the first pass; `run`
-  refuses them without `--resume`. Use
-  `--until updates=4000` with `--resume` and one selected run to set its
-  absolute target, including when continuing a finished run. On
+  streams remaining stages through eval, the report and cleanup. Use
+  `--job` and `--seed` with `--resume` to select runs for the first pass.
+  `--quote` previews the full experiment and cannot be combined with
+  recovery options. Use `--until updates=4000` with `--resume` and one
+  selected run to set its absolute target, including for a finished run. On
   `--gpu`, Etude checks current offers when it needs a new rental.
   For failed eval matches use `--retry-failed`.
 

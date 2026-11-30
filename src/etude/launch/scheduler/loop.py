@@ -1394,7 +1394,8 @@ class Scheduler:
     ) -> RunObservation:
         """Tick if requested, then read standings and watched logs in one snapshot.
 
-        On initial attachment, `None` watches every unfinished run from its first byte.
+        On initial attachment, `None` watches each unfinished run from the start
+        of its current submission.
         """
         if refresh:
             self.tick()
@@ -1404,7 +1405,9 @@ class Scheduler:
             if positions is None:
                 positions = {item.record.id: {} for item in runs if not item.status.done}
             consoles = {
-                item.record.id: self._run_console(item.status, offsets, now)
+                item.record.id: self._run_console(
+                    item.status, offsets, now, resume_after=item.record.launch.resume_after
+                )
                 for item in runs
                 if (offsets := positions.get(item.record.id)) is not None
             }
@@ -1514,10 +1517,15 @@ class Scheduler:
         }
 
     def _run_console(
-        self, status: Status, positions: Mapping[str, int], now: datetime
+        self, status: Status, positions: Mapping[str, int], now: datetime, *, resume_after: int
     ) -> RunConsole:
         selection = self._log_selection(status.run, None)
-        streams = self._retained_logs(selection.sessions, selection.attempts)
+        attempts, sessions = selection.attempts, selection.sessions
+        if resume_after:
+            attempts = tuple(a for a in attempts if a.number > resume_after)
+            session_ids = {a.session for a in attempts}
+            sessions = tuple(s for s in sessions if s.id in session_ids)
+        streams = self._retained_logs(sessions, attempts)
         jobs = {s.session for s in streams if s.producer == "job" and s.received}
         ended = {
             s.session

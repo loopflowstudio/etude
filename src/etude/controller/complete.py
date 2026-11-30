@@ -99,8 +99,8 @@ def complete(
         raise BadParameter("configure Colab as an on-demand and use --rent NAME")
     if quote and not launched:
         raise BadParameter("--quote needs --gpu, --rent or --pool")
-    if until is not None and not resume:
-        raise BadParameter("--until needs --resume")
+    if not resume and (job is not None or seed is not None or until is not None):
+        raise BadParameter("--job, --seed and --until need --resume")
     if resume and quote:
         raise BadParameter("--resume cannot be combined with --quote")
     if detach and not launched:
@@ -189,8 +189,6 @@ def complete(
                     scoped=scoped,
                     retained=seen,
                     quote=True,
-                    job=job,
-                    seed=seed,
                 )
                 remaining()
                 return int(bool(result.refused))

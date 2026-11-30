@@ -30,10 +30,11 @@ work or rebuild the report after completion.
   names before admitting work.
 - **Recovery.** Repeat `run` after a saved local stop. Use the printed
   `run --resume` command to retry failed or interrupted training and finish
-  the experiment. Select a run with `--job` and `--seed` to extend its
-  absolute target with `--until`. `--detach` and `--timeout` print a
-  reattachment command when work remains. On a launched target, Ctrl-C
-  cancels runs submitted by the current invocation and waits for cleanup.
+  the experiment. With `--resume`, select a run with `--job` and `--seed`
+  and extend its absolute target with `--until`. An attached `run --resume`
+  streams the new attempts. `--detach` and `--timeout` print a reattachment
+  command when work remains. On a launched target, Ctrl-C cancels runs
+  submitted by the current invocation and waits for cleanup.
 - **Training options.** `etude run FILE --help` shows the file's own flags,
   including authored `config`, `seconds` or `json` options.
 - **Watching an experiment.** Use `etude run` to stream progress and submit

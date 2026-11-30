@@ -351,6 +351,43 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     assert "4 played" in capsys.readouterr().out
 
 
+def test_plain_recipe_resume_hint_retries_a_failure_before_tracking(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = tmp_path / "before_tracking.py"
+    file.write_text(
+        "from pathlib import Path\n"
+        + PROTOTYPE.read_text()
+        .partition("\ndef training_jobs")[0]
+        .replace("default=20", "default=2")
+        .replace(
+            "    with track(config=config) as run:",
+            """    marker = Path(__file__).with_suffix(".failed")
+    if not marker.exists():
+        marker.touch()
+        raise RuntimeError("failed before tracking")
+    with track(config=config) as run:""",
+        )
+    )
+    records = tmp_path / "records with spaces"
+    args = [str(file), "--source", str(records)]
+    assert main(["run", *args]) == 1
+    first = capsys.readouterr()
+    assert "failed before tracking" in first.err
+    (resume,) = [line for line in first.out.splitlines() if line.startswith("etude run ")]
+    resume_args = shlex.split(resume)[1:]
+    assert resume_args == ["run", *args, "--resume", "--job", "before_tracking", "--seed", "0"]
+    record = records / "before_tracking/run.json"
+    assert not record.exists()
+    assert main([*resume_args, "--until", "updates=4"]) == 1
+    assert "run_not_found" in capsys.readouterr().err
+    assert main(["train", *resume_args[1:]]) == 1
+    assert "run_not_found" in capsys.readouterr().err
+    assert main(resume_args) == 0
+    assert record.is_file()
+    assert (records / "reports/before_tracking.html").is_file()
+
+
 def test_run_resumes_one_seed_to_an_absolute_target_then_evaluates(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -837,14 +874,18 @@ def test_run_interrupt_cancels_only_its_own_admissions(
     assert b.scheduler.read("attached/base@1").outcome == "succeeded"
 
 
-def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("setup_failure", [False, True], ids=["job", "setup"])
+def test_run_resume_streams_only_new_attempts_after_a_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    setup_failure: bool,
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(TRAINING)
     args[0] = Path(args[0]).name
     args[-1] = str(tmp_path / "records with spaces")
     observe, logs = b.service.observe, b.service.logs
-    b.service.outcome = lambda work: "failed"
 
     def before_job_started(session: str) -> Observation:
         seen = observe(session)
@@ -861,14 +902,21 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
             return snapshot_stream(session_id, attempt, producer, None, False)
         return logs(session_id, attempt, producer=producer)
 
-    monkeypatch.setattr(b.service, "observe", before_job_started)
-    monkeypatch.setattr(b.service, "logs", logs_without_job)
-    assert main(["run", *args, "--experiment", "study", "--seeds", "1"]) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(b.service, "outcome", lambda work: "failed")
+        if setup_failure:
+            patch.setattr(b.service, "observe", before_job_started)
+            patch.setattr(b.service, "logs", logs_without_job)
+        assert main(["run", *args, "--experiment", "study", "--seeds", "1", "--timeout", "90"]) == 1
     (run,) = b.scheduler.standing("study")
     assert run.status.rental_ended
+    address = run.record.id
+    (failed,) = b.scheduler.attempts(address)
     output = capsys.readouterr().out
-    assert "study/base@0 | bootstrap | startup" in output
-    assert "study/base@0 | worker | startup" in output
+    old_lines = (
+        ["bootstrap | startup", "worker | startup"] if setup_failure else [f"log of {failed.id}"]
+    )
+    assert all(f"{address} | {line}" in output for line in old_lines)
     (resume,) = [line for line in output.splitlines() if line.startswith("etude run ")]
     assert shlex.split(resume) == [
         "etude",
@@ -884,6 +932,21 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
         "--seed",
         "0",
     ]
+    assert main([*shlex.split(resume)[1:], "--timeout", "90"]) == 0
+    output = capsys.readouterr().out
+    _, retried = b.scheduler.attempts(address)
+    assert retried.outcome == "succeeded"
+    assert f"{address} | log of {retried.id}" in output
+    assert all(f"{address} | {line}" not in output for line in old_lines)
+    history = {
+        s.producer: s.text
+        for s in b.scheduler.logs(run=address).streams
+        if s.session == failed.session
+    }
+    if setup_failure:
+        assert history["bootstrap"] == history["worker"] == "startup\n"
+    else:
+        assert f"log of {failed.id}" in history["job"]
 
 
 def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
@@ -1234,6 +1297,24 @@ def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
     assert "planned first-wave rental cost: $0.88; nothing rented" in output
     assert not launcher_file(automatic.home).exists()
     assert automatic.service.creates == 0
+
+
+@pytest.mark.parametrize("selection", [("--job", "base"), ("--seed", "0")])
+@pytest.mark.parametrize("quote", [False, True], ids=["run", "quote"])
+def test_gpu_run_selection_requires_resume_before_probing(
+    automatic: _Automatic,
+    capsys: pytest.CaptureFixture[str],
+    selection: tuple[str, str],
+    quote: bool,
+) -> None:
+    args = [*automatic.args, "--seeds", "2", *selection]
+    if quote:
+        args.append("--quote")
+    assert main(args) == 2
+    assert "--job, --seed and --until need --resume" in capsys.readouterr().err
+    assert not automatic.offers
+    assert automatic.service.creates == 0
+    assert not launcher_file(automatic.home).exists()
 
 
 @pytest.mark.parametrize("detach", [False, True], ids=["attached", "detached"])
