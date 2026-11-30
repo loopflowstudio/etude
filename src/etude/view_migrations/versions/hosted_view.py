@@ -24,7 +24,7 @@ def upgrade() -> None:
             attempt_state text,
             state text GENERATED ALWAYS AS (
                 CASE
-                    WHEN attempt_state NOT IN ('running', 'setting_up') THEN attempt_state
+                    WHEN attempt_state <> 'running' THEN attempt_state
                     WHEN outcome_attempt = latest_attempt_number AND file_state <> 'running' THEN file_state
                     ELSE coalesce(attempt_state, 'running')
                 END
@@ -96,6 +96,8 @@ def upgrade() -> None:
             built_at timestamptz NOT NULL,
             declaration text NOT NULL,
             headline text,
-            runs_label text NOT NULL
+            runs_label text NOT NULL,
+            dependencies text[] NOT NULL,
+            evidence jsonb NOT NULL
         )
     """)

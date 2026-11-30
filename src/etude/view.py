@@ -2226,7 +2226,56 @@ def _browse_page(
     return _list_page(title, status, rail, section, breadcrumbs)
 
 
-class Server(ThreadingHTTPServer):
+def discover_files(path: Path | None, known: Mapping[str, Path]) -> dict[str, Path]:
+    if path is None:
+        return {}
+    files = experiment_files(path, known=known.values()) if path.is_dir() else [path]
+    return {file.stem: file for file in files}
+
+
+_DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
+class _ViewServer(ThreadingHTTPServer):
+    def handle_error(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        # A reload, closed tab or cancelled fetch drops its connection mid-reply.
+        if isinstance(sys.exc_info()[1], _DISCONNECTED):
+            return
+        super().handle_error(request, client_address)
+
+
+class ReportBuilds:
+    """Share an in-flight report and keep builds from competing for the report store."""
+
+    def __init__(self) -> None:
+        self._building = threading.Lock()
+        self._sharing = threading.Lock()
+        self._pending: dict[str, Future[str]] = {}
+
+    def build(self, experiment: str, generate: Callable[[], str]) -> str:
+        with self._sharing:
+            shared = self._pending.get(experiment)
+            if shared is None:
+                self._pending[experiment] = Future()
+        if shared is not None:
+            return shared.result()
+
+        # The request's thread owns the build so closing the listener never waits for it.
+        try:
+            with self._building:
+                html = generate()
+        except BaseException as error:
+            with self._sharing:
+                self._pending.pop(experiment).set_exception(error)
+            raise
+        with self._sharing:
+            self._pending.pop(experiment).set_result(html)
+        return html
+
+
+class Server(_ViewServer):
     def __init__(
         self, source: Storage | Path | str, path: Path | None, address: tuple[str, int]
     ) -> None:
@@ -2235,10 +2284,9 @@ class Server(ThreadingHTTPServer):
         self.files = self.index.declared_files()
         self.pages = Pages(self.index.source)
         self._find_files()
-        self._building = threading.Lock()
         self._lock = threading.Lock()
+        self._reports = ReportBuilds()
         self._served: dict[str, ServedReport] = {}
-        self._pending: dict[str, Future[str]] = {}
         self._address = ExitStack()
         super().__init__(address, _Handler)
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
@@ -2248,17 +2296,6 @@ class Server(ThreadingHTTPServer):
         except BaseException:
             self.server_close()
             raise
-
-    def handle_error(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
-    ) -> None:
-        # A reload, closed tab or cancelled fetch drops its connection mid-reply.
-        # That is ordinary browsing, not a server failure; anything else is printed.
-        if isinstance(
-            sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
-        ):
-            return
-        super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         try:
@@ -2276,14 +2313,9 @@ class Server(ThreadingHTTPServer):
         if self.path is None:
             return None
         try:
-            files = (
-                experiment_files(self.path, known=self.files.values())
-                if self.path.is_dir()
-                else [self.path]
-            )
+            self.files = discover_files(self.path, self.files)
         except Exception as error:
             return f"Experiment files: {explain(error)}"
-        self.files = {file.stem: file for file in files}
         return None
 
     def refresh_files(self) -> None:
@@ -2354,36 +2386,32 @@ class Server(ThreadingHTTPServer):
         )
 
     def _report(self, experiment: str, *, refresh: bool) -> str:
-        """Share the first build and explicit refreshes between report readers."""
+        def build() -> str:
+            with self._lock:
+                report = self._served.get(experiment)
+                if not refresh and report is not None:
+                    return report.html
+            report = self._build_report(experiment)
+            with self._lock:
+                self._served[experiment] = report
+            return report.html
+
         with self._lock:
             report = self._served.get(experiment)
             if not refresh and report is not None:
                 return report.html
-            shared = self._pending.get(experiment)
-            if shared is None:
-                self._pending[experiment] = Future()
-        if shared is not None:
-            return shared.result()
-
-        # Use the first request's thread so the server can close its listening
-        # socket while an authored report is still building.
-        try:
-            with self._building:
-                report = self._build_report(experiment)
-        except BaseException as error:
-            with self._lock:
-                self._pending.pop(experiment).set_exception(error)
-            raise
-        with self._lock:
-            self._served[experiment] = report
-            self._pending.pop(experiment).set_result(report.html)
-        return report.html
+        return self._reports.build(experiment, build)
 
     def _build_report(self, experiment: str) -> ServedReport:
         file = self.files.get(experiment)
         commit = declaration_commit(file) if file else None
         page = self.pages.build(file, experiment=experiment)
         return render_report(page, file, commit)
+
+
+def stale_report(html: str) -> str:
+    notice = "New evidence is available. Showing the last successful report."
+    return html.replace("<body>", f'<body><p role="status">{notice}</p>', 1)
 
 
 def render_report(page: Page, file: Path | None, commit: str | None) -> ServedReport:
@@ -2516,15 +2544,17 @@ def attempt_position(attempt: AttemptObservation) -> str:
     return format_position(attempt.clocks, None, attempt.context.until)
 
 
+def _unverified_blocks(chart: RunDetail) -> str:
+    if chart.unverified_blocks:
+        return '<p role="status">Some evaluation blocks are waiting for storage verification.</p>'
+    return ""
+
+
 def _attempt_panel(chart: RunDetail, tab: str) -> str:
     attempt = chart.attempt
     if tab == "files":
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
-        notice = (
-            '<p role="status">Some evaluation blocks are waiting for storage verification.</p>'
-            if chart.unverified_blocks
-            else ""
-        )
+        notice = _unverified_blocks(chart) if chart.kind != "evaluation" else ""
         return f'<section class="sec"><h2>Files</h2><p>Evidence received by this view. Checkpoint weights and job outputs remain in canonical storage.</p>{notice}<ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
     checkpoints = f'<section class="sec"><h2>Checkpoints</h2>{marks}</section>'
@@ -2605,7 +2635,6 @@ class ViewSnapshot(Protocol):
         self, address: str, *, tab: str, observe: bool, mounted: str | None = None
     ) -> RunDetail | None: ...
     def report_index(self) -> dict[str, ReportSummary]: ...
-    def report_html(self, experiment: str) -> str | None: ...
     def report_ready(self, experiment: str, *, declared: bool) -> bool | None: ...
     def experiments(self) -> set[str]: ...
 
@@ -2613,6 +2642,7 @@ class ViewSnapshot(Protocol):
 class ViewReader(Protocol):
     @property
     def files(self) -> Mapping[str, Path]: ...
+    def refresh_files(self) -> None: ...
     def snapshot(self) -> AbstractContextManager[ViewSnapshot]: ...
     def report(self, experiment: str, *, refresh: bool) -> str: ...
 
@@ -2656,7 +2686,7 @@ class _HostedPages:
             message += f" · {chart.error}"
         token = f"{chart.revision}-{sha256((chart.error or '').encode()).hexdigest()[:12]}"
         state = _hosted_state(chart.phase, chart.received, chart.last_progress_at, now)
-        token += f"-{chart.attempt_number}-{chart.sequence}-{state}"
+        token += f"-{chart.attempt_number}-{chart.sequence}-{int(chart.unverified_blocks)}-{state}"
         notice = _observation(
             "run",
             token,
@@ -2674,6 +2704,7 @@ class _HostedPages:
             + f'<p><span class="pill">{escape(state)}</span> · {summary}</p>'
         )
         if evaluation:
+            heading += _unverified_blocks(chart)
             heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console")
@@ -2775,6 +2806,8 @@ class _HostedPages:
                     section = _curves_section(found.kind, str(found.revision), found.payload)
                 else:
                     section = _attempt_panel(found, tab)
+                if found.kind == "evaluation":
+                    section += _unverified_blocks(found)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
                 detail = _run_detail(selected, pick, tab, section, state)
@@ -2791,7 +2824,7 @@ class ObservationWriter(Protocol):
     def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None: ...
 
 
-class PushServer(ThreadingHTTPServer):
+class PushServer(_ViewServer):
     def __init__(
         self,
         address: tuple[str, int],
@@ -2818,18 +2851,16 @@ class _PushHandler(_ViewHandler):
         reader = self.server.reader
         html: str | None
         rail: str | None = None
+        report = _REPORT_ROUTE.fullmatch(path)
         try:
-            if report := _REPORT_ROUTE.fullmatch(path):
+            if not observe and (report or path == "/reports"):
+                reader.refresh_files()
+            if report:
                 experiment = report[1]
                 with reader.snapshot() as view:
                     ready = view.report_ready(experiment, declared=experiment in reader.files)
                     rail = (
                         "" if query.get("embed") == ["1"] else _HostedPages(view).rail("/reports")
-                    )
-                    saved = (
-                        view.report_html(experiment)
-                        if ready and not observe and not refresh
-                        else None
                     )
                 if ready is None:
                     return self._reply(404)
@@ -2840,7 +2871,7 @@ class _PushHandler(_ViewHandler):
                     rail,
                     observe,
                     refresh,
-                    lambda: saved or reader.report(experiment, refresh=refresh),
+                    lambda: reader.report(experiment, refresh=refresh),
                 )
                 code = 200
             else:
@@ -2860,6 +2891,8 @@ class _PushHandler(_ViewHandler):
                         html = _waiting_run_page(
                             path.removeprefix("/runs/"), _waiting_for_push(), pages.rail("/")
                         )
+        except _DISCONNECTED:
+            raise
         except (Exception, SystemExit) as error:
             reason = explain(error)
             print(reason, file=sys.stderr, flush=True)
@@ -2923,6 +2956,8 @@ class _PushHandler(_ViewHandler):
             return self._reply(error.status, error.code)
         except (ValueError, LauncherError):
             return self._reply(422, "invalid_view_file" if is_file else "invalid_observation")
+        except _DISCONNECTED:
+            raise
         except Exception as error:
             print(explain(error), file=sys.stderr, flush=True)
             return self._reply(503, "Hosted view unavailable.")

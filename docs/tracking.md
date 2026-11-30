@@ -380,8 +380,8 @@ selected server and directs you to `etude machines`.
 ### Hosted view
 
 ```text
-# On the view host (install etude-sdk[hosted]; add s3 for bucket-backed evals
-# and eval to build evaluation reports)
+# On the view host, install etude-sdk[hosted].
+# Add the eval extra to build evaluation reports.
 $ export ETUDE_VIEW_DATABASE_URL=postgresql://user@host/etude_view
 $ export ETUDE_VIEW_SECRET=...
 $ uv run --extra hosted etude view-upgrade
@@ -407,8 +407,8 @@ token scoped to its run and attempt. Workers refuse HTTP redirects.
 Run `etude view-upgrade` before starting a release. The server checks the
 schema revision at startup and serves health checks at `/healthz`. Both
 commands accept `--database-url` in place of `ETUDE_VIEW_DATABASE_URL`.
-Only the view host needs `etude-sdk[hosted]`. To serve bucket-backed
-evaluation results, install `etude-sdk[s3]` and supply read-only bucket
+Only the view host needs `etude-sdk[hosted]`, which includes the S3 client.
+To serve bucket-backed evaluation results, supply read-only bucket
 credentials in the view host’s environment (AWS credentials and
 `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or `R2_ACCOUNT_ID`,
 `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2); install
@@ -428,15 +428,17 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 
 | Surface | Evidence at the shared URL |
 | --- | --- |
-| Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report and show Console and Files. |
+| Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report, show Console and Files, and flag blocks awaiting storage verification. |
 | Experiments | Each card shows its first drawable metric panel and run states (including `stalled` and `no end recorded`). Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
-| Report | The first visit builds from Postgres and registered evaluation tables fetched by exact key. The view checks each table’s byte length and SHA256 before caching it, without listing the bucket. **Refresh report** picks up new results and declaration edits on the view host without re-downloading unchanged tables. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
+| Report | The first visit and visits after new evidence arrives build from a Postgres snapshot and registered evaluation tables fetched by exact key. This includes baseline runs named by `Report(include=...)`. The view verifies each table’s byte length and SHA256 before caching it, without listing the bucket. Use **Refresh report** to pick up declaration edits. Unchanged tables stay cached. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
 | Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. Files flags registered objects awaiting verification. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
 The run page waits for the first push. A successful run reads **finished**
 when the view receives either its outcome file or its final attempt update.
-A replacement attempt reopens it. Once a training writer registers or evaluation reports its initial
+For a bucket-backed evaluation, the courier sends the outcome after the view
+accepts the closing blocks. A replacement attempt reopens the run. Once a
+training writer registers or evaluation reports its initial
 match tally, a running attempt reads **stalled** after 10 minutes without a change
 in progress while heartbeats keep arriving (with **Last progress** beside
 **Last push**) and keeps its experiment Open; setup, non-tracking scripts and

@@ -8,20 +8,22 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
+from types import MappingProxyType
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from psycopg import Connection
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
@@ -32,7 +34,7 @@ from etude.carriage import EVAL_BLOCK_PACK, immutable
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError, explain
 from etude.eval.block import Block
-from etude.eval.records import Environment, TournamentRun
+from etude.eval.records import Environment, TournamentRun, find_line_experiments
 from etude.identity import run_address
 from etude.observations import (
     AttemptObservation,
@@ -45,13 +47,14 @@ from etude.page import (
     DEFAULT_REPORT,
     Pages,
     ReportDeclaration,
-    experiment_files,
+    _build_page,
+    _ReportFile,
     read_report,
     run_chart_data,
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
-from etude.run import LocatedRun, RunListing
+from etude.run import LocatedRun
 from etude.storage import (
     DirectoryStorage,
     ObjectVersion,
@@ -64,15 +67,18 @@ from etude.train.block import decode
 from etude.train.read import read_located
 from etude.train.records import RowTable
 from etude.view import (
+    ReportBuilds,
     ReportSummary,
     RunDetail,
     RunRow,
     attempt_position,
     checkpoint_table,
     declaration_commit,
+    discover_files,
     format_position,
     panel_definition,
     render_report,
+    stale_report,
 )
 
 
@@ -104,122 +110,64 @@ def _open_storage(root: str) -> Storage:
 @dataclass(frozen=True)
 class _RunObject:
     root: str
+    key: str
     content: Content
 
-    def storage(self, key: str) -> Storage:
+    def storage(self) -> Storage:
         with _storage_lock:
             storage = _open_storage(self.root)
         if isinstance(storage, DirectoryStorage):
-            local = storage.root / key
+            local = storage.root / self.key
             if local.resolve() != local or not local.is_file():
-                raise FileNotFoundError(key)
+                raise FileNotFoundError(self.key)
         return storage
 
 
-class PostgresStorage:
-    """Visible evidence in one snapshot, relative to a run or grouped by physical run for a report."""
+@dataclass(frozen=True)
+class _Evidence:
+    version: ObjectVersion
+    value: bytes | _RunObject
+
+
+class EvidenceSnapshot:
+    """Committed evidence only. Fetch threads share bytes and locators without a database."""
 
     name = "Hosted push feed"
 
-    def __init__(
-        self, db: Connection, *, address: str | None = None, experiment: str | None = None
-    ) -> None:
-        self.db, self.address, self.experiment = db, address, experiment
+    def __init__(self, db: Connection, scope: str, entries: dict[str, _Evidence]) -> None:
+        self._entries: Mapping[str, _Evidence] = MappingProxyType(entries)
         info = db.info
         location = sha256(f"{info.host}/{info.port}/{info.dbname}".encode()).hexdigest()[:20]
-        self._uri = f"etude-view://{location}/{address or experiment}/"
-
-    @cached_property
-    def _objects(self) -> dict[str, tuple[_RunObject, datetime]]:
-        if self.address is not None:
-            rows = self.db.execute(
-                """SELECT key,storage_root,sha256,size_bytes,modified_at FROM run_objects
-                   WHERE address=%s AND visible""",
-                (self.address,),
-            )
-        else:
-            rows = self.db.execute(
-                """SELECT replace(address,'/','!') || '/' || address || '/' || key,
-                          storage_root,sha256,size_bytes,modified_at
-                   FROM runs JOIN run_objects USING(address) WHERE experiment=%s AND visible""",
-                (self.experiment,),
-            )
-        return {
-            key: (_RunObject(root, Content(sha256=digest, size_bytes=size)), at)
-            for key, root, digest, size, at in rows
-        }
+        self._uri = f"etude-view://{location}/{scope}/"
 
     def versions(self, prefix: str) -> dict[str, str]:
-        if self.address is not None:
-            rows = self.db.execute(
-                "SELECT key,sha256,modified_at FROM run_files WHERE address=%s AND starts_with(key,%s)",
-                (self.address, prefix),
-            )
-        else:
-            # Prefix each physical root with its own namespace. A compact run
-            # and a tournament inside a different group may have the same name.
-            rows = self.db.execute(
-                """SELECT replace(address,'/','!') || '/' || address || '/' || key,sha256,modified_at
-                   FROM runs JOIN run_files USING(address) WHERE experiment=%s""",
-                (self.experiment,),
-            )
-        versions: dict[str, str] = {
-            key: ObjectVersion(digest, at) for key, digest, at in rows if key.startswith(prefix)
+        return {
+            key: entry.version for key, entry in self._entries.items() if key.startswith(prefix)
         }
-        if self.address is None or not prefix or prefix.split("/", 1)[0] != "metrics":
-            # Eval readers enumerate before fetching tables concurrently. The fetch threads
-            # only use this immutable snapshot of locators and never query Postgres for a table.
-            versions.update(
-                (key, ObjectVersion(obj.content.sha256, at, size=obj.content.size_bytes))
-                for key, (obj, at) in self._objects.items()
-                if key.startswith(prefix)
-            )
-        return versions
 
     def keys(self, prefix: str) -> list[str]:
         return sorted(self.versions(prefix))
 
-    def _location(self, key: str) -> tuple[str, str]:
-        if self.address is not None:
-            return self.address, key
-        scope, _, rest = key.partition("/")
-        address = scope.replace("!", "/")
-        if not rest.startswith(address + "/"):
-            raise FileNotFoundError(key)
-        return address, rest[len(address) + 1 :]
+    def _entry(self, key: str) -> _Evidence:
+        try:
+            return self._entries[key]
+        except KeyError:
+            raise FileNotFoundError(key) from None
 
     def get(self, key: str) -> bytes:
-        location = self._location(key)
-        if key.endswith((".parquet", "/blobs.zip")):
-            if (entry := self._objects.get(key)) is None:
-                raise FileNotFoundError(key)
-            obj, _ = entry
+        value = self._entry(key).value
+        if isinstance(value, _RunObject):
             try:
-                return read_artifact(obj.storage(location[1]), location[1], obj.content)
+                return read_artifact(value.storage(), value.key, value.content)
             except ContentMismatch as error:
                 raise ContentMismatch(f"{key}: {error}") from None
-        row = self.db.execute(
-            "SELECT body FROM run_files WHERE address=%s AND key=%s",
-            location,
-        ).fetchone()
-        if row is None:
-            raise FileNotFoundError(key)
-        return bytes(row[0])
+        return value
 
     def get_range(self, key: str, start: int, length: int) -> bytes:
-        location = self._location(key)
-        if key.endswith((".parquet", "/blobs.zip")):
-            if (entry := self._objects.get(key)) is None:
-                raise FileNotFoundError(key)
-            obj, _ = entry
-            return obj.storage(location[1]).get_range(location[1], start, length)
-        row = self.db.execute(
-            "SELECT substring(body FROM %s::int FOR %s::int) FROM run_files WHERE address=%s AND key=%s",
-            (start + 1, length, *location),
-        ).fetchone()
-        if row is None:
-            raise FileNotFoundError(key)
-        return bytes(row[0])
+        value = self._entry(key).value
+        if isinstance(value, _RunObject):
+            return value.storage().get_range(value.key, start, length)
+        return value[start : start + length]
 
     def uri(self, key: str) -> str:
         return self._uri + key
@@ -232,6 +180,73 @@ class PostgresStorage:
 
     def delete(self, key: str) -> bool:
         raise TypeError("view evidence is read-only")
+
+
+def _file(digest: str, at: datetime, body: bytes) -> _Evidence:
+    return _Evidence(ObjectVersion(digest, at), body)
+
+
+def _report_files(
+    db: Connection, experiments: set[str], *, lines_only: bool
+) -> dict[str, _Evidence]:
+    # Relative seats only need learner provenance and checkpoint metadata.
+    keys = (
+        "AND kind IS DISTINCT FROM 'evaluation' AND "
+        "(key IN ('run.json','outcome.json') OR starts_with(key,'checkpoints/'))"
+        if lines_only
+        else ""
+    )
+    return {
+        f"{address.replace('/', '!')}/{address}/{key}": _file(digest, at, body)
+        for address, key, digest, at, body in db.execute(
+            f"""SELECT address,key,sha256,modified_at,body FROM runs JOIN run_files USING(address)
+                WHERE experiment=ANY(%s) {keys}""",
+            (sorted(experiments),),
+        )
+    }
+
+
+@dataclass(frozen=True)
+class _ReportEvidence:
+    storage: EvidenceSnapshot
+    experiments: tuple[str, ...]
+    revisions: dict[str, int]
+
+
+def _report_evidence(
+    db: Connection, experiment: str, full: set[str], extra_lines: set[str]
+) -> _ReportEvidence:
+    entries = _report_files(db, full, lines_only=False)
+    tournaments = (
+        TournamentRun.model_validate_json(entry.value)
+        for key, entry in entries.items()
+        if key.endswith("/tournament.json") and isinstance(entry.value, bytes)
+    )
+    lines = (find_line_experiments(tournaments) | extra_lines) - full
+    if lines:
+        entries.update(_report_files(db, lines, lines_only=True))
+    for address, key, root, digest, size, at in db.execute(
+        """SELECT address,key,storage_root,sha256,size_bytes,modified_at
+           FROM runs JOIN run_objects USING(address) WHERE experiment=ANY(%s) AND visible""",
+        (sorted(full),),
+    ):
+        entries[f"{address.replace('/', '!')}/{address}/{key}"] = _Evidence(
+            ObjectVersion(digest, at, size=size),
+            _RunObject(root, key, Content(sha256=digest, size_bytes=size)),
+        )
+    experiments = tuple(sorted(full | lines))
+    revisions: dict[str, int] = dict(
+        db.execute(
+            "SELECT address,accepted_rev FROM runs WHERE experiment=ANY(%s) AND accepted_rev>0",
+            (list(experiments),),
+        ).fetchall()
+    )
+    return _ReportEvidence(EvidenceSnapshot(db, experiment, entries), experiments, revisions)
+
+
+class _ReportLines(Exception):
+    def __init__(self, names: set[str]) -> None:
+        self.names = names
 
 
 def _lock_run(db: Connection, grant: ViewGrant) -> int:
@@ -349,9 +364,10 @@ class PostgresView:
                 )
                 if current != (ScriptDirectory.from_config(_migrations()).get_current_head(),):
                     raise ValueError("hosted view schema needs etude view-upgrade")
-            files = experiment_files(path) if path and path.is_dir() else [path] if path else []
-            self.files = {file.stem: file for file in files}
-            self._building = Lock()
+            self.path = path.absolute() if path else None
+            self.files: dict[str, Path] = {}
+            self.refresh_files()
+            self._reports = ReportBuilds()
             self._declarations: dict[Path, ReportDeclaration] = {}
             self._reading_declarations = Lock()
             self._refresh_projections()
@@ -361,6 +377,12 @@ class PostgresView:
 
     def close(self) -> None:
         self.pool.close()
+
+    def refresh_files(self) -> None:
+        try:
+            self.files = discover_files(self.path, self.files)
+        except Exception as error:
+            print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
     def accept_observation(self, grant: ViewGrant, observation: AttemptObservation) -> None:
         number = grant.attempt_number
@@ -413,7 +435,11 @@ class PostgresView:
                 if replay:
                     return
                 raise EtudeError("view_attempt_conflict", 409)
-            state = "finished" if observation.outcome == "succeeded" else observation.outcome
+            state = (
+                ("running" if observation.awaiting_delivery else "finished")
+                if observation.outcome == "succeeded"
+                else observation.outcome or observation.phase
+            )
             db.execute(
                 """UPDATE runs SET last_push_at=now(),
                    last_progress_at=coalesce(now()-make_interval(secs => %s),last_progress_at),
@@ -421,7 +447,7 @@ class PostgresView:
                    WHERE address=%s""",
                 (
                     observation.progress_idle_seconds,
-                    state or observation.phase,
+                    state,
                     observation.context.machine,
                     attempt_position(observation),
                     grant.run,
@@ -442,11 +468,11 @@ class PostgresView:
                 raise EtudeError("superseded_attempt", 409)
             _check_member(db, address, file.member, file.record)
             old = db.execute(
-                "SELECT sha256 FROM run_files WHERE address=%s AND key=%s",
+                "SELECT sha256,attempt_number FROM run_files WHERE address=%s AND key=%s",
                 (address, key),
             ).fetchone()
             if old:
-                if old[0] == digest:
+                if old[0] == digest and (key != "outcome.json" or old[1] == grant.attempt_number):
                     return
                 if immutable(key):
                     raise EtudeError("view_evidence_conflict", 409)
@@ -564,8 +590,8 @@ class PostgresView:
             if visible:
                 continue
             try:
-                obj = _RunObject(root, content)
-                if not probe_artifact(obj.storage(key), key):
+                obj = _RunObject(root, key, content)
+                if not probe_artifact(obj.storage(), key):
                     raise FileNotFoundError(key)
             except FileNotFoundError:
                 raise EtudeError("view_block_objects_undelivered", 409) from None
@@ -615,41 +641,44 @@ class PostgresView:
 
     def _project(self, address: str) -> None:
         with self.snapshot() as view:
-            # The current attempt may have delivered a previous writer's outcome.
-            # Resolve its owner and its writer against the same evidence revision.
-            row = view.db.execute(
-                """SELECT accepted_rev, f.attempt_number FROM runs
-                   LEFT JOIN run_files f ON f.address=runs.address AND f.key='outcome.json'
-                   WHERE runs.address=%s""",
+            rows = view.db.execute(
+                """SELECT accepted_rev,key,sha256,modified_at,body,attempt_number
+                   FROM runs LEFT JOIN run_files USING(address)
+                   WHERE address=%s AND (kind IS DISTINCT FROM 'evaluation'
+                     OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))""",
                 (address,),
-            ).fetchone()
-            assert row is not None
-            revision, outcome_attempt = row
-            file_state = None
-            storage = PostgresStorage(view.db, address=address)
-            try:
-                record = RunRecord.model_validate_json(storage.get("run.json"))
-                run = LocatedRun(name=address.rsplit("/", 1)[-1], file=record, folders=("",))
-                # Hosted eval curves come from the experiment report. Only the group root owns its lifecycle.
-                evaluation = record.kind == "evaluation"
-                keys = storage.keys("metrics/" if evaluation else "")
-                if evaluation and outcome_attempt is not None:
-                    keys.append("outcome.json")  # Sorts after every metrics/ key.
-                data = read_located(storage, run, keys, whole_blocks=True)
-                file_state = data.stored_state
-                report = self._panels(record.experiment)
-                default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
-                clock = report.clock or default_clock
-                charts = None if evaluation else run_chart_data(storage, data, report, clock)
-                checkpoints = checkpoint_table(data)
-                definition = panel_definition(report, clock)
-                headline = charts.headline if charts else None
-                position = format_position(data.reached, clock)
-                error = None
-            except (Exception, SystemExit) as exc:
-                charts, error = None, explain(exc)
-                if file_state is None and outcome_attempt is not None:
-                    file_state = RunOutcome.model_validate_json(storage.get("outcome.json")).state
+            ).fetchall()
+            assert rows
+            revision = rows[0][0]
+            outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
+            storage = EvidenceSnapshot(
+                view.db,
+                address,
+                {key: _file(digest, at, body) for _, key, digest, at, body, _ in rows if key},
+            )
+        file_state = None
+        try:
+            record = RunRecord.model_validate_json(storage.get("run.json"))
+            run = LocatedRun(name=address.rsplit("/", 1)[-1], file=record, folders=("",))
+            data = read_located(storage, run, storage.keys(""), whole_blocks=True)
+            file_state = data.stored_state
+            report = self._panels(record.experiment)
+            default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
+            clock = report.clock or default_clock
+            charts = (
+                None
+                if record.kind == "evaluation"
+                else run_chart_data(storage, data, report, clock)
+            )
+            checkpoints = checkpoint_table(data)
+            definition = panel_definition(report, clock)
+            headline = charts.headline if charts else None
+            position = format_position(data.reached, clock)
+            error = None
+        except (Exception, SystemExit) as exc:
+            charts, error = None, explain(exc)
+            if file_state is None and outcome_attempt is not None:
+                file_state = RunOutcome.model_validate_json(storage.get("outcome.json")).state
         with self.pool.connection() as db:
             if error is not None:
                 db.execute(
@@ -691,43 +720,80 @@ class PostgresView:
             yield PostgresSnapshot(db)
 
     def report(self, experiment: str, *, refresh: bool) -> str:
-        with self._building:
-            with self.snapshot() as view:
-                if not refresh and (saved := view.report_html(experiment)) is not None:
-                    return saved
-                file = self.files.get(experiment)
-                commit = declaration_commit(file) if file else None
-
-                def listing(name: str) -> RunListing:
-                    return RunListing.read(PostgresStorage(view.db, experiment=name))
-
-                pages = Pages(
-                    PostgresStorage(view.db, experiment=experiment),
-                    local=False,
-                    line_source=listing,
-                )
-                # Use the snapshot time to fence builds finishing out of order on separate web hosts.
-                started = view.now
-                report = render_report(pages.build(file, experiment=experiment), file, commit)
+        saved = None
+        if not refresh:
             with self.pool.connection() as db:
-                db.execute(
-                    """INSERT INTO reports(experiment,html,built_at,declaration,headline,runs_label)
-                       VALUES (%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
-                       declaration=excluded.declaration,headline=excluded.headline,runs_label=excluded.runs_label
-                       WHERE reports.built_at<=excluded.built_at""",
-                    (
-                        experiment,
-                        report.html,
-                        started,
-                        report.declaration,
-                        report.headline,
-                        report.runs_label,
-                    ),
-                )
-            if refresh:
-                self._refresh_projections(experiment)
-            return report.html
+                saved = db.execute(
+                    """SELECT html,evidence=(
+                          SELECT coalesce(jsonb_object_agg(address,accepted_rev),'{}'::jsonb)
+                          FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
+                       )
+                       FROM reports WHERE experiment=%s""",
+                    (experiment,),
+                ).fetchone()
+            if saved and saved[1]:
+                return str(saved[0])
+        try:
+            return self._reports.build(
+                experiment, lambda: self._build_report(experiment, refresh=refresh)
+            )
+        except (Exception, SystemExit) as error:
+            if saved:
+                print(explain(error), file=sys.stderr, flush=True)
+                return stale_report(str(saved[0]))
+            raise
+
+    def _build_report(self, experiment: str, *, refresh: bool) -> str:
+        file = self.files.get(experiment)
+        commit = declaration_commit(file) if file else None
+        loaded = _ReportFile(file, ())
+        if refresh:
+            self._refresh_projections(experiment)
+        full = {experiment, *(inc.experiment for inc in loaded.report.include)}
+        lines: set[str] = set()
+        while True:
+            with self.snapshot() as view:
+                evidence = _report_evidence(view.db, experiment, full, lines)
+                # Fence builds finishing out of order on separate web hosts.
+                started = view.now
+
+            def require_lines(names: set[str]) -> None:
+                if missing := names.difference(evidence.experiments):
+                    raise _ReportLines(missing)
+
+            try:
+                page = _build_page(
+                    experiment,
+                    loaded,
+                    Pages(evidence.storage, local=False)._listings(),
+                    require_lines=require_lines,
+                ).page
+                break
+            except _ReportLines as needed:
+                # Authored eval_jobs can compute line references from the stored state.
+                # Take a fresh coherent snapshot before resolving any of those lines.
+                lines.update(needed.names)
+        report = render_report(page, file, commit)
+        with self.pool.connection() as db:
+            db.execute(
+                """INSERT INTO reports(experiment,html,built_at,declaration,headline,runs_label,dependencies,evidence)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
+                   declaration=excluded.declaration,headline=excluded.headline,runs_label=excluded.runs_label,
+                   dependencies=excluded.dependencies,evidence=excluded.evidence
+                   WHERE reports.built_at<=excluded.built_at""",
+                (
+                    experiment,
+                    report.html,
+                    started,
+                    report.declaration,
+                    report.headline,
+                    report.runs_label,
+                    list(evidence.experiments),
+                    Jsonb(evidence.revisions),
+                ),
+            )
+        return report.html
 
 
 class PostgresSnapshot:
@@ -757,12 +823,6 @@ class PostgresSnapshot:
             () if experiment is None else (experiment,),
         )
         return [RunRow(*row) for row in rows]
-
-    def report_html(self, experiment: str) -> str | None:
-        row = self.db.execute(
-            "SELECT html FROM reports WHERE experiment=%s", (experiment,)
-        ).fetchone()
-        return str(row[0]) if row else None
 
     def report_index(self) -> dict[str, ReportSummary]:
         return {
@@ -812,9 +872,8 @@ class PostgresSnapshot:
             else "ARRAY[]::text[]"
         )
         unverified = (
-            "EXISTS (SELECT 1 FROM run_objects WHERE address=runs.address AND NOT visible)"
-            if tab == "files" and not observe
-            else "false"
+            f"(kind='evaluation' OR {'true' if tab == 'files' else 'false'}) AND EXISTS "
+            "(SELECT 1 FROM run_objects WHERE address=runs.address AND NOT visible)"
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
@@ -822,7 +881,7 @@ class PostgresSnapshot:
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state AS phase,summary,coalesce(nullif(attempt_position,''),position) AS position,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
-                           {unverified} AS unverified_blocks
+                           coalesce({unverified},false) AS unverified_blocks
                     FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address
                         AND attempts.number=runs.latest_attempt_number WHERE runs.address=%s""",
                 args,

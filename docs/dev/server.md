@@ -211,6 +211,21 @@ without turning the Etude Server into a multi-tenant Python PaaS:
   as separate services that call Etude's API rather than inside the Etude
   Server process.
 
+## Hosted report reads
+
+The `hosted` extra includes the S3 client for the view's bucket probes. The
+`eval` extra supplies DuckDB for building evaluation reports. A build copies
+the report's evidence and registered object locators from a Postgres snapshot.
+It releases the connection before fetching any tables or opening DuckDB.
+The scope includes the experiment, its `Report.include` experiments and the
+run and checkpoint records needed to resolve relative seats. A saved report
+records the revisions of its inputs. The next visit after any input changes
+builds again and retains the last successful page if that build fails.
+
+The bucket courier publishes terminal evaluation outcomes after the view
+accepts the closing block indexes. The session worker can send its final
+console while bucket delivery is still in flight.
+
 ## Baseline status and phased roadmap
 
 | Phase | Scope | Status |

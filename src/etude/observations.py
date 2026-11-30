@@ -215,12 +215,15 @@ class AttemptObservation(Record):
     context: ViewContext
     console: ConsoleObservation | None
     progress_idle_seconds: float | None = Field(default=None, ge=0, le=2**31 - 1)
+    awaiting_delivery: bool = False
 
     @model_validator(mode="after")
     def _check_phase(self) -> Self:
         done = self.phase == "done"
         if (self.finished_at is not None) != done or (self.outcome is not None) != done:
             raise ValueError("a finished attempt needs both its time and its outcome")
+        if self.awaiting_delivery and self.outcome != "succeeded":
+            raise ValueError("only a successful attempt can await its delivered outcome")
         if self.phase == "running" and self.started_at is None:
             raise ValueError("a running attempt needs its claim time")
         if self.console and self.console.complete and not done:

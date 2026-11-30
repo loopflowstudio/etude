@@ -558,7 +558,6 @@ class _ReportRuns:
     local_storage: DirectoryStorage | None
     local_declarations: DeclarationCache
     local_evidence: bool
-    line_source: Callable[[str], RunListing] | None
     include_standing: bool = True
 
     @cached_property
@@ -588,11 +587,9 @@ class Pages:
         source: Storage | Path | str,
         *,
         local: bool = True,
-        line_source: Callable[[str], RunListing] | None = None,
     ) -> None:
         self.storage = as_storage(source)
         self._use_local = local
-        self._line_source = line_source
         here = DirectoryStorage(default_root()) if local else None
         self._local = (
             here if here and store_identity(here) != store_identity(self.storage) else None
@@ -646,7 +643,7 @@ class Pages:
             self._local,
             self._local_declarations,
             self._use_local,
-            self._line_source,
+            include_standing=self._use_local,
         )
 
     def _build(self, file: Path | None, runs: _ReportRuns, experiment: str | None = None) -> Page:
@@ -656,7 +653,6 @@ class Pages:
         sources = _source_versions(file, kept.sources if kept else ())
         if (
             kept is not None
-            and self._line_source is None
             and kept.sources == sources
             and kept.versions == runs.source.versions_for(kept.experiments)
             and (kept.local_versions is None or kept.local_versions == runs.local_versions(name))
@@ -928,6 +924,7 @@ def _build_page(
     *,
     retained: tuple[Standing, ...] | None = None,
     allow_empty: bool = False,
+    require_lines: Callable[[set[str]], None] | None = None,
 ) -> _BuiltPage:
     source = runs.source
     storage = source.storage
@@ -969,9 +966,10 @@ def _build_page(
         state = state_of(data, experiment, retained=retained if runs.local_evidence else ())
         wanted = loaded.tournaments(state)
     local_versions = runs.local_versions(experiment) if state is not None else None
-    referenced = {experiment, *(inc.experiment for inc in report.include)} | find_line_experiments(
-        wanted
-    )
+    lines = find_line_experiments(wanted)
+    if require_lines is not None:
+        require_lines(lines)
+    referenced = {experiment, *(inc.experiment for inc in report.include)} | lines
     versions = source.versions_for(referenced)
     if cache_path is not None:
         cache_key = _page_cache_key(
@@ -1610,9 +1608,6 @@ def _held_tournaments(
         listings.source,
         state,
         wanted.values(),
-        stored=None
-        if listings.local_evidence
-        else (listings.line_source or (lambda _: listings.source)),
         include_standing=listings.include_standing,
     )
     held_tournaments = []

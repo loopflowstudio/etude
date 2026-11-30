@@ -454,7 +454,8 @@ See the [live view guide](../docs/tracking.md#live-view).
 ### Hosted view
 
 ```sh
-# View host (install etude-sdk[hosted]; add s3 and eval for bucket-backed eval reports)
+# On the view host, install etude-sdk[hosted].
+# Add the eval extra to build evaluation reports.
 export ETUDE_VIEW_DATABASE_URL=postgresql://user@host/etude_view
 export ETUDE_VIEW_SECRET=...
 uv run --extra hosted etude view-upgrade
@@ -479,8 +480,12 @@ passed.
   Each sealed block becomes visible once the view confirms its objects are
   readable in storage; reports fetch each table by exact key with SHA256
   verification and local caching (zero bucket `LIST` calls). Install
-  `etude-sdk[s3,eval]` and supply read-only S3/R2 credentials on the view host
-  to serve bucket-backed evaluation reports.
+  `etude-sdk[hosted,eval]` and supply read-only S3/R2 credentials on the view
+  host to serve bucket-backed evaluation reports. Successful bucket-backed
+  evaluations show **finished** after their closing blocks commit.
+- **Hosted report refresh.** Reports draw baselines from `Report(include=...)`
+  and rebuild on the next visit when any of their stored inputs change. If a
+  rebuild fails, the last successful report remains available.
 - **Stall liveness.** Once a training writer registers or evaluation reports its
   initial match tally, a running attempt that keeps heartbeating with no progress
   for 10 minutes reads `stalled` (showing **Last progress** beside **Last push**)

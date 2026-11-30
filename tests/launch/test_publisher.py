@@ -108,7 +108,10 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
             origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
         )
         attempt = AttemptPublisher(
-            EvidencePublisher(tmp_path / "track", target), journal, threading.Event(), courier=False
+            EvidencePublisher(tmp_path / "track", target, journal),
+            journal,
+            threading.Event(),
+            courier=False,
         )
         attempt._observe()
         setup = receiver.observations[-1]
