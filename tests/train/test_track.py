@@ -268,7 +268,7 @@ def test_checkpoint_references_read_back_and_an_incomplete_coordinate_is_not_rec
             {"progress/updates": update, "progress/training_seconds": update * 0.25},
         )
     with pytest.warns(EtudeWarning, match="checkpoint_clock_mismatch"):
-        training.checkpoint("s3://models/pilot/bad.pt", {"progress/updates": 300})
+        assert training.checkpoint("s3://models/pilot/bad.pt", {"progress/updates": 300}) is None
     training.finish()
     assert training.incomplete == 1 and training.problems == {}
 
@@ -313,28 +313,35 @@ def test_metrics_and_checkpoints_reach_an_s3_bucket_and_read_back(
         first = run.checkpoint(model, AT, tags=["periodic"])
         model.write_bytes(b"the trainer saved over the same path")
         second = run.checkpoint(model, {**AT, "progress/updates": 60})
+        assert first is not None and second is not None
         run.tag(first, "best")
         run.finish(timeout=30)
         assert run.problems == {} and run.incomplete == 0
 
         prefix = "team/a/pilot/s3/"
-        assert first.uri == f"s3://runs/{prefix}checkpoints/progress_updates-50.pt"
-        assert first.sha256 == sha256(weights).hexdigest() and first.size_bytes == len(weights)
+        assert first.path == tmp_path / "local/pilot/s3/checkpoints/progress_updates-50.pt"
+        assert first.path.read_bytes() == weights
+        assert first.artifact.sha256 == sha256(weights).hexdigest()
+        assert first.artifact.size_bytes == len(weights)
         stored = client.get_object(Bucket="runs", Key=prefix + "checkpoints/progress_updates-50.pt")
         assert stored["Body"].read() == weights  # Not what the trainer wrote afterwards.
-        assert second.sha256 != first.sha256
+        assert second.artifact.sha256 != first.artifact.sha256
 
         # Everything reads back from the bucket alone.
         data = read(bucket, "pilot", "s3")
         assert data.rows == 50 and data.outcome is not None
         assert [c.tags for c in data.checkpoints] == [("periodic", "best"), ()]
-        assert data.checkpoints[0].artifact == first and authored(data.checkpoints[0].at) == AT
+        delivered = data.checkpoints[0]
+        assert delivered.key == first.key and authored(delivered.at) == AT
+        assert delivered.artifact.uri == f"s3://runs/{prefix}checkpoints/progress_updates-50.pt"
+        assert delivered.artifact.sha256 == first.artifact.sha256
         pilot = experiment_file(tmp_path / "experiments", "pilot")
         assert build(bucket, pilot).training.runs == build(tmp_path / "local", pilot).training.runs
         assert sync(tmp_path / "local", storages=[bucket]) == {}
         assert main(["checkpoints", "--source", "s3://runs/team/a"]) == 0
         listed = capsys.readouterr().out.splitlines()
-        assert len(listed) == 2 and "\tperiodic,best\t" in listed[0] and first.uri in listed[0]
+        assert len(listed) == 2 and "\tperiodic,best\t" in listed[0]
+        assert delivered.artifact.uri in listed[0]
 
 
 def test_checkpoints_are_stored_locally_and_tagged_after_a_resume(
@@ -361,12 +368,13 @@ def test_checkpoints_are_stored_locally_and_tagged_after_a_resume(
     stored = run.checkpoint(model, AT)
     referenced = run.checkpoint("s3://elsewhere/model.pt", later)
     with pytest.warns(EtudeWarning, match="checkpoint was not recorded"):
-        run.checkpoint(tmp_path / "absent.pt", AT)
+        assert run.checkpoint(tmp_path / "absent.pt", AT) is None
     run.finish()
     assert run.incomplete == 1
     copied = tmp_path / "copy/pilot/local/checkpoints/progress_updates-50.pt"
-    assert copied.read_bytes() == b"weights" and stored.uri == copied.resolve().as_uri()
-    assert referenced.sha256 is None and referenced.size_bytes is None
+    assert stored is not None and referenced is not None
+    assert copied.read_bytes() == stored.path.read_bytes() == b"weights"
+    assert referenced.artifact.sha256 is None and referenced.artifact.size_bytes is None
 
     monkeypatch.setenv("RUNPOD_POD_ID", "pod-b")
     monkeypatch.setenv("ETUDE_ATTEMPT", "attempt-7")
@@ -374,9 +382,8 @@ def test_checkpoints_are_stored_locally_and_tagged_after_a_resume(
     resumed.log(manabot_row(1))
     resumed.tag(1, "best")
     # Named by where the first clock stood: a third checkpoint, at step 70.
-    assert resumed.checkpoint(model, {**AT, "progress/updates": 70}).uri.endswith(
-        "checkpoints/progress_updates-70.pt"
-    )
+    latest = resumed.checkpoint(model, {**AT, "progress/updates": 70})
+    assert latest is not None and latest.path.name == "progress_updates-70.pt"
     resumed.finish()
     for source in (tmp_path / "runs", tmp_path / "copy"):
         data = read(source, "pilot", "local")

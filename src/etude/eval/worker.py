@@ -14,10 +14,13 @@ from multiprocessing.connection import Connection
 from pickle import PicklingError
 from typing import get_args, get_origin, get_type_hints
 
+from pydantic import BaseModel, TypeAdapter
+
 from etude.call import Function
 from etude.errors import LauncherError, RetryRequested, explain, sanitize
-from etude.eval.records import Match
+from etude.eval.records import Config, Match, as_config
 from etude.eval.result import Result, Tables
+from etude.stopping import _ignore_interrupt
 
 type Play = Callable[..., Tables | Result]
 type PlayBatch = Callable[..., None]
@@ -78,6 +81,13 @@ def _match_type(play: Callable[..., object], *, batch: bool) -> _MatchInput:
         annotation = "Sequence[Match[Rules]]" if batch else "Match[Rules]"
         raise LauncherError(f"annotate {required[0].name} with {annotation}", fix=fix, at=play)
     return _MatchInput(kind, as_tuple=container is tuple)
+
+
+def game_config(kind: type[Match], config: BaseModel | Mapping[str, object] | None) -> Config:
+    """Validate and fill the defaults of the game author's config."""
+    field = kind.model_fields["config"]
+    adapter: TypeAdapter[BaseModel | Mapping[str, object]] = TypeAdapter(field.rebuild_annotation())
+    return as_config(adapter.validate_python(as_config(config)))
 
 
 @dataclass(frozen=True)
@@ -227,6 +237,7 @@ def run_worker(pipe: Connection, checkout: str | None) -> None:
 
 
 def main() -> None:
+    _ignore_interrupt()
     fd = int(sys.argv[1])
     os.set_inheritable(fd, False)
     # The environment was set before this interpreter started. Keep tempfile's

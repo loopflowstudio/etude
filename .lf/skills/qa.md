@@ -66,6 +66,7 @@ The `eval` extra belongs to the dependency, `etude-sdk[eval]`.
 REPO="$PWD"
 LAB=$(mktemp -d /tmp/etude-qa-XXXXXX)
 cp examples/prototype.py "$LAB/experiment.py"
+cp examples/coin_model.py "$LAB/"   # the prototype imports it
 cd "$LAB"
 cat > pyproject.toml <<EOF
 [project]
@@ -98,7 +99,7 @@ step. For broken variants, commit them into the lab and run `check` directly
 so `$?` captures its exit status. The prototype uses the default accelerator
 declaration, so `check` probes its game imports even on a CPU-only host.
 
-Require one finished training run (`experiment/coin@0`), eight played matches,
+Require one finished training run (the compact address `experiment`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
@@ -209,10 +210,11 @@ pause per update so the driver can stop training between saves. Use
 `uv run python` to start `uv run etude train experiment.py` as a subprocess.
 Send SIGINT to that process four seconds after launch. Training prints no
 progress lines, so waiting on `readline` can block the driver. A background
-shell job may ignore SIGINT. Require exit 75, then follow the resume command
-printed by the next plain `etude train experiment.py`. Read
+shell job may ignore SIGINT. Require exit 75; the next plain `etude train
+experiment.py` refuses `run_name_taken: experiment; use --resume`, and
+`etude train experiment.py --resume` finishes it. Read
 `etude.train.read.read(etude.storage.default_root(), "experiment",
-"coin@0").points("heads", "updates")`. Check the update numbers in `.x` and
+"experiment").points("heads", "updates")`. Check the update numbers in `.x` and
 the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
 
@@ -223,10 +225,21 @@ SIGINT prints `continue with etude run …`
 (with the file's own flags) and exits 75; the plain command resumes a stopped
 run. A failure (raise on an `os.environ` switch at update N) prints
 `resume with: etude run … --resume --job coin --seed 0`; a plain re-run then
-exits 1 without retrying. `--until updates=N` needs `--resume`. Give
+exits 1 without retrying. `--until updates=N` needs `--resume`. Add `training_jobs()` from
+the getting-started guide and give
 `training_jobs` parameters named `seconds`, `json` and `config` to check that
 file flags are not reserved. `etude run FILE --pool local` after no setup
 initializes the home's database and drives the launched path on this Mac.
+
+For a script that owns `main()`, copy `examples/curriculum.py` (it imports
+`prototype`, so copy that too) and run `uv run python curriculum.py` twice:
+64 played, then `played=0 reused=64` at the same value. Report it with
+`etude report curriculum.py --experiment coin`; the header must count the
+arena-scored final as evaluated. Ctrl-C a paced `experiment.train(...)` script
+with the same subprocess driver: it raises `Stopped` naming the run address and
+"run the script again", and the unedited rerun resumes. Exercise wrong input
+from a script: `vs="fair"`, a misspelled `Score` table or column (matches stay
+reusable), and `etude.Misspelt`.
 
 To check block selection, copy the run folder on every poll while it writes.
 The copies hold level-1 blocks and tails that the final fold replaces with a
@@ -484,7 +497,8 @@ writes add `BEGIN IMMEDIATE`, `PRAGMA user_version` and `COMMIT`.
 
 Clone the checkout into `scratch/qa/repo` (commit first; a clone misses
 uncommitted edits), `git remote remove origin` so nothing is pushed to GitHub,
-and `uv sync` there. Drive `repo/.venv/bin/etude` from `repo` with an isolated
+and `uv sync` there. Add the prototype's rental declaration and eval
+budget from the getting-started guide and commit it in the clone. Drive `repo/.venv/bin/etude` from `repo` with an isolated
 `ETUDE_HOME`; wrap it in `doppler run -p etude -c prd --only-secrets RUNPOD_API_KEY
 -- doppler run -p manabot -c prd --only-secrets R2_ACCOUNT_ID --only-secrets
 R2_ACCESS_KEY_ID --only-secrets R2_SECRET_ACCESS_KEY --only-secrets R2_API_TOKEN --`.
@@ -495,7 +509,8 @@ etude storage add r2 --bucket manabot --prefix launch/etude-r2-smoke-DATE-TASK -
 etude provider set runpod --kind runpod --storage r2
 etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 --max 1 --max-usd-per-hour 0.20
 etude ondemand add demo-gpu --provider runpod --gpu "NVIDIA RTX A6000" --vcpus 4 --memory-gb 16 --max 1 --max-usd-per-hour 0.75
-etude launch examples/prototype.py --rent demo-cpu --max-usd 0.50 && etude wait
+etude limit set prototype --max-usd 2
+etude launch examples/prototype.py --rent demo-cpu && etude wait
 ```
 
 With the R2 and RunPod credentials loaded, use a fresh `ETUDE_HOME` to check
@@ -510,8 +525,8 @@ etude machines --all                     # ended rentals read `deleted, …, end
 ```
 
 The CPU pod is cpu3c at $0.06/hour, about a minute per run. The prototype's
-eval budget (`max_usd=0.10`) does not cover a GPU hour; raise it in the clone
-(0.30 quotes $0.18 on an A6000) and raise `games` so the eval has new matches.
+eval budget must cover the quoted GPU time. Raise `games` when you need the
+eval to add matches.
 RunPod's catalog can say `rentable now` while every create is refused with 400.
 To find stock, add one throwaway on-demand per GPU (`--gpu "NVIDIA GeForce RTX 4090"`,
 `"NVIDIA RTX A5000"`, `"NVIDIA L4"`, …) and run `etude availability NAME --timeout 30`;

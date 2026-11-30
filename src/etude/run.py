@@ -335,12 +335,19 @@ def sync(
     base = Path(directory)
     undelivered: dict[str, dict[str, str]] = {}
     member_roots: set[Path] = set()
+    shipped: set[Path] = set()
     targets = destinations(base, storages)
     for root in sorted(run_directories(base)):
         if root in member_roots:
             continue  # The parent ships these under its own address.
         files = RunFiles(root, tail_age=0.0 if stopped else 60.0)
         record = files.run_file()
+        if (
+            record
+            and record.kind == "evaluation"
+            and any(root.is_relative_to(parent) for parent in shipped)
+        ):
+            continue  # Nested eval runs leave with their enclosing run folder.
         if record and record.members:
             member_roots.update(root / member for member in record.members)
         run = record.id if record else root.name
@@ -355,6 +362,7 @@ def sync(
             reason = ship(files, run, destination)
             if reason is not None:
                 undelivered.setdefault(run, {})[destination.name] = reason
+        shipped.add(root)
     return undelivered
 
 
@@ -383,6 +391,7 @@ def declare(
     inherited_clocks: Sequence[Clock] = (),
     directory: Path | str | None = None,
     resume: bool = False,
+    assigned: bool = True,
 ) -> Declared:
     """Claim a new run's `run.json`, or validate an explicitly resumed one.
 
@@ -392,8 +401,9 @@ def declare(
     is refused unless `resume`; its identity must match the first declaration.
     `config` given as text is kept byte for byte; a mapping is written as JSON.
     Inherited clocks seed a new child's axes without closing its resumed set.
+    A standalone run inside another attempt uses `assigned=False`.
     """
-    handed = os.environ
+    handed = os.environ if assigned else {}
     name = (run or handed.get("ETUDE_RUN") or secrets.token_hex(8)).removeprefix(experiment + "/")
     seed = int(handed["ETUDE_SEED"]) if "ETUDE_SEED" in handed else None
     address = run or handed.get("ETUDE_RUN_ADDRESS") or name
@@ -401,6 +411,18 @@ def declare(
     text = (
         config if isinstance(config, str) or config is None else json.dumps(config, sort_keys=True)
     )
+    raw_parents = handed.get("ETUDE_PARENTS")
+    parents: dict[str, str] = {}
+    if raw_parents:
+        try:
+            parsed = json.loads(raw_parents)
+        except ValueError:
+            raise EtudeError("invalid_run_parents", 422) from None
+        if not isinstance(parsed, dict) or not all(
+            isinstance(role, str) and isinstance(key, str) for role, key in parsed.items()
+        ):
+            raise EtudeError("invalid_run_parents", 422)
+        parents = parsed
     declaration = RunRecord(
         id=run_address(address, experiment),
         experiment=experiment,
@@ -414,6 +436,7 @@ def declare(
         config=text,
         continues=continues,
         start=handed.get("ETUDE_START"),
+        parents=parents,
     )
     prior = RunFiles(root).run_file()
     if prior is not None:
@@ -786,14 +809,17 @@ def _owning_folder(key: str, roots: Container[str]) -> str | None:
 
 
 def report_progress(
-    *, writer: RunWriter, clocks: dict[str, float], tally: Tally | None = None
+    *,
+    outputs: str | None,
+    writer: RunWriter,
+    clocks: dict[str, float],
+    tally: Tally | None = None,
 ) -> None:
     """Merge this writer into its allocation's report, also when it has no rows.
 
     The output directory belongs to one allocation. Locking it serializes
     concurrent contexts without adding another persistent file or store.
     """
-    outputs = os.environ.get("ETUDE_OUTPUT_DIR")
     if outputs is None:
         return
     descriptor = os.open(outputs, os.O_RDONLY)

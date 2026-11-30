@@ -10,6 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
+    "etude": tuple(
+        "Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
+        "Code Composition Emit Environment Estimate EvalJob Experiment ExperimentState "
+        "Match MatchScore Record Report Result RetryRequested RoundRobin "
+        "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
+        "Until checkpoint_player compare compose continue_from environment restore statsdb track".split()
+    ),
+    "etude.controller.inline": ("Experiment", "Arena", "MatchScore"),
     "etude.jobs": tuple(
         "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()
@@ -68,11 +76,23 @@ def test_supported_names_are_locally_declared() -> None:
         ]
         if not declarations:
             continue
-        module = ".".join(path.relative_to(ROOT / "src").with_suffix("").parts)
+        module = ".".join(path.relative_to(ROOT / "src").with_suffix("").parts).removesuffix(
+            ".__init__"
+        )
         declared_modules.add(module)
         [declaration] = declarations
         assert isinstance(declaration, ast.Tuple), module
         assert ast.literal_eval(declaration) == SURFACE[module], module
+        if module == "etude":
+            exports = next(
+                ast.literal_eval(node.value)
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_EXPORTS" for t in node.targets)
+            )
+            assert tuple(exports) == SURFACE[module]
+            assert all(name in SURFACE[owner] for name, owner in exports.items())
+            continue
         local: set[str] = set()
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
@@ -95,6 +115,11 @@ def test_supported_names_resolve() -> None:
             "-c",
             f"""
 import importlib
+import sys
+import etude
+assert {{name for name in sys.modules if name.startswith("etude")}} == {{"etude"}}
+for name, owner in etude._EXPORTS.items():
+    assert getattr(etude, name) is getattr(importlib.import_module(owner), name)
 for module, names in {SURFACE!r}.items():
     loaded = importlib.import_module(module)
     assert loaded.__all__ == names, module
@@ -136,6 +161,15 @@ def test_authored_examples_use_supported_imports() -> None:
                 continue
             sources.append((path, block[1]))
     for path, source in sources:
+        if re.search(r"^import etude$", source, re.MULTILINE):
+            names = {
+                node.attr
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "etude"
+            }
+            assert names <= set(SURFACE["etude"]), (path, names - set(SURFACE["etude"]))
         for node in _authored_imports(source):
             assert node.module in SURFACE, (path, node.module)
             assert {alias.name for alias in node.names} <= set(SURFACE[node.module]), (

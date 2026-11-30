@@ -21,9 +21,10 @@ from etude.controller.declarations import (
     with_queued_runs,
 )
 from etude.controller.diagnostics import declaration
-from etude.controller.experiment import Experiment
+from etude.controller.experiment import ExperimentFile
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
+from etude.eval.pool import Terminated
 from etude.eval.records import digest, find_line_experiments
 from etude.eval.result import EvalResult
 from etude.eval.tournament import StoredRuns, played
@@ -35,10 +36,10 @@ from etude.jobs import (
     ExperimentState,
     TrainingRunSummary,
     _group_key,
+    _hold_group,
     evaluation_group,
     fetch_checkpoints,
     group_evaluations,
-    hold_group,
 )
 from etude.launch import client
 from etude.launch.listing import show_quote
@@ -46,6 +47,7 @@ from etude.launch.records import Standing
 from etude.launch.target import LaunchTarget
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, Smoke, Until
+from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import Storage
 from etude.view_link import print_view
 
@@ -98,7 +100,7 @@ class _PendingEvaluation:
 
 
 def advance(
-    experiment: Experiment,
+    experiment: ExperimentFile,
     *,
     source: Storage,
     target: LaunchTarget | None = None,
@@ -208,7 +210,7 @@ def advance(
             for line, _ in lines.values():
                 print(line)
             raise
-    tournaments = [job.recorded() for job in jobs]
+    tournaments = [job.recorded(experiment.name) for job in jobs]
     others = find_line_experiments(tournaments) - {experiment.name}
     policy_lines = read_tournament_lines(
         RunListing.read(source, experiments=others) if scoped and others else listing,
@@ -239,19 +241,17 @@ def advance(
     groups: dict[str, list[_PendingEvaluation]] = {}
     for evaluation, recorded in zip(jobs, tournaments, strict=True):
         found = played(
-            evaluation.tournament,
+            recorded.tournament,
             experiment=experiment.name,
             checkpoints=recorded.checkpoints,
             enter=recorded.entrants,
             runs=stored,
             lines=policy_lines,
         )
-        new_matches = list(
-            {m.key: m for m in (*found.new, *(found.failed if retry_failed else ()))}.values()
-        )
+        new_matches = found.pending(retry_failed=retry_failed)
         pending = [match for match in new_matches if match.key not in running]
         done = TournamentDecision(
-            tournament=evaluation.tournament.name,
+            tournament=recorded.tournament.name,
             new=len(pending),
             running=len(new_matches) - len(pending),
             # Retryable failures are replayed with the new matches, not counted twice.
@@ -364,19 +364,25 @@ def _play_here(
     directory: Path | str | None,
 ) -> tuple[EvalResult, ...]:
     """Play with the same verified artifacts a launched run receives as inputs."""
-    with TemporaryDirectory(prefix="etude-eval-") as folder:
+    with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:
         here = fetch_checkpoints(
             tuple(match for spec in specs for match in spec.matches),
             state,
             (),
             Path(folder),
         )
-        return hold_group(
-            EvalGroup(evaluations=tuple(spec.relocate(here) for spec in specs)),
-            checkout=executable.repo,
-            directory=directory,
-            storages=[source],
-        )
+        try:
+            return _hold_group(
+                EvalGroup(evaluations=tuple(spec.relocate(here) for spec in specs)),
+                launched=None,
+                checkout=executable.repo,
+                directory=directory,
+                storages=[source],
+                assigned=False,
+                stop=stop,
+            )
+        except Terminated as error:
+            raise Stopped(str(error)) from error
 
 
 def _show_tournament(done: TournamentDecision) -> None:

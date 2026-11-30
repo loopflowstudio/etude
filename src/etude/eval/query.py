@@ -101,6 +101,7 @@ from etude.eval.block import (
 )
 from etude.eval.match import KIND
 from etude.eval.records import (
+    ADDED,
     COLUMN_TYPES,
     IDENTIFIER,
     ROLLUP_ROWS,
@@ -1884,6 +1885,79 @@ class _MatchScores:
             )
 
 
+def _score_columns(table: str, value: str, per: str | None, by: Sequence[str] = ()) -> None:
+    for name in (table, value, *([per] if per else []), *by):
+        if not IDENTIFIER.match(name):
+            raise EtudeError("column_name_refused", 422) from ValueError(name)
+    if table in ETUDE_TABLES:
+        raise EtudeError("compare_needs_an_author_table", 422)
+
+
+def _score_matches(
+    db: duckdb.DuckDBPyConnection,
+    matches: Mapping[Digest, str],
+    *,
+    table: str,
+    value: str,
+    per: str | None,
+) -> Estimate:
+    """Seat zero's estimate for the exact rows chosen by environment discovery."""
+    # DuckDB is optional for training and imported only on the query path.
+    from duckdb import CatalogException  # noqa: PLC0415
+
+    _score_columns(table, value, per)
+    per_expr = f'r."{per}"' if per else "1"
+    try:
+        columns = {name for name, *_ in db.execute(f'describe "{table}"').fetchall()}
+    except CatalogException:
+        available = sorted(
+            name for (name,) in db.execute("show tables").fetchall() if name not in ETUDE_TABLES
+        )
+        raise EtudeError(
+            "match_score_table_not_found",
+            422,
+            detail=f"missing {table!r}. Available tables are {', '.join(available) or '(none)'}",
+        ) from None
+    names = {column.lower() for column in columns}
+    missing = [column for column in (value, per) if column and column.lower() not in names]
+    if missing:
+        available_columns = ", ".join(sorted(columns.difference(ADDED)))
+        raise EtudeError(
+            "match_score_column_not_found",
+            422,
+            detail=f"missing {', '.join(map(repr, missing))} in {table!r}. "
+            f"Available columns are {available_columns or '(none)'}",
+        )
+    seat = "r.seat = 0" if "seat" in columns else "false"
+    group = (
+        'exists (select 1 from "groups" g where g.run = r.run and g.match = r.match'
+        ' and g."group" = r."group" and g.seat = 0)'
+        if "group" in columns
+        else "false"
+    )
+    totals = db.execute(
+        f"""
+        with selected as (
+            select unnest(?::VARCHAR[]) as match, unnest(?::VARCHAR[]) as run
+        )
+        select r.match, sum(cast(r."{value}" as DOUBLE)),
+            coalesce(sum(cast({per_expr} as DOUBLE)), 0)
+        from "{table}" r join selected using (run, match)
+        where ({seat} or {group}) and r."{value}" is not null
+        group by r.match
+        """,
+        [list(matches), list(matches.values())],
+    ).fetchall()
+    (result,) = estimate(
+        [key for key, _, _ in totals],
+        np.asarray([num for _, num, _ in totals]).reshape(-1, 1),
+        np.asarray([den for _, _, den in totals]).reshape(-1, 1),
+    )
+    if result is None:
+        raise EtudeError("match_score_has_no_value", 422, detail=f"{table}.{value} for seat 0")
+    return result
+
+
 def _match_scores(
     db: duckdb.DuckDBPyConnection,
     *,
@@ -1895,11 +1969,7 @@ def _match_scores(
     has_groups: bool | None = None,
 ) -> _MatchScores:
     """Aggregate the author's rows by match and seat before expanding subjects and opponents."""
-    for name in (table, value, *([per] if per else []), *by):
-        if not IDENTIFIER.match(name):
-            raise EtudeError("column_name_refused", 422) from ValueError(name)
-    if table in ETUDE_TABLES:
-        raise EtudeError("compare_needs_an_author_table", 422)
+    _score_columns(table, value, per, by)
     if has_groups is None:
         has_groups = db.execute('select 1 from "groups" limit 1').fetchone() is not None
     by_cols = "".join(f', "{name}"' for name in by)

@@ -144,6 +144,7 @@ class RunRecord(Record):
     config: str | None = Field(default=None, max_length=1024 * 1024)
     continues: Continuation | None = None
     start: str | None = None
+    parents: dict[str, str] = Field(default_factory=dict, exclude_if=lambda parents: not parents)
     # Relative tournament folders owned by this evaluation launch.
     members: tuple[str, ...] | None = Field(
         default=None, exclude_if=lambda members: members is None
@@ -199,6 +200,11 @@ class RunRecord(Record):
     @property
     def source_key(self) -> SourceKey:
         return SourceKey(namespace=self.namespace, kind=self.source_kind, source_id=self.name)
+
+    @property
+    def parent_roles(self) -> dict[str, str]:
+        """Named parent checkpoints by role, including a single `start` checkpoint."""
+        return {**({"start": self.start} if self.start is not None else {}), **self.parents}
 
     @property
     def config_json(self) -> str | None:

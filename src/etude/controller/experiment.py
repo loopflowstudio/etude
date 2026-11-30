@@ -50,7 +50,7 @@ def show_resume(reattach: str, *, job: str | None = None, seed: int | str | None
 
 
 @dataclass(frozen=True)
-class Experiment:
+class ExperimentFile:
     name: str
     eval: EvalFunction | None
     file: Path | None = None
@@ -59,7 +59,7 @@ class Experiment:
     train: Callable[..., object] | None = None
 
 
-def read_experiment(path: Path, *, experiment: str | None = None) -> Experiment:
+def read_experiment(path: Path, *, experiment: str | None = None) -> ExperimentFile:
     """Read declarations, using top-level `train` only as a standalone training recipe."""
     if path.suffix != ".py":
         raise EtudeError("experiment_file_must_be_python", 422, detail=str(path))
@@ -91,7 +91,7 @@ def read_experiment(path: Path, *, experiment: str | None = None) -> Experiment:
                 f"{path.name}: train must be a function",
                 fix="def train(config: Config) -> None:",
             )
-    return Experiment(
+    return ExperimentFile(
         name=experiment or path.stem,
         eval=cast(EvalFunction | None, evaluate),
         file=path,
@@ -101,7 +101,7 @@ def read_experiment(path: Path, *, experiment: str | None = None) -> Experiment:
     )
 
 
-def declared_report(experiment: Experiment) -> Report | None:
+def declared_report(experiment: ExperimentFile) -> Report | None:
     if experiment.report is None:
         return None
     assert experiment.file is not None
@@ -117,7 +117,7 @@ def declared_report(experiment: Experiment) -> Report | None:
     return report
 
 
-def require_jobs(experiment: Experiment) -> None:
+def require_jobs(experiment: ExperimentFile) -> None:
     if experiment.training is None and experiment.eval is None:
         assert experiment.file is not None
         raise LauncherError(
@@ -127,7 +127,7 @@ def require_jobs(experiment: Experiment) -> None:
         )
 
 
-def require_eval(experiment: Experiment) -> None:
+def require_eval(experiment: ExperimentFile) -> None:
     if experiment.eval is None:
         assert experiment.file is not None
         raise LauncherError(

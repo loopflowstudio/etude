@@ -4,11 +4,11 @@ This guide is for authors adding saves, checkpoints and clocks to their own
 learning loop; [the first experiment](getting-started.md) runs without a model library.
 
 ```python
-from etude.train.tracking import track
+import etude
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         model, optimizer = build(config, seed=run.seed)
         run.resume(model=model, optimizer=optimizer)
         for update in run.steps("updates", to=config.updates, save_every=25):
@@ -33,12 +33,12 @@ uv run etude train train.py --resume --until updates=2000
 ```python
 from decimal import Decimal
 
-from etude.jobs import TrainingJob
+import etude
 
 
-def training_jobs() -> list[TrainingJob]:
+def training_jobs() -> list[etude.TrainingJob]:
     return [
-        TrainingJob(
+        etude.TrainingJob(
             name="base",
             train=train,
             config=Config(),
@@ -58,8 +58,18 @@ use and register random state when continuation must preserve a random stream.
 
 `etude train FILE.py --job base --seed 0` runs here. `etude launch FILE.py`
 reconciles every declaration with retained results and allocates machines; see
-[the launcher](launcher.md). Config and seed must agree when resuming a run.
-Changing the target with `--until` preserves absolute coordinates.
+[the launcher](launcher.md). To drive training from your own local Python
+script or notebook, call `etude.Experiment("experiment").train(train, Config(),
+job="base", seed=0)` or open `with etude.Experiment("experiment").track(Config(),
+job="base", seed=0) as run:` directly around your loop (see
+[Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena)).
+Re-run the script after Ctrl-C to pick up the stopped stage and proceed to the
+next one. Pass `resume=True` to retry a failed stage or extend a finished stage
+to a later `until=`. Config, seed and any
+`start=` or `parents=` checkpoints identify a script stage, including when it has already
+finished. Config and seed must also agree when resuming through
+`etude train --resume`. Changing the target with `--until` (or `until=`)
+preserves absolute coordinates.
 
 ## Carrying on
 
@@ -78,7 +88,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from etude.train.tracking import track
+import etude
 
 
 class Counts(BaseModel):
@@ -86,7 +96,7 @@ class Counts(BaseModel):
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         learner = build_learner(config, seed=run.seed)
 
         def export(folder: Path) -> None:
@@ -139,7 +149,9 @@ deletes saves: delivery owns acknowledgment and retention.
 ```python
 run.checkpoint(policy=model)
 run.checkpoint(policy=policy, belief=belief)
-run.checkpoint(path_to_your_file)
+saved = run.checkpoint(path_to_your_file)
+if saved is not None:
+    run.tag(saved, "candidate")
 ```
 
 State is for the run itself; a checkpoint is an immutable model for evaluation
@@ -148,6 +160,8 @@ or another run. Named objects use the framework's own files in a folder with
 An external file is copied; a file inside `run.out` is recorded in place and
 must not be changed after publication. For a custom directory export, pass a
 callable that writes into the provided empty folder.
+The returned `CheckpointRecord` can go directly into `arena.score` or a
+tournament seat. In non-strict mode, a recording failure warns and returns `None`.
 
 A checkpoint records every clock's current coordinate. Roles distinguish
 policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`.
@@ -156,8 +170,11 @@ policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`
 
 ## Starting from another run
 
-A declaration can use `TrainingJob(start=checkpoint, ...)`; it supplies the
-checkpoint as the named start input. Read inputs with `run.input("name")`.
+A declaration can use `TrainingJob(start=checkpoint, ...)` or
+`parents={"teacher": checkpoint}` (and locally, `experiment.train(..., start=..., parents=...)`
+or `experiment.track(..., start=..., parents=...)`); each entry stages the
+verified checkpoint under its role name and records lineage on the run. Read
+staged checkpoints with `run.input("start")` or `run.input("teacher")`.
 Declare other files through `Input` on the job, including their SHA256 and byte
 length; an `Input.run` names the producer for relay, while `uri` locates bytes.
 Do not hardcode another machine's local path.

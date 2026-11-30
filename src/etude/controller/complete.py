@@ -26,8 +26,8 @@ from typer import BadParameter
 from etude.controller.advance import FailedTraining, Pass, advance
 from etude.controller.declarations import require_training_options
 from etude.controller.experiment import (
-    Experiment,
     ExperimentCommand,
+    ExperimentFile,
     read_experiment,
     require_jobs,
     show_resume,
@@ -49,6 +49,7 @@ from etude.launch.server import selected
 from etude.launch.target import ConfiguredTarget
 from etude.page import Page, Pages, render, target, write
 from etude.spec import Until
+from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, Storage
 from etude.storage_timeout import StorageUnavailable
 
@@ -231,7 +232,7 @@ def _check_storage_deadline() -> Iterator[None]:
 
 
 def _complete_here(
-    definition: Experiment,
+    definition: ExperimentFile,
     given: Sequence[str],
     source: str | None,
     experiment: str | None,
@@ -273,6 +274,11 @@ def _complete_here(
                 scoped=source is None,
                 retained=(),
             )
+        except Stopped:
+            remaining()
+            print(f"continue with {reattach}", flush=True)
+            report.show((), final=True)
+            return _UNFINISHED
         except RetryRequested:
             remaining()  # A local eval can report a retry when the caller's deadline stops it.
             raise
@@ -286,7 +292,7 @@ def _complete_here(
 
 
 def _follow(
-    definition: Experiment,
+    definition: ExperimentFile,
     given: Sequence[str],
     source: Storage,
     submitted: list[str],
@@ -523,7 +529,7 @@ def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched:
 
 
 class _Report:
-    def __init__(self, definition: Experiment, source: Storage, *, open_: bool) -> None:
+    def __init__(self, definition: ExperimentFile, source: Storage, *, open_: bool) -> None:
         self.definition = definition
         self.pages = Pages(source)
         self.path = target(source, definition.name)

@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
+from etude.call import Function
 from etude.checkpoints import CheckpointRef, seen_from
 from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
@@ -73,7 +74,7 @@ from etude.eval.records import (
     resolve_player,
     validate_checkpoints,
 )
-from etude.eval.run import ETUDE_TABLES, EvalRun, _Report
+from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations
@@ -169,15 +170,12 @@ def evaluating(
         )
         asked = _called(added, experiment=experiment, on_the_go=on_the_go, lines=lines, runs=runs)
         added, so_far = asked.recorded, asked.played
-        every = [*(each.match for each in so_far.delivered), *so_far.failed, *so_far.new]
-        delivered = {each.match.key for each in so_far.delivered}
-        pending = [
-            match
-            for match in ordered(
-                sorted({m.key: m for m in every}.values(), key=lambda match: match.key)
-            )
-            if match.key not in delivered
-        ]
+        delivered = {each.match.key: each.match for each in so_far.delivered}
+        # Keep the tournament's checkpoint order when resuming part of its schedule.
+        every = sorted(
+            (*delivered.values(), *so_far.pending(retry_failed=True)), key=lambda match: match.key
+        )
+        pending = [match for match in ordered(every) if match.key not in delivered]
     run = (
         run
         or os.environ.get("ETUDE_RUN")
@@ -206,6 +204,7 @@ def _open_evaluation(
     storages: Sequence[Storage] = (),
     rollups: Sequence[Rollup] = (),
     resume: bool = False,
+    assigned: bool = True,
     progress: _Report | None = None,
 ) -> Iterator[EvalRun]:
     """Open the run once. A tournament also records the definition it will resume."""
@@ -226,6 +225,7 @@ def _open_evaluation(
         kind=KIND,
         directory=directory,
         resume=resume,
+        assigned=assigned,
     )
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
@@ -246,6 +246,7 @@ def _open_evaluation(
         experiment=experiment,
         environment=environment,
         matches=matches,
+        assigned=assigned,
         progress=progress,
     )
     try:
@@ -258,6 +259,44 @@ def _open_evaluation(
         raise
     else:
         writer.finish("finished")
+
+
+@contextmanager
+def _open_play(
+    definition: Environment | TournamentRun,
+    *,
+    experiment: str,
+    run: str,
+    matches: Sequence[Match],
+    play: Function,
+    batch: bool,
+    directory: Path,
+    storages: Sequence[Storage] = (),
+    assigned: bool = False,
+    progress: _Report | None = None,
+) -> Iterator[Playing]:
+    """Open an explicitly addressed game queue, with or without a tournament."""
+    with _open_evaluation(
+        definition,
+        experiment=experiment,
+        run=run,
+        matches=matches,
+        directory=directory,
+        storages=storages,
+        progress=progress,
+        resume=True,
+        assigned=assigned,
+    ) as active:
+        yield Playing(
+            run=active,
+            play=play,
+            batch=batch,
+            tournament=(
+                definition.tournament.name
+                if isinstance(definition, TournamentRun)
+                else definition.name
+            ),
+        )
 
 
 class Delivered(Record):
@@ -274,10 +313,19 @@ class Played(Record):
     delivered: tuple[Delivered, ...]
     # Failed, with nothing delivered since; counted, not replayed.
     failed: tuple[Match, ...]
-    # Never attempted.
+    # Ready for play, including automatically retryable failures.
     new: tuple[Match, ...]
     # Failed matches carrying retry=True, also included in new.
     retry: tuple[Match, ...] = ()
+
+    @property
+    def permanent_failures(self) -> tuple[Match, ...]:
+        retryable = {match.key for match in self.retry}
+        return tuple(match for match in self.failed if match.key not in retryable)
+
+    def pending(self, *, retry_failed: bool) -> tuple[Match, ...]:
+        """Retryable failures already have a place among the new matches."""
+        return (*self.new, *self.permanent_failures) if retry_failed else self.new
 
 
 def played(
@@ -353,12 +401,69 @@ class _Folder:
 
 
 @dataclass(frozen=True)
+class _RecordedMatch:
+    run: str
+    record: MatchRecord
+
+    @property
+    def order(self) -> tuple[bool, int, str]:
+        return self.record.state == "done", self.record.wall_ms, self.run
+
+
+@dataclass
 class _EnvironmentResults:
     """Standing outcomes and seated checkpoints of every eval run in one environment."""
 
-    delivered: dict[Digest, str] = field(default_factory=dict)
-    failed: dict[Digest, bool] = field(default_factory=dict)
-    checkpoints_by_key: dict[str, tuple[CheckpointRef, ...]] = field(default_factory=dict)
+    matches: dict[Digest, _RecordedMatch] = field(default_factory=dict)
+    # Keep distinct artifacts per key to detect conflicting versions without a scan per pairing.
+    checkpoints_by_key: dict[str, dict[tuple[str | None, int | None], CheckpointRef]] = field(
+        default_factory=dict
+    )
+
+    def include(self, run: str, records: Sequence[MatchRecord]) -> None:
+        for key, record in outcomes(records).items():
+            found = _RecordedMatch(run, record)
+            prior = self.matches.get(key)
+            if prior is None or found.order > prior.order:
+                self.matches[key] = found
+        for record in records:
+            for player in record.match.players:
+                for checkpoint in player_checkpoints(player):
+                    self.checkpoints_by_key.setdefault(checkpoint.key, {}).setdefault(
+                        (checkpoint.artifact.sha256, checkpoint.artifact.size_bytes), checkpoint
+                    )
+
+    def plan(self, matches: Iterable[Match]) -> Played:
+        """Validate and partition exactly the requested matches by their stored outcomes."""
+        selected: dict[Digest, Match] = {}
+        seated: list[CheckpointRef] = []
+        for match in matches:
+            # Match keys omit fingerprints. Check every supplied copy before reusing one.
+            seated.extend(ref for player in match.players for ref in player_checkpoints(player))
+            selected[match.key] = match
+        keys = {c.key for c in seated}
+        validate_checkpoints(
+            (*seated, *(c for key in keys for c in self.checkpoints_by_key.get(key, {}).values()))
+        )
+        delivered: list[Delivered] = []
+        failed: list[Match] = []
+        retry: list[Match] = []
+        new: list[Match] = []
+        for key in sorted(selected):
+            match = selected[key]
+            standing = self.matches.get(key)
+            if standing is None:
+                new.append(match)
+            elif standing.record.state == "done":
+                delivered.append(Delivered(match=match, run=standing.run))
+            else:
+                failed.append(match)
+                if standing.record.retry:
+                    retry.append(match)
+                    new.append(match)
+        return Played(
+            delivered=tuple(delivered), failed=tuple(failed), retry=tuple(retry), new=tuple(new)
+        )
 
 
 class StoredRuns:
@@ -424,35 +529,20 @@ class StoredRuns:
         for each in self.folders:
             if each.environment == environment:
                 records.setdefault(each.run, []).extend(self.records(each))
-        newest: dict[Digest, tuple[int, str]] = {}
-        failures: dict[Digest, tuple[int, str, bool]] = {}
+        cached = _EnvironmentResults()
         for run, held_records in records.items():
-            for key, record in outcomes(held_records).items():
-                if record.state == "failed":
-                    previous = failures.get(key)
-                    if previous is None or (record.wall_ms, run) > previous[:2]:
-                        failures[key] = (record.wall_ms, run, record.retry)
-                elif (record.wall_ms, run) > newest.get(key, (-1, "")):
-                    newest[key] = (record.wall_ms, run)
-        # Keep distinct artifact variants per key so conflicting checkpoints are still caught
-        # without re-scanning tens of thousands of identical seat references per tournament.
-        seen_artifacts: dict[str, dict[tuple[str | None, int | None], CheckpointRef]] = {}
-        for items in records.values():
-            for record in items:
-                for p in record.match.players:
-                    for c in player_checkpoints(p):
-                        seen_artifacts.setdefault(c.key, {}).setdefault(
-                            (c.artifact.sha256, c.artifact.size_bytes), c
-                        )
-        cached = _EnvironmentResults(
-            delivered={key: run for key, (_, run) in newest.items()},
-            failed={key: retry for key, (_, _, retry) in failures.items() if key not in newest},
-            checkpoints_by_key={
-                key: tuple(variants.values()) for key, variants in seen_artifacts.items()
-            },
-        )
+            cached.include(run, held_records)
         self._by_environment[environment] = cached
         return cached
+
+    def add_standalone(self, listing: RunListing) -> None:
+        """Include a newly written standalone run without revisiting any stored outcomes."""
+        added = StoredRuns.read(self.experiment, listing).folders
+        for folder in added:
+            cached = self._by_environment.get(folder.environment)
+            if cached is not None:
+                cached.include(folder.run, self.records(folder))
+        self.folders += added
 
 
 def stored_runs(
@@ -519,36 +609,14 @@ def _called(
     tournament, _ = tournament.resolve(lines, experiment=experiment)
     found = tuple(each for each in tournament.seated if _found(each) not in known)
     # Two seatings may share a match; it is played once.
-    matches = {
-        each.match.key: each.match
+    matches = (
+        each.match
         for each in tournament.schedule()
         if not on_the_go or each.checkpoint is not None or not added.checkpoints
-    }
-    seated = tuple(c for m in matches.values() for p in m.players for c in player_checkpoints(p))
-    keys = {c.key for c in seated}
-    validate_checkpoints(
-        (
-            *seated,
-            *(c for key in keys for c in stored.checkpoints_by_key.get(key, ())),
-        )
-    )
-    ordered_keys = sorted(matches)
-    played = Played(
-        delivered=tuple(
-            Delivered(match=matches[key], run=stored.delivered[key])
-            for key in ordered_keys
-            if key in stored.delivered
-        ),
-        failed=tuple(matches[key] for key in ordered_keys if key in stored.failed),
-        retry=tuple(matches[key] for key in ordered_keys if stored.failed.get(key, False)),
-        new=tuple(
-            matches[key]
-            for key in ordered_keys
-            if key not in stored.delivered and (key not in stored.failed or stored.failed[key])
-        ),
     )
     return _Called(
-        played=played, recorded=added.model_copy(update={"seated": (*added.seated, *found)})
+        played=stored.plan(matches),
+        recorded=added.model_copy(update={"seated": (*added.seated, *found)}),
     )
 
 

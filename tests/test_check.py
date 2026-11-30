@@ -2,6 +2,8 @@
 
 import json
 import re
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 from textwrap import dedent
@@ -56,23 +58,99 @@ def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> 
 
 
 def test_guide_example_checks_at_first_launch(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["guide"]) == 0
-    (example,) = re.findall(r"```python\n(.*?)```", capsys.readouterr().out, re.DOTALL)
+    example, rental = re.findall(r"```python\n(.*?)```", capsys.readouterr().out, re.DOTALL)
     (tmp_path / ".git").mkdir()
     file = tmp_path / "experiment.py"
-    file.write_text(example)
+    file.write_text(example, encoding="utf-8")
 
+    assert main(["check", str(file), "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["issues"] == result["training"] == []
+    (panel,) = result["evals"]
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("experiment", 0, 0)
+    track = tmp_path / "track"
+    monkeypatch.setenv("ETUDE_TRACK_DIR", str(track))
+    assert main(["train", str(file)]) == 0
+    assert (track / "experiment/run.json").exists()
+    capsys.readouterr()
+
+    file.write_text(example + "\n" + rental, encoding="utf-8")
     assert main(["check", str(file), "--format", "json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["issues"] == []
     assert [run["address"] for run in result["training"]] == [
-        "experiment/coin@0",
-        "experiment/coin@1",
+        "experiment/experiment@0",
+        "experiment/experiment@1",
     ]
     (panel,) = result["evals"]
-    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("prediction", 0, 0)
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("experiment", 0, 0)
+
+    assert main(["check", str(file), "--source", str(track), "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["issues"] == []
+    assert [run["address"] for run in result["training"]] == ["experiment/experiment@1"]
+    (panel,) = result["evals"]
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("experiment", 1, 4)
+
+
+def test_check_requires_distinct_names_for_short_eval_jobs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = tmp_path / "comparisons.py"
+    file.write_text(
+        dedent("""\
+        import etude
+
+        def play(match):
+            return {}
+
+        def eval_jobs(state):
+            fair = etude.Code(name="fair")
+            return [
+                etude.EvalJob(play=play, vs=fair, games=1, max_hours=1, repo=None),
+                etude.EvalJob(play=play, vs=fair, games=2, max_hours=1, repo=None),
+            ]
+        """)
+    )
+    assert main(["check", str(file)]) == 1
+    error = capsys.readouterr().out
+    assert "eval_jobs() declares tournament 'comparisons' more than once" in error
+    assert "give each short EvalJob a distinct name=" in error
+
+    file.write_text(file.read_text().replace("games=2", 'games=2, name="longer"'))
+    assert main(["check", str(file), "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [panel["name"] for panel in result["evals"]] == ["comparisons", "longer"]
+
+
+def test_short_prototype_trains_evaluates_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = Path(__file__).resolve().parents[1] / "examples/prototype.py"
+    monkeypatch.setenv("ETUDE_TRACK_DIR", str(tmp_path))
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.detect_accelerator", lambda: "no accelerator")
+    assert len(file.read_text().splitlines()) <= 50
+    assert main(["train", str(file)]) == 0
+    assert (tmp_path / "prototype/run.json").is_file()
+    capsys.readouterr()
+    args = ["check", str(file), "--source", str(tmp_path), "--format", "json"]
+    assert main(args) == 0
+    (panel,) = json.loads(capsys.readouterr().out)["evals"]
+    assert (panel["name"], panel["checkpoints"], panel["matches"]) == ("prototype", 1, 8)
+    assert main(["eval", str(file)]) == 0
+    assert "eval prototype: 8 new, 0 running, 0 failed, 8 played" in capsys.readouterr().out
+    assert main(args) == 0
+    (panel,) = json.loads(capsys.readouterr().out)["evals"]
+    assert panel["matches"] == 0
+    assert main(["eval", str(file)]) == 0
+    assert "eval prototype: nothing to play" in capsys.readouterr().out
+    # Report refreshes checkout imports. Keep that process separate from pytest's modules.
+    subprocess.run([sys.executable, "-m", "etude", "report", str(file)], check=True)
+    assert (tmp_path / "reports/prototype.html").is_file()
 
 
 def _experiment(folder: Path, *, module: str, play: str = "def play(match)") -> Path:

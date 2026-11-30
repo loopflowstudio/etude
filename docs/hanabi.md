@@ -4,11 +4,11 @@ This guide is for authors trying a small cooperative PyTorch/OpenSpiel learner.
 
 ```sh
 uv sync --extra train --extra eval --extra hanabi
-.venv/bin/etude train examples/hanabi.py --config '{"updates":20}'
+uv run etude train examples/hanabi.py --config '{"updates":20}'
 # Ctrl-C once after a few episodes: the current episode completes and saves (exit 75).
-.venv/bin/etude train examples/hanabi.py --resume
-.venv/bin/etude eval examples/hanabi.py
-.venv/bin/etude report examples/hanabi.py
+uv run etude train examples/hanabi.py --resume
+uv run etude eval examples/hanabi.py
+uv run etude report examples/hanabi.py
 ```
 
 Use `--experiment NAME` for a fresh variant on train and eval; `--resume --until updates=200` trains the same team further. `ETUDE_HOME=/path/to/demo` keeps these runs apart
@@ -39,11 +39,10 @@ seat won. Evaluation chooses the first and final checkpoint of each run and
 plays only matches not yet stored. A repeated eval pass prints zero new matches.
 
 ```python
-from etude.eval.query import statsdb
-from etude.storage import default_root
+import etude
 
-db = statsdb("hanabi", default_root())
-print(db.sql("select avg(score), count(*) from teams").fetchall())
+with etude.Experiment("hanabi").db() as db:
+    print(db.sql("select avg(score), count(*) from teams").fetchall())
 ```
 
 OpenSpiel 2.0.2 provides macOS arm64 and Linux wheels on

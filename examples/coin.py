@@ -7,7 +7,7 @@ uv run --extra train etude train examples/coin.py --resume --until updates=20
 import torch
 from pydantic import BaseModel, Field
 
-from etude.train.tracking import track
+import etude
 
 
 class Config(BaseModel):
@@ -17,7 +17,7 @@ class Config(BaseModel):
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         torch.manual_seed(run.seed)
         policy = torch.nn.Linear(1, 1)
         optimizer = torch.optim.SGD(policy.parameters(), lr=config.lr)

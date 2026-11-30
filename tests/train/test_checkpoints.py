@@ -63,8 +63,8 @@ def test_two_models_publish_one_checkpoint_and_read_the_same_record(
     counted = MeasuredStorage(bucket)
     observed = observe(counted, "tiny").run("seed-0").final
     assert (counted.listings, counted.requests) == (1, 4)
-    assert observed is not None
-    assert observed.artifact.sha256 == first.sha256
+    assert observed is not None and first is not None
+    assert observed.artifact.sha256 == first.artifact.sha256
     assert observed.path == tmp_path / "bucket/tiny/seed-0/out/checkpoints/updates-00000002"
     assert checkpoint_player(observed.ref).checkpoint == observed.ref
     assert {given.name for given in checkpoint_inputs_for(observed, "start")} == {
@@ -133,7 +133,7 @@ def test_exported_folder_is_immutable_and_a_failed_export_publishes_nothing(tmp_
             (folder / "policy").write_bytes(b"other weights")
 
         second = run.checkpoint(changed, updates=1)
-        assert second.uri != first.uri
+        assert first is not None and second is not None and second.path != first.path
         assert len(run.checkpoints()) == 2
 
         def failed(folder: Path) -> None:

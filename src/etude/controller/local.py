@@ -10,7 +10,6 @@ import json
 import math
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -20,7 +19,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import FrameType
 
 from pydantic import BaseModel
 from typer import BadParameter
@@ -33,7 +31,7 @@ from etude.controller.declarations import (
     require_training_options,
     select_runs,
 )
-from etude.controller.experiment import Experiment, read_experiment, show_resume
+from etude.controller.experiment import ExperimentFile, read_experiment, show_resume
 from etude.controller.source import open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
@@ -42,12 +40,11 @@ from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import TrainingRunSummary, load_job_function
 from etude.launch import client
-from etude.records import RunRecord
-from etude.run import RunFiles, run_name_taken, validate_resume
+from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
-from etude.stopping import Stopped
+from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
-from etude.train.read import read
+from etude.train.read import RunData, read, read_located
 from etude.train.state import saved_states
 from etude.view_link import print_view
 
@@ -60,7 +57,7 @@ def training_source(source: str | None) -> DirectoryStorage:
 
 
 def train(
-    path: Path | Experiment,
+    path: Path | ExperimentFile,
     *,
     config: str | None = None,
     seed: int | None = None,
@@ -257,8 +254,8 @@ def _known_status(
 
 def _prepare(
     base: Path,
-    file: Path,
-    recipe: Callable[..., object],
+    file: Path | None,
+    recipe: Callable[..., object] | None,
     *,
     label: str,
     identity: str,
@@ -269,40 +266,80 @@ def _prepare(
     resume: bool,
     until: Until | None,
     seconds: float | None,
+    script: bool = False,
     start_if_missing: bool = False,
     environment: tuple[Variable, ...] = (),
     inputs_directory: Path | None = None,
 ) -> _Training | _Finished:
     """Check one run's identity and build its attempt, touching nothing stored.
 
-    Recovery can start fresh when permitted and the run has no stored record.
+    A known run that stored nothing here (a launch cancelled or lost before its
+    first save) has no attempt to resume, so `resume` starts its first one.
+    Scripts also start absent runs, resume saved stops and reuse finished runs.
     """
-    root = run_directory(base, label, identity)[1]
+    _, root = run_directory(base, label, identity)
+    address = run_address(identity, label)
     prior = RunFiles(root).run_file()
-    kind = config_type(recipe)
     if resume and prior is None:
-        if not start_if_missing:
-            raise EtudeError("run_not_found", 404, detail=run_address(identity, label))
+        if not (start_if_missing or script):
+            raise EtudeError("run_not_found", 404, detail=address)
         resume = False
-    # Given fields change the declared config; an omitted config resumes the stored one.
-    stored = prior.config_json if prior is not None and resume and config is None else initial
-    settings = changed_config(kind, "{}" if config is None else config, stored=stored)
-    # Validate the actual JSON that another machine would receive.
-    text = settings.model_dump_json(round_trip=True)
-    settings = kind.model_validate_json(text)
-    if prior is not None and resume:
-        resumed = _resumed(base, root, prior, label, identity, config=text, seed=seed, until=until)
-        if isinstance(resumed, _Finished):
-            return resumed
-        seed, until = resumed
-    elif prior is not None:
-        validate_resume(prior, config=text, seed=seed)
-        raise run_name_taken(run_address(identity, label))
+    settings: BaseModel | None = None
+    text: str | None
+    if recipe is not None:
+        kind = config_type(recipe)
+        # Given fields change the declared config; an omitted config resumes the stored one.
+        stored = prior.config_json if prior is not None and resume and config is None else initial
+        settings = changed_config(kind, "{}" if config is None else config, stored=stored)
+        # Validate the actual JSON that another machine would receive.
+        text = settings.model_dump_json(round_trip=True)
+        settings = kind.model_validate_json(text)
+    else:
+        text = config
+    if prior is not None:
+        if prior.experiment != label:
+            raise EtudeError("run_name_belongs_to_another_experiment")
+        if resume and seed is None:
+            seed = prior.seed
+        try:
+            validate_resume(prior, config=text, seed=seed)
+        except EtudeError:
+            if script:
+                raise EtudeError(
+                    "run_name_taken", detail=address, fix="choose a new job= or seed="
+                ) from None
+            raise
+        if script:
+            _check_parents(
+                address, prior.parent_roles, prior.start, _requested_parents(environment)
+            )
+        if not (resume or script):
+            raise run_name_taken(address)
+        storage = DirectoryStorage(base)
+        prefix = root.relative_to(base).as_posix() + "/"
+        data = read_located(
+            storage,
+            LocatedRun(name=root.name, file=prior, folders=(prefix,)),
+            storage.keys(prefix),
+        )
+        target = _resume_target(data, root, until=until)
+        if isinstance(target, _Finished):
+            return target
+        until = target
+        state = data.stored_state
+        if not resume and state != "stopped":
+            action = {
+                "failed": "give resume=True to retry it",
+                "finished": "give resume=True to extend it to the later target",
+                "running": "give resume=True once the previous process has exited",
+            }[state]
+            raise EtudeError("run_name_taken", detail=f"{address} is recorded as {state}. {action}")
+        resume = True
     values = {
         **{v.name: v.value for v in environment},
         "ETUDE_EXPERIMENT": label,
         "ETUDE_RUN": identity.rsplit("/", 1)[-1],
-        "ETUDE_RUN_ADDRESS": run_address(identity, label),
+        "ETUDE_RUN_ADDRESS": address,
         "ETUDE_JOB_NAME": job,
         "ETUDE_TRACK_DIR": str(base),
         "ETUDE_OUT": str(root / "out"),
@@ -314,7 +351,11 @@ def _prepare(
         values["ETUDE_INPUTS_DIR"] = str(inputs_directory)
     if seed is not None:  # a historical run may have declared none
         values["ETUDE_SEED"] = str(seed)
-    if git_checkout(file.parent) is not None and shutil.which("git") is not None:
+    if (
+        file is not None
+        and git_checkout(file.parent) is not None
+        and shutil.which("git") is not None
+    ):
         commit = subprocess.run(
             ["git", "-C", str(file.parent), "rev-parse", "HEAD"],
             capture_output=True,
@@ -330,7 +371,7 @@ def _prepare(
         recipe=recipe,
         settings=settings,
         values=values,
-        address=run_address(identity, label),
+        address=address,
         experiment=label,
         seconds=seconds,
     )
@@ -338,7 +379,7 @@ def _prepare(
 
 @dataclass(frozen=True)
 class _Finished:
-    """A finished run with no later target: skipped in a selection, refused alone."""
+    """A finished run with no later target."""
 
     address: str
     experiment: str
@@ -347,8 +388,8 @@ class _Finished:
 
 @dataclass(frozen=True)
 class _Training:
-    recipe: Callable[..., object]
-    settings: BaseModel
+    recipe: Callable[..., object] | None
+    settings: BaseModel | None
     values: dict[str, str]
     address: str
     experiment: str
@@ -356,6 +397,43 @@ class _Training:
 
     def show_resume(self, reattach: str) -> None:
         show_resume(reattach, job=self.values["ETUDE_JOB_NAME"], seed=self.values.get("ETUDE_SEED"))
+
+
+def _requested_parents(environment: tuple[Variable, ...]) -> dict[str, str]:
+    roles: dict[str, str] = {}
+    for variable in environment:
+        if variable.name == "ETUDE_START":
+            roles["start"] = variable.value
+        elif variable.name == "ETUDE_PARENTS":
+            roles.update(json.loads(variable.value))
+    return roles
+
+
+def _check_parents(
+    address: str,
+    prior: dict[str, str],
+    prior_start: str | None,
+    requested: dict[str, str],
+) -> None:
+    if prior == requested:
+        return
+    missing = {role: key for role, key in prior.items() if role not in requested}
+    if (
+        missing
+        and set(requested) <= set(prior)
+        and all(prior[role] == key for role, key in requested.items())
+    ):
+        if set(missing) == {"start"} and prior_start is not None:
+            raise EtudeError(
+                "training_start_required",
+                detail=f"{address}; give start= with the original checkpoint {prior_start}",
+            )
+        detail = ", ".join(f"{role}={key}" for role, key in sorted(missing.items()))
+        raise EtudeError(
+            "training_parents_required",
+            detail=f"{address}; give parents= with the original checkpoints ({detail})",
+        )
+    raise EtudeError("run_name_taken", detail=address, fix="choose a new job= or seed=")
 
 
 def _train_each(
@@ -404,12 +482,10 @@ def _train_each(
 
 def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
-    values = dict(attempt.values)
-    if (seconds := remaining(attempt.seconds)) is not None:
-        values["ETUDE_DEADLINE"] = datetime.fromtimestamp(time.time() + seconds, UTC).isoformat()
+    assert attempt.recipe is not None and attempt.settings is not None
     stopped = False
     failure: str | None = None
-    with _attempt(values):
+    with _training_attempt(attempt):
         if not json_output:
             print(attempt.address, flush=True)
         print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
@@ -477,76 +553,55 @@ def _print_outcome(address: str, experiment: str, *, stopped: bool) -> None:
     )
 
 
-def _resumed(
-    base: Path,
+def _resume_target(
+    data: RunData,
     root: Path,
-    prior: RunRecord,
-    label: str,
-    run: str,
     *,
-    config: str,
-    seed: int | None,
     until: Until | None,
-) -> tuple[int | None, Until | None] | _Finished:
-    """The seed and target a resumed attempt uses, or where the run already finished.
+) -> Until | _Finished | None:
+    """The target a resumed attempt uses, or where the run already finished.
 
-    An omitted seed or target is the stored one. A finished run resumes only
+    An omitted target is the stored one. A finished run resumes only
     towards a target beyond everything it has logged, saved or published.
     """
-    if prior.experiment != label:
-        raise EtudeError("run_name_belongs_to_another_experiment")
-    if seed is None:
-        seed = prior.seed
-    validate_resume(prior, config=config, seed=seed)
-    data = read(DirectoryStorage(base), label, run)
     if until is None and data.writers and data.writers[-1].until is not None:
         until = Until.model_validate(data.writers[-1].until)
-    if until is not None and until.clock not in {clock.name for clock in prior.clocks}:
+    if until is not None and until.clock not in {clock.name for clock in data.clocks}:
         raise ValueError(f"undeclared clock: {until.clock!r}")
-    if data.outcome is not None and data.outcome.state == "finished":
+    if data.stored_state == "finished":
         positions = [
             data.reached,
             *(item.at for item in saved_states(root / "out")),
             *(item.at for item in data.checkpoints),
         ]
         reached = {
-            clock.name: max(at.get(clock.name, 0) for at in positions) for clock in prior.clocks
+            clock.name: max(at.get(clock.name, 0) for at in positions) for clock in data.clocks
         }
         if until is None or until.value <= reached[until.clock]:
             return _Finished(
-                address=run_address(run, label),
-                experiment=label,
+                address=data.address,
+                experiment=data.experiment,
                 position=", ".join(f"{clock}={value:g}" for clock, value in reached.items()),
             )
-    return seed, until
+    return until
 
 
 @contextmanager
-def _attempt(values: dict[str, str]) -> Iterator[None]:
+def _training_attempt(attempt: _Training) -> Iterator[None]:
+    values = dict(attempt.values)
+    if (seconds := remaining(attempt.seconds)) is not None:
+        values["ETUDE_DEADLINE"] = datetime.fromtimestamp(time.time() + seconds, UTC).isoformat()
     # Clear inherited launch settings: a local call is its own attempt.
     names = set(values) | {key for key in os.environ if key.startswith("ETUDE_")}
     prior = {key: os.environ[key] for key in names if key in os.environ}
-    signals = (signal.SIGINT, signal.SIGTERM)
-    handlers = {sig: signal.getsignal(sig) for sig in signals}
-    with TemporaryDirectory(prefix="etude-stop-") as folder:
-        stop = Path(folder) / "stop"
-
-        def request_stop(signum: int, frame: FrameType | None) -> None:
-            if signum == signal.SIGINT and stop.exists():
-                raise KeyboardInterrupt()
-            stop.touch()
-
-        try:
-            for key in prior:
-                os.environ.pop(key)
-            os.environ.update(values, ETUDE_STOP_FILE=str(stop))
-            for sig in signals:
-                signal.signal(sig, request_stop)
+    try:
+        for key in prior:
+            os.environ.pop(key)
+        os.environ.update(values)
+        with _stop_on_signal():
             yield
-        finally:
-            for sig, handler in handlers.items():
-                signal.signal(sig, handler)
-            for key in list(os.environ):
-                if key in names or key.startswith("ETUDE_"):
-                    os.environ.pop(key)
-            os.environ.update(prior)
+    finally:
+        for key in list(os.environ):
+            if key in names or key.startswith("ETUDE_"):
+                os.environ.pop(key)
+        os.environ.update(prior)

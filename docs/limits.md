@@ -24,7 +24,8 @@ failure recovery requires.
   config or names when new behavior should be a new scientific condition.
   Keep published checkpoint contents fixed under their keys.
 - Eval functions (`play`, `play_batch`) and player wrapper records must be
-  importable top-level definitions. Matches run in persistent spawned eval
+  importable top-level definitions from a `.py` module (not a notebook cell or
+  file-less `__main__`). Matches run in persistent spawned eval
   workers; module state persists across batches and tournaments within a lane
   until the worker exits or is recycled after a batch failure. Your code owns
   model loading, device placement, accelerator memory residency and batching.
@@ -33,6 +34,12 @@ failure recovery requires.
   override with `workers=N` or `ETUDE_EVAL_WORKERS` when a model needs fewer or
   more workers. Setting `workers=N` on one `EvalJob` keeps it out of the
   machine-wide group of jobs that leave `workers=None`.
+- `Experiment` and `Arena` run locally against a directory (`default_root()` or
+  `directory=`). `Experiment` cannot launch or queue remote runs; use
+  `etude launch` or `etude.launch.client`. Calling `arena.score` inside a
+  training run writes an independent eval run; inside a launched remote
+  training job targeting the same experiment, it nests beneath the launched
+  run's folder so the worker courier delivers it to storage.
 - A match must return rows to count as done. In `play`, an ordinary exception
   fails that match; in `play_batch`, call `emit(match, error)` to fail one
   match while finishing the batch. An uncaught exception escaping `play_batch`,

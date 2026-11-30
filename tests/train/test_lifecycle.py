@@ -166,7 +166,9 @@ def test_out_checkpoint_is_carried_once_and_relocated_without_a_second_copy(
         )
         assert latest is not None
         assert latest.artifact.uri == (restored / "out/nested/model.pt").as_uri()
-        assert resumed.checkpoint(resumed.out / "nested/model.pt", updates=1).sha256 == ref.sha256
+        assert ref is not None
+        assert resumed.checkpoint(resumed.out / "nested/model.pt", updates=1) == latest
+        assert latest.artifact.sha256 == ref.artifact.sha256
     assert len(read(restored.parent, "e", "r").checkpoints) == 1
     saved = observe(restored.parent, "e").runs[0].checkpoints[0]
     assert saved.file == "out/nested/model.pt"

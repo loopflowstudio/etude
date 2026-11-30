@@ -4,37 +4,12 @@ Offline reference for experiment authors and coding agents.
 
 ## Workflow
 
-Save and commit the example below as `experiment.py` in a uv project with
-`etude-sdk[eval]` installed. Validate offline, run locally to iterate, then
-run the same file on a rented GPU with your bucket URI (`ETUDE_STORAGE`),
-bucket credentials and a provider key in the environment.
-
-For local iteration on this computer:
+Save the example below as `experiment.py` in a uv project with
+`etude-sdk[eval]` installed.
 
 ```sh
 uv run etude check experiment.py
-uv run etude smoke experiment.py
 uv run etude run experiment.py --open
-```
-
-To run the same file on a rented GPU (quote first, then run with a spending
-limit):
-
-```sh
-uv add 'etude-sdk[eval,s3]'
-export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
-uv run etude run experiment.py --gpu L4 --quote
-uv run etude limit set 'experiment' --max-usd 5
-uv run etude run experiment.py --gpu L4
-```
-
-To drive configured pools, on-demands or separate passes explicitly:
-
-```sh
-uv run etude limit set 'experiment' --max-usd 5
-uv run etude launch experiment.py --rent gpu --quote
-uv run etude launch experiment.py --rent gpu
-uv run etude wait
 ```
 
 - `etude check` executes the declarations locally and prints planned runs
@@ -64,51 +39,68 @@ uv run etude wait
 
 ## Conventions
 
-- **Python 3.12 and uv.** Run commands with `uv run etude ...`. Import
-  supported names from their defining modules (`__all__`).
-- **Experiment files.** Define `training_jobs()` (optionally taking
-  `state: ExperimentState`), `eval_jobs(state: ExperimentState)` and optionally
-  `report() -> Report`. A plain file with only `train(config)` is a local
-  recipe for `etude run` (or `etude train`). A file with only `report()` can be used with
-  `etude report`. `etude run FILE --help` shows the file's training options.
-  Use `etude run` to pass authored options named `config`, `seconds` or
-  `json`. `etude train` uses those flags for its own options.
+- **Python 3.12 and uv.** Run commands with `uv run etude ...`. Use
+  `import etude` for common author names; import report panels, relative seats,
+  storage and launcher helpers from their defining modules (`__all__`).
+- **Experiment files.** Define `train(config)` for local training and
+  `eval_jobs(state: etude.ExperimentState)` to select matches.
+  `training_jobs()` declares runs for the launcher and can take
+  `state: etude.ExperimentState`. Use `report() -> etude.Report` to pick panels.
+  `etude run FILE --help` shows the file's training options, including authored
+  `config`, `seconds` and `json` flags.
+- **Imperative scripts.** To own `main()` locally (curricula, self-play loops,
+  notebooks), hold `experiment = etude.Experiment(name)` and
+  `arena = experiment.arena(...)`, calling `experiment.train(...)` (reuses
+  finished stages) or `with experiment.track(config, job=...) as run:` (inline
+  loop) and `arena.score(player, vs=...)` under `if __name__ == "__main__":`.
+  Pass `start=` or `parents={"teacher": ckpt}` to stage verified parent
+  checkpoints read via `run.input(role)`. Re-run after Ctrl-C to resume the
+  stopped stage. Build a default report without an experiment file via
+  `etude report --experiment NAME`. Pass `measure=` to the score or set a
+  default on the arena.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an
   independent run. Eval `games=N` generates match indices `0..N-1` from
   `base_seed`; raising `N` preserves completed matches.
 - **Training.** `train(config: Config) -> None` takes a Pydantic config model
-  and opens `with track(config=config) as run:`. Call `run.resume(...)` and
-  `run.save()` to survive retries and spot preemption, and `run.checkpoint(...)`
-  to publish immutable models for evaluation. Give every launched job a finite
-  `max_hours` (and `max_usd` for rentals) and a `smoke=` config for
-  `etude smoke`.
-- **Evaluation.** Write a plain synchronous `def play(match: Match[Rules]) -> Tables`
-  (or `def play_batch(matches: Sequence[Match[Rules]], emit: Emit[Rules]) -> None`
-  for vectorized engines), never `async def play`. Eval workers are persistent
-  spawned processes, so `play`, `play_batch` and player wrapper records must be
-  importable top-level definitions. Cache loaded models in module state keyed by
-  `checkpoint.key`, and call `restore(player)` for composed players.
+  and opens `with etude.track(config=config) as run:`. Call `run.resume(...)`
+  and `run.save()` to survive retries and spot preemption, and
+  `run.checkpoint(...)` to publish immutable models for evaluation. Give every
+  launched job a finite `max_hours` (and `max_usd` for rentals) and a `smoke=`
+  config for `etude smoke`.
+- **Evaluation.** Write a plain synchronous `def play(match: etude.Match[Rules]) -> etude.Tables`
+  (or `def play_batch(matches: Sequence[etude.Match[Rules]], emit: etude.Emit[Rules]) -> None`
+  for vectorized engines), never `async def play`. Use
+  `etude.EvalJob(play=..., checkpoints=state.checkpoints, vs=..., games=...)`
+  for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
+  to share an environment across evaluations or include the game's source files in its
+  identity. When expanding a short job, use `etude.environment(play)` and keep
+  the tournament name, seating name, players and base seed to reuse completed
+  matches. Set `etude.Seating(..., config=Rules())` if the short job took its
+  defaults from `Match[Rules]`, or pass the config the short job supplied.
+  `vs=etude.CheckpointSlot()` creates a `self` seating. Ctrl-C during `etude eval`
+  exits 75 and keeps completed matches. Eval workers are persistent spawned
+  processes, so `play`, `play_batch` and player wrapper records must be
+  importable top-level definitions in a `.py` module. Cache loaded models in
+  module state keyed by `checkpoint.key`, and call `etude.restore(player)` for
+  composed players.
 - **Checkpoints and players.** Every checkpoint leaf in `match.players` arrives
   with its local `checkpoint.path` staged and verified. Model loading, device
   selection, batching and sampling (seeded from `match.seed`) belong in your
-  code.
+  code. Checkpoints coerce directly wherever a seat is accepted (`vs=`,
+  `arena.score`, `Seating.players`). `run.checkpoint(path)` returns the
+  checkpoint record for immediate use and returns `None` when recording fails in
+  non-strict mode.
 
 ## Minimal experiment
 
 ```python
-from decimal import Decimal
 from random import Random
 
 from pydantic import BaseModel, Field
 
-from etude.eval.match import environment
-from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
-from etude.eval.result import Tables
-from etude.jobs import EvalJob, ExperimentState, TrainingJob
-from etude.report import Curve, Report, Score
-from etude.train.tracking import track
+import etude
 
 
 class Config(BaseModel):
@@ -126,7 +118,7 @@ class Counts(BaseModel):
 
 
 def train(config: Config) -> None:
-    with track(config=config) as run:
+    with etude.track(config=config) as run:
         counts = run.resume(extra=Counts())
         for update in run.steps("updates", to=config.updates, save_every=1):
             counts.heads += Random(f"{run.seed}:{update}").random() < config.heads
@@ -141,8 +133,8 @@ def train(config: Config) -> None:
 _PROBABILITIES: dict[str, float] = {}
 
 
-def _probability(player: CheckpointPlayer | Code) -> float:
-    if isinstance(player, Code):
+def _probability(player: etude.CheckpointPlayer | etude.Code) -> float:
+    if isinstance(player, etude.Code):
         return 0.5
     key = player.checkpoint.key
     probability = _PROBABILITIES.get(key)
@@ -153,59 +145,63 @@ def _probability(player: CheckpointPlayer | Code) -> float:
     return probability
 
 
-def play(match: Match[Rules]) -> Tables:
+def play(match: etude.Match[Rules]) -> etude.Tables:
     target = Random(f"{match.seed}:game").random() < match.config.heads
     scores: list[dict[str, bool | int | float | str | None]] = []
     for seat, player in enumerate(match.players):
-        if not isinstance(player, (CheckpointPlayer, Code)):
+        if not isinstance(player, (etude.CheckpointPlayer, etude.Code)):
             raise TypeError(f"unknown player {type(player).__name__}")
         guess = Random(f"{match.seed}:player:{seat}").random() < _probability(player)
         scores.append({"seat": seat, "won": guess == target})
     return {"scores": scores}
 
 
-PANEL = Benchmark(
-    name="prediction",
-    environment=environment("coin-prediction"),
-    seatings=(
-        Seating(
-            name="fair baseline",
-            players=(CheckpointSlot(), Code(name="fair")),
-            config=Rules(),
-            base_seed=42,
-            games=8,
-        ),
-    ),
-)
-
-
-def training_jobs() -> list[TrainingJob[Config]]:
-    return [
-        TrainingJob(
-            name="coin",
-            train=train,
-            config=Config(),
-            smoke=Config(updates=1),
-            seeds=(0, 1),
-            max_hours=0.1,
-            max_usd=Decimal("0.50"),
-        )
-    ]
-
-
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
-    saved = [c for run in state.runs for c in run.checkpoints]
-    return [
-        EvalJob(
-            tournament=PANEL,
-            play=play,
-            checkpoints=saved,
-            max_hours=0.1,
-            max_usd=Decimal("0.50"),
-        )
-    ]
-
-
-def report() -> Report:
-    return Report(score=Score(table="scores", value="won", reference=0.5), evals=(Curve(),))
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair"),
+        games=8,
+        base_seed=42,
+        max_hours=0.1,
+    )
 ```
+
+## Rent a machine
+
+Import `Decimal` at the top of the file, add the training declaration below,
+and set `max_usd=Decimal("0.50")` on the `EvalJob`. Commit before launching.
+
+```python
+from decimal import Decimal
+
+
+def training_jobs() -> etude.TrainingJob[Config]:
+    return etude.TrainingJob(
+        name="experiment",
+        train=train,
+        config=Config(),
+        smoke=Config(updates=1),
+        seeds=(0, 1),
+        max_hours=0.1,
+        max_usd=Decimal("0.50"),
+    )
+```
+
+Set your bucket URI and inject bucket credentials and a provider key through
+your secret store. Quote first and set the experiment ceiling before renting.
+
+```sh
+uv add 'etude-sdk[eval,s3]'
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+uv run etude run experiment.py --gpu L4 --quote
+uv run etude limit set --max-usd 5 experiment
+uv run etude run experiment.py --gpu L4
+```
+
+For a configured on-demand use `etude run experiment.py --rent NAME`.
+To drive passes individually, use `etude launch experiment.py --rent NAME`
+and `etude wait`. Repeat launch and wait to evaluate new checkpoints.
+
+Either workflow can reuse seed 0 from the compact local `experiment` run
+once that run is in the launch source. Seed 1 trains independently.
