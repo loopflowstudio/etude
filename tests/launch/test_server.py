@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field
 from decimal import Decimal
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
@@ -32,56 +33,81 @@ from etude.launch.client import (
     wait,
 )
 from etude.launch.database import launcher_file, upgrade
-from etude.launch.records import Pool
+from etude.launch.logs import snapshot_stream
+from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
 from etude.launch.server import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
 from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage
 from tests.launch.counting import Counting, job_text
-from tests.launch.fake import bench
+from tests.launch.fake import Bench, bench
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
 
 
-def test_remote_commands_use_one_exchange_without_local_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    backend = bench(tmp_path / "backend")
-    exchanges = 0
+@dataclass
+class RemoteLauncher:
+    backend: Bench
+    local: Path
+    operations: list[str] = field(default_factory=list)
+    observations: list[RunObservation] = field(default_factory=list)
+
+
+@pytest.fixture
+def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLauncher:
+    remote = RemoteLauncher(backend=bench(tmp_path / "backend", slots=4), local=tmp_path / "client")
 
     def exchange(
         address: str, argv: Sequence[str], **options: object
     ) -> subprocess.CompletedProcess[bytes]:
-        nonlocal exchanges
-        exchanges += 1
         with monkeypatch.context() as scope:
             scope.setenv("ETUDE_SERVER_LOCAL", "1")
             scope.setenv("ETUDE_HOME", str(tmp_path / "backend"))
-            scope.setattr("etude.launch.cli.default", lambda: backend.scheduler)
+            scope.setattr("etude.launch.cli.default", lambda: remote.backend.scheduler)
             if data := options.get("input"):
                 assert isinstance(data, bytes)
+                operation = str(json.loads(data)["operation"])
+                remote.operations.append(operation)
                 scope.setattr(sys, "stdin", TextIOWrapper(BytesIO(data)))
                 stdout, stderr = StringIO(), StringIO()
                 with redirect_stdout(stdout), redirect_stderr(stderr):
                     code = main(list(argv))
+                if operation == "observe_runs" and code == 0:
+                    remote.observations.append(
+                        RunObservation.model_validate_json(stdout.getvalue())
+                    )
                 return subprocess.CompletedProcess(
                     argv, code, stdout.getvalue().encode(), stderr.getvalue().encode()
                 )
+            remote.operations.append(argv[0])
             code = main(list(argv))
         return subprocess.CompletedProcess(argv, code)
 
     monkeypatch.setattr("etude.launch.server._ssh", exchange)
-    local = tmp_path / "client"
-    local.mkdir()
-    monkeypatch.setenv("ETUDE_HOME", str(local))
-    (local / "server").write_text("fixture")
+    remote.local.mkdir()
+    monkeypatch.setenv("ETUDE_HOME", str(remote.local))
+    (remote.local / "server").write_text("fixture")
+    return remote
+
+
+def test_remote_commands_use_one_exchange_without_local_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_launcher: RemoteLauncher,
+) -> None:
+    backend, local, exchanges = (
+        remote_launcher.backend,
+        remote_launcher.local,
+        remote_launcher.operations,
+    )
     assert main(["pool", "add", "lab"]) == 0
     assert "lab" in capsys.readouterr().out
     assert main(["pools"]) == 0
     assert "lab" in capsys.readouterr().out
     assert main(["status"]) == 0
     assert "last loop: never" in capsys.readouterr().out
-    assert exchanges == 3
+    assert len(exchanges) == 3
 
     assert main(["limit", "set", "ppo", "--max-usd", "0"]) == 0
     assert "ppo  limited to $0.00; $0.00 committed" in capsys.readouterr().out
@@ -93,7 +119,7 @@ def test_remote_commands_use_one_exchange_without_local_database(
     (configured,) = limits()
     assert limit("ppo") == configured
     assert limit("other") is None
-    assert exchanges == 8
+    assert len(exchanges) == 8
 
     backend.scheduler.set_default(rent="l4")
     file = tmp_path / "ppo.py"
@@ -108,36 +134,38 @@ def training_jobs() -> list[TrainingJob]:
     assert main(["queue", str(file), "--source", str(tmp_path / "tracking")]) == 0
     assert "ppo/base@0  new, not queued: limit $0.00" in capsys.readouterr().out
     assert backend.scheduler.runs() == ()
-    assert exchanges == 10  # Standing and limits, including the server's default in the limit read.
+    assert (
+        len(exchanges) == 10
+    )  # Standing and limits, including the server's default in the limit read.
 
     assert main(["queue", str(file), "--pool", "lab", "--source", str(tmp_path / "tracking")]) == 0
     assert "ppo/base@0  new, queued" in capsys.readouterr().out
-    assert exchanges == 15  # Standing before and after prepare, missing sources and submit.
+    assert len(exchanges) == 15  # Standing before and after prepare, missing sources and submit.
 
     backend.scheduler.set_default("lab")
     assert main(["queue", str(file), "--source", str(tmp_path / "tracking"), "--resume"]) == 0
     out = capsys.readouterr().out
     assert "ppo/base@0  new, queued" in out and "committed" not in out
     assert backend.scheduler.record("ppo/base@0").launch.version == 2
-    assert exchanges == 21  # The owned default and its limit exemption share one read.
+    assert len(exchanges) == 21  # The owned default and its limit exemption share one read.
 
     assert main(["limit", "unset", "ppo"]) == 0
     assert limit("ppo") is None
-    assert exchanges == 23
+    assert len(exchanges) == 23
     ceiling = backend.scheduler.set_limit("ppo", Decimal(3))
     observation = PythonClient("fixture").observation(())
     assert observation.limits == (ceiling,)
     assert [entry.record.id for entry in observation.runs] == ["ppo/base@0"]
-    assert exchanges == 24
+    assert len(exchanges) == 24
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 
     counting = Counting(backend.store, backend.service)
     for command in (("run", "--detach"), ("launch",), ("queue",)):
-        before = exchanges
+        before = len(exchanges)
         with counting.record():
             assert main([*command, str(file), "--rent", "l4", "--source", "tset"]) == 1
-        assert exchanges == before + 1  # Only the storage lookup reaches the server.
+        assert len(exchanges) == before + 1  # Only the storage lookup reaches the server.
         counts = counting.snapshot()
         assert (counts.provider, counts.bucket) == (0, 0)
         assert "--source 'tset' names no storage" in capsys.readouterr().err
@@ -167,6 +195,100 @@ def training_jobs() -> list[TrainingJob]:
     assert not launcher_file(local).exists()
     backend.scheduler.cancel("rented/base@0")
     assert backend.scheduler.wait("rented/base@0")[0].rental_ended
+
+
+def test_attached_run_batches_ssh_standings_and_incremental_console(
+    remote_launcher: RemoteLauncher,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    backend = remote_launcher.backend
+    backend.service.seconds = 60
+    file = tmp_path / "batched_console.py"
+    file.write_text("""
+from etude.jobs import TrainingJob
+from tests.launch.tasks import Command, train_command
+
+def training_jobs() -> list[TrainingJob]:
+    return [TrainingJob(name="base", train=train_command, config=Command(command="true"),
+                        repo=None, seeds=(0, 1, 2, 3), max_hours=1, max_usd=1)]
+""")
+    args = [str(file), "--rent", "l4", "--source", str(tmp_path / "tracking")]
+    assert main(["launch", *args]) == 0
+    start = backend.clock()
+    backend.run(5)
+    label = file.stem
+    runs = tuple(f"{label}/base@{seed}" for seed in range(4))
+    partial, silent, missing, other_missing = (backend.scheduler.attempts(run)[0] for run in runs)
+    assert len({attempt.session for attempt in (partial, silent, missing, other_missing)}) == 1
+    opening = b"first line\npar"
+    backend.store.retain_log(snapshot_stream(partial.session, partial.id, "job", opening, False))
+    backend.store.retain_log(snapshot_stream(silent.session, silent.id, "job", b"", True))
+
+    def logs_for_attempt(
+        session: str, attempt: str | None = None, *, producer: str = "job"
+    ) -> LogStream:
+        if producer != "job":
+            lines = "\n".join(f"setup {i}" for i in range(22)) + "\n"
+            return snapshot_stream(session, attempt, producer, lines.encode(), True)
+        if attempt in {missing.id, other_missing.id}:
+            return snapshot_stream(session, attempt, producer, None, False)
+        assert attempt == partial.id
+        beginning = "first line\npartial\n"
+        tail = LogChunk(offset=100, text="last partial line")
+        return snapshot_stream(session, attempt, producer, beginning.encode(), False).model_copy(
+            update={
+                "chunks": (LogChunk(offset=0, text=beginning), tail),
+                "position": tail.offset + len(tail.text),
+                "truncated": True,
+            }
+        )
+
+    def advance_clock(pacer: object, active: Sequence[Standing]) -> None:
+        backend.clock.advance(30)
+        elapsed = (backend.clock() - start).total_seconds()
+        assert elapsed <= 95
+        if elapsed == 35:
+            backend.store.retain_log(
+                snapshot_stream(partial.session, partial.id, "job", opening + b"tial\n", False)
+            )
+
+    monkeypatch.setattr(backend.service, "logs", logs_for_attempt)
+    monkeypatch.setattr("etude.controller.complete._pause", advance_clock)
+    capsys.readouterr()
+    remote_launcher.operations.clear()
+    assert main(["run", *args]) == 0
+    output = capsys.readouterr().out
+    polls = remote_launcher.observations
+    assert remote_launcher.operations.count("observe_runs") == len(polls) == 4
+    assert "logs" not in remote_launcher.operations and "standing" not in remote_launcher.operations
+    assert [tuple(row.record.id for row in poll.runs) for poll in polls] == [runs] * 4
+
+    job = f"{partial.session}/{partial.id}"
+    streamed = [next(s for s in poll.consoles[runs[0]].streams if s.id == job) for poll in polls]
+    assert [stream.text for stream in streamed] == [
+        opening.decode(),
+        "",
+        "tial\n",
+        "last partial line",
+    ]
+    assert streamed[-1].truncated and not streamed[-1].complete
+    for row in ("first line", "partial", "last partial line"):
+        assert output.splitlines().count(f"{runs[0]} | {row}") == 1
+    assert "[retention truncated; some output not received]" in output
+    silent_log = next(s for s in polls[-1].consoles[runs[1]].streams if s.attempt == silent.id)
+    missing_log = next(s for s in polls[-1].consoles[runs[2]].streams if s.attempt == missing.id)
+    assert silent_log.received and silent_log.complete and not silent_log.text
+    assert not missing_log.received and not missing_log.complete
+    assert not any(line.startswith(f"{runs[1]} |") for line in output.splitlines())
+    for producer in ("bootstrap", "worker"):
+        setup = [
+            line for line in output.splitlines() if line.startswith(f"{runs[2]} | {producer} |")
+        ]
+        assert setup == [f"{runs[2]} | {producer} | setup {i}" for i in range(2, 22)]
+    assert not any(line.startswith(f"{runs[3]} |") for line in output.splitlines())
+    assert not launcher_file(remote_launcher.local).exists()
 
 
 @pytest.fixture(autouse=True)

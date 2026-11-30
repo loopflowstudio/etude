@@ -40,6 +40,7 @@ from etude.launch.records import (
     LogSnapshot,
     MachineStatus,
     Quote,
+    RunObservation,
     Standing,
     Status,
     Storage,
@@ -136,7 +137,13 @@ class StandingRequest(Record):
     operation: Literal["standing"] = "standing"
     experiment: str | None = None
     job: str | None = None
-    refresh: bool = False
+
+
+class RunObservationRequest(Record):
+    operation: Literal["observe_runs"] = "observe_runs"
+    experiment: str
+    positions: dict[str, dict[str, int]] | None
+    refresh: bool
 
 
 class StorageRequest(Record):
@@ -261,6 +268,7 @@ type Request = Annotated[
     | OutputRequest
     | RunOperation
     | StandingRequest
+    | RunObservationRequest
     | StorageRequest
     | LimitsRequest
     | ObservationRequest
@@ -282,6 +290,7 @@ type Response = (
     | Usage
     | LogSnapshot
     | LauncherObservation
+    | RunObservation
     | tuple[ExperimentLimit, ...]
     | tuple[RunRecord, ...]
     | tuple[Standing, ...]
@@ -509,10 +518,19 @@ class PythonClient:
         )
 
     def standing(
-        self, experiment: str | None = None, *, job: str | None = None, refresh: bool = False
+        self, experiment: str | None = None, *, job: str | None = None
     ) -> tuple[Standing, ...]:
         return TypeAdapter(tuple[Standing, ...]).validate_json(
-            self._request(StandingRequest(experiment=experiment, job=job, refresh=refresh))
+            self._request(StandingRequest(experiment=experiment, job=job))
+        )
+
+    def observe_runs(
+        self, experiment: str, positions: dict[str, dict[str, int]] | None, *, refresh: bool
+    ) -> RunObservation:
+        return RunObservation.model_validate_json(
+            self._request(
+                RunObservationRequest(experiment=experiment, positions=positions, refresh=refresh)
+            )
         )
 
     def observation(self, consoles: tuple[str, ...]) -> LauncherObservation:
@@ -638,8 +656,10 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
         case RunOperation(operation="cancel"):
             response = scheduler.cancel(request.run)
         case StandingRequest():
-            response = scheduler.standing(
-                request.experiment, job=request.job, refresh=request.refresh
+            response = scheduler.standing(request.experiment, job=request.job)
+        case RunObservationRequest():
+            response = scheduler.observe_runs(
+                request.experiment, request.positions, refresh=request.refresh
             )
         case WaitRequest():
             response = scheduler.wait(*request.runs, every=request.every, timeout=request.timeout)

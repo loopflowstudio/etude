@@ -83,6 +83,8 @@ from etude.launch.records import (
     Rental,
     RentalCost,
     RunAttempt,
+    RunConsole,
+    RunObservation,
     Session,
     Spend,
     Stale,
@@ -289,6 +291,10 @@ class LogSelection(Record):
     launches: tuple[Launch, ...]
     sessions: tuple[Session, ...]
     attempts: tuple[RunAttempt, ...]
+
+    @property
+    def sessions_ended(self) -> bool:
+        return all(s.ended_at is not None or s.refused_at is not None for s in self.sessions)
 
 
 class Scheduler:
@@ -1370,16 +1376,39 @@ class Scheduler:
         return self.read(run)
 
     def standing(
-        self, experiment: str | None = None, *, job: str | None = None, refresh: bool = False
+        self, experiment: str | None = None, *, job: str | None = None
     ) -> tuple[Standing, ...]:
-        """Read all runs labelled with this experiment, optionally after a scheduling pass."""
-        if refresh:
-            self.tick()
-        now = self._clock()
+        """Read all runs labelled with this experiment."""
+        return self._standing(experiment, job, self._clock())
+
+    def _standing(
+        self, experiment: str | None, job: str | None, now: datetime
+    ) -> tuple[Standing, ...]:
         return tuple(
             Standing(record=r, status=self._read(r, now))
             for r in self._store.runs(experiment=experiment, job=job)
         )
+
+    def observe_runs(
+        self, experiment: str, positions: Mapping[str, Mapping[str, int]] | None, *, refresh: bool
+    ) -> RunObservation:
+        """Tick if requested, then read standings and watched logs in one snapshot.
+
+        On initial attachment, `None` watches every unfinished run from its first byte.
+        """
+        if refresh:
+            self.tick()
+        with self._store.reading():
+            now = self._clock()
+            runs = self._standing(experiment, None, now)
+            if positions is None:
+                positions = {item.record.id: {} for item in runs if not item.status.done}
+            consoles = {
+                item.record.id: self._run_console(item.status, offsets, now)
+                for item in runs
+                if (offsets := positions.get(item.record.id)) is not None
+            }
+            return RunObservation(runs=runs, consoles=consoles)
 
     def runs(
         self,
@@ -1479,6 +1508,40 @@ class Scheduler:
             or (d.session in session_ids and (d.attempt is None or d.attempt in attempt_ids))
         )
 
+    def _reserving(self, selection: LogSelection, now: datetime) -> set[str]:
+        return {
+            launch.id for launch in selection.launches if self._store.launch_reserves(launch, now)
+        }
+
+    def _run_console(
+        self, status: Status, positions: Mapping[str, int], now: datetime
+    ) -> RunConsole:
+        selection = self._log_selection(status.run, None)
+        streams = self._retained_logs(selection.sessions, selection.attempts)
+        jobs = {s.session for s in streams if s.producer == "job" and s.received}
+        ended = {
+            s.session
+            for s in streams
+            if s.producer == "job"
+            and (status.phase in {"queued", "done"} or s.attempt != status.attempt)
+        }
+        setup = ended - jobs
+        updates: list[LogStream] = []
+        for stream in streams:
+            if stream.producer == "job":
+                chunks = stream.chunks_since(positions.get(stream.id, 0))
+            elif stream.session in setup and stream.id not in positions:
+                chunks = stream.chunks
+            else:
+                chunks = ()
+            updates.append(stream.model_copy(update={"chunks": chunks}))
+        return RunConsole(
+            settled=status.done
+            and selection.sessions_ended
+            and not self._reserving(selection, now),
+            streams=tuple(updates),
+        )
+
     def logs(
         self,
         *,
@@ -1497,15 +1560,8 @@ class Scheduler:
         with self._store.reading():
             observed_at = self._clock()
             selection = self._log_selection(run, machine)
-            reserving = {
-                launch.id
-                for launch in selection.launches
-                if self._store.launch_reserves(launch, observed_at)
-            }
-            settled = not reserving and all(
-                session.ended_at is not None or session.refused_at is not None
-                for session in selection.sessions
-            )
+            reserving = self._reserving(selection, observed_at)
+            settled = not reserving and selection.sessions_ended
             if (
                 settled
                 and run is not None

@@ -42,7 +42,7 @@ from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
-from etude.launch.records import Standing
+from etude.launch.records import RunObservation, Standing
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.server import selected
@@ -176,8 +176,8 @@ def complete(
                     source=source,
                 )
                 storage = open_source(launch_target.storage)
-            seen = client.standing(label)
             if quote:
+                seen = client.standing(label)
                 if isinstance(launch_target, AutomaticRental):
                     launch_target.follow(seen)
                 result = advance(
@@ -200,7 +200,7 @@ def complete(
                 given,
                 storage,
                 report,
-                seen,
+                client.observe_runs(label),
                 submitted,
                 unfinished,
                 target=launch_target,
@@ -292,7 +292,7 @@ def _follow(
     given: Sequence[str],
     source: Storage,
     report: _Report,
-    seen: tuple[Standing, ...],
+    observed: RunObservation,
     submitted: list[str],
     unfinished: list[str],
     *,
@@ -307,12 +307,13 @@ def _follow(
     pacer = Pacer()
     stream = _RunStream()
     pass_at = time.monotonic()
+    seen = observed.runs
     active = _active(seen)
-    stream.watch.update(item.record.id for item in active)
+    stream.watch(*(item.record.id for item in active))
     while True:
         unfinished[:] = [item.record.id for item in active]
         remaining()
-        stream.show(seen)
+        stream.show(observed)
         result: Pass | None = None
         finishing = any(item.status.rental_ended is False for item in seen)
         # Checkpoint passes are periodic during training. When the last rental
@@ -340,7 +341,7 @@ def _follow(
                 )
                 submitted.extend(result.submitted)
                 unfinished.extend(result.submitted)
-                stream.watch.update(result.submitted)
+                stream.watch(*result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
             if selection != _TrainingSelection():
                 selection = _TrainingSelection()
@@ -367,8 +368,8 @@ def _follow(
             assert result is not None
             ids = tuple(item.record.id for item in seen)
             settled = client.wait(*ids, timeout=remaining()) if ids else []
-            if ids:
-                stream.show(seen, final=True)
+            if positions := stream.positions():
+                stream.show(client.observe_runs(definition.name, positions), final=True)
             if result.failed_training:
                 _show_training_retries(result.failed_training, reattach)
             report.show(seen, final=True)
@@ -389,7 +390,8 @@ def _follow(
             )
         if result is not None and result.has_results:
             report.show(seen, final=False)
-        fresh = _refresh(definition.name, pacer, active)
+        observed = _refresh(definition.name, pacer, active, stream.positions())
+        fresh = observed.runs
         next_active = _active(fresh)
         next_finishing = any(item.status.rental_ended is False for item in fresh)
         # A tick plans before it confirms deletions. Give queued work a tick
@@ -439,11 +441,13 @@ def _active(seen: Sequence[Standing]) -> tuple[Standing, ...]:
     return tuple(item for item in seen if not item.status.done)
 
 
-def _refresh(experiment: str, pacer: Pacer, active: Sequence[Standing]) -> tuple[Standing, ...]:
+def _refresh(
+    experiment: str, pacer: Pacer, active: Sequence[Standing], positions: dict[str, dict[str, int]]
+) -> RunObservation:
     previous_error: str | None = None
     while True:
         try:
-            return client.refresh_standing(experiment)
+            return client.observe_runs(experiment, positions, refresh=True)
         except (TimeoutError, SchemaAdvanced):
             raise
         except (OSError, StorageUnavailable, LauncherError) as failure:
@@ -532,18 +536,24 @@ class _Report:
 
 class _RunStream:
     def __init__(self) -> None:
-        self.watch: set[str] = set()
-        self.cursor = LogCursor()
+        self.cursors: dict[str, LogCursor] = {}
         self.status: dict[str, str] = {}
         self.partial: dict[str, str] = {}
         self.errors: dict[str, str] = {}
         self.setup: set[str] = set()
 
-    def show(self, seen: tuple[Standing, ...], *, final: bool = False) -> None:
-        for item in seen:
+    def watch(self, *runs: str) -> None:
+        for run in runs:
+            self.cursors.setdefault(run, LogCursor())
+
+    def positions(self) -> dict[str, dict[str, int]]:
+        return {run: cursor.positions for run, cursor in self.cursors.items()}
+
+    def show(self, observed: RunObservation, *, final: bool = False) -> None:
+        for item in observed.runs:
             status = item.status
             run = status.run
-            if run not in self.watch:
+            if run not in self.cursors:
                 continue
             line = describe_status(
                 status.model_copy(update={"delivery_age_seconds": None}), item.record
@@ -551,29 +561,12 @@ class _RunStream:
             if self.status.get(run) != line:
                 print(f"{run}  {line}", flush=True)
                 self.status[run] = line
-            try:
-                snapshot = client.logs(run=run)
-            except (LauncherError, StorageUnavailable, OSError) as error:
-                if isinstance(error, TimeoutError):
-                    raise
-                self._error(run, run, explain(error))
-                continue
-            self.errors.pop(run, None)
-            jobs = {
-                stream.session
-                for stream in snapshot.streams
-                if stream.producer == "job" and stream.received
-            }
-            ended = {
-                stream.session
-                for stream in snapshot.streams
-                if stream.producer == "job"
-                and (status.phase in {"queued", "done"} or stream.attempt != status.attempt)
-            }
+            snapshot = observed.consoles[run]
+            cursor = self.cursors[run]
             for stream in snapshot.streams:
                 if stream.producer == "job":
-                    body = self.partial.pop(stream.id, "") + "".join(self.cursor.changes(stream))
-                    if not (
+                    body = self.partial.pop(stream.id, "") + "".join(cursor.changes(stream))
+                    if body and not (
                         stream.complete
                         or (status.done and snapshot.settled)
                         or final
@@ -583,18 +576,15 @@ class _RunStream:
                         body = whole + newline
                     for row in body.splitlines():
                         print(f"{run} | {row}", flush=True)
-                elif (
-                    stream.session in ended
-                    and stream.session not in jobs
-                    and stream.id not in self.setup
-                    and stream.text
-                ):
-                    for row in stream.text.splitlines()[-_SETUP_LINES:]:
-                        print(f"{run} | {stream.producer} | {row}", flush=True)
-                    self.setup.add(stream.id)
+                elif text := stream.text:
+                    if stream.id not in self.setup:
+                        for row in text.splitlines()[-_SETUP_LINES:]:
+                            print(f"{run} | {stream.producer} | {row}", flush=True)
+                        self.setup.add(stream.id)
+                    cursor.positions[stream.id] = stream.position
                 self._error(run, stream.id, stream.retrieval_error)
             if status.done and (snapshot.settled or final):
-                self.watch.remove(run)
+                del self.cursors[run]
 
     def _error(self, run: str, key: str, error: str | None) -> None:
         if error is None:

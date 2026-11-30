@@ -831,15 +831,30 @@ class LogStream(Record):
     def text(self) -> str:
         return "".join(chunk.text for chunk in self.chunks)
 
+    def chunks_since(self, position: int) -> tuple[LogChunk, ...]:
+        """Return only retained text beyond a reader's position."""
+        return tuple(
+            chunk
+            if position <= chunk.offset
+            else LogChunk(offset=position, text=chunk.text[position - chunk.offset :])
+            for chunk in self.chunks
+            if position < chunk.offset + len(chunk.text)
+        )
 
-class LogSnapshot(Record):
-    """Launch, run and session settlement at observation time, with available log streams."""
+
+class RunConsole(Record):
+    """Incremental text and collection state for a run's producers."""
 
     settled: bool = False
+    streams: tuple[LogStream, ...] = ()
+
+
+class LogSnapshot(RunConsole):
+    """Launch, run and session settlement at observation time, with available log streams."""
+
     observed_at: datetime
     launches: tuple[Launch, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
-    streams: tuple[LogStream, ...] = ()
     expired_launches: frozenset[str] = frozenset()
 
     def launch_state(self, launch: Launch) -> str:
@@ -883,6 +898,13 @@ class Standing(Record):
     def placement(self) -> Literal["queued", "running"]:
         """Whether a run that has not ended still waits for a machine."""
         return "queued" if self.status.phase in {"queued", "renting"} else "running"
+
+
+class RunObservation(Record):
+    """Standings and requested console updates from one database snapshot."""
+
+    runs: tuple[Standing, ...] = ()
+    consoles: dict[str, RunConsole] = Field(default_factory=dict)
 
 
 def group_standing(runs: Sequence[Standing]) -> dict[str, list[Standing]]:

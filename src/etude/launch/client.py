@@ -52,6 +52,7 @@ from etude.launch.records import (
     OnDemand,
     Provider,
     Quote,
+    RunObservation,
     Standing,
     Status,
     Storage,
@@ -321,9 +322,20 @@ def standing(
         return reader.standing(experiment, job=job) if reader is not None else ()
 
 
-def refresh_standing(experiment: str) -> tuple[Standing, ...]:
-    """Advance execution once, then read the experiment's retained standings."""
-    return _client().standing(experiment, refresh=True)
+def observe_runs(
+    experiment: str, positions: dict[str, dict[str, int]] | None = None, *, refresh: bool = False
+) -> RunObservation:
+    """Read the experiment's standing and watched consoles, optionally after a tick."""
+    if address := selected():
+        return PythonClient(address).observe_runs(experiment, positions, refresh=refresh)
+    if refresh:
+        return default().observe_runs(experiment, positions, refresh=True)
+    with retained_scheduler() as reader:
+        return (
+            reader.observe_runs(experiment, positions, refresh=False)
+            if reader is not None
+            else RunObservation()
+        )
 
 
 def limit(experiment: str) -> ExperimentLimit | None:

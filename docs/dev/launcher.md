@@ -188,7 +188,8 @@ on-demand or a default target, one further read returns the applicable spending
 limit. With a server selected, a bare `--source` name takes one read to
 resolve the server's stored bucket and region before the pass reads standing.
 An explicit path or URI skips that lookup.
-Logs stream back over SSH. Fetch copies to the client's chosen directory and
+Each attached `etude run` poll reads standings and incremental retained job
+output in one SSH exchange. Fetch copies to the client's chosen directory and
 checks the returned digest before replacing its output.
 A lost SSH reply is an error; launch is not automatically retried.
 

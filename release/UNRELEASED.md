@@ -37,8 +37,9 @@ work or rebuild the report after completion.
 - **Training options.** `etude run FILE --help` shows the file's own flags,
   including authored `config`, `seconds` or `json` options.
 - **Watching an experiment.** Use `etude run` to stream progress and submit
-  eval passes as checkpoints land. The `--watch` flag was removed from
-  `etude launch` and `etude queue`.
+  eval passes as checkpoints land. With a selected SSH server, each poll
+  carries statuses and new job output together. The `--watch` flag was removed
+  from `etude launch` and `etude queue`.
 - **Launcher database.** Commands that add records can initialize a missing
   `launcher.sqlite`. Existing databases still require `etude database upgrade`
   for schema changes.

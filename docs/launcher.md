@@ -66,12 +66,13 @@ file's own training flags.
   exit before running the command.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
-  retained job output as `ADDRESS | line`. When an attempt ends before its job
-  starts, it prints the tail of the bootstrap and worker logs. It queues eval
-  matches as checkpoints land (every 60 seconds during training and whenever a
-  run finishes), rewrites the report as results arrive (`--open` opens it), and
-  waits until every machine rented for its runs reads `deleted`. After training
-  ends, it waits for deletion before trying to launch a new eval pass. If the
+  retained job output as `ADDRESS | line`. With a selected SSH server, each
+  poll reads statuses and new console output together. When an attempt ends
+  before its job starts, it prints the tail of the bootstrap and worker logs.
+  It queues eval matches as checkpoints land (every 60 seconds during training
+  and whenever a run finishes), rewrites the report as results arrive (`--open`
+  opens it), and waits until every machine rented for its runs reads `deleted`.
+  After training ends, it waits for deletion before trying to launch a new eval pass. If the
   pass cannot start, the command exits with the admission error. Queued work
   waits for busy targets, rental cleanup and capacity retries. If every
   remaining run is blocked by funding or target settings, the command prints

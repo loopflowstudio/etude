@@ -4,6 +4,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -81,6 +82,7 @@ def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, lis
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "default", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    monkeypatch.setattr(client, "retained_scheduler", lambda: nullcontext(b.scheduler))
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     return b, [str(file), "--rent", "l4", "--source", str(tmp_path / "source")]
