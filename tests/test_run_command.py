@@ -644,6 +644,40 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     assert b.service.creates == 2
 
 
+def test_cli_shows_subcent_spend_when_a_late_finish_revises_the_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(TRAINING)
+    b.service.seconds = 18
+    b.service.finish_seconds = 24
+    b.scheduler.set_limit("attached", Decimal(1))
+    monkeypatch.setattr("etude.launch.cli.default", lambda: b.scheduler)
+    assert main(["launch", *args]) == 0
+    b.run(1)
+    b.clock.advance(34)  # The job has finished, but the launcher has not seen it yet.
+    run = "attached/base@0"
+    capsys.readouterr()
+    assert main(["status", run]) == 0
+    assert f"{run}  base@0  running, ~$0.00574," in capsys.readouterr().out
+    assert main(["machines"]) == 0
+    assert "~$0.00574" in capsys.readouterr().out
+    assert main(["limits"]) == 0
+    assert "attached  $1.00 of $1.00 committed" in capsys.readouterr().out
+
+    assert main(["run", *args]) == 0
+    output = capsys.readouterr().out
+    assert f"{run}  running, ~$0.00574, machine" in output
+    assert f"{run}  done: succeeded, ~$0.00295, machine" in output
+    assert "attached: ~$0.00295 of $1.00 committed, rented machines deleted" in output
+    assert main(["status", run]) == 0
+    assert "done: succeeded, ~$0.00295, machine" in capsys.readouterr().out
+    assert main(["machines", "--all"]) == 0
+    assert "~$0.00967" in capsys.readouterr().out  # The rental ended at 59 seconds.
+    assert main(["limits"]) == 0
+    assert "attached  ~$0.00295 of $1.00 committed" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("during_training", [False, True], ids=["admission", "queued"])
 def test_run_reports_an_underfunded_eval_after_training_cleanup(
     tmp_path: Path,

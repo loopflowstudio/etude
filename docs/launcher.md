@@ -498,6 +498,11 @@ reserves any increase over the run's current commitment. Owned-only launches
 ask for zero dollars. Idle time on hand-rented machines, storage, transfers
 and unlabelled runs fall outside the total.
 
+`run`, `status`, `machines` and `limits` show positive costs below one cent.
+A live run's estimate can fall when the scheduler learns that its attempt
+finished earlier. Idle cleanup after the last active attempt appears in
+`etude machines` as part of the rental's cost.
+
 The scheduler reserves dollars before source preparation. Admitted runs take
 over the reservation. An abandoned preparation expires after five minutes.
 If a paid create reply is lost, the launch fails even if an earlier machine

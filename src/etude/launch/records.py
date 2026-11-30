@@ -582,6 +582,15 @@ class RunAttempt(Record):
     writers: tuple[RunWriter, ...] = ()
 
 
+def _format_usd(amount: Decimal, *, estimated: bool = False) -> str:
+    """Show cents, with three significant digits for positive sub-cent amounts."""
+    if 0 < amount < Decimal("0.01"):
+        dollars = f"{amount:.{2 - amount.adjusted()}f}".rstrip("0")
+    else:
+        dollars = f"{amount:.2f}"
+    return f"{'~' if estimated else ''}${dollars}"
+
+
 class Spend(Record):
     """Attributed dollars, with native consumption when the rentals share a billing unit."""
 
@@ -591,11 +600,11 @@ class Spend(Record):
 
     def format_cost(self, *, estimated: bool) -> str:
         if self.unit != "usd" and self.units is not None:
-            dollars = f"{'~' if estimated and self.usd > 0 else ''}${self.usd:.2f}"
+            dollars = _format_usd(self.usd, estimated=estimated and self.usd > 0)
             return f"~{self.units:.2f} {self.unit.upper()} ({dollars})"
         if self.unit != "usd" and estimated:
             return f"{self.unit.upper()} rate unobserved"
-        return f"{'~' if estimated else ''}${self.usd:.2f}"
+        return _format_usd(self.usd, estimated=estimated)
 
 
 class Status(Spend):
@@ -729,14 +738,7 @@ class ExperimentLimit(ExperimentCeiling):
     reserved_usd: Decimal
     estimated: bool
 
-    @staticmethod
-    def format_usd(amount: Decimal, *, estimated: bool = False) -> str:
-        """Show cents, with three significant digits for positive sub-cent amounts."""
-        if 0 < amount < Decimal("0.01"):
-            dollars = f"{amount:.{2 - amount.adjusted()}f}".rstrip("0")
-        else:
-            dollars = f"{amount:.2f}"
-        return f"{'~' if estimated else ''}${dollars}"
+    format_usd = staticmethod(_format_usd)
 
     def format_committed(
         self, committed: Decimal | None = None, *, show_limit: bool = False

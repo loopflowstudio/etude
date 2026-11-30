@@ -40,6 +40,8 @@ work or rebuild the report after completion.
   eval passes as checkpoints land. With a selected SSH server, each poll
   carries statuses and new job output together. The `--watch` flag was removed
   from `etude launch` and `etude queue`.
+- **Spend.** Positive sub-cent costs stay visible in run, machine and limit
+  output when a late finish revises the running estimate.
 - **Launcher database.** Commands that add records can initialize a missing
   `launcher.sqlite`. Existing databases still require `etude database upgrade`
   for schema changes.
