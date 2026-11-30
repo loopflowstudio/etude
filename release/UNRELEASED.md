@@ -46,8 +46,9 @@ work or rebuild the report after completion.
 - **Launcher database.** Commands that add records can initialize a missing
   `launcher.sqlite`. Existing databases still require `etude database upgrade`
   for schema changes.
-- **Prototype budget.** The per-job ceiling in `examples/prototype.py`
-  increases from $0.10 to $0.50 to cover setup on a rented L4.
+- **Prototype.** The per-job ceiling increases from $0.10 to $0.50 to cover
+  setup on a rented L4. Checkpoint filenames include the update count, so
+  `--resume --until` keeps the earlier checkpoint and evaluates the new one.
 
 The launcher guide covers GPU names, placement, exit codes and recovery.
 [Running an experiment](../docs/launcher.md#running-an-experiment)

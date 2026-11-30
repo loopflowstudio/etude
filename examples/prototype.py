@@ -39,7 +39,7 @@ def train(config: Config) -> None:
             counts.tosses += 1
             run.log({"heads": counts.heads / counts.tosses})
             run.save()
-        path = run.out / "coin.json"
+        path = run.out / f"coin-{counts.tosses}.json"
         path.write_text(counts.model_dump_json())
         run.checkpoint(path)
 

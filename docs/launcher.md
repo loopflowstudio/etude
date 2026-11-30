@@ -618,7 +618,7 @@ etude: run experiment/base@0 has no output 'nope.json'; it has: model.json, summ
 
 `FILE` names a file the run kept: one its latest attempt wrote to
 `ETUDE_OUTPUT_DIR`, or one in `run.out`, by its path below that folder (the
-prototype's `coin.json`, for example). A name in both is
+prototype's `coin-20.json`, for example). A name in both is
 the attempt's file. Bytes are checked against the SHA256 and length the run
 recorded before the file appears in `DIRECTORY`. A wrong name lists up to 20
 of the names that exist. A storage failure is one line and exit status 1.

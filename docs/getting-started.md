@@ -80,7 +80,7 @@ Repeat the command to rebuild the report from the delivered results.
 Fetch the published checkpoint to inspect it locally:
 
 ```sh
-uv run etude fetch prototype/coin@0 coin.json fetched
+uv run etude fetch prototype/coin@0 coin-20.json fetched
 ```
 
 For GPU names, sample output and cancellation, see the [launcher guide](launcher.md).

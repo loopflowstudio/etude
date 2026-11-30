@@ -395,22 +395,26 @@ def test_run_resumes_one_seed_to_an_absolute_target_then_evaluates(
         PROTOTYPE.read_text()
         .replace("default=20", "default=2")
         .replace("seeds=(0,)", "seeds=(0, 1)")
-        .replace('run.out / "coin.json"', 'run.out / f"coin-{counts.tosses}.json"')
         .replace(
             "            run.save()",
             '            run.save()\n            print(f"step {run.seed}:{update}")',
         )
     )
-    args = ["run", str(file), "--source", str(tmp_path / "records")]
+    records = tmp_path / "records"
+    args = ["run", str(file), "--source", str(records)]
     assert main(args) == 0
     capsys.readouterr()
+    out_dir = records / "local_until/coin@1/out"
+    prior = (out_dir / "coin-2.json").read_bytes()
     assert main([*args, "--resume", "--job", "coin", "--until", "updates=4"]) == 1
     assert "select one run" in capsys.readouterr().err
     assert main([*args, "--resume", "--job", "coin", "--seed", "1", "--until", "updates=4"]) == 0
     out = capsys.readouterr().out
     assert "step 1:3\nstep 1:4" in out
     assert "step 1:2" not in out and "step 0:" not in out
-    assert "eval prediction:" in out and " played" in out
+    assert "eval prediction:" in out and "4 played" in out
+    assert (out_dir / "coin-2.json").read_bytes() == prior
+    assert (out_dir / "coin-4.json").is_file()
 
 
 @pytest.mark.parametrize("declared", [False, True], ids=["plain-recipe", "declared-seed"])

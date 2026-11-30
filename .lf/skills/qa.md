@@ -360,11 +360,10 @@ home and storage prefix isolated and remove only its own resources.
 To hold the local pool busy, add a second `TrainingJob` (`slow`) whose config
 sleeps 1 s per update for 40 updates, and `launch --job slow` first: the local
 pool has one place, so `launch --resume --job coin …` fails with `no free
-machine; etude queue would wait`, while `queue` records it. Drive `queue
---watch 5` with a Python subprocess driver and SIGINT (exit 0). The prototype
-rewrites `out/coin.json` on every attempt, so evals of a pre-resume checkpoint
-fail as `input_undelivered`; that is the example breaking the "keep it
-unchanged" contract, not the launcher.
+machine; etude queue would wait`, while `queue --resume --job coin …` records
+it. Drive the queue with `wait`. Extending a finished prototype seed with
+`run --resume --job coin --seed 0 --until updates=25` should preserve its
+20-update checkpoint and play eight new matches for its 25-update checkpoint.
 
 For `etude view` disconnects, open 30 raw
 sockets that send a GET and close with `SO_LINGER (1, 0)` (RST), then require
@@ -411,7 +410,7 @@ Controlled faults, all on the real path:
 - Late flush: give the lab an append-only out file (a `flush` job appending a
   line per update), delete the host's `track/experiment/RUN` folder, freeze the
   resume's courier, append to the stored object, continue. Do not append to
-  `out/coin.json`: it is a by-reference checkpoint, so restore refuses it and
+  an `out/coin-*.json` file: it is a by-reference checkpoint, so restore refuses it and
   the retry's final delivery then fails forever, leaving the run `stopping`.
 
 A run stuck in delivery keeps `etude wait` waiting: bound waits with a Python
