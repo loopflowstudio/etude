@@ -24,8 +24,8 @@ def upgrade() -> None:
             attempt_state text,
             state text GENERATED ALWAYS AS (
                 CASE
-                    WHEN attempt_state NOT IN ('running','delivering') THEN attempt_state
-                    WHEN outcome_attempt = latest_attempt_number AND file_state <> 'running' THEN file_state
+                    WHEN coalesce(attempt_state, 'running') IN ('running','delivering','finished')
+                      AND outcome_attempt = latest_attempt_number AND file_state <> 'running' THEN file_state
                     ELSE coalesce(attempt_state, 'running')
                 END
             ) STORED,

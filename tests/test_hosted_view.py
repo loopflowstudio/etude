@@ -65,7 +65,7 @@ from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage, probe_artifact, read_artifact
 from etude.storage_timeout import StorageUnavailable
 from etude.train.read import RunData, read, read_all
-from etude.view import PushServer, _PushHandler
+from etude.view import PushServer, _HostedPages, _PushHandler
 from etude.view_postgres import PostgresView, _open_bucket, _report_evidence, _RunObject
 from tests.eval.games import play_with_evidence, play_with_large_pack
 from tests.eval.playing import play_tournament
@@ -133,13 +133,17 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 
 @contextmanager
-def _view(probe: Path, port: int = 0, *, file: Path | None = None) -> Iterator[str]:
+def _view(
+    probe: Path, port: int = 0, *, file: Path | None = None, host: str = "127.0.0.1"
+) -> Iterator[str]:
     with subprocess.Popen(
         [
             Path(sys.executable).with_name("etude"),
             "view",
             *([str(file)] if file else []),
             "--push",
+            "--host",
+            host,
             "--port",
             str(port),
         ],
@@ -237,6 +241,16 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
     capsys: pytest.CaptureFixture[str],
     extra_bytes: bool,
 ) -> None:
+    member_posts: list[str] = []
+    post = _PushHandler.do_POST
+
+    def record_member_post(handler: _PushHandler) -> None:
+        key = handler.headers.get("X-Etude-Key", "")
+        if key.startswith("grouped/") and "/blocks/" not in key:
+            member_posts.append(key)
+        post(handler)
+
+    monkeypatch.setattr(_PushHandler, "do_POST", record_member_post)
     session = tmp_path / "pod/sessions/s"
     attempt = session / "attempts/a"
     (attempt / "outputs").mkdir(parents=True)
@@ -376,7 +390,7 @@ def report() -> Report:
                 if unavailable:
                     unavailable = False
                     page = _get(f"{origin}/runs/{address}?tab=files")
-                    assert '<span class="pill">delivery unconfirmed</span>' in page
+                    assert '<span class="pill">delivering</span>' in page
                     assert "<code>outcome.json</code>" not in page
                     raise StorageUnavailable("temporary bucket outage")
                 return storage
@@ -458,6 +472,7 @@ def report() -> Report:
             assert "<code>outcome.json</code>" in files
             assert "<code>grouped/cached/outcome.json</code>" in files
             assert "<code>grouped/metrics/outcome.json</code>" in files
+            assert member_posts and len(member_posts) == len(set(member_posts))
             assert all(client.read[prefix + key] == 1 for key in objects)
             assert client.requests == baseline + len(objects) and client.list_pages == 0
             assert not list((cache.root / "locators").glob("*"))
@@ -526,6 +541,125 @@ def report() -> Report:
             assert client.requests == baseline + len(objects) + len(tables) + 1
             assert client.read[prefix + pack] == 1 + block.blobs[digest].size_bytes
             assert client.list_pages == 0
+
+            def offline(bucket: str) -> S3Storage:
+                raise OSError("offline")
+
+            with monkeypatch.context() as unavailable_storage:
+                unavailable_storage.setattr(view_postgres, "_open_bucket", offline)
+                with pytest.raises(StorageUnavailable, match="blobs.zip: offline"):
+                    visible.get_range(f"grouped!games@0/{address}/{pack}", 0, 1)
+
+
+def test_courier_catches_up_training_after_a_view_outage_at_exit(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = tmp_path / "pod/sessions/s"
+    journal = session / "attempts/a"
+    outputs = journal / "outputs"
+    outputs.mkdir(parents=True)
+    (session / "courier-claim").touch()
+    tracking = session.parent.parent / "track"
+    address = "lab/coin@0"
+    root = tracking / address
+    (journal / "run").write_text(address)
+    (journal / "claim").write_text(datetime.now(UTC).isoformat())
+    transport = BucketTransport()
+    prefix = f"runs/{address}/"
+    form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
+    courier = Courier(
+        session,
+        Grant(prefix="sessions/s/out/", form=form),
+        "unused",
+        transport,
+        {address: Grant(prefix=prefix, form=form)},
+    )
+    secret = secrets.token_bytes()
+    post = _PushHandler.do_POST
+    unavailable = True
+    refused = threading.Event()
+
+    def receive(handler: _PushHandler) -> None:
+        if unavailable:
+            refused.set()
+            handler._reply(503)
+        else:
+            post(handler)
+
+    monkeypatch.setattr(_PushHandler, "do_POST", receive)
+    with _bucket_view(postgres, None, secret) as origin:
+        storage_root = f"s3://journals/{prefix.rstrip('/')}"
+        grant = ViewGrant(
+            origin=origin,
+            run=address,
+            attempt="a",
+            attempt_number=1,
+            exp=int(time.time()) + 60,
+            storage_root=storage_root,
+        )
+        ViewGrantTarget(
+            origin=origin,
+            token=grant.sign(secret),
+            storage_root=storage_root,
+            context=ViewContext(
+                machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+        ).place(session, "a")
+        with publish_attempt(session, "a", address, threading.Event(), None):
+            with open_run(
+                experiment="lab",
+                run="coin@0",
+                kind="training",
+                clocks=["steps"],
+                directory=tracking,
+            ) as run:
+                run.log({"loss": 7}, steps=1)
+                run.log({"loss": 3}, steps=2)
+                run.log_table("examples", [{"sample": 2}], steps=2)
+                weights = outputs / "weights.bin"
+                weights.write_bytes(b"canonical checkpoint")
+                run.checkpoint(weights, steps=2)
+            (writer_path,) = (
+                path
+                for path in (root / "metrics").glob("*.json")
+                if evidence_file(f"metrics/{path.name}")
+            )
+            writer = RunWriter.model_validate_json(writer_path.read_bytes())
+            (journal / "finished.json").write_text(
+                Finished(
+                    finished_at=datetime.now(UTC),
+                    outcome="succeeded",
+                    cause=None,
+                    clocks={"steps": 2},
+                    outputs=(),
+                    exit_code=0,
+                    writers=(writer,),
+                ).model_dump_json()
+            )
+            assert refused.wait(2)
+        unavailable = False
+        url = origin + "/runs/" + address
+        assert "Waiting for the run to appear in the hosted push feed" in _get(url + "?observe=1")
+        courier.carry_out(final=True)
+        files = _get(url + "?tab=files")
+        assert '<span class="pill">finished</span>' in files
+        keys = {key.removeprefix(prefix) for key in transport.objects if key.startswith(prefix)}
+        for pattern in (
+            "metrics/*.blk",
+            "metrics/*.json",
+            "checkpoints/*.json",
+            "artifacts/*.json",
+            "outcome.json",
+        ):
+            (path,) = (
+                path
+                for path in root.glob(pattern)
+                if evidence_file(path.relative_to(root).as_posix())
+            )
+            key = path.relative_to(root).as_posix()
+            assert key in keys and f"<code>{key}</code>" in files
+        page = _training(_get(url + "?tab=charts"))
+        assert page.training.series["steps"]["loss"][0].mean == [7, 3]
 
 
 def test_hosted_report_includes_baseline_discovered_after_startup(
@@ -596,7 +730,9 @@ def report() -> Report:
         for statements in projections:
             assert statements.splitlines()[-1].endswith(": COMMIT")
             assert (
-                statements.count("SELECT accepted_rev,key,sha256,modified_at,body,attempt_number")
+                statements.count(
+                    "SELECT accepted_rev,panel_definition,key,sha256,modified_at,body,attempt_number"
+                )
                 == 1
             )
             assert statements.count("FROM run_files WHERE") == 1  # the ingest replay check
@@ -769,6 +905,26 @@ def test_hosted_view_suppresses_aborted_client_tracebacks(
     assert "Traceback" not in capsys.readouterr().err
 
 
+def test_hosted_get_distinguishes_render_and_storage_failures(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fault: Exception = ValueError("invalid card")
+
+    def cards(pages: _HostedPages) -> str:
+        raise fault
+
+    monkeypatch.setattr(_HostedPages, "experiments", cards)
+    with _bucket_view(postgres, None, secrets.token_bytes()) as origin:
+        for fault, code in (
+            (ValueError("invalid card"), 500),
+            (StorageUnavailable("offline"), 503),
+        ):
+            with pytest.raises(HTTPError) as failed:
+                _get(origin + "/")
+            with failed.value as response:
+                assert response.code == code and str(fault) in response.read().decode()
+
+
 def test_push_rejects_an_invalid_origin_before_connecting(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -786,7 +942,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
     secret = secrets.token_hex()
     monkeypatch.setenv("ETUDE_VIEW_SECRET", secret)
     monkeypatch.setenv("ETUDE_VIEW_URL", "")
-    with _view(tmp_path) as origin:
+    with _view(tmp_path, host="0.0.0.0") as origin:
         run = origin + "/runs/lab/coin@0"
         charts = run + "?tab=charts"
         table = origin + "/experiments/lab/status"
@@ -914,6 +1070,11 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         assert '<span class="pill">finished</span>' in _get(table)
         cards = _get(origin + "/status")
         assert "1 finished" in cards and "No open experiments" in cards
+        for state in ("failed", "stopped"):
+            outcome = json.dumps({"state": state, "counters": {}}).encode()
+            assert _post(origin, token, "outcome.json", outcome) == 200
+            assert f'<span class="pill">{state}</span>' in _get(charts)
+            assert f'<span class="pill">{state}</span>' in _get(table)
 
         replacement = grant.model_copy(update={"attempt": "second", "attempt_number": 2})
         token = replacement.sign(secret.encode())
@@ -1436,6 +1597,8 @@ with track(clocks=["steps"]) as run:
         training_job = job.model_copy(update={"command": shlex.join([command_python, str(train)])})
         (trained,) = scheduler.launch(RunRequest(id="train@0", job=training_job, seed=0))
         assert scheduler.wait(trained, every=0.05, timeout=30)[0].outcome == "succeeded"
+        (sibling,) = scheduler.launch(RunRequest(id="train@1", job=training_job, seed=1))
+        assert scheduler.wait(sibling, every=0.05, timeout=30)[0].outcome == "succeeded"
         table_url = origin + "/experiments/grouped/status"
         assert "first 3" in _get(table_url)
         artifacts = list((host / "track" / trained / "artifacts").glob("*.json"))
@@ -1445,6 +1608,18 @@ with track(clocks=["steps"]) as run:
         assert _training(_get(origin + report)).report.baseline == "first"
         file.write_text(declaration.replace("first", "second"))
         assert _training(_get(origin + report)).report.baseline == "first"
+        (training_attempt,) = scheduler.attempts(trained)
+        training_private = (
+            host / "sessions" / training_attempt.session / ".view" / (training_attempt.id + ".json")
+        )
+        training_token = ViewGrantTarget.model_validate_json(training_private.read_bytes()).token
+        checkpoint = b'{"ordinal":1,"artifact":{"uri":"file:///weights.bin"},"at":{"steps":1}}'
+        assert _post(origin, training_token, "checkpoints/weights.json", checkpoint) == 200
+        table_page = _get(table_url)
+        assert table_page.count("second 4") == 2 and "first 3" not in table_page
+        cards = _get(origin + "/status")
+        plots = cards.split('<div class="card-charts"><script type="application/json">')[1]
+        assert len(json.loads(plots.split("</script>")[0])) == 2
         with urlopen(Request(origin + report, data=b""), timeout=10) as response:
             assert _training(response.read().decode()).report.baseline == "second"
         assert "second 4" in _get(table_url)

@@ -745,7 +745,7 @@ class Courier:
         if attempt not in self._views:
             self._views[attempt] = EvidencePublisher.open(self._home, attempt, run)
         if view := self._views[attempt]:
-            view.publish_evaluation(delivery, final=done or final)
+            view.publish_delivered(delivery, final=done or final)
         if done:
             self._delivered.add(attempt)
             self._views.pop(attempt)

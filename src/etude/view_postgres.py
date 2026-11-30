@@ -213,8 +213,11 @@ class EvidenceSnapshot:
     def get_range(self, key: str, start: int, length: int) -> bytes:
         value = self._entry(key).value
         if isinstance(value, _RunObject):
-            storage, object_key = value.location()
-            return storage.get_range(object_key, start, length)
+            try:
+                storage, object_key = value.location()
+                return storage.get_range(object_key, start, length)
+            except (EtudeError, OSError) as error:
+                raise StorageUnavailable(f"{key}: {error}") from None
         return value[start : start + length]
 
     def uri(self, key: str) -> str:
@@ -589,7 +592,8 @@ class PostgresView:
                    WHERE address=%s""",
                 (grant.attempt_number, address),
             )
-        self._project(address)
+        if experiment := self._project(address):
+            self._refresh_projections(experiment, exclude=address)
 
     def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None:
         if grant.storage_root is None:
@@ -661,15 +665,21 @@ class PostgresView:
             self._declarations[file] = accepted
             return accepted.report
 
-    def _refresh_projections(self, experiment: str | None = None) -> None:
+    def _refresh_projections(
+        self, experiment: str | None = None, *, exclude: str | None = None
+    ) -> None:
         # Find changed definitions from small summaries before reading any metric blocks.
         where = "AND experiment=%s" if experiment is not None else ""
+        args: tuple[str, ...] = (experiment,) if experiment is not None else ()
+        if exclude is not None:
+            where += " AND address<>%s"
+            args += (exclude,)
         with self.pool.connection() as db:
             rows = db.execute(
                 f"""SELECT address,experiment,run_clock,panel_definition,accepted_rev,
                            published_rev<accepted_rev OR projection_error IS NOT NULL
                     FROM runs WHERE accepted_rev>0 {where} ORDER BY experiment""",
-                (experiment,) if experiment is not None else (),
+                args,
             ).fetchall()
         for address, name, default_clock, definition, revision, pending in rows:
             if not pending:
@@ -687,22 +697,23 @@ class PostgresView:
                 )
             self._project(address)
 
-    def _project(self, address: str) -> None:
+    def _project(self, address: str) -> str | None:
+        """Publish a run and return its experiment if the panel definition changed."""
         with self.snapshot() as view:
             rows = view.db.execute(
-                """SELECT accepted_rev,key,sha256,modified_at,body,attempt_number
+                """SELECT accepted_rev,panel_definition,key,sha256,modified_at,body,attempt_number
                    FROM runs LEFT JOIN run_files USING(address)
                    WHERE address=%s AND (kind IS DISTINCT FROM 'evaluation'
                      OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))""",
                 (address,),
             ).fetchall()
             assert rows
-            revision = rows[0][0]
-            outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
+            revision, previous_definition = rows[0][:2]
+            outcome_attempt = next((row[6] for row in rows if row[2] == "outcome.json"), None)
             storage = EvidenceSnapshot(
                 view.db,
                 address,
-                {key: _file(digest, at, body) for _, key, digest, at, body, _ in rows if key},
+                {key: _file(digest, at, body) for _, _, key, digest, at, body, _ in rows if key},
             )
         file_state = None
         try:
@@ -734,7 +745,7 @@ class PostgresView:
                        WHERE address=%s AND accepted_rev=%s""",
                     (error, outcome_attempt, file_state, address, revision),
                 )
-                return
+                return None
             published = db.execute(
                 """UPDATE runs SET published_rev=accepted_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
                        position=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s
@@ -752,7 +763,9 @@ class PostgresView:
                     revision,
                 ),
             )
-            if published.rowcount and charts is not None:
+            if not published.rowcount:
+                return None
+            if charts is not None:
                 db.execute(
                     """
                     INSERT INTO run_charts(address,overview,payload,checkpoints) VALUES (%s,%s,%s,%s)
@@ -760,6 +773,7 @@ class PostgresView:
                     """,
                     (address, charts.overview, charts.payload, checkpoints),
                 )
+            return record.experiment if definition != previous_definition else None
 
     @contextmanager
     def snapshot(self) -> Iterator[PostgresSnapshot]:
@@ -927,7 +941,7 @@ class PostgresSnapshot:
             row = cursor.execute(
                 f"""SELECT published_rev AS revision,last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
-                           state AS phase,summary,coalesce(nullif(attempt_position,''),position) AS position,
+                           state,summary,coalesce(nullif(attempt_position,''),position) AS position,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
                            coalesce({unverified},false) AS unverified_blocks
                     FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address

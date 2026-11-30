@@ -235,9 +235,12 @@ An explicit refresh returns 404 while waiting for run files, 500 on a
 declaration or render error, and 503 when Postgres or registered evaluation
 storage cannot serve the evidence.
 
-The bucket courier publishes terminal evaluation outcomes after the view
-accepts the closing block indexes. The session worker can send its final
-console while bucket delivery is still in flight.
+The session worker sends sealed files before a successful exit observation.
+After each successful bucket delivery, the courier sends the selected training
+and evaluation evidence and publishes the root outcome last. Evaluation member
+files belong to the courier in bucket sessions, so the session worker can send
+its final console while bucket delivery is still in flight. A change to the
+experiment's metric panels reprojects its sibling runs from committed evidence.
 
 ## Baseline status and phased roadmap
 

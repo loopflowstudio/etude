@@ -2241,6 +2241,11 @@ _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 class _ViewServer(ThreadingHTTPServer):
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(address, handler)
+        host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
+        self.origin = f"http://{host}:{self.server_port}"
+
     def handle_error(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
     ) -> None:
@@ -2293,8 +2298,6 @@ class Server(_ViewServer):
         self._served: dict[str, ServedReport] = {}
         self._address = ExitStack()
         super().__init__(address, _Handler)
-        host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
-        self.origin = f"http://{host}:{self.server_port}"
         try:
             self._reclaim = self._address.enter_context(advertise(self.origin))
         except BaseException:
@@ -2531,7 +2534,7 @@ class RunDetail(Record):
     payload: str | None
     attempt_number: int
     sequence: int | None
-    phase: str
+    state: str
     summary: str | None
     position: str | None
     attempt: AttemptObservation | None
@@ -2593,16 +2596,16 @@ def _attempt_console(console: ConsoleObservation | None) -> str:
 
 
 def _hosted_state(
-    phase: str, received: datetime, last_progress_at: datetime | None, now: datetime
+    state: str, received: datetime, last_progress_at: datetime | None, now: datetime
 ) -> str:
     if now - received >= _SILENT:
-        if phase == "delivering":
+        if state == "delivering":
             return "delivery unconfirmed"
-        if phase in ("running", "setting_up"):
+        if state in ("running", "setting_up"):
             return "no end recorded"
-    if phase == "running" and last_progress_at is not None and now - last_progress_at >= _SILENT:
+    if state == "running" and last_progress_at is not None and now - last_progress_at >= _SILENT:
         return "stalled"
-    return phase.replace("_", " ")
+    return state.replace("_", " ")
 
 
 def _hosted_freshness(received: datetime, last_progress_at: datetime | None, now: datetime) -> str:
@@ -2619,7 +2622,7 @@ class RunRow:
     experiment: str
     address: str
     job: str | None
-    phase: str
+    state: str
     received: datetime
     last_progress_at: datetime | None
     position: str | None
@@ -2629,8 +2632,8 @@ class RunRow:
     headline: str | None
     latest: str | None
 
-    def state(self, now: datetime) -> str:
-        return _hosted_state(self.phase, self.received, self.last_progress_at, now)
+    def display_state(self, now: datetime) -> str:
+        return _hosted_state(self.state, self.received, self.last_progress_at, now)
 
 
 def _hosted_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
@@ -2671,7 +2674,7 @@ class _HostedPages:
         if chart.error:
             message += f" · {chart.error}"
         token = f"{chart.revision}-{sha256((chart.error or '').encode()).hexdigest()[:12]}"
-        state = _hosted_state(chart.phase, chart.received, chart.last_progress_at, now)
+        state = _hosted_state(chart.state, chart.received, chart.last_progress_at, now)
         token += f"-{chart.attempt_number}-{chart.sequence}-{int(chart.unverified_blocks)}-{state}"
         notice = _observation(
             "run",
@@ -2721,11 +2724,11 @@ class _HostedPages:
         for name, members in groupby(rows, lambda r: r.experiment):
             runs = list(members)
             panel = _hosted_panel(runs)
-            totals = Counter(r.state(now) for r in runs)
+            totals = Counter(r.display_state(now) for r in runs)
             dots = [
                 _run_dot(
                     r.address,
-                    r.state(now),
+                    r.display_state(now),
                     r.position,
                     r.machine,
                     freshness=_hosted_freshness(r.received, r.last_progress_at, now),
@@ -2780,7 +2783,7 @@ class _HostedPages:
         for row in rows:
             short = row.address.removeprefix(experiment + "/")
             pick = f"/experiments/{quote(experiment)}?run={quote(row.address, safe='@')}&amp;tab="
-            state = escape(row.state(now))
+            state = escape(row.display_state(now))
             current = ' aria-current="true"' if row.address == selected else ""
             metric = row.latest if (row.definition, row.order) == panel else None
             freshness = _hosted_freshness(row.received, row.last_progress_at, now)
@@ -2881,10 +2884,11 @@ class _PushHandler(_ViewHandler):
         except (Exception, SystemExit) as error:
             reason = explain(error)
             print(reason, file=sys.stderr, flush=True)
-            if report and rail is not None and not refresh:
-                return self._reply(500, _report_error_page(report[1], reason, rail), "text/html")
             unavailable = isinstance(error, (OperationalError, StorageUnavailable, ContentMismatch))
-            return self._reply(503 if unavailable or not refresh else 500, reason)
+            code = 503 if unavailable else 500
+            if report and rail is not None and not refresh:
+                return self._reply(code, _report_error_page(report[1], reason, rail), "text/html")
+            return self._reply(code, reason)
         self._reply(code, html or "Not found.", "text/html")
 
     def do_POST(self) -> None:  # noqa: N802

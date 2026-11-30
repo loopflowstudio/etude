@@ -552,6 +552,10 @@ passed.
   host to serve bucket-backed evaluation reports. Successful bucket-backed
   evaluations show **delivering** until their closing evidence arrives. With
   no push for 10 minutes they show **delivery unconfirmed**.
+- **Training catch-up.** The bucket courier publishes delivered metric blocks,
+  checkpoint and table records, and the run outcome when the view missed the
+  worker's final push. A failed or stopped run outcome takes precedence over a
+  successful process exit from the same attempt.
 - **Hosted report refresh.** Reports draw baselines from `Report(include=...)`
   and rebuild on the next visit when any of their stored inputs change. If a
   rebuild fails, the last successful report remains available.

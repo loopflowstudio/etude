@@ -480,7 +480,7 @@ def view(
     ] = None,
     source: SourceOption = None,
     push: Annotated[
-        bool, typer.Option("--push", help="receive training evidence over HTTP")
+        bool, typer.Option("--push", help="receive launched runs' evidence over HTTP into Postgres")
     ] = False,
     database_url: Annotated[str | None, typer.Option(help="hosted Postgres URL")] = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
@@ -511,7 +511,7 @@ def view(
             closing(PostgresView(url, path)) as store,
             PushServer((host, port), store, secret.encode(), origin) as server,
         ):
-            run_view(server, f"http://{host}:{server.server_port}")
+            run_view(server, server.origin)
         return
     if database_url is not None:
         raise ValueError("--database-url requires --push")

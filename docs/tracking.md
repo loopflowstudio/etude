@@ -444,9 +444,11 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 | Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. Files flags registered objects awaiting verification. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
-The run page waits for the first push. A successful run reads **finished**
-when the view receives its outcome file or receives a final attempt update
-with no delivery pending. A bucket-backed evaluation reads **delivering**
+The run page waits for the first push. The worker sends sealed evidence before
+reporting a successful exit. A run reads **finished** once the view has its
+successful outcome file or a successful exit with no delivery pending. A
+failed or stopped outcome recorded by that attempt can refine a successful
+process exit. A bucket-backed evaluation reads **delivering**
 after the worker reports a successful exit. It reads **finished** after the
 courier publishes the outcome and the view has accepted the closing blocks.
 After 10 minutes without a push, it reads **delivery unconfirmed** and stops
@@ -464,14 +466,15 @@ canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
 in the run’s bucket (or local run directory on a loopback view) and are
 registered by exact key, byte length and SHA256 without a 32 MiB cap; the
 view reads one byte of each object directly from storage before making the
-block visible. The courier pushes eval blocks after each successful bucket
-delivery and retries its closing push for up to 5 seconds within the remaining
-delivery allowance. A remote machine with no
+block visible. After each successful bucket delivery, the courier publishes
+sealed training and evaluation evidence, including any files the view missed
+while the worker was online. It retries its closing push for up to 5 seconds
+within the remaining delivery allowance. A remote machine with no
 bucket publishes curves, console and state to an HTTPS view and skips
 evaluation tables. During a view outage, training and bucket delivery
 continue. A live or resumed worker catches up from its local files, including
-compacted blocks. If the machine is lost, a gap can persist. Projection
-errors leave the last complete chart visible with the error.
+compacted blocks. A gap can persist if the machine exits before a push succeeds.
+Projection errors leave the last complete chart visible with the error.
 
 The view reads training state, curves and reports from Postgres, and reads
 registered evaluation objects from storage using read-only credentials. It

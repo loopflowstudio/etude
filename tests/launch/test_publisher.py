@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from etude.carriage import publication
-from etude.launch.schemas import Finished
+from etude.launch.schemas import Finished, read_progress
 from etude.launch.storage.files import RESULT
 from etude.launch.worker import publisher
 from etude.launch.worker.publisher import AttemptPublisher, EvidencePublisher, publish_attempt
@@ -27,6 +27,7 @@ class _Receiver(ThreadingHTTPServer):
         self.offline = False
         self.observations: list[AttemptObservation] = []
         self.evidence: list[str] = []
+        self.final_evidence: tuple[str, ...] = ()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -42,6 +43,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             self.server.observations.append(observation)
+            if observation.phase == "done":
+                self.server.final_evidence = tuple(self.server.evidence)
         else:
             self.server.evidence.append(self.headers["X-Etude-Key"])
         self.send_response(200)
@@ -64,28 +67,43 @@ def _receiver() -> Iterator[_Receiver]:
         thread.join()
 
 
-def test_final_observation_survives_a_brief_receiver_outage(tmp_path: Path) -> None:
+def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_path: Path) -> None:
     session = tmp_path / "sessions" / "s"
     journal = session / "attempts" / "a"
     journal.mkdir(parents=True)
-    (journal / "claim").write_text(datetime.now(UTC).isoformat())
+    started = datetime.now(UTC)
+    (journal / "claim").write_text(started.isoformat())
+    address = "lab/coin@0"
+    root = tmp_path / "track" / address
+    root.mkdir(parents=True)
+    (root / "run.json").write_text(RunRecord(id=address, experiment="lab").model_dump_json())
+    writer = RunWriter(writer="0123456789ab", started_ms=1, host="local")
+    (root / "outcome.json").write_text(
+        RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer).model_dump_json()
+    )
+    (journal / "finished.json").write_text(
+        Finished(
+            finished_at=started,
+            outcome="succeeded",
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=0,
+            writers=(writer,),
+        ).model_dump_json()
+    )
     with _receiver() as receiver:
-        context = ViewContext(
-            machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
-        )
-        origin = f"http://127.0.0.1:{receiver.server_address[1]}"
-        ViewGrantTarget(origin=origin, token="t", context=context).place(session, "a")
-        with publish_attempt(session, "a", "lab/coin@0", threading.Event(), None):
-            finished = Finished(
-                finished_at=datetime.now(UTC),
-                outcome="succeeded",
-                cause=None,
-                clocks={},
-                outputs=(),
-                exit_code=0,
-            )
-            (journal / "finished.json").write_text(finished.model_dump_json())
+        ViewGrantTarget(
+            origin=f"http://127.0.0.1:{receiver.server_port}",
+            token="t",
+            context=ViewContext(
+                machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+        ).place(session, "a")
+        with publish_attempt(session, "a", address, threading.Event(), None):
+            pass
         assert receiver.observations[-1].phase == "done"
+        assert receiver.final_evidence == ("run.json", "outcome.json")
 
 
 def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
@@ -114,12 +132,16 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
             threading.Event(),
             courier=False,
         )
-        attempt._observe()
+
+        def observe() -> None:
+            attempt._observe(read_progress(journal))
+
+        observe()
         setup = receiver.observations[-1]
         assert setup.phase == "setting_up"
         assert setup.progress_idle_seconds is None
         (journal / "claim").write_text(datetime.now(UTC).isoformat())
-        attempt._observe()
+        observe()
         claimed = receiver.observations[-1]
         assert claimed.phase == "running"
         assert claimed.progress_idle_seconds is None
@@ -128,41 +150,41 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         result.write_text(RunProgress(writers=(writer,)).model_dump_json())
         receiver.offline = True
         with pytest.raises(HTTPException):
-            attempt._observe()
+            observe()
         receiver.offline = False
         tick += 60
-        attempt._observe()
+        observe()
         armed = receiver.observations[-1]
         assert armed.progress_idle_seconds == 60
 
         tick += 1
-        attempt._observe()
+        observe()
         assert receiver.observations[-1] == armed
         attempt.heartbeat = 0
-        attempt._observe()
+        observe()
         heartbeat = receiver.observations[-1]
         assert heartbeat.producer_seq > armed.producer_seq
         assert heartbeat.progress_idle_seconds == 61
         (journal / "log").write_text("Still working\n")
-        attempt._observe()
+        observe()
         console = receiver.observations[-1]
         assert console.console and console.console.body == "Still working"
         assert console.progress_idle_seconds == 61
 
         result.write_text(RunProgress(writers=(writer,), clocks={"steps": 1}).model_dump_json())
-        attempt._observe()
+        observe()
         assert receiver.observations[-1].progress_idle_seconds == 0
 
         tick += 60
         tally = Tally(unit="matches", done=0, total=2)
         result.write_text(RunProgress(tally=tally).model_dump_json())
-        attempt._observe()
+        observe()
         assert receiver.observations[-1].progress_idle_seconds == 0
         tick += 60
         result.write_text(
             RunProgress(tally=Tally(unit="matches", done=1, total=2)).model_dump_json()
         )
-        attempt._observe()
+        observe()
         assert receiver.observations[-1].progress_idle_seconds == 0
 
 
@@ -222,7 +244,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
             ),
         )
         evidence = EvidencePublisher(root, target, journal)
-        evidence.publish_evaluation(before, final=False)
+        evidence.publish_delivered(before, final=False)
         assert receiver.evidence == ["run.json"]
-        evidence.publish_evaluation(after, final=True)
+        evidence.publish_delivered(after, final=True)
         assert receiver.evidence == ["run.json", "outcome.json"]

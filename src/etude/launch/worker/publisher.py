@@ -1,7 +1,7 @@
 """Publish attempt observations and sealed evidence from the attempt's host.
 
-The session worker sends observations. In bucket sessions the courier sends
-eval blocks and outcomes after canonical delivery, using the same evidence transport.
+The session worker sends observations and live training curves. The courier
+publishes delivered evidence, including evaluation members, through the same transport.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from etude.deadline import call, limit_time, remaining
 from etude.errors import explain
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.logs import ConsoleTail
-from etude.launch.schemas import read_progress
+from etude.launch.schemas import Progress, read_progress
 from etude.observations import (
     MAX_FILE_BYTES,
     AttemptObservation,
@@ -105,7 +105,7 @@ class EvidencePublisher:
         self.root = root
         self.journal = journal
         self.target = target
-        self.members: tuple[str, ...] = ()
+        self.record: RunRecord | None = None
         self._sent: dict[str, tuple[int, int, int]] = {}
         self._missing_root = False
         self._failed = False
@@ -122,48 +122,31 @@ class EvidencePublisher:
             return None
         return cls(session.parent.parent / "track" / run, target, session / "attempts" / attempt)
 
-    def _run_record(self) -> RunRecord | None:
-        path = self.root / "run.json"
-        if path.resolve().parent != path.parent.absolute():
-            return None
-        try:
-            with os.fdopen(
-                os.open(path, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK), "rb"
-            ) as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-                    return None
-                body = stream.read(MAX_FILE_BYTES + 1)
-        except FileNotFoundError:
-            return None
-        return RunRecord.model_validate_json(body) if len(body) <= MAX_FILE_BYTES else None
-
-    def is_evaluation(self) -> bool:
-        record = self._run_record()
-        return record is not None and record.kind == "evaluation"
-
-    def publish_evaluation(self, delivered: Publication, *, final: bool) -> None:
-        """Commit sealed blocks selected by the courier's successful upload pass."""
+    def publish_delivered(self, delivered: Publication, *, final: bool) -> None:
+        """Publish evidence selected by the courier's successful upload pass."""
         if "run.json" not in delivered.keys:
             return
         try:
             with limit_time(5):
-                record = self._run_record()
-                if record is None or record.kind != "evaluation":
-                    return
-                keys, outcomes = _evaluation_evidence(delivered.keys, record.members or ())
                 while True:
-                    pending, failure = self.publish(keys)
-                    if not (pending or failure):
-                        pending, failure = self.publish(outcomes, root_outcome=delivered.outcome)
+                    pending, failure = self.publish(
+                        self._delivered_files(delivered.keys), root_outcome=delivered.outcome
+                    )
                     self._diagnose(failure)
                     if not final or not (pending or failure):
                         return
                     pause = remaining(0.25)
                     assert pause is not None
                     time.sleep(pause)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, HTTPException) as error:
             self._diagnose(explain(error))
+
+    def _delivered_files(self, keys: tuple[str, ...]) -> Iterator[str]:
+        yield "run.json"
+        if (record := self.record) is not None and record.kind == "evaluation":
+            yield from _evaluation_evidence(keys, record.members or ())
+        else:
+            yield from (key for key in keys if key != "run.json" and evidence_file(key))
 
     def _diagnose(self, failure: str | None) -> None:
         if failure and not self._failed:
@@ -235,6 +218,8 @@ class EvidencePublisher:
                     return
             elif progress.started_at is None or modified <= progress.started_at:
                 return
+        if key == "run.json":
+            self.record = RunRecord.model_validate_json(body)
         self.post(
             "/api/observations/file",
             body,
@@ -245,9 +230,6 @@ class EvidencePublisher:
                 "X-Etude-Modified-At": modified.isoformat(),
             },
         )
-        if key == "run.json":
-            record = RunRecord.model_validate_json(body)
-            self.members = tuple(name for name in record.members or () if member_folder(name))
         self._sent[key] = version
 
     def post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
@@ -290,6 +272,8 @@ class EvidencePublisher:
         for key in keys:
             if stopping is not None and stopping():
                 break
+            if (pending or failure) and key.rsplit("/", 1)[-1] == "outcome.json":
+                continue  # Do not close a run before the evidence this pass selected.
             try:
                 self._send(key, root_outcome)
             except FileNotFoundError:
@@ -306,15 +290,12 @@ class EvidencePublisher:
         return pending, failure
 
 
-def _evaluation_evidence(
-    delivered: tuple[str, ...], members: tuple[str, ...]
-) -> tuple[list[str], list[str]]:
+def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
     scopes = {"", *(member for member in members if member_folder(member))}
     objects: dict[str, list[str]] = {}
     indexes: list[str] = []
-    # A receiver that missed worker pushes still needs declarations and
-    # writer records, including members that produced no new block.
-    keys = ["run.json"]
+    # Include declarations and writers even for members with no new block.
+    keys: list[str] = []
     outcomes: list[str] = []
     for key in delivered:
         member, _, name = key.rpartition("/blocks/")
@@ -339,7 +320,7 @@ def _evaluation_evidence(
         keys.append(index)
     # The root outcome closes the evaluation only after all selected evidence.
     outcomes.sort(key=lambda key: key == "outcome.json")
-    return keys, outcomes
+    return keys + outcomes
 
 
 class AttemptPublisher:
@@ -367,7 +348,12 @@ class AttemptPublisher:
 
     def _files(self) -> Iterator[str]:
         yield "run.json"
-        for member in self.evidence.members:
+        record = self.evidence.record
+        if self.courier and (record is None or record.kind == "evaluation"):
+            return  # The courier owns evaluation members and their closing evidence.
+        for member in record.members or () if record else ():
+            if not member_folder(member):
+                continue
             root = self.evidence.root / member
             if root.resolve() == root.absolute():
                 yield member + "/run.json"
@@ -403,11 +389,9 @@ class AttemptPublisher:
                         if evaluation_object(key := path.relative_to(root).as_posix()):
                             yield key
                     yield name
-        if not self.courier or (root == self.evidence.root and not self.evidence.is_evaluation()):
-            yield "outcome.json"
+        yield "outcome.json"
 
-    def _observe(self) -> None:
-        progress = read_progress(self.journal)
+    def _observe(self, progress: Progress) -> None:
         now = time.monotonic()
         # Keep the last known position across unreadable results and HTTP failures.
         if (progress.writers or progress.clocks or progress.tally is not None) and (
@@ -433,7 +417,10 @@ class AttemptPublisher:
             context=self.evidence.target.context,
             console=self.console.collect(self.journal / "log", done),
             awaiting_delivery=(
-                self.courier and progress.outcome == "succeeded" and self.evidence.is_evaluation()
+                self.courier
+                and progress.outcome == "succeeded"
+                and (record := self.evidence.record) is not None
+                and record.kind == "evaluation"
             ),
         )
         # The advancing idle duration alone does not trigger a push.
@@ -471,12 +458,16 @@ class AttemptPublisher:
             failure: str | None = None
             pending = False
             try:
-                try:
-                    self._observe()
-                except ValueError as error:
-                    failure = explain(error)
+                progress = read_progress(self.journal)
+                if progress.outcome != "succeeded":
+                    try:
+                        self._observe(progress)
+                    except ValueError as error:
+                        failure = explain(error)
                 pending, file_failure = self.evidence.publish(self._files(), self.stopping)
                 failure = file_failure or failure
+                if progress.outcome == "succeeded" and not (pending or failure or self.stopping()):
+                    self._observe(progress)
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
             self.evidence._diagnose(failure)
