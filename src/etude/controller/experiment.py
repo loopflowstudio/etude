@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from etude.controller.diagnostics import declaration
-from etude.errors import EtudeError, LauncherError, SourceLocation
+from etude.errors import EtudeError, LauncherError, SourceLocation, sanitize
 from etude.experiment_file import execute_file
 from etude.report import Report
 
@@ -36,6 +36,17 @@ class ExperimentCommand:
             if value is not True:
                 args.append(str(value))
         return shlex.join([*args, *self.given])
+
+
+def show_resume(reattach: str, *, job: str | None = None, seed: int | str | None = None) -> None:
+    """Use the same file, source and target when recovering a training run."""
+    options = ["--resume"]
+    if job is not None:
+        options.extend(("--job", job))
+    if seed is not None:
+        options.extend(("--seed", str(seed)))
+    command = sanitize(f"{reattach} {shlex.join(options)}")
+    print(f"resume with:\n{command}", flush=True)
 
 
 @dataclass(frozen=True)

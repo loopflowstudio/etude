@@ -16,6 +16,8 @@ import time
 import webbrowser
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import FrameType
 
@@ -23,11 +25,18 @@ from typer import BadParameter
 
 from etude.controller.advance import FailedTraining, Pass, advance
 from etude.controller.declarations import require_training_options
-from etude.controller.experiment import Experiment, ExperimentCommand, read_experiment, require_jobs
+from etude.controller.experiment import (
+    Experiment,
+    ExperimentCommand,
+    read_experiment,
+    require_jobs,
+    show_resume,
+)
 from etude.controller.local import train, training_source
 from etude.controller.source import open_source
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, explain, sanitize
+from etude.experiment import find_eval_groups
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced
@@ -39,6 +48,7 @@ from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.server import selected
 from etude.launch.target import ConfiguredTarget
 from etude.page import Page, Pages, render, target, write
+from etude.spec import Until
 from etude.storage import DirectoryStorage, Storage
 from etude.storage_timeout import StorageUnavailable
 
@@ -47,11 +57,23 @@ _SETUP_LINES = 20
 _UNFINISHED = 75
 
 
+@dataclass(frozen=True)
+class _TrainingSelection:
+    job: str | None = None
+    seed: int | None = None
+    resume: bool = False
+    until: Until | None = None
+
+
 def complete(
     file: Path,
     given: Sequence[str],
     *,
     experiment: str | None,
+    job: str | None,
+    seed: int | None,
+    resume: bool,
+    until: Until | None,
     pool: str | None,
     rent: str | None,
     source: str | None,
@@ -77,6 +99,10 @@ def complete(
         raise BadParameter("configure Colab as an on-demand and use --rent NAME")
     if quote and not launched:
         raise BadParameter("--quote needs --gpu, --rent or --pool")
+    if until is not None and not resume:
+        raise BadParameter("--until needs --resume")
+    if resume and quote:
+        raise BadParameter("--resume cannot be combined with --quote")
     if detach and not launched:
         raise BadParameter("--detach needs --gpu, --rent or --pool")
     if gpu is not None and selected():
@@ -88,7 +114,9 @@ def complete(
         source = os.environ.get("ETUDE_STORAGE")
 
     command = ExperimentCommand(file, given)
-    reattach = command.format(
+    selection = _TrainingSelection(job=job, seed=seed, resume=resume, until=until)
+    run_command = partial(
+        command.format,
         "run",
         pool=pool,
         rent=rent,
@@ -101,6 +129,10 @@ def complete(
         open=open_,
         quote=quote,
     )
+    reattach = run_command()
+    selected_reattach = run_command(
+        job=job, seed=seed, resume=resume, until=None if until is None else str(until)
+    )
 
     submitted: list[str] = []
     unfinished: list[str] = []
@@ -110,6 +142,12 @@ def complete(
             definition = read_experiment(file.resolve(), experiment=experiment)
             label = definition.name  # A symlink can have a different stem.
             require_training_options(given, definition)
+            if (
+                selection != _TrainingSelection()
+                and definition.training is None
+                and (launched or definition.train is None)
+            ):
+                raise BadParameter("training options need a training recipe")
             if not launched:
                 if definition.train is None:
                     require_jobs(definition)
@@ -121,6 +159,7 @@ def complete(
                     experiment,
                     open_,
                     retry_failed,
+                    selection=selection,
                     reattach=reattach,
                 )
             require_jobs(definition)
@@ -150,13 +189,15 @@ def complete(
                     scoped=scoped,
                     retained=seen,
                     quote=True,
+                    job=job,
+                    seed=seed,
                 )
                 remaining()
                 return int(bool(result.refused))
             report = _Report(definition, storage, open_=open_)
             return _follow(
-                command,
                 definition,
+                given,
                 storage,
                 report,
                 seen,
@@ -165,8 +206,9 @@ def complete(
                 target=launch_target,
                 retry_failed=retry_failed,
                 scoped=scoped,
-                source_option=source,
+                selection=selection,
                 reattach=reattach,
+                selected_reattach=selected_reattach,
                 detach=detach,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
@@ -177,10 +219,15 @@ def complete(
             print("no new runs submitted", flush=True)
         if unfinished:
             print(f"unfinished: {', '.join(unfinished)}", flush=True)
-        print(f"continue with {reattach}", flush=True)
+        print(f"continue with {reattach if submitted else selected_reattach}", flush=True)
         return _UNFINISHED
     except KeyboardInterrupt:
-        return _interrupt(label, submitted, reattach, launched=launched and not quote)
+        return _interrupt(
+            label,
+            submitted,
+            reattach if submitted else selected_reattach,
+            launched=launched and not quote,
+        )
 
 
 def _complete_here(
@@ -192,13 +239,12 @@ def _complete_here(
     open_: bool,
     retry_failed: bool,
     *,
+    selection: _TrainingSelection,
     reattach: str,
 ) -> int:
     trains = definition.training is not None or definition.train is not None
     storage = training_source(source) if trains else open_source(source)
-    directory = storage.root.resolve() if isinstance(storage, DirectoryStorage) else None
-    if directory is not None and not trains:
-        storage = DirectoryStorage(directory)
+    directory = storage.root if isinstance(storage, DirectoryStorage) else None
     report = _Report(definition, storage, open_=open_)
     training = 0
     if trains:
@@ -208,6 +254,10 @@ def _complete_here(
             definition=definition,
             given=given,
             experiment=experiment,
+            job=selection.job,
+            seed=selection.seed,
+            resume=selection.resume,
+            until=selection.until,
             reattach=reattach,
             directory=directory,
         )
@@ -215,10 +265,6 @@ def _complete_here(
             report.show((), final=True)
             remaining()
             return training
-        if training:
-            work = "finish eval and write" if definition.eval is not None else "write"
-            print(f"{work} the report with:", flush=True)
-            print(reattach, flush=True)
     if definition.eval is not None:
         try:
             result = advance(
@@ -242,8 +288,8 @@ def _complete_here(
 
 
 def _follow(
-    command: ExperimentCommand,
     definition: Experiment,
+    given: Sequence[str],
     source: Storage,
     report: _Report,
     seen: tuple[Standing, ...],
@@ -253,8 +299,9 @@ def _follow(
     target: ConfiguredTarget | AutomaticRental,
     retry_failed: bool,
     scoped: bool,
-    source_option: str | None,
+    selection: _TrainingSelection,
     reattach: str,
+    selected_reattach: str,
     detach: bool,
 ) -> int:
     pacer = Pacer()
@@ -278,22 +325,33 @@ def _follow(
                 result = advance(
                     definition,
                     source=source,
-                    given=command.given,
+                    given=given,
                     target=target,
                     queued=bool(active),
                     retry_failed=retry_failed,
                     scoped=scoped,
                     retained=seen,
+                    job=selection.job,
+                    seed=selection.seed,
+                    resume="unfinished"
+                    if selection.resume and selection.until is None
+                    else selection.resume,
+                    until=selection.until,
                 )
                 submitted.extend(result.submitted)
                 unfinished.extend(result.submitted)
                 stream.watch.update(result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
+            if selection != _TrainingSelection():
+                selection = _TrainingSelection()
+                if not unfinished and not finishing:
+                    continue  # A selected pass never decides whether the experiment is done.
         if detach and unfinished:
             print(f"{definition.name}: detached", flush=True)
             if result is None or not result.submitted:
                 print("no new runs submitted", flush=True)
-            print(f"continue with {reattach}", flush=True)
+            follow = reattach if selection == _TrainingSelection() else selected_reattach
+            print(f"continue with {follow}", flush=True)
             wait = shlex.join(["etude", "wait", "--experiment", definition.name])
             print(
                 f"use {wait} to finish submitted work and clean up. "
@@ -312,9 +370,7 @@ def _follow(
             if ids:
                 stream.show(seen, final=True)
             if result.failed_training:
-                _show_training_retries(
-                    command, definition, result.failed_training, target, source_option, reattach
-                )
+                _show_training_retries(result.failed_training, reattach)
             report.show(seen, final=True)
             summary = []
             if limit := client.limit(definition.name):
@@ -366,47 +422,17 @@ def _follow(
 
 
 def _show_training_retries(
-    command: ExperimentCommand,
-    definition: Experiment,
     failures: Sequence[FailedTraining],
-    target: ConfiguredTarget | AutomaticRental,
-    source: str | None,
     reattach: str,
 ) -> None:
-    retry_targets: set[tuple[str | None, str | None]] = set()
     for failure in failures:
-        if failure.prior.standing is not None:
-            launch = failure.prior.standing.record.launch
-            pool, rent = launch.pool, launch.rent
-        else:
-            if isinstance(target, ConfiguredTarget):
-                pool, rent = target.pool, target.rent
-            else:
-                pool, rent = None, "NAME"
-                print("Replace --rent NAME with the target originally used for this run.")
+        if failure.prior.standing is None:
             print(f"Resume {failure.prior.address} on the launcher that holds its run record.")
-
-        # Later retries must queue behind the first on a single-machine target.
-        verb = "queue" if (pool, rent) in retry_targets else "launch"
-        retry_targets.add((pool, rent))
-        # The recorded automatic rental already selects its bucket and region.
-        print(
-            command.format(
-                verb,
-                pool=pool,
-                rent=rent,
-                source=None if isinstance(target, AutomaticRental) and rent is not None else source,
-                experiment=definition.name,
-                job=failure.job,
-                seed=failure.seed,
-                resume=True,
-            )
-        )
-    work = "write the report and clean up"
-    if definition.eval is not None:
-        work = f"finish eval, {work}"
-    print(f"After submitting the retries, run the following command to {work}.")
-    print(reattach, flush=True)
+    if len(failures) == 1:
+        (failure,) = failures
+        show_resume(reattach, job=failure.job, seed=failure.seed)
+    else:
+        show_resume(reattach)
 
 
 def _active(seen: Sequence[Standing]) -> tuple[Standing, ...]:
@@ -461,7 +487,15 @@ def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched:
                 if not client.cancel(run).done:
                     print(f"{run}: cancellation requested", flush=True)
             client.wait(*submitted)
-        if launched and any(not row.status.done for row in client.standing(label)):
+        seen = client.standing(label) if launched else ()
+        interrupted = tuple(
+            row
+            for row in seen
+            if row.record.id in submitted and row.status.outcome not in (None, "succeeded")
+        )
+        if len(interrupted) > len(find_eval_groups(interrupted)):
+            show_resume(reattach)
+        if _active(seen):
             print(f"continue with {reattach}", flush=True)
             print(shlex.join(["etude", "cancel", "--experiment", label]), flush=True)
             return _UNFINISHED

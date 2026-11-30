@@ -485,20 +485,18 @@ ordinals. `etude continue` instead goes further than the
 target or branches from a completed run, making a new run with a parent.
 
 A run that ended unfinished, because it failed, was cancelled, or used up its
-hours, dollars or attempts, is given another attempt by name: `etude launch
-job.py --resume`, or `etude queue job.py --resume` when it should wait for
-capacity. The file is given because the attempt runs its current
+hours, dollars or attempts, is given another attempt with `etude run
+job.py --resume`. Use `etude queue job.py --resume` to record one retry and
+return while it waits for capacity. The attempt runs the file's current
 commit, which is what a fixed bug needs; the attempt records that commit. The
 run keeps its id, seed, config, out and checkpoint ordinals, and the job's
 limits as the file now states them bound the whole run, earlier attempts
 included, so raise `max_hours`, `max_usd` or `max_attempts` there to give it
 more. `--resume --until updates=6400` gives the same run a later target,
 and is how a finished run goes further without becoming a new one. `--resume`
-cannot be combined with `--watch` or `--quote`. A resume
-is refused before anything is rented when the run finished and no later
-target is given, when the file's config or the seed differs from the run's
-(the error names the fields), or while an attempt of the run is still
-allocated. A refusal changes nothing recorded about the run.
+cannot be combined with `--quote`. Admission checks the requested target,
+config, seed and existing allocations before renting. A refusal changes
+nothing recorded about the run.
 
 Run addresses print as `EXPERIMENT/JOB@SEED`, in full; a run stored under a shorter spelling keeps it. Commands accept that address;
 `etude status RUN --experiment EXPERIMENT` and `etude continue --run RUN --experiment
@@ -1069,9 +1067,8 @@ Server selection mutations are asks. `worker` and `server run` are waits
 because they deliberately execute long-lived loops; they retain their existing
 lifetime rules. An experiment file's `training_jobs()` and `eval_jobs(state)` are input
 functions, not launcher commands. `queue` stays an ask for a file that takes no state;
-for one whose declarations take `state` it reads the source once before recording
-(and `queue --watch SECONDS` repeats passes until interrupted, refusing
-`--resume` combined with `--watch`). Omitting `--source` on `launch`, `queue` or
+for one whose declarations take `state` it reads the source once before
+recording. `run` repeats passes while attached. Omitting `--source` on `launch`, `queue` or
 `eval` derives the delivery storage and scopes listing to `EXPERIMENT/` and
 `EXPERIMENT@` (plus any extra experiment named by cross-experiment relative
 slots in `eval_jobs`), whereas an explicit `--source` lists its whole prefix. `eval`

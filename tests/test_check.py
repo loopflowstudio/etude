@@ -841,15 +841,29 @@ def test_check_and_launch_locate_an_option_type_typer_cannot_parse(
 
 
 @pytest.mark.parametrize("option", ["config", "seconds", "json"])
-def test_training_declarations_reserve_train_options(
+def test_training_declarations_can_use_train_option_names(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str
 ) -> None:
-    file = tmp_path / "reserved.py"
-    file.write_text(f"def training_jobs({option}: str = ''):\n    return []\n")
-    assert main(["check", str(file)]) == 1
-    assert f"training_jobs() parameter {option!r} clashes with Etude option --{option}" in (
-        capsys.readouterr().out
+    file = tmp_path / "authored_option.py"
+    file.write_text(
+        dedent(f"""\
+        from pydantic import BaseModel
+        from etude.jobs import TrainingJob
+
+        class Config(BaseModel):
+            pass
+
+        def train(config: Config) -> None:
+            pass
+
+        def training_jobs({option}: str):
+            return TrainingJob(name={option}, train=train, config=Config(), max_hours=1)
+        """)
     )
+    (tmp_path / ".git").mkdir()
+    assert main(["check", str(file), "--format", "json", f"--{option}", "chosen"]) == 0
+    checked = json.loads(capsys.readouterr().out)
+    assert [run["address"] for run in checked["training"]] == ["authored_option/chosen@0"]
 
 
 def _save_checkpoint(source: DirectoryStorage, experiment: str, job: str, seed: int) -> None:

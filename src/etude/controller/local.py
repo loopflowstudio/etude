@@ -33,7 +33,7 @@ from etude.controller.declarations import (
     require_training_options,
     select_runs,
 )
-from etude.controller.experiment import Experiment, ExperimentCommand, read_experiment
+from etude.controller.experiment import Experiment, read_experiment, show_resume
 from etude.controller.source import open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
@@ -55,7 +55,7 @@ from etude.view_link import print_view
 def training_source(source: str | None) -> DirectoryStorage:
     """Local training writes to a directory, which can be given explicitly."""
     if (directory := open_directory(source)) is not None:
-        return DirectoryStorage(directory.root.resolve())
+        return DirectoryStorage(directory.root.absolute())
     raise BadParameter("local training needs a directory", param_hint="--source")
 
 
@@ -90,9 +90,6 @@ def train(
     assert file is not None
     require_training_options(given, definition)
     complete = reattach is not None
-    cwd = Path.cwd()
-    display = path.relative_to(cwd) if path.is_relative_to(cwd) else path
-    command = ExperimentCommand(display, given)
     label = definition.name
     base = directory if directory is not None else default_root()
     if definition.training is not None:
@@ -104,6 +101,7 @@ def train(
         failed = False
         while True:
             remaining()
+            selected = job is not None or seed is not None or resume
             state = observe(base, label, retained=retained)
             requests = read_training_jobs(
                 file,
@@ -116,6 +114,8 @@ def train(
             known = TrainingRuns(state.runs, requested=(r.id for r in requests))
             if not complete or job is not None or seed is not None:
                 requests = select_runs(requests, job=job, seed=seed)
+            if complete and until is not None and len(requests) != 1:
+                raise LauncherError("select one run with --job and --seed")
             with TemporaryDirectory(prefix="etude-inputs-") as folder:
                 prepared: list[_Training | _Finished] = []
                 refusals: list[str] = []
@@ -123,14 +123,20 @@ def train(
                     assert request.id is not None  # read_training_jobs addresses every run
                     if request.id in attempted:
                         continue
+                    prior = known.find(request.id, request.job, request.seed)
+                    if (
+                        complete
+                        and resume
+                        and until is None
+                        and (prior is None or prior.state == "finished")
+                    ):
+                        continue
                     attempted.add(request.id)
                     try:
-                        prior = known.find(request.id, request.job, request.seed)
                         resume_stopped = complete and prior is not None and prior.state == "stopped"
                         if (
                             prior is not None
-                            and job is None
-                            and seed is None
+                            and (complete or (job is None and seed is None))
                             and not resume
                             and not resume_stopped
                         ):
@@ -143,11 +149,9 @@ def train(
                             print_view(
                                 prior.address, file=sys.stderr if json_output else sys.stdout
                             )
-                            if complete:
+                            if reattach is not None:
                                 status = _known_status(
-                                    command,
-                                    base,
-                                    label,
+                                    reattach,
                                     prior,
                                     job=request.job.name,
                                     seed=request.seed,
@@ -186,13 +190,13 @@ def train(
                         refusals.append(f"{request.id}: {error}")
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
-                status = _train_each(
-                    prepared, command=command, json_output=json_output, reattach=reattach
-                )
+                status = _train_each(prepared, json_output=json_output, reattach=reattach)
             if status == 75 or not complete:
                 return status
             failed |= status != 0
-            if not prepared:
+            job = seed = until = None
+            resume = False
+            if not prepared and not selected:
                 return int(failed)
     if job not in (None, file.stem) or seed not in (None, 0):
         raise ValueError(
@@ -204,15 +208,16 @@ def train(
             fix="def train(config: Config) -> None:",
             at=SourceLocation(file, 1),
         )
-    if complete:
+    if reattach is not None:
         for prior in observe(base, label, retained=()).runs:
             if prior.address != label:
                 continue
             if prior.state == "stopped":
                 resume = True
                 break
-            print(f"{label}  {prior.state}", flush=True)
-            return _known_status(command, base, label, prior, job=file.stem, seed=0)
+            if not resume or (prior.state == "finished" and until is None):
+                print(f"{label}  {prior.state}", flush=True)
+                return _known_status(reattach, prior, job=file.stem, seed=0)
     return _train_each(
         [
             _prepare(
@@ -230,16 +235,13 @@ def train(
                 seconds=seconds,
             )
         ],
-        command=command,
         json_output=json_output,
         reattach=reattach,
     )
 
 
 def _known_status(
-    command: ExperimentCommand,
-    directory: Path,
-    experiment: str,
+    reattach: str,
     prior: TrainingRunSummary,
     *,
     job: str,
@@ -248,23 +250,8 @@ def _known_status(
     if prior.state == "running":
         print("resume only after the previous training process exits")
     if prior.state in {"running", "failed"}:
-        _show_resume(command, directory, experiment, job=job, seed=seed)
+        show_resume(reattach, job=job, seed=seed)
     return 75 if prior.state == "running" else int(prior.state != "finished")
-
-
-def _show_resume(
-    command: ExperimentCommand,
-    directory: Path,
-    experiment: str,
-    *,
-    job: str,
-    seed: int | str | None,
-) -> None:
-    retry = command.format(
-        "train", source=directory.resolve(), experiment=experiment, resume=True, job=job, seed=seed
-    )
-    print("resume with:", flush=True)
-    print(sanitize(retry), flush=True)
 
 
 def _prepare(
@@ -371,7 +358,6 @@ class _Training:
 def _train_each(
     attempts: list[_Training | _Finished],
     *,
-    command: ExperimentCommand,
     json_output: bool,
     reattach: str | None,
 ) -> int:
@@ -397,16 +383,13 @@ def _train_each(
                     remaining()
                     print(f"continue with {reattach}", flush=True)
                 return 75
-            if status != 0 and complete:
-                _show_resume(
-                    command,
-                    directory,
-                    attempt.experiment,
+            if status != 0 and reattach is not None:
+                show_resume(
+                    reattach,
                     job=attempt.values["ETUDE_JOB_NAME"],
                     seed=attempt.values.get("ETUDE_SEED"),
                 )
             if retry_after_interrupt:
-                print(f"After the retry finishes, run:\n{reattach}", flush=True)
                 return 75
             failed |= status != 0
             continue

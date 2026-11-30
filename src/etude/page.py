@@ -2701,11 +2701,11 @@ def _inline(
 
 
 def target(storage: Storage, experiment: str, out: Path | None = None) -> Path:
-    """Where the page is written: `out`, else `reports/` beside a directory's runs or here."""
+    """The absolute report path, keeping the directory spelling the caller used."""
     directory = out or (
         storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
     )
-    return directory / f"{experiment}.html"
+    return directory.absolute() / f"{experiment}.html"
 
 
 def write(html: str, path: Path) -> Path:

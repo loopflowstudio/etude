@@ -2,6 +2,7 @@
 
 import shlex
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -89,6 +90,9 @@ def test_run_trains_and_evaluates_without_a_launcher(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "fresh"
+    records = tmp_path / "records"
+    records.mkdir()
+    home.symlink_to(records, target_is_directory=True)
     monkeypatch.setenv("ETUDE_HOME", str(home))
     monkeypatch.setenv("ETUDE_STORAGE", "s3://does-not-exist/offline")
     assert main(["run", str(PROTOTYPE)]) == 0
@@ -100,6 +104,24 @@ def test_run_trains_and_evaluates_without_a_launcher(
     assert not (home / "launcher.sqlite").exists()
     assert main(["run", str(PROTOTYPE)]) == 0
     assert "eval prediction: nothing to play" in capsys.readouterr().out
+    assert main(["report", str(PROTOTYPE)]) == 0
+    assert capsys.readouterr().out.strip() == str(home / "track/reports/prototype.html")
+
+
+def test_a_piped_state_line_precedes_an_eval_diagnostic(tmp_path: Path) -> None:
+    file = tmp_path / "broken.py"
+    file.write_text("def eval_jobs(state):\n    raise ValueError('fixture broken eval')\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "etude", "run", str(file), "--source", str(tmp_path / "records")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 1
+    state, diagnostic, *_ = result.stdout.splitlines()
+    assert state.startswith("broken: state from")
+    assert "fixture broken eval" in diagnostic
 
 
 def test_run_plays_an_eval_only_file(
@@ -273,23 +295,16 @@ def test_local_interrupt_resumes_at_its_saved_step(
     assert "eval prediction:" not in out
     if interrupts == 2:
         assert "continue with " not in out
-        (resume,) = [
-            shlex.split(line) for line in out.splitlines() if line.startswith("etude train ")
-        ]
-        assert "--resume" in resume
         (follow,) = [line for line in out.splitlines() if line.startswith("etude run ")]
-        assert main(resume[1:]) == 0
-        retried = capsys.readouterr().out
-        assert "step 0:3" in retried and "step 0:1\n" not in retried
+        assert "--resume" in shlex.split(follow)
     else:
         (resume_line,) = [line for line in out.splitlines() if line.startswith("continue with ")]
         follow = resume_line.removeprefix("continue with ")
+        assert shlex.split(follow) == ["etude", *args]
     follow_args = shlex.split(follow)
-    assert follow_args == ["etude", *args]
     assert main(follow_args[1:]) == 0
     out = capsys.readouterr().out
-    if interrupts == 1:
-        assert "step 0:3" in out and "step 0:1\n" not in out
+    assert "step 0:3" in out and "step 0:1\n" not in out
     if declared:
         assert "step 1:1" in out and "8 played" in out
     report = records.resolve() / "reports/local_stop.html"
@@ -306,8 +321,8 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     file.write_text(
         "import os\n"
         + PROTOTYPE.read_text()
-        .replace("def training_jobs()", "def training_jobs(*, seeds: int)")
-        .replace("seeds=(0,)", "seeds=tuple(range(seeds))")
+        .replace("def training_jobs()", "def training_jobs(*, config: int)")
+        .replace("seeds=(0,)", "seeds=tuple(range(config))")
         .replace(
             "            run.save()",
             """            run.save()
@@ -319,24 +334,45 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     alias = tmp_path / "this recipe.py"
     alias.symlink_to(file)
     relative_file = alias.name
-    args = ["run", relative_file, "--source", records.name, "--seeds", "2"]
+    args = ["run", relative_file, "--source", records.name, "--retry-failed", "--config", "2"]
     assert main(args) == 1
     first = capsys.readouterr()
     assert "fixture training failed" in first.err and "4 played" in first.out
     assert main(args) == 1
     out = capsys.readouterr().out
     assert "local_retry/coin@0  failed" in out
-    assert "resume with:\netude train " in out
-    assert "finish eval and write the report with:\netude run " in out
-    (resume,) = [line for line in out.splitlines() if line.startswith("etude train ")]
+    assert "resume with:\netude run " in out
+    (resume,) = [line for line in out.splitlines() if line.startswith("etude run ")]
     resume_args = shlex.split(resume)[1:]
-    assert resume_args[:4] == ["train", relative_file, "--source", str(records)]
-    assert "--" not in resume_args and resume_args[-2:] == ["--seeds", "2"]
-    (follow,) = [line for line in out.splitlines() if line.startswith("etude run ")]
-    assert shlex.split(follow) == ["etude", *args]
+    assert resume_args == [*args, "--resume", "--job", "coin", "--seed", "0"]
     assert main(resume_args) == 0
-    assert main(shlex.split(follow)[1:]) == 0
     assert "4 played" in capsys.readouterr().out
+
+
+def test_run_resumes_one_seed_to_an_absolute_target_then_evaluates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = tmp_path / "local_until.py"
+    file.write_text(
+        PROTOTYPE.read_text()
+        .replace("default=20", "default=2")
+        .replace("seeds=(0,)", "seeds=(0, 1)")
+        .replace('run.out / "coin.json"', 'run.out / f"coin-{counts.tosses}.json"')
+        .replace(
+            "            run.save()",
+            '            run.save()\n            print(f"step {run.seed}:{update}")',
+        )
+    )
+    args = ["run", str(file), "--source", str(tmp_path / "records")]
+    assert main(args) == 0
+    capsys.readouterr()
+    assert main([*args, "--resume", "--job", "coin", "--until", "updates=4"]) == 1
+    assert "select one run" in capsys.readouterr().err
+    assert main([*args, "--resume", "--job", "coin", "--seed", "1", "--until", "updates=4"]) == 0
+    out = capsys.readouterr().out
+    assert "step 1:3\nstep 1:4" in out
+    assert "step 1:2" not in out and "step 0:" not in out
+    assert "eval prediction:" in out and " played" in out
 
 
 @pytest.mark.parametrize("declared", [False, True], ids=["plain-recipe", "declared-seed"])
@@ -369,9 +405,9 @@ def test_local_run_gives_a_resume_hint_without_entering_a_possibly_live_run(
         assert "resume only after the previous training process exits" in out.out
         assert "continue with" not in out.out
         (resume,) = [
-            shlex.split(line) for line in out.out.splitlines() if line.startswith("etude train ")
+            shlex.split(line) for line in out.out.splitlines() if line.startswith("etude run ")
         ]
-        assert resume[:5] == ["etude", "train", str(file), "--source", str(records)]
+        assert resume[:5] == ["etude", "run", str(file), "--source", str(records)]
         assert "--resume" in resume
         assert resume[-4:] == ["--job", job, "--seed", "0"]
         assert "called a possibly live run" not in out.err
@@ -448,8 +484,14 @@ def test_detach_waits_for_rental_deletion_before_its_first_pass(
         assert b.service.creates == 2 and b.service.most_live == 1
 
 
+@pytest.mark.parametrize(
+    "selection", [(), ("--job", "base", "--seed", "1", "--resume", "--until", "updates=4")]
+)
 def test_automatic_detach_leaves_pool_active_work_without_submitting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selection: tuple[str, ...],
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
     file, _, _, _, directory = args
@@ -465,7 +507,7 @@ def test_automatic_detach_leaves_pool_active_work_without_submitting(
     )
     capsys.readouterr()
 
-    command = ["run", file, "--gpu", "L4", "--source", stored.name, "--seeds", "2"]
+    command = ["run", file, "--gpu", "L4", "--source", stored.name, *selection, "--seeds", "2"]
     counting = Counting(b.store, b.service)
     with counting.record():
         assert main([*command, "--detach", "--timeout", "1"]) == 75
@@ -736,18 +778,27 @@ def test_run_interrupt_cancels_only_its_own_admissions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
+    Path(args[0]).write_text(TRAINING)
     b.service.seconds = 300
     assert main(["launch", *args]) == 0
 
     def interrupt(seconds: float) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("etude.controller.complete.time.sleep", interrupt)
-    assert main(["run", *args, "--seeds", "2"]) == 75
+    with monkeypatch.context() as patch:
+        patch.setattr("etude.controller.complete.time.sleep", interrupt)
+        assert main(["run", *args, "--seeds", "2"]) == 75
     rows = {item.record.id: item for item in b.scheduler.standing()}
     assert rows["attached/base@0"].record.launch.cancel_requested_at is None
     assert rows["attached/base@1"].status.outcome == "cancelled"
-    assert "cancelling attached/base@1 and waiting for cleanup" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "cancelling attached/base@1 and waiting for cleanup" in output
+    assert "resume with:\netude run " in output
+    b.service.seconds = 1
+    (resume,) = [line for line in output.splitlines() if line.startswith("etude run ")]
+    assert "--resume" in shlex.split(resume)
+    assert main([*shlex.split(resume)[1:], "--timeout", "600"]) == 0
+    assert b.scheduler.read("attached/base@1").outcome == "succeeded"
 
 
 def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
@@ -782,24 +833,21 @@ def test_run_keeps_setup_logs_and_the_configured_resume_command_on_failure(
     output = capsys.readouterr().out
     assert "study/base@0 | bootstrap | startup" in output
     assert "study/base@0 | worker | startup" in output
-    (resume,) = [line for line in output.splitlines() if line.startswith("etude launch ")]
+    (resume,) = [line for line in output.splitlines() if line.startswith("etude run ")]
     assert shlex.split(resume) == [
         "etude",
-        "launch",
+        "run",
         *args,
         "--experiment",
         "study",
+        "--seeds",
+        "1",
+        "--resume",
         "--job",
         "base",
         "--seed",
         "0",
-        "--resume",
-        "--seeds",
-        "1",
     ]
-    assert "finish eval, write the report and clean up." in output
-    (follow,) = [line for line in output.splitlines() if line.startswith("etude run ")]
-    assert shlex.split(follow) == ["etude", "run", *args, "--experiment", "study", "--seeds", "1"]
 
 
 def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
@@ -823,18 +871,16 @@ def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
     assert b.service.creates == 0
     output = capsys.readouterr().out
     assert "Resume attached/base@0 on the launcher that holds its run record" in output
-    (resume,) = [line for line in output.splitlines() if line.startswith("etude launch ")]
+    (resume,) = [line for line in output.splitlines() if line.startswith("etude run ")]
     assert shlex.split(resume) == [
         "etude",
-        "launch",
+        "run",
         *args,
-        "--experiment",
-        "attached",
+        "--resume",
         "--job",
         "base",
         "--seed",
         "0",
-        "--resume",
     ]
 
 
@@ -1431,23 +1477,20 @@ def test_gpu_resume_hint_preserves_target_storage(
     automatic.service.outcome = lambda work: "failed"
     assert main(automatic.args) == 1
     out = capsys.readouterr().out
-    assert "command to write the report and clean up." in out
-    assert "finish eval" not in out
     (resume,) = [
-        shlex.split(line)[1:] for line in out.splitlines() if line.startswith("etude launch ")
+        shlex.split(line)[1:] for line in out.splitlines() if line.startswith("etude run ")
     ]
-    assert "--rent" in resume and "--source" not in resume
-    (follow,) = [line for line in out.splitlines() if line.startswith("etude run ")]
-    assert shlex.split(follow)[1:] == (
-        [*automatic.args, "--source", "s3://bucket/prefix"] if use_environment else automatic.args
-    )
+    target = ["--source", "s3://bucket/prefix"] if use_environment else []
+    assert resume == [*automatic.args, *target, "--resume", "--job", "base", "--seed", "0"]
+    automatic.offers.clear()
     automatic.service.outcome = lambda work: "succeeded"
     assert main(resume) == 0
     (row,) = client.standing("automatic")
-    assert client.default().wait(row.record.id, timeout=90)[0].outcome == "succeeded"
+    assert row.status.outcome == "succeeded" and row.status.rental_ended
+    assert automatic.offers
 
 
-def test_gpu_resume_hints_retry_two_failed_seeds_on_the_same_rental(
+def test_gpu_resume_retries_two_failed_seeds_with_one_streaming_command(
     automatic: _Automatic, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _set_limit("automatic", "5")
@@ -1460,19 +1503,23 @@ def test_gpu_resume_hints_retry_two_failed_seeds_on_the_same_rental(
         ("runpod-l4", "failed"),
     ]
     output = capsys.readouterr().out
-    retries = [
-        shlex.split(line)[1:]
-        for line in output.splitlines()
-        if line.startswith(("etude launch ", "etude queue "))
+    (resume,) = [
+        shlex.split(line)[1:] for line in output.splitlines() if line.startswith("etude run ")
     ]
-    assert [retry[0] for retry in retries] == ["launch", "queue"]
-    (follow,) = [line for line in output.splitlines() if line.startswith("etude run ")]
+    assert resume == [
+        *automatic.args,
+        "--provider",
+        "runpod",
+        "--source",
+        "s3://bucket/prefix",
+        "--seeds",
+        "2",
+        "--resume",
+    ]
     automatic.service.outcome = lambda work: "succeeded"
-    for retry in retries:
-        assert main(retry) == 0
     report = automatic.home.parent / "delivery/reports/automatic.html"
     report.unlink()
-    assert main(shlex.split(follow)[1:]) == 0
+    assert main(resume) == 0
     assert report.is_file()
     rows = client.standing("automatic")
     assert [row.status.outcome for row in rows] == ["succeeded", "succeeded"]

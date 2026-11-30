@@ -21,7 +21,7 @@ experiment/base@0  running, steps 1400, ~$0.11, machine runpod-l4-41840a01c3b1
 experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
-report: reports/experiment.html
+report: /path/to/checkout/reports/experiment.html
 experiment: $0.31 of $2.00 committed, rented machines deleted
 ```
 
@@ -39,7 +39,8 @@ temporary access.
 
 `etude run FILE [--gpu NAME] [--spot] [--provider KIND] [--source SOURCE]
 [--quote] [--rent NAME] [--pool NAME] [--detach]
-[--timeout SECONDS] [--open] [--experiment NAME] [--retry-failed]` plus the
+[--timeout SECONDS] [--open] [--experiment NAME] [--retry-failed]
+[--job NAME] [--seed N] [--resume] [--until CLOCK=VALUE]` plus the
 file's own training flags.
 
 | Target | Where it runs | Needs |
@@ -59,13 +60,10 @@ file's own training flags.
   the command finishes the other seeds, later stages their results unlock, and
   eligible evals before exiting `1`.
   A saved stop ends the pass before the next seed. Repeat the command to
-  resume the stopped seed and finish the pass. A failed seed prints an
-  explicit `etude train FILE --resume --source DIR` command, followed by
-  the `etude run` command that finishes any declared eval and writes the
-  report. Two Ctrl-C presses before the recipe reaches a stop point can
-  leave a failed seed that needs the same recovery commands.
-  For a possibly live seed, wait for the previous process to exit,
-  use the printed `etude train` command, then repeat the original `etude run`.
+  resume the stopped seed and finish the pass. Use the printed
+  `etude run --resume` command after a failure or a hard interruption.
+  If a seed may still be active, wait for the previous training process to
+  exit before running the command.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
   retained job output as `ADDRESS | line`. When an attempt ends before its job
@@ -83,7 +81,8 @@ file's own training flags.
 - **Stop, detach or bound time.** Ctrl-C cancels only runs *this invocation
   submitted* and waits for their machines to be deleted; runs it found already
   standing keep running, with the re-attach command (including its target flags)
-  and `etude cancel --experiment NAME`. During rental cleanup, a second Ctrl-C
+  and `etude cancel --experiment NAME`. Cancelled training has a printed resume
+  command. During rental cleanup, a second Ctrl-C
   exits at once and prints `etude wait`. `--detach` (launched targets only)
   returns after the first pass. If active work on another target prevents the
   pass, it returns with no new runs submitted. If only rental cleanup remains,
@@ -97,15 +96,15 @@ file's own training flags.
 - **Exit codes.** `0` everything declared is finished and delivered; `1` a run
   or match failed, or admission was refused; `2` unusable file or options; `75`
   stopped with work left (a local interrupt, a possibly live local run,
-  `--timeout`, `--detach`, or Ctrl-C on re-attached work). A failed launched
-  training run prints `etude launch`'s `--job/--seed/--resume` hint with its
-  target and experiment label. Further failed seeds on the same target use
-  `etude queue --resume` so they can wait for a slot. Automatic rentals
-  recover from the recorded target's bucket and region. Resume on the launcher
-  that holds the run record. After submitting the retries, use the printed
-  `etude run` command to finish any declared eval, write the report and
-  clean up.
-  A failed eval pass prints `--retry-failed`.
+  `--timeout`, `--detach`, or Ctrl-C on re-attached work).
+- **Resume training.** Run the printed `etude run --resume` command on the
+  launcher that holds the run record. It retries unfinished training, then
+  streams remaining stages through eval, the report and cleanup. Use
+  `--job` and `--seed` to select runs for the first pass. Use
+  `--until updates=4000` with `--resume` and one selected run to set its
+  absolute target, including when continuing a finished run. On
+  `--gpu`, Etude checks current offers when it needs a new rental.
+  For failed eval matches use `--retry-failed`.
 
 ## Typed jobs
 
@@ -530,22 +529,18 @@ an agent sharing the same shell cannot raise, requires a hosted service.
 $ uv run etude queue experiment.py --resume --job base --seed 0 --until updates=4000 --rent gpu
 experiment: state from s3://YOUR_BUCKET/etude/launch: 1 training run, 0 eval runs
 experiment/base@0  new, queued
-$ uv run etude queue experiment.py --watch 60 --rent gpu
-experiment: state from s3://YOUR_BUCKET/etude/launch: 1 training run, 0 eval runs
-experiment/base@0  running
-eval prediction: 100 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
+$ uv run etude run experiment.py --rent gpu
 ```
 
 `launch` and `queue` accept the same experiment options (`--job`, `--seed`,
-`--resume`, `--until`, `--watch`, `--source`, `--retry-failed`).
+`--resume`, `--until`, `--source`, `--retry-failed`).
 They differ only in whether capacity is required right away (`launch`, plus
 `--quote`) or may wait in the queue (`queue`).
 
 `--resume` gives one selected run another attempt on the current source; select
 `--job` and `--seed` when the file declares several. `--until` requires
-`--resume` and raises that run's absolute target. `--resume` cannot be combined
-with `--watch` or `--quote`. `--watch SECONDS` repeats passes until Ctrl-C so
-newly landed checkpoints queue or launch their eval matches automatically.
+`--resume` and raises that run's absolute target. Use `etude run` to attach
+and submit eval matches as checkpoints arrive.
 
 On commands that can read a bucket, `--source` takes a bucket URI, a stored
 storage name or a path to a runs directory. Names use the selected launcher's
@@ -571,7 +566,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit (`0` freezes paid spend). |
 | `limit unset EXPERIMENT` | Removes a stored spending limit for an experiment label. |
 | `limits` | Reads every stored limit and its committed total from the database. |
-| `queue FILE.py` | Records intent and returns ids; waits for no provider (`--watch SECONDS` loops passes). |
+| `queue FILE.py` | Records intent and returns ids without waiting for a provider. |
 | `launch FILE.py` | Acquires capacity, starts what fits and queues the rest; fails with no runs recorded if none fit. |
 | `launch FILE.py --quote` | Plans without submitting or renting. |
 | `status`, `machines`, `logs` | Reads retained evidence; prints freshness/incompleteness. |

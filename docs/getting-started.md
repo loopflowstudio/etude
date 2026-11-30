@@ -41,8 +41,8 @@ in a directory you choose, pass `--source DIR`.
 
 After a saved stop, repeat the same `etude run` command to resume training
 and finish the remaining seeds and evals. For a failed seed, use the printed
-`etude train --resume` command, then the printed `etude run` command. Both
-use the same records directory.
+`etude run --resume` command. It uses the same records directory and
+continues through eval and the report.
 
 `track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable
@@ -83,7 +83,7 @@ prototype/coin@0  running, steps 20, ~$0.04, machine runpod-l4-41840a01c3b1
 prototype/coin@0  finished
 eval prediction: 8 new, 0 running, 0 failed, running prototype/evals-a1b2c3d4e5f6
 ...
-report: reports/prototype.html
+report: /path/to/checkout/reports/prototype.html
 prototype: $0.14 of $2.00 committed, rented machines deleted
 ```
 

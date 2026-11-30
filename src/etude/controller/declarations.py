@@ -139,7 +139,6 @@ def _training_command(
         "timeout",
         "open",
         "source",
-        "watch",
         "retry_failed",
         "smoke",
         "quote",
@@ -150,9 +149,6 @@ def _training_command(
         "until",
         "job",
         "seed",
-        "config",
-        "seconds",
-        "json",
     }
 
     def options(**kwargs: object) -> dict[str, object]:

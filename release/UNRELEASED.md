@@ -28,16 +28,17 @@ work or rebuild the report after completion.
   region configured on the selected launcher. Local training and `check`
   interpret `--source` as a directory. Launched targets reject unknown bare
   names before admitting work.
-- **Recovery.** Repeat `run` after a saved local stop. For failed seeds,
-  follow the printed retry commands, then repeat `run`. Local retries use
-  `train --resume`. Launched retries use `launch --resume` for the first
-  seed on a target and `queue --resume` for the rest. `--detach` and
-  `--timeout` print a reattachment command when work remains. On a launched
-  target, Ctrl-C cancels runs submitted by the current invocation and waits
-  for cleanup.
-- **Training options.** Rename `training_jobs()` parameters named `config`,
-  `seconds` or `json`. The `train` command reserves those names and
-  `etude train FILE --help` shows the file's own flags.
+- **Recovery.** Repeat `run` after a saved local stop. Use the printed
+  `run --resume` command to retry failed or interrupted training and finish
+  the experiment. Select a run with `--job` and `--seed` to extend its
+  absolute target with `--until`. `--detach` and `--timeout` print a
+  reattachment command when work remains. On a launched target, Ctrl-C
+  cancels runs submitted by the current invocation and waits for cleanup.
+- **Training options.** `etude run FILE --help` shows the file's own flags,
+  including authored `config`, `seconds` or `json` options.
+- **Watching an experiment.** Use `etude run` to stream progress and submit
+  eval passes as checkpoints land. The `--watch` flag was removed from
+  `etude launch` and `etude queue`.
 - **Launcher database.** Commands that add records can initialize a missing
   `launcher.sqlite`. Existing databases still require `etude database upgrade`
   for schema changes.
@@ -135,7 +136,7 @@ cohorts, which sat between, are removed.
   again. A plain `train(config)` file trained with `etude train` is still
   addressed `EXPERIMENT`.
 - **`etude eval` only plays here.** Renting and queueing evals moved to
-  `etude launch` and `etude queue`, which take `--source`, `--watch` and
+  `etude launch` and `etude queue`, which take `--source` and
   `--retry-failed`. Without `--source` they read state where the target's
   machines deliver.
 - **`training_jobs` may take `state`**, and `ExperimentState.eval_runs` lists

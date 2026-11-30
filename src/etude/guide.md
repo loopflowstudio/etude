@@ -50,7 +50,9 @@ uv run etude wait
   prices without writing or renting, `--spot` for spot instances, `--provider
   KIND` to pin a provider, `--detach` to submit the first pass and exit, or
   `--timeout SECONDS` to bound the wait. Set the experiment spending ceiling
-  with `etude limit set` before renting with `--gpu`.
+  with `etude limit set` before renting with `--gpu`. Follow the printed
+  `etude run --resume` command to recover failed or interrupted training
+  and finish the experiment.
 - `etude train`, `etude eval` and `etude report` run those local steps
   individually.
 - `etude launch` starts what fits and queues the rest (`--quote` prices the
@@ -68,8 +70,9 @@ uv run etude wait
   `state: ExperimentState`), `eval_jobs(state: ExperimentState)` and optionally
   `report() -> Report`. A plain file with only `train(config)` is a local
   recipe for `etude run` (or `etude train`). A file with only `report()` can be used with
-  `etude report`. `etude train FILE --help` shows the file's training options.
-  Etude reserves `config`, `seconds` and `json` for `train` itself.
+  `etude report`. `etude run FILE --help` shows the file's training options.
+  Use `etude run` to pass authored options named `config`, `seconds` or
+  `json`. `etude train` uses those flags for its own options.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an

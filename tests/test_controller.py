@@ -931,7 +931,7 @@ def test_a_scoped_pass_lists_only_its_experiment_and_the_lines_it_names(
     assert "1 training run," in capsys.readouterr().out
 
 
-def test_queue_resumes_and_watches_on_a_busy_pool(
+def test_queue_resumes_on_a_busy_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
@@ -956,23 +956,15 @@ def training_jobs() -> list[TrainingJob]:
     return [TrainingJob(name="base", train=train, config=Config(), max_hours=1)]
 """
     file = checkout(tmp_path / "repo", {"busy.py": recipe}) / "busy.py"
-    passes = iter((None,))
-
-    def sleep(seconds: float) -> None:
-        if next(passes, KeyboardInterrupt) is KeyboardInterrupt:
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr("time.sleep", sleep)
-    assert main(["queue", str(file), "--pool", "busy", "--watch", "60"]) == 0
-    watched = capsys.readouterr().out
-    assert "busy/base@0  new, queued" in watched and "busy/base@0  queued" in watched
+    assert main(["queue", str(file), "--pool", "busy"]) == 0
+    assert "busy/base@0  new, queued" in capsys.readouterr().out
     (queued,) = b.scheduler.runs()
     b.scheduler.cancel(queued.id)
     assert b.scheduler.read(queued.id).outcome == "cancelled"
     resume = ["--pool", "busy", "--job", "base", "--seed", "0", "--resume"]
     for command in ("queue", "launch"):
-        assert main([command, str(file), *resume, "--watch", "60"]) == 1
-        assert "--resume cannot be combined with --watch" in capsys.readouterr().err
+        assert main([command, "--help"]) == 0
+        assert "--watch" not in capsys.readouterr().out
     assert main(["queue", str(file), *resume]) == 0
     assert b.scheduler.read(queued.id).phase == "queued"
 

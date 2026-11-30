@@ -110,7 +110,7 @@ def advance(
     given: Sequence[str] = (),
     job: str | None = None,
     seed: int | None = None,
-    resume: bool = False,
+    resume: bool | Literal["unfinished"] = False,
     until: Until | None = None,
     scoped: bool = False,
     retained: tuple[Standing, ...] | None = None,
@@ -142,7 +142,8 @@ def advance(
     print(
         f"{experiment.name}: state from {source.uri('run.json').removesuffix('/run.json')}: "
         f"{_count(len(state.runs), 'training run')}, {_count(len(state.eval_runs), 'eval run')}"
-        + (f"; {limit.format_committed(show_limit=True)}" if limit is not None else "")
+        + (f"; {limit.format_committed(show_limit=True)}" if limit is not None else ""),
+        flush=True,
     )
     # A training selection or resume is a pass over those runs alone.
     evaluate = job is None and seed is None and not resume and until is None
@@ -164,15 +165,22 @@ def advance(
         known = TrainingRuns(state.runs, requested=(r.id for r in requests))
         if job is not None or seed is not None:
             requests = select_runs(requests, job=job, seed=seed)
-        if resume and len(requests) != 1:
-            raise LauncherError("--resume needs one run; select --job and --seed")
+        if resume is True and len(requests) != 1:
+            raise LauncherError("select one run with --job and --seed")
         for request in requests:
             prior = known.find(request.id, request.job, request.seed)
             if resume:
                 standing = prior.standing if prior else None
+                if resume == "unfinished" and (
+                    standing is None
+                    or not standing.status.done
+                    or standing.status.outcome == "succeeded"
+                ):
+                    continue
+                identity = standing.record.id if standing else request.id
                 request = request.model_copy(
                     update={
-                        "id": standing.record.id if standing else request.id,
+                        "id": identity,
                         "resume": True,
                         "job": request.job.model_copy(update={"until": until or request.job.until}),
                     }

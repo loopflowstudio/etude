@@ -209,14 +209,11 @@ def _submit(
     seed: int | None = None,
     until: str | None = None,
     source: str | None = None,
-    watch: float | None = None,
     retry_failed: bool = False,
 ) -> None:
     _reject_max_usd(file, ctx.args)
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    import time
-
     from etude.controller.advance import advance
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
@@ -231,32 +228,26 @@ def _submit(
         raise LauncherError("--until needs --resume")
     if resume and quote:
         raise LauncherError("--resume cannot be combined with --quote")
-    if resume and watch is not None:
-        raise LauncherError("--resume cannot be combined with --watch")
     target = ConfiguredTarget(pool=pool, rent=rent)
     storage = open_source(source, target=target)
     try:
-        while True:
-            result = advance(
-                definition,
-                source=storage,
-                target=target,
-                queued=queued,
-                quote=quote,
-                smoke_file_first=smoke,
-                given=ctx.args,
-                job=job,
-                seed=seed,
-                resume=resume,
-                until=None if until is None else Until.parse(until),
-                retry_failed=retry_failed,
-                scoped=source is None,
-            )
-            if not quote:
-                result.require_eval_delivery()
-            if watch is None:
-                break
-            time.sleep(watch)
+        result = advance(
+            definition,
+            source=storage,
+            target=target,
+            queued=queued,
+            quote=quote,
+            smoke_file_first=smoke,
+            given=ctx.args,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=None if until is None else Until.parse(until),
+            retry_failed=retry_failed,
+            scoped=source is None,
+        )
+        if not quote:
+            result.require_eval_delivery()
     except KeyboardInterrupt:
         return
 
@@ -311,6 +302,10 @@ def run_experiment(
         bool, typer.Option(help="show placement and planned cost without renting")
     ] = False,
     experiment: ExperimentOption = None,
+    job: JobOption = None,
+    seed: SeedOption = None,
+    resume: Annotated[bool, typer.Option(help="resume interrupted or failed training")] = False,
+    until: UntilOption = None,
     retry_failed: RetryFailedOption = False,
     detach: Annotated[bool, typer.Option(help="submit the first pass and exit")] = False,
     timeout: Annotated[float | None, typer.Option(help="stop waiting after SECONDS")] = None,
@@ -322,12 +317,17 @@ def run_experiment(
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
     from etude.controller.complete import complete
+    from etude.spec import Until
 
     raise typer.Exit(
         complete(
             file,
             ctx.args,
             experiment=experiment,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=Until.parse(until) if until is not None else None,
             pool=pool,
             rent=rent,
             source=source,
@@ -365,7 +365,6 @@ def launch(
     until: UntilOption = None,
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
-    watch: WatchOption = None,
 ) -> None:
     """Queue a file's runs and get the machines to start them now, or fail and queue nothing."""
     _submit(
@@ -384,7 +383,6 @@ def launch(
         until=until,
         source=source,
         retry_failed=retry_failed,
-        watch=watch,
     )
 
 
@@ -407,7 +405,6 @@ def queue(
     until: UntilOption = None,
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
-    watch: WatchOption = None,
 ) -> None:
     """Add a file's runs to the queue. They start when a machine has room or can be rented."""
     _submit(
@@ -425,7 +422,6 @@ def queue(
         until=until,
         source=source,
         retry_failed=retry_failed,
-        watch=watch,
     )
 
 
