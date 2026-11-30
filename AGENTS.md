@@ -227,8 +227,9 @@ model. Do not keep a second kind of record beside them.
 `name=value`. Keep output plain. Text and JSON diagnostics use the same file
 path, relative to the working directory for files beneath it and absolute elsewhere.
 
-**Python is the interface.** Work is described in Python, not in a config
-format. A command-line command is a thin way to call the same functions.
+**Python is the interface.** Describe work in Python. Build automatic entry
+points on the Python operations authors can call from their own training loop
+or scheduler. Keep CLI commands thin wrappers around those functions.
 
 **Timeouts.** Customers own operation allowances. Default to `None` unless a
 documented finite default is justified; every finite default must be overridable.
