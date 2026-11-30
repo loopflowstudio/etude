@@ -288,6 +288,15 @@ the checkpoint lane leaves any remaining code-only matches for the next pass.
 | `ETUDE_SCRATCH_DIR`, `TMPDIR` | Per-worker fast scratch directory |
 | `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `BLIS_NUM_THREADS` | `1` on `metal`/`cuda` (leaving cores for app threads), `max(1, available_cpus() // K)` on `cpu` |
 
+**Tuning concurrency.** Each layer addresses a different bottleneck (`ETUDE_EVAL_CPUS` is the derived core ceiling, not an independent knob):
+
+| Layer | Parallelizes | Raise when | Stop raising when |
+| --- | --- | --- | --- |
+| Eval workers (`workers=K`) | Separate Python processes, accelerator queues, and concurrent checkpoint buckets (bypasses the GIL) | Accelerator utilization is low and host/device memory fits another copy of the weights | Throughput flattens, memory gets tight, or splitting a single bucket underfills your in-process batch |
+| In-process engine threads | Pure-CPU simulation and observation prep inside one worker with no extra model memory | CPU stepping stalls the accelerator, raising `K` would exceed memory or shrink batches, and `ETUDE_EVAL_CPUS` has spare cores | Accelerator forward dominates step time, `1 + engine_threads` reaches `ETUDE_EVAL_CPUS`, or per-thread work becomes too small |
+| BLAS threads (`OMP_NUM_THREADS`, etc.) | Multi-threaded CPU matrix math | CPU-only inference where memory caps `K < available_cpus()` | Running on Metal/CUDA (keep at `1` so CPU thread pools do not compete with engine threads or peer workers), or CPU-only at `K == available_cpus()` |
+| `ETUDE_EVAL_CPUS` | Derived core budget (`max(1, available_cpus() // K)`) | Use as the ceiling for `1 + engine_threads` (and BLAS threads on CPU) | Shrinks automatically as `K` grows |
+
 **Homogeneous bucket routing.** Pending matches across all tournaments in the
 group are grouped into buckets keyed by
 `(function, batch_mode, environment, checkpoint_set)`. At the start of a
