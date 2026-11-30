@@ -6,10 +6,12 @@ holding that lock, then publishes only if its revision still names that evidence
 
 from __future__ import annotations
 
+import errno
 import os
+import stat
 import sys
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -17,6 +19,8 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
+from typing import BinaryIO
+from urllib.parse import unquote, urlsplit
 
 from alembic import command
 from alembic.config import Config
@@ -108,6 +112,44 @@ def _open_bucket(bucket: str) -> Storage:
     return storage_from_uri(bucket, region=os.environ.get("AWS_REGION"))
 
 
+class _LocalRunFiles(DirectoryStorage):
+    @contextmanager
+    def _open(self, key: str) -> Iterator[BinaryIO]:
+        path = self._path(key)
+        # The worker can change its run tree while the view is reading. Open
+        # each component relative to its parent, refusing links on the actual read.
+        directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as opened:
+            parent = os.open(path.anchor, directory)
+            opened.callback(os.close, parent)
+            try:
+                for part in path.parts[1:-1]:
+                    parent = os.open(part, directory, dir_fd=parent)
+                    opened.callback(os.close, parent)
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise FileNotFoundError(key) from None
+                raise
+            opened.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise FileNotFoundError(key)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                yield stream
+
+    def get(self, key: str) -> bytes:
+        with self._open(key) as stream:
+            return stream.read()
+
+    def get_range(self, key: str, start: int, length: int) -> bytes:
+        with self._open(key) as stream:
+            stream.seek(start)
+            return stream.read(length)
+
+    def uri(self, key: str) -> str:
+        return self._path(key).as_uri()
+
+
 @dataclass(frozen=True)
 class _RunObject:
     root: str
@@ -122,12 +164,7 @@ class _RunObject:
             with _storage_lock:
                 storage = _open_bucket(f"{scheme}://{bucket}")
             return storage, f"{prefix.rstrip('/')}/{self.key}" if prefix else self.key
-        storage = storage_from_uri(self.root)
-        assert isinstance(storage, DirectoryStorage)
-        local = storage.root / self.key
-        if local.resolve() != local or not local.is_file():
-            raise FileNotFoundError(self.key)
-        return storage, self.key
+        return _LocalRunFiles(unquote(urlsplit(self.root).path)), self.key
 
 
 @dataclass(frozen=True)

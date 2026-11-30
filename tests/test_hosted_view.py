@@ -62,7 +62,7 @@ from etude.page import DEFAULT_REPORT, Page, RunCharts, run_chart_data
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter
 from etude.report import Report
 from etude.spec import Job, RunRequest, Until
-from etude.storage import DirectoryStorage, S3Storage, Storage, read_artifact
+from etude.storage import DirectoryStorage, S3Storage, Storage, probe_artifact, read_artifact
 from etude.storage_timeout import StorageUnavailable
 from etude.train.read import RunData, read, read_all
 from etude.view import PushServer, _PushHandler
@@ -693,6 +693,30 @@ def test_evaluation_objects_share_one_client_across_run_roots(
             assert clients[0].requests == 40 and clients[0].list_pages == 0
         finally:
             _open_bucket.cache_clear()
+
+
+@pytest.mark.parametrize("component", ("run", "run/blocks", "run/blocks/scores.parquet"))
+def test_local_evaluation_objects_require_regular_files_under_the_run(
+    tmp_path: Path, component: str
+) -> None:
+    directory = tmp_path.resolve()
+    root = directory / "run"
+    key = "blocks/scores.parquet"
+    path = root / key
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"scores")
+    storage, key = _RunObject(root.as_uri(), key, Content.of(b"scores")).location()
+    assert probe_artifact(storage, key)
+    assert storage.get(key) == b"scores"
+
+    entry = directory / component
+    replacement = entry.with_name(entry.name + ".saved")
+    entry.rename(replacement)
+    entry.symlink_to(replacement)
+    with pytest.raises(FileNotFoundError):
+        probe_artifact(storage, key)
+    with pytest.raises(FileNotFoundError):
+        storage.get(key)
 
 
 def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declarations(
