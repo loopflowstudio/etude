@@ -267,12 +267,16 @@ its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
 
 ## Etude: evaluation recovery and routing
 
-Eval is `play(match)` or `play_batch(matches, emit)` on a persistent pool of
-eval workers; there is no agent process or loader. Run
-`uv run python examples/vectorized.py` twice under a fresh `ETUDE_HOME`: the
+Run `uv run python examples/vectorized.py` twice under a fresh `ETUDE_HOME`: the
 first prints `etude: eval: 2 workers on metal for PANEL (default), 3 buckets,
 96 matches`, three `loaded` lines and `played=96 skipped=0`; the second
 `played=0 skipped=96`. `ETUDE_EVAL_WORKERS=1` shows `(ETUDE_EVAL_WORKERS)`.
+
+When the plan calls for a downstream smoke and the app still uses a retired
+API, point an integration branch of the app at the Etude revision under test.
+Adapt the affected call site there and run the planned workload. If the app
+will ship the integration, switch its dependency and lockfile to the published
+release before merging that branch.
 
 For failures, copy the prototype lab, set `seeds=(0, 1, 2)`, `games=48` and
 `play_batch=`, and switch behaviour with an environment variable (workers
