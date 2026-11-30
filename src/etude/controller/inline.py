@@ -1,12 +1,19 @@
 """Local Python experiments and exact match scoring.
 
-Experiment owns the local source observation. An Arena uses its environment's
-standing results and extends the observation with each standalone run it writes.
+Experiment owns the local source observation. `experiment.track(...)` is the
+Level 2 context manager for scripts that own their training loop;
+`experiment.train(fn, config)` is the Level 1 stage runner built on the same
+attempt scope that skips finished stages automatically. An Arena uses its
+environment's standing results and extends the observation with each standalone
+run it writes.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import json
+import os
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
 from secrets import token_hex
@@ -41,21 +48,23 @@ from etude.eval.run import play_together
 from etude.eval.tournament import StoredRuns, _EnvironmentResults, _open_play
 from etude.eval.worker import Play, PlayBatch, _match_type, game_config
 from etude.experiment import stored_state
-from etude.identity import SAFE_NAME
+from etude.identity import SAFE_NAME, run_address
 from etude.jobs import (
     ExperimentState,
     TrainingRunSummary,
     _config_text,
     _game_function,
-    checkpoint_inputs_for,
     fetch_checkpoints,
+    parent_checkpoints,
 )
-from etude.records import Record
+from etude.records import Clock, Record
 from etude.report import Score
 from etude.run import DeclarationCache, RunListing
-from etude.spec import Until, Variable, declared_address
+from etude.spec import Input, Until, declared_address
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root
+from etude.train.tracking import TrainingRun
+from etude.train.tracking import track as _open_track
 
 __all__ = ("Experiment", "Arena", "MatchScore")
 
@@ -92,11 +101,11 @@ class Experiment:
     def _evals(self) -> StoredRuns:
         return StoredRuns.read(self.name, self._listing)
 
-    def _include_arena_run(self, address: str) -> None:
+    def _include_arena_run(self, prefix: str) -> None:
         """Add a freshly allocated arena run without re-listing the experiment."""
         added = {
-            f"{address}/{name}": version
-            for name, version in DirectoryStorage(self.directory / address).versions("").items()
+            f"{prefix}/{name}": version
+            for name, version in DirectoryStorage(self.directory / prefix).versions("").items()
         }
         self._evals.add_standalone(RunListing(self._storage, added))
         self._listing = RunListing(
@@ -116,6 +125,74 @@ class Experiment:
         """Open the experiment's read-only match database."""
         return _open_statsdb(self.name, self._listing)
 
+    @contextmanager
+    def _attempt_scope(
+        self, attempt: _Training, parent_inputs: tuple[Input, ...], folder: Path
+    ) -> Iterator[None]:
+        if parent_inputs:
+            _place_inputs(parent_inputs, folder / "inputs", folder / "artifacts")
+        try:
+            with _training_attempt(attempt):
+                yield
+        except Stopped as stop:
+            reason = f"{stop}; " if str(stop) else ""
+            raise Stopped(
+                f"{attempt.address} stopped after saving; {reason}run the script again to continue"
+            ) from None
+        finally:
+            # A recipe can write sibling eval runs through another Experiment.
+            self._invalidate_listing()
+
+    @contextmanager
+    def track(
+        self,
+        config: BaseModel | Mapping[str, object] | str | None = None,
+        *,
+        job: str,
+        seed: int = 0,
+        start: CheckpointRecord | CheckpointRef | None = None,
+        parents: Mapping[str, CheckpointRecord | CheckpointRef] | None = None,
+        resume: bool = False,
+        until: Until | None = None,
+        clocks: Sequence[str | Clock] | None = None,
+        strict: bool = False,
+    ) -> Iterator[TrainingRun]:
+        """Track a local training loop inline without wrapping it in a callback function."""
+        if not SAFE_NAME.fullmatch(job):
+            raise EtudeError("unsafe_run_or_experiment_name", 422, detail=job)
+        address = declared_address(self.name, job, seed)
+        parent_inputs, parent_env = parent_checkpoints(start, parents)
+        config_text = _config_json(config)
+        with TemporaryDirectory(prefix="etude-inputs-") as folder:
+            root = Path(folder)
+            attempt = _prepare(
+                None,
+                None,
+                label=self.name,
+                identity=address,
+                job=job,
+                initial=None,
+                config=config_text,
+                seed=seed,
+                resume=resume,
+                until=until,
+                seconds=None,
+                directory=self.directory,
+                script=True,
+                environment=parent_env,
+                inputs_directory=root / "inputs" if parent_inputs else None,
+            )
+            if not isinstance(attempt, _Training):
+                raise EtudeError(
+                    "run_already_finished",
+                    409,
+                    detail=f"{attempt.address} finished at {attempt.position}; "
+                    "pass resume=True with a later until= or choose a new job=/seed=",
+                )
+            with self._attempt_scope(attempt, parent_inputs, root):
+                with _open_track(clocks=clocks, config=config_text, strict=strict) as run:
+                    yield run
+
     def train[C: BaseModel](
         self,
         fn: Callable[[C], object],
@@ -124,15 +201,16 @@ class Experiment:
         seed: int = 0,
         job: str | None = None,
         start: CheckpointRecord | CheckpointRef | None = None,
+        parents: Mapping[str, CheckpointRecord | CheckpointRef] | None = None,
         resume: bool = False,
         until: Until | None = None,
     ) -> TrainingRunSummary:
         """Run a training function here, or return its finished run at the same identity."""
         name = fn.__name__ if job is None else job
         address = declared_address(self.name, name, seed)
-        environment = () if start is None else (Variable(name="ETUDE_START", value=start.key),)
+        parent_inputs, parent_env = parent_checkpoints(start, parents)
         with TemporaryDirectory(prefix="etude-inputs-") as folder:
-            inputs = Path(folder) / "inputs"
+            root = Path(folder)
             attempt = _prepare(
                 None,
                 fn,
@@ -147,26 +225,13 @@ class Experiment:
                 seconds=None,
                 directory=self.directory,
                 script=True,
-                environment=environment,
-                inputs_directory=inputs if start is not None else None,
+                environment=parent_env,
+                inputs_directory=root / "inputs" if parent_inputs else None,
             )
             if isinstance(attempt, _Training):
-                if start is not None:
-                    _place_inputs(
-                        checkpoint_inputs_for(start, "start"), inputs, Path(folder) / "artifacts"
-                    )
-                try:
-                    with _training_attempt(attempt):
-                        attempt.recipe(attempt.settings)
-                except Stopped as stop:
-                    reason = f"{stop}; " if str(stop) else ""
-                    raise Stopped(
-                        f"{attempt.address} stopped after saving; {reason}"
-                        "run the script again to continue"
-                    ) from None
-                finally:
-                    # A recipe can write sibling eval runs through another Experiment.
-                    self._invalidate_listing()
+                assert attempt.recipe is not None and attempt.settings is not None
+                with self._attempt_scope(attempt, parent_inputs, root):
+                    attempt.recipe(attempt.settings)
         return stored_state(self._listing, self.name).run(attempt.address)
 
     def arena(
@@ -294,6 +359,14 @@ class Arena:
     def _play_matches(self, matches: tuple[Match, ...]) -> int:
         experiment = self._experiment
         address = f"{experiment.name}/arena-{token_hex(8)}"
+        # Inside a launched attempt, nest beneath its assigned folder so the worker courier ships it.
+        launched = _launched_root(experiment.name, experiment.directory)
+        base = launched or experiment.directory
+        prefix = (
+            (base / run_address(address, experiment.name))
+            .relative_to(experiment.directory)
+            .as_posix()
+        )
         with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:
             here = fetch_checkpoints(matches, None, (), Path(folder))
             relocated = tuple(relocate_match(match, here) for match in matches)
@@ -305,7 +378,7 @@ class Arena:
                     run=address,
                     play=self._play,
                     batch=self._batch,
-                    directory=experiment.directory,
+                    directory=base,
                 ) as playing:
                     (result,) = play_together((playing,), workers=self._workers)
                     if isinstance(result, (EtudeError, RetryRequested)):
@@ -316,10 +389,31 @@ class Arena:
             except Terminated as error:
                 raise Stopped(f"{error}; {_ARENA_STOPPED}") from error
             finally:
-                experiment._include_arena_run(address)
+                experiment._include_arena_run(prefix)
 
 
 _ARENA_STOPPED = "evaluation stopped on request; delivered matches are kept for the next score"
+
+
+def _launched_root(experiment: str, directory: Path) -> Path | None:
+    """The enclosing launched run folder when scoring inside its own experiment."""
+    if not os.environ.get("ETUDE_ATTEMPT") or os.environ.get("ETUDE_EXPERIMENT") != experiment:
+        return None
+    out = os.environ.get("ETUDE_OUT")
+    if not out:
+        return None
+    assigned = Path(out).parent.resolve()
+    if assigned.is_dir() and assigned.is_relative_to(directory):
+        return assigned
+    return None
+
+
+def _config_json(config: BaseModel | Mapping[str, object] | str | None) -> str | None:
+    if isinstance(config, BaseModel):
+        return config.model_dump_json(round_trip=True)
+    if isinstance(config, Mapping):
+        return json.dumps(config, sort_keys=True)
+    return config
 
 
 def _game_count(games: int) -> int:

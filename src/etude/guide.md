@@ -37,10 +37,14 @@ uv run etude report experiment.py --open
   `state: etude.ExperimentState`. Use `report() -> etude.Report` to pick panels.
 - **Imperative scripts.** To own `main()` locally (curricula, self-play loops,
   notebooks), hold `experiment = etude.Experiment(name)` and
-  `arena = experiment.arena(...)`, calling `experiment.train(...)` and
-  `arena.score(player, vs=...)` under `if __name__ == "__main__":`. Re-run
-  after Ctrl-C to resume the stopped stage. Pass `measure=` to the score or
-  set a default on the arena.
+  `arena = experiment.arena(...)`, calling `experiment.train(...)` (reuses
+  finished stages) or `with experiment.track(config, job=...) as run:` (inline
+  loop) and `arena.score(player, vs=...)` under `if __name__ == "__main__":`.
+  Pass `start=` or `parents={"teacher": ckpt}` to stage verified parent
+  checkpoints read via `run.input(role)`. Re-run after Ctrl-C to resume the
+  stopped stage. Build a default report without an experiment file via
+  `etude report --experiment NAME`. Pass `measure=` to the score or set a
+  default on the arena.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an

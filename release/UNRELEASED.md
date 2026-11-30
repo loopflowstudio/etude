@@ -47,12 +47,19 @@ if __name__ == "__main__":
 ```
 
 `Experiment.train` resumes stopped stages on re-run and returns finished
-stages at the same identity. Supply the original `start=` checkpoint when
-resuming or reusing a warm-started stage. Use `resume=True` for failed stages
-or to extend a finished stage to a later target. Ctrl-C during an arena score
-preserves completed matches and stops the eval run and any enclosing training run.
-`Arena.score` reuses delivered matches in the same environment and replays
-retryable failures. Give `measure=` per call or set a default on the arena.
+stages at the same identity. `with experiment.track(config, job=...) as run:`
+exposes the same addressing, parent staging, and stop/resume rules for inline
+loops without a callback function. Supply the original `start=` and any named
+`parents={"teacher": checkpoint}` checkpoints (also supported on `TrainingJob`,
+read with `run.input(role)`) when resuming or reusing a stage. Use `resume=True`
+for failed stages or to extend a finished stage to a later target. Ctrl-C during
+an arena score preserves completed matches and stops the eval run and any
+enclosing training run. Calling `arena.score` inside a launched training job for
+the same experiment nests its eval run under the launched run so the worker
+courier delivers it. `Arena.score` reuses delivered matches in the same
+environment and replays retryable failures. Give `measure=` per call or set a
+default on the arena. Run `etude report --experiment NAME` to render a default
+report without an experiment file.
 `etude.TrainingRunSummary`, `etude.Environment`, `etude.Composition` and
 `etude.Seat` are available from the author import.
 See [the curriculum example](../examples/curriculum.py).

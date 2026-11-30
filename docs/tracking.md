@@ -96,13 +96,16 @@ def report() -> etude.Report:
 
 ```sh
 uv run etude report examples/prototype.py --open
+uv run etude report --experiment coin --open
 uv run etude report examples/prototype.py --source s3://bucket/runs
 uv run etude report examples --open
 ```
 
 `etude report` writes a self-contained, printable HTML page you can archive or
-commit to git. For a folder, it writes one page per experiment file and an
-`index.html` with their scores. `--watch SECONDS` rewrites on change.
+commit to git. Omit the file path and pass `--experiment NAME` to build the
+default report for an experiment driven by `etude.Experiment(NAME)`. For a
+folder, it writes one page per experiment file and an `index.html` with their
+scores. `--watch SECONDS` rewrites on change.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude

@@ -60,12 +60,13 @@ use and register random state when continuation must preserve a random stream.
 reconciles every declaration with retained results and allocates machines; see
 [the launcher](launcher.md). To drive training from your own local Python
 script or notebook, call `etude.Experiment("experiment").train(train, Config(),
-job="base", seed=0)` (see
+job="base", seed=0)` or open `with etude.Experiment("experiment").track(Config(),
+job="base", seed=0) as run:` directly around your loop (see
 [Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena)).
 Re-run the script after Ctrl-C to pick up the stopped stage and proceed to the
 next one. Pass `resume=True` to retry a failed stage or extend a finished stage
 to a later `until=`. Config, seed and any
-`start=` checkpoint identify a script stage, including when it has already
+`start=` or `parents=` checkpoints identify a script stage, including when it has already
 finished. Config and seed must also agree when resuming through
 `etude train --resume`. Changing the target with `--until` (or `until=`)
 preserves absolute coordinates.
@@ -169,9 +170,11 @@ policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`
 
 ## Starting from another run
 
-A declaration can use `TrainingJob(start=checkpoint, ...)` (or locally,
-`experiment.train(train, config, start=checkpoint)`); it supplies the
-checkpoint as the named start input. Read inputs with `run.input("name")`.
+A declaration can use `TrainingJob(start=checkpoint, ...)` or
+`parents={"teacher": checkpoint}` (and locally, `experiment.train(..., start=..., parents=...)`
+or `experiment.track(..., start=..., parents=...)`); each entry stages the
+verified checkpoint under its role name and records lineage on the run. Read
+staged checkpoints with `run.input("start")` or `run.input("teacher")`.
 Declare other files through `Input` on the job, including their SHA256 and byte
 length; an `Input.run` names the producer for relay, while `uri` locates bytes.
 Do not hardcode another machine's local path.

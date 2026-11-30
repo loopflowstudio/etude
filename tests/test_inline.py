@@ -14,12 +14,14 @@ import pytest
 from pydantic import BaseModel
 
 import etude
+from etude.carriage import publication, restore_set
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.eval.tournament import evaluating
 from etude.eval.worker import Play
 from etude.page import Pages
 from etude.records import ArtifactRef, RunRecord
+from etude.run import sync
 from etude.storage import DirectoryStorage
 from etude.train.tracking import TrainingRun
 from tests.run.storage import MeasuredStorage
@@ -450,6 +452,7 @@ from multiprocessing import active_children
 from pathlib import Path
 import sys
 import etude
+from etude.carriage import publication, restore_set
 from etude.cli import main
 from tests.test_inline import InterruptRules, ONE, ZERO, play_with_interrupt
 
@@ -602,7 +605,8 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
 
     training = experiment.train(train, TrainingConfig(), seed=4)
     assert training.state == "finished"
-    (eval_file,) = (tmp_path / "pairs").glob("arena-*/run.json")
+    (eval_file,) = (tmp_path / "pairs" / "train@4" / "pairs").glob("arena-*/run.json")
+    assert not list((tmp_path / "pairs").glob("arena-*/run.json"))
     record = RunRecord.model_validate_json(eval_file.read_bytes())
     assert record.job is record.job_name is record.start is None
     assert record.seed is None
@@ -614,6 +618,29 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
         assert db.sql("select count(*) from schedule").fetchone() == (1,)
         assert db.sql("select count(*) from matches where newest = 1").fetchone() == (2,)
         assert db.sql("select count(*) from runs where tournament is null").fetchone() == (1,)
+
+    # Shipping via sync (and the worker courier's shared publication rules) carries the
+    # nested arena run once beneath its enclosing training run and keeps it discoverable.
+    parent_root = tmp_path / "pairs" / "train@4"
+    published = publication(parent_root, tail_seconds=0).keys
+    nested_prefix = eval_file.parent.relative_to(parent_root).as_posix() + "/"
+    nested_keys = [key for key in published if key.startswith(nested_prefix)]
+    assert nested_keys, "courier publication must include nested arena eval files"
+    assert published[0] == "run.json"
+    assert published[-1] == "outcome.json"
+    assert not any(key.startswith(nested_prefix) for key in restore_set(parent_root))
+
+    delivered = tmp_path / "delivered"
+    delivered.mkdir()
+    assert sync(tmp_path, storages=(DirectoryStorage(delivered),), stopped=True) == {}
+    assert len(list(delivered.glob("pairs/train@4/pairs/arena-*/run.json"))) == 1
+    assert not list(delivered.glob("pairs/arena-*/run.json"))
+    remote = etude.Experiment("pairs", directory=delivered)
+    remote_arena = remote.arena(play=play, measure=MEASURE, games=1)
+    assert remote_arena.score(ONE, vs=(ZERO, ONE)) == etude.MatchScore(
+        value=0.5, interval=(0, 1), matches=2, played=0, reused=2
+    )
+    assert Pages(delivered).build(None, experiment="pairs").experiment == "pairs"
 
 
 @pytest.mark.parametrize("retryable", [False, True])
@@ -660,3 +687,164 @@ def test_arena_refuses_a_notebook_cell_before_playing(tmp_path: Path) -> None:
         experiment.arena(play=cast(Play, namespace["play"]), measure=MEASURE, games=1)
     assert raised.value.fix is not None and "beside your notebook" in raised.value.fix
     assert list(tmp_path.iterdir()) == []
+
+
+def test_experiment_track_runs_inline_resumes_stops_and_supports_named_parents(
+    tmp_path: Path,
+) -> None:
+    experiment = etude.Experiment("inline-track", directory=tmp_path)
+
+    with experiment.track(TrainingConfig(value=3), job="teacher", seed=1) as run:
+        run.log({"loss": 1.0}, updates=1)
+        weights = run.out / "weights.txt"
+        weights.write_text("teacher-3")
+        teacher_ckpt = run.checkpoint(weights)
+    assert teacher_ckpt is not None
+
+    with experiment.track({"lr": 0.01}, job="base") as run:
+        run.log({"loss": 0.5}, updates=1)
+        weights = run.out / "weights.txt"
+        weights.write_text("base-0")
+        base_ckpt = run.checkpoint(weights)
+    assert base_ckpt is not None
+
+    # A finished run refuses a silent re-run unless extended with resume=True + a later until=.
+    with pytest.raises(EtudeError, match="run_already_finished") as finished:
+        with experiment.track(TrainingConfig(value=3), job="teacher", seed=1):
+            raise AssertionError("body must not run for a finished run")
+    assert finished.value.status == 409
+
+    with experiment.track(
+        TrainingConfig(value=3),
+        job="teacher",
+        seed=1,
+        resume=True,
+        until=etude.Until(clock="updates", value=2),
+    ) as run:
+        run.log({"loss": 0.25}, updates=2)
+    teacher_stored = experiment.state().run("inline-track/teacher@1").stored
+    assert teacher_stored is not None and teacher_stored.reached["updates"] == 2
+
+    # A stopped run resumes automatically on the next invocation, preserving start and parents.
+    with pytest.raises(etude.Stopped, match="run the script again to continue"):
+        with experiment.track(
+            TrainingConfig(value=7),
+            job="student",
+            start=base_ckpt,
+            parents={"teacher": teacher_ckpt},
+        ) as run:
+            assert run.input("start").read_text() == "base-0"
+            assert run.input("teacher").read_text() == "teacher-3"
+            run.log({"loss": 0.8}, updates=1)
+            raise etude.Stopped("interrupted")
+
+    stopped = experiment.state().run("inline-track/student@0")
+    assert stopped.state == "stopped"
+    assert stopped.stored is not None and stopped.stored.file is not None
+    assert stopped.stored.file.start == base_ckpt.key
+    assert stopped.stored.file.parents == {"teacher": teacher_ckpt.key}
+
+    with pytest.raises(EtudeError, match="training_parents_required"):
+        with experiment.track(TrainingConfig(value=7), job="student", start=base_ckpt):
+            raise AssertionError("body must not run when a recorded parent is omitted")
+
+    with pytest.raises(EtudeError, match="run_name_taken"):
+        with experiment.track(
+            TrainingConfig(value=7),
+            job="student",
+            start=base_ckpt,
+            parents={"teacher": base_ckpt},
+        ):
+            raise AssertionError("body must not run when a recorded parent changes")
+
+    with experiment.track(
+        TrainingConfig(value=7),
+        job="student",
+        start=base_ckpt,
+        parents={"teacher": teacher_ckpt},
+    ) as run:
+        assert run.input("teacher").read_text() == "teacher-3"
+        run.log({"loss": 0.2}, updates=2)
+        out = run.out / "weights.txt"
+        out.write_text("student-7")
+        run.checkpoint(out)
+
+    student = experiment.state().run("inline-track/student@0")
+    assert student.state == "finished"
+    assert student.final is not None and student.final.ref.path.read_text() == "student-7"
+
+
+def test_experiment_train_stages_named_parents_and_checks_lineage_on_reuse(tmp_path: Path) -> None:
+    experiment = etude.Experiment("kickstart", directory=tmp_path)
+    calls: list[str] = []
+
+    def make_model(config: TrainingConfig) -> None:
+        with etude.track(config=config) as run:
+            path = run.out / "value.txt"
+            path.write_text(str(config.value))
+            run.checkpoint(path)
+
+    def distill(config: TrainingConfig) -> None:
+        calls.append("distill")
+        with etude.track(config=config) as run:
+            base = int(run.input("start").read_text())
+            teacher = int(run.input("teacher").read_text())
+            path = run.out / "value.txt"
+            path.write_text(str(base + teacher + config.value))
+            run.checkpoint(path)
+
+    base = experiment.train(make_model, TrainingConfig(value=10), job="base")
+    teacher = experiment.train(make_model, TrainingConfig(value=20), job="teacher")
+    assert base.final is not None and teacher.final is not None
+
+    child = experiment.train(
+        distill,
+        TrainingConfig(value=5),
+        start=base.final,
+        parents={"teacher": teacher.final},
+    )
+    assert child.final is not None and child.final.ref.path.read_text() == "35"
+    assert child.stored is not None and child.stored.file is not None
+    assert child.stored.file.start == base.final.key
+    assert child.stored.file.parents == {"teacher": teacher.final.key}
+    assert child.stored.file.parent_roles == {
+        "start": base.final.key,
+        "teacher": teacher.final.key,
+    }
+
+    # Identical identity + parents reuses the finished stage without re-running.
+    assert (
+        experiment.train(
+            distill,
+            TrainingConfig(value=5),
+            start=base.final,
+            parents={"teacher": teacher.final},
+        )
+        == child
+    )
+    assert calls == ["distill"]
+
+    with pytest.raises(EtudeError, match="training_parents_required"):
+        experiment.train(distill, TrainingConfig(value=5), start=base.final)
+    with pytest.raises(EtudeError, match="training_start_required"):
+        experiment.train(distill, TrainingConfig(value=5), parents={"teacher": teacher.final})
+    with pytest.raises(EtudeError, match="run_name_taken"):
+        experiment.train(
+            distill,
+            TrainingConfig(value=5),
+            start=base.final,
+            parents={"teacher": base.final},
+        )
+    with pytest.raises(LauncherError, match="pass start= or parents"):
+        experiment.train(
+            distill,
+            TrainingConfig(value=5),
+            start=base.final,
+            parents={"start": teacher.final},
+        )
+    with pytest.raises(LauncherError, match="invalid parent role"):
+        experiment.train(
+            distill,
+            TrainingConfig(value=5),
+            parents={"bad/role": teacher.final},
+        )

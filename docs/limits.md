@@ -34,10 +34,10 @@ failure recovery requires.
   machine-wide group of jobs that leave `workers=None`.
 - `Experiment` and `Arena` run locally against a directory (`default_root()` or
   `directory=`). `Experiment` cannot launch or queue remote runs; use
-  `etude launch` or `etude.launch.client`. Calling `arena.score` inside a local
-  `with etude.track()` run writes a separate eval run, but eval runs written
-  inside a *launched* remote training job are not delivered by the worker
-  courier and are lost when the rented machine terminates.
+  `etude launch` or `etude.launch.client`. Calling `arena.score` inside a
+  training run writes an independent eval run; inside a launched remote
+  training job targeting the same experiment, it nests beneath the launched
+  run's folder so the worker courier delivers it to storage.
 - A match must return rows to count as done. In `play`, an ordinary exception
   fails that match; in `play_batch`, call `emit(match, error)` to fail one
   match while finishing the batch. An uncaught exception escaping `play_batch`,

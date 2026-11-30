@@ -459,17 +459,24 @@ if __name__ == "__main__":
   storage (`directory` defaults to `~/.etude/track` / `ETUDE_TRACK_DIR`). It
   runs locally and never launches or queues remote machines; use `etude launch`
   or `etude.launch.client` for remote runs.
-- **`experiment.train(fn, config, *, seed=0, job=None, start=None, resume=False, until=None)`**
+- **`experiment.train(fn, config, *, seed=0, job=None, start=None, parents=None, resume=False, until=None)`**
   assigns run address `NAME/JOB@SEED` (`job` defaults to `fn.__name__`) and
   returns an `etude.TrainingRunSummary`. Re-running the script resumes a
   stopped run and reuses a finished run at the same address and config.
   Ctrl-C propagates `etude.Stopped`. A failed run requires `resume=True`,
   as does extending a finished run with a later `until=`. `resume=True`
   also works when a stage starts for the first time. Pass
-  `start=checkpoint` to supply `run.input("start")`. Keep the same
-  checkpoint when resuming or reusing a warm-started stage. After a stage runs,
+  `start=checkpoint` for `run.input("start")` or `parents={"teacher": checkpoint}`
+  for named parent checkpoints read via `run.input("teacher")`. Keep the same
+  parent checkpoints when resuming or reusing a stage. After a stage runs,
   the experiment refreshes its listing so its arenas can reuse matches played
   by the training recipe.
+- **`with experiment.track(config=None, *, job, seed=0, start=None, parents=None, resume=False, until=None, clocks=None, strict=False) as run:`**
+  opens an `etude.TrainingRun` directly in your own training loop without
+  wrapping it in a callback function. It shares the same `NAME/JOB@SEED`
+  addressing, parent staging, and Ctrl-C stop/resume rules as
+  `experiment.train`, but raises `run_already_finished` instead of silently
+  skipping a finished run (pass `resume=True` with a later `until=` to extend).
 - **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
   **`experiment.db()`** opens the DuckDB match database reusing the
   experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
@@ -496,13 +503,13 @@ if __name__ == "__main__":
   script to continue. Retryable failures replay automatically. Other failures
   report their count and first error and require `retry_failed=True` to replay.
   Standalone results appear under matches outside tournaments in `etude report`.
-- **Inside `with etude.track()`:** calling `arena.score` during a local training
-  run writes a standalone eval run with its own identity and progress. Pass
+- **Inside `with etude.track()`:** calling `arena.score` during a training
+  run writes an independent eval run with its own identity and progress. Pass
   the checkpoint from `run.checkpoint(path)` directly to `arena.score` after
   checking that it is present. Ctrl-C during scoring stops both runs. Re-running the script
   resumes training and reuses any matches that finished before the stop.
-  Eval runs created inside a *launched* remote training job are
-  not delivered by the worker courier; see [limits](limits.md).
+  Inside a launched remote training job for the same experiment, the eval run
+  nests beneath the launched run's folder so the worker courier delivers it.
 - **Scripts and notebooks:** eval workers run in fresh spawned processes, so
   guard `arena.score` under `if __name__ == "__main__":`. In a notebook or
   interactive session, put `play`, `play_batch` and wrapper records in a `.py`

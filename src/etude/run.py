@@ -335,12 +335,19 @@ def sync(
     base = Path(directory)
     undelivered: dict[str, dict[str, str]] = {}
     member_roots: set[Path] = set()
+    shipped: set[Path] = set()
     targets = destinations(base, storages)
     for root in sorted(run_directories(base)):
         if root in member_roots:
             continue  # The parent ships these under its own address.
         files = RunFiles(root, tail_age=0.0 if stopped else 60.0)
         record = files.run_file()
+        if (
+            record
+            and record.kind == "evaluation"
+            and any(root.is_relative_to(parent) for parent in shipped)
+        ):
+            continue  # Nested eval runs leave with their enclosing run folder.
         if record and record.members:
             member_roots.update(root / member for member in record.members)
         run = record.id if record else root.name
@@ -355,6 +362,7 @@ def sync(
             reason = ship(files, run, destination)
             if reason is not None:
                 undelivered.setdefault(run, {})[destination.name] = reason
+        shipped.add(root)
     return undelivered
 
 
@@ -403,6 +411,18 @@ def declare(
     text = (
         config if isinstance(config, str) or config is None else json.dumps(config, sort_keys=True)
     )
+    raw_parents = handed.get("ETUDE_PARENTS")
+    parents: dict[str, str] = {}
+    if raw_parents:
+        try:
+            parsed = json.loads(raw_parents)
+        except ValueError:
+            raise EtudeError("invalid_run_parents", 422) from None
+        if not isinstance(parsed, dict) or not all(
+            isinstance(role, str) and isinstance(key, str) for role, key in parsed.items()
+        ):
+            raise EtudeError("invalid_run_parents", 422)
+        parents = parsed
     declaration = RunRecord(
         id=run_address(address, experiment),
         experiment=experiment,
@@ -416,6 +436,7 @@ def declare(
         config=text,
         continues=continues,
         start=handed.get("ETUDE_START"),
+        parents=parents,
     )
     prior = RunFiles(root).run_file()
     if prior is not None:

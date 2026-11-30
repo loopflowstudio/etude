@@ -343,6 +343,22 @@ def test_report_experiment_override_selects_runs_and_names_the_output(
     assert "--experiment needs one Python file" in capsys.readouterr().err
 
 
+def test_report_accepts_experiment_name_without_a_file_and_requires_one_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    source = tmp_path / "runs"
+    with open_run(experiment="inline-exp", run="inline-exp/train@0", directory=source) as run:
+        run.log({"score": 4.0}, updates=1)
+
+    assert main(["report", "--experiment", "inline-exp", "--source", str(source)]) == 0
+    assert capsys.readouterr().out.strip() == str(source / "reports/inline-exp.html")
+    assert (source / "reports/inline-exp.html").is_file()
+
+    assert main(["report", "--source", str(source)]) == 1
+    assert "give PATH or --experiment NAME" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_default_rl_panels_use_logged_keys_but_explicit_panels_keep_missing_keys(
     tmp_path: Path, explicit: bool

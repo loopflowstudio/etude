@@ -733,3 +733,61 @@ def test_typed_jobs_refuse_command_overrides(command: str) -> None:
             max_hours=1,
             command=command,
         )
+
+
+def test_training_job_lowers_named_parents_and_rejects_collisions() -> None:
+    base = checkpoint("base").checkpoint
+    teacher = checkpoint("teacher").checkpoint
+    job = TrainingJob(
+        name="student",
+        train=train_command,
+        config=Command(command="true"),
+        max_hours=1,
+        repo=None,
+        start=base,
+        parents={"teacher": teacher},
+    ).plain()
+    variables = {item.name: item.value for item in job.environment}
+    assert variables["ETUDE_START"] == base.key
+    assert json.loads(variables["ETUDE_PARENTS"]) == {"teacher": teacher.key}
+    assert {item.name for item in job.inputs} == {"start", "teacher"}
+
+    with pytest.raises(LauncherError, match="pass start= or parents"):
+        TrainingJob(
+            name="dup",
+            train=train_command,
+            config=Command(command="true"),
+            max_hours=1,
+            repo=None,
+            start=base,
+            parents={"start": teacher},
+        ).plain()
+
+    with pytest.raises(LauncherError, match="collides with inputs="):
+        TrainingJob(
+            name="clash",
+            train=train_command,
+            config=Command(command="true"),
+            max_hours=1,
+            repo=None,
+            parents={"teacher": teacher},
+            inputs=(
+                Input(
+                    name="teacher",
+                    key="checkpoints/teacher.bin",
+                    uri=teacher.artifact.uri,
+                    sha256="a" * 64,
+                    size_bytes=1,
+                ),
+            ),
+        ).plain()
+
+    with pytest.raises(LauncherError, match="invalid parent role"):
+        TrainingJob(
+            name="bad",
+            train=train_command,
+            config=Command(command="true"),
+            max_hours=1,
+            repo=None,
+            parents={"bad/role": teacher},
+        ).plain()

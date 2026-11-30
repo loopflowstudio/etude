@@ -414,14 +414,14 @@ def view(
 @kind(Kind.wait)
 def report(
     path: Annotated[
-        Path,
+        Path | None,
         typer.Argument(
             help="an experiment's Python file, named for the experiment, or a folder: every "
-            "experiment file in it, with an index"
+            "experiment file in it, with an index; omit when --experiment names a stored experiment"
         ),
-    ],
+    ] = None,
     experiment: Annotated[
-        str | None, typer.Option(help="override the file’s experiment name")
+        str | None, typer.Option(help="override the file’s experiment name, or report by name")
     ] = None,
     source: Annotated[
         str | None,
@@ -458,15 +458,17 @@ def report(
     from etude.page import Page, Pages, index, render, render_index, target, write
     from etude.storage import default_root, storage_from_uri
 
-    if experiment is not None and path.is_dir():
-        raise ValueError("--experiment needs one Python file")
+    if path is None and experiment is None:
+        raise typer.BadParameter("give PATH or --experiment NAME")
+    if experiment is not None and path is not None and path.is_dir():
+        raise ValueError("--experiment needs one Python file or no path")
     storage = storage_from_uri(source or default_root())
     shown: object = None
     pages = Pages(storage)
     try:
         while True:
             current: Page | dict[Path, Page | str] | None
-            if path.is_dir():
+            if path is not None and path.is_dir():
                 current = pages.build_each(path)
             else:
                 try:

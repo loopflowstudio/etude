@@ -10,6 +10,7 @@ imports neither this module nor the state reader in `etude.experiment`.
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import runpy
 import shlex
@@ -86,7 +87,7 @@ from etude.eval.run import (
 from etude.eval.tournament import _open_play
 from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type, game_config
 from etude.experiment_file import git_checkout
-from etude.identity import run_address, stored_owner
+from etude.identity import SAFE_NAME, run_address, stored_owner
 from etude.launch.records import Standing, Status
 from etude.out import MEMBERSHIP, OutFile, OutFiles, OutMember
 from etude.records import ArtifactRef, Continuation, Record, RunRecord
@@ -573,7 +574,10 @@ class TrainingJob[C: BaseModel](Job):
     train: Callable[[C], None] = Field(exclude=True)
     config: C  # type: ignore[assignment]  # Lowered to JSON text only by plain().
     smoke: C | None = Field(default=None, exclude=True)  # type: ignore[assignment]
-    start: CheckpointRecord | None = Field(default=None, exclude=True)
+    start: CheckpointRecord | CheckpointRef | None = Field(default=None, exclude=True)
+    parents: Mapping[str, CheckpointRecord | CheckpointRef] = Field(
+        default_factory=dict, exclude=True
+    )
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
 
@@ -594,12 +598,18 @@ class TrainingJob[C: BaseModel](Job):
         if not self.name:
             raise LauncherError("TrainingJob requires name=", fix='name="base"')
         options = _options(self)
-        if self.start is not None:
-            options["inputs"] = (*self.inputs, *checkpoint_inputs_for(self.start, "start"))
-            options["environment"] = (
-                *self.environment,
-                Variable(name="ETUDE_START", value=self.start.key),
-            )
+        parent_inputs, parent_env = parent_checkpoints(self.start, self.parents)
+        if parent_inputs:
+            seen = {item.name for item in self.inputs}
+            for item in parent_inputs:
+                if item.name in seen:
+                    raise LauncherError(
+                        f"parent input {item.name!r} collides with inputs=",
+                        fix="choose a distinct parent role or input name",
+                    )
+                seen.add(item.name)
+            options["inputs"] = (*self.inputs, *parent_inputs)
+            options["environment"] = (*self.environment, *parent_env)
         job = _job(
             self.train,
             self.config,
@@ -1089,6 +1099,39 @@ def _input_checkpoint(given: Input) -> CheckpointRef:
             uri=given.uri or given.key, sha256=given.sha256, size_bytes=given.size_bytes
         ),
     )
+
+
+def parent_checkpoints(
+    start: CheckpointRecord | CheckpointRef | None,
+    parents: Mapping[str, CheckpointRecord | CheckpointRef] | None = None,
+) -> tuple[tuple[Input, ...], tuple[Variable, ...]]:
+    """Stage and record named parent checkpoints as verified inputs and lineage env."""
+    roles = dict(parents) if parents else {}
+    if start is not None and "start" in roles:
+        raise LauncherError(
+            "pass start= or parents['start'], not both",
+            fix="keep only one of start= and parents={'start': ...}",
+        )
+    for role in roles:
+        if not SAFE_NAME.fullmatch(role):
+            raise LauncherError(
+                f"invalid parent role {role!r}",
+                fix="use a safe identifier such as 'teacher' or 'init'",
+            )
+    inputs: list[Input] = []
+    environment: list[Variable] = []
+    if start is not None:
+        inputs.extend(checkpoint_inputs_for(start, "start"))
+        environment.append(Variable(name="ETUDE_START", value=start.key))
+    if roles:
+        recorded: dict[str, str] = {}
+        for role, checkpoint in sorted(roles.items()):
+            inputs.extend(checkpoint_inputs_for(checkpoint, role))
+            recorded[role] = checkpoint.key
+        environment.append(
+            Variable(name="ETUDE_PARENTS", value=json.dumps(recorded, sort_keys=True))
+        )
+    return tuple(inputs), tuple(environment)
 
 
 def checkpoint_inputs_for(
