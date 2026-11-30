@@ -408,7 +408,7 @@ class PostgresView:
             url, min_size=0, max_size=8, open=True
         )
         self._projecting = Lock()
-        self._queued: dict[str, str] = {}
+        self._queued: set[str] = set()
         self._projector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="etude-view-panels")
         self._closed = False
         try:
@@ -427,7 +427,7 @@ class PostgresView:
             self._reports = ReportBuilds()
             self._declarations: dict[Path, ReportDeclaration] = {}
             self._reading_declarations = Lock()
-            self._refresh_projections()
+            self._projector.submit(self._reconcile_projections)
         except BaseException:
             self.close()
             raise
@@ -684,40 +684,40 @@ class PostgresView:
             return accepted.report
 
     def _queue_projections(self, experiment: str, definition: str) -> None:
-        # Two index ranges avoid walking matching siblings on every new run.
+        # Index ranges find changed and failed siblings without walking matching runs.
         with self.pool.connection() as db:
             row = db.execute(
                 """SELECT EXISTS(
                        SELECT 1 FROM runs WHERE experiment=%s AND panel_definition<%s
                        UNION ALL
                        SELECT 1 FROM runs WHERE experiment=%s AND panel_definition>%s
+                       UNION ALL
+                       SELECT 1 FROM runs WHERE experiment=%s
+                           AND (published_rev<projection_rev OR projection_error IS NOT NULL)
                    )""",
-                (experiment, definition, experiment, definition),
+                (experiment, definition, experiment, definition, experiment),
             ).fetchone()
         assert row is not None
         if not row[0]:
             return
         with self._projecting:
-            if self._closed:
+            if self._closed or experiment in self._queued:
                 return
-            queued = experiment in self._queued
-            self._queued[experiment] = definition
-            if not queued:
-                self._projector.submit(self._reproject, experiment)
+            self._queued.add(experiment)
+            self._projector.submit(self._reproject, experiment)
 
     def _reproject(self, experiment: str) -> None:
-        while True:
-            with self._projecting:
-                if (definition := self._queued.get(experiment)) is None:
-                    return
-            try:
-                self._refresh_projections(experiment)
-            except (Exception, SystemExit) as error:
-                print("hosted view: " + explain(error), file=sys.stderr, flush=True)
-            with self._projecting:
-                if self._queued.get(experiment) == definition:
-                    self._queued.pop(experiment)
-                    return
+        with self._projecting:
+            self._queued.discard(experiment)
+        self._reconcile_projections(experiment)
+
+    def _reconcile_projections(self, experiment: str | None = None) -> None:
+        if self._closed:
+            return
+        try:
+            self._refresh_projections(experiment)
+        except (Exception, SystemExit) as error:
+            print("hosted view: " + explain(error), file=sys.stderr, flush=True)
 
     def _refresh_projections(self, experiment: str | None = None) -> None:
         # Find changed definitions from small summaries before reading any metric blocks.
@@ -734,6 +734,8 @@ class PostgresView:
         for (name, evaluation), siblings in groupby(
             rows, key=lambda row: (row[1], row[2] == "evaluation")
         ):
+            if self._closed:
+                return
             report = None
             definition = None
             if not evaluation:
@@ -743,6 +745,8 @@ class PostgresView:
                     continue  # Keep sibling charts and revisions on the last readable declaration.
                 definition = panel_definition(report)
             for address, _, _, previous, revision, pending in siblings:
+                if self._closed:
+                    return
                 if not pending and previous == definition:
                     continue
                 # Fence concurrent projections and preserve a new ingest's ownership of its run.
@@ -758,10 +762,10 @@ class PostgresView:
     def _project(
         self, address: str, *, report: Report | None = None, expected_revision: int | None = None
     ) -> tuple[str, str] | None:
-        """Publish one run and return a changed training panel definition."""
+        """Publish one run and return the current training panel definition."""
         with self.snapshot() as view:
             rows = view.db.execute(
-                """SELECT projection_rev,panel_definition,key,sha256,modified_at,body,attempt_number
+                """SELECT projection_rev,key,sha256,modified_at,body,attempt_number
                    FROM runs LEFT JOIN run_files ON runs.address=run_files.address
                      AND (kind IS DISTINCT FROM 'evaluation'
                           OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))
@@ -769,14 +773,14 @@ class PostgresView:
                 (address,),
             ).fetchall()
             assert rows
-            revision, previous_definition = rows[0][:2]
+            revision = rows[0][0]
             if expected_revision is not None and expected_revision != revision:
                 return None
-            outcome_attempt = next((row[6] for row in rows if row[2] == "outcome.json"), None)
+            outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
             storage = EvidenceSnapshot(
                 view.db,
                 address,
-                {key: _file(digest, at, body) for _, _, key, digest, at, body, _ in rows if key},
+                {key: _file(digest, at, body) for _, key, digest, at, body, _ in rows if key},
             )
         file_state = None
         try:
@@ -833,7 +837,7 @@ class PostgresView:
                     """,
                     (address, charts.overview, charts.payload, checkpoints),
                 )
-            if definition is not None and definition != previous_definition:
+            if definition is not None:
                 return record.experiment, definition
             return None
 

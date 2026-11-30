@@ -236,11 +236,15 @@ declaration or render error, and 503 when Postgres or registered evaluation
 storage cannot serve the evidence.
 
 Each attempt has one publisher. The session worker publishes from disk for
-directory and SSH work. In bucket sessions the courier publishes status and
-console while uploads run, then sends sealed evidence from each successful
-delivery. Its final flush sends the root outcome after the files it closes.
-Ingest projects the receiving run. A changed panel definition queues one
-background refresh per experiment so siblings draw from committed evidence.
+directory and SSH work. In bucket sessions the courier starts the publisher
+when it places work. The publisher streams state, console, metadata and
+sealed training metrics from disk. Evaluation blocks and outcomes follow
+successful bucket delivery. The final flush sends the root outcome after
+the files it closes.
+
+Ingest projects the receiving run and queues a background refresh for
+siblings with changed panels or unfinished projections. Startup reconciles
+projections in the background. **Refresh report** reconciles synchronously.
 
 ## Baseline status and phased roadmap
 

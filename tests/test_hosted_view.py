@@ -409,8 +409,17 @@ def report() -> Report:
                     config=None,
                 ),
             ).place(session, "a")
+            courier.start_view("a", address)
+            files_url = f"{origin}/runs/{address}?tab=files"
+            _wait_for(lambda: f"{first}/run.json" in file_queries)
+            with psycopg.connect(postgres) as db:
+                assert db.execute(
+                    "SELECT kind FROM runs WHERE address=%s", (address,)
+                ).fetchone() == ("evaluation",)
+            assert not transport.objects
+            assert f"<code>{first}/run.json</code>" in _get(files_url)
+            assert f"<code>{first}/outcome.json</code>" not in _get(files_url)
             # The early block's receipts alone are insufficient to make it visible.
-            assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
             for key, body in objects.items():
                 if key.startswith(first + "/"):
                     assert _register(origin, token, key, body) == (200, "")
@@ -435,7 +444,6 @@ def report() -> Report:
 
             monkeypatch.setattr(view_postgres, "_open_bucket", open_bucket)
             assert _post(origin, token, index_key, body) == 409
-            files_url = f"{origin}/runs/{address}?tab=files"
             notice = "waiting for storage verification"
             files = _get(files_url)
             assert index_key not in files and notice in files
@@ -525,7 +533,7 @@ def report() -> Report:
             assert "<code>grouped/metrics/outcome.json</code>" in files
             assert member_posts and len(member_posts) == len(set(member_posts))
             assert all(
-                "SELECT projection_rev,panel_definition" not in file_queries[key]
+                "SELECT projection_rev,key" not in file_queries[key]
                 for key in (*member_posts, *blocks)
             )
             assert all(client.read[prefix + key] == 1 for key in objects)
@@ -604,6 +612,104 @@ def report() -> Report:
                 unavailable_storage.setattr(view_postgres, "_open_bucket", offline)
                 with pytest.raises(StorageUnavailable, match="blobs.zip: offline"):
                     visible.get_range(f"grouped!games@0/{address}/{pack}", 0, 1)
+
+
+def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = tmp_path / "pod/sessions/s"
+    session.mkdir(parents=True)
+    address = "lab/coin@0"
+    journal = session / "attempts/a"
+    tracking = session.parent.parent / "track"
+    root = tracking / address
+    prefix = f"runs/{address}/"
+    transport = BucketTransport()
+    form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
+    uploading, release_upload = threading.Event(), threading.Event()
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        if body and (prefix + "out/weights.bin").encode() in body:
+            uploading.set()
+            assert release_upload.wait(10)
+        return transport(method, url, body, headers)
+
+    courier = Courier(
+        session,
+        Grant(prefix="sessions/s/out/", form=form),
+        "unused",
+        send,
+        {address: Grant(prefix=prefix, form=form)},
+    )
+    observing, release_observation = threading.Event(), threading.Event()
+    accept = PostgresView.accept_observation
+
+    def receive(view: PostgresView, grant: ViewGrant, observation: AttemptObservation) -> None:
+        if observation.console and "Reaped during training" in observation.console.body:
+            observing.set()
+            assert release_observation.wait(5)
+        accept(view, grant, observation)
+
+    monkeypatch.setattr(PostgresView, "accept_observation", receive)
+    secret = secrets.token_bytes()
+    with _bucket_view(postgres, None, secret) as origin, ExitStack() as lifecycle:
+        lifecycle.callback(courier.close_views)
+        ViewGrantTarget(
+            origin=origin,
+            token=ViewGrant(
+                origin=origin, run=address, attempt="a", attempt_number=1, exp=int(time.time()) + 60
+            ).sign(secret),
+            context=ViewContext(
+                machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+        ).place(session, "a")
+        courier.start_view("a", address)
+        url = f"{origin}/runs/{address}"
+        _wait_for(lambda: "setting up" in _get(url + "?observe=1"))
+
+        journal.mkdir(parents=True)
+        (journal / "run").write_text(address)
+        (journal / "claim").write_text(datetime.now(UTC).isoformat())
+        with (
+            open_run(
+                experiment="lab",
+                run="coin@0",
+                kind="training",
+                clocks=["steps"],
+                directory=tracking,
+                segment_rows=1,
+                segment_seconds=60,
+            ) as run,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            (root / "out").mkdir(exist_ok=True)
+            (root / "out/weights.bin").write_bytes(b"checkpoint")
+            delivery = pool.submit(courier.carry_out)
+            try:
+                assert uploading.wait(5)
+                run.log({"loss": 7}, steps=1)
+                _wait_for(lambda: ".tail</code>" in _get(url + "?tab=files"))
+                assert _training(_get(url + "?tab=charts")).training.series["steps"]["loss"][
+                    0
+                ].mean == [7]
+                assert not any(key.endswith(".tail") for key in transport.objects)
+            finally:
+                release_upload.set()
+            delivery.result(timeout=10)
+
+            (journal / "log").write_text("Reaped during training\nUnconfirmed last line")
+            final = pool.submit(courier.carry_out, final=True)
+            try:
+                assert observing.wait(4)
+                with pytest.raises(TimeoutError):
+                    final.result(timeout=0.1)
+            finally:
+                release_observation.set()
+            final.result(timeout=5)
+            courier.clean_session()
+            console = _get(url + "?tab=console")
+            assert "Incomplete output" in console and "Reaped during training" in console
+            assert "Unconfirmed last line" not in console
 
 
 @pytest.mark.parametrize("job", ["trained", "crashed", "untracked"])
@@ -721,6 +827,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
                 ).model_dump_json()
             )
         assert not refused.is_set()
+        courier.start_view("a", address)
         url = origin + "/runs/" + address
         with ThreadPoolExecutor(max_workers=1) as pool:
             delivery = pool.submit(courier.carry_out, final=True)
@@ -829,9 +936,7 @@ def report() -> Report:
         for statements in projections:
             assert statements.splitlines()[-1].endswith(": COMMIT")
             assert (
-                statements.count(
-                    "SELECT projection_rev,panel_definition,key,sha256,modified_at,body,attempt_number"
-                )
+                statements.count("SELECT projection_rev,key,sha256,modified_at,body,attempt_number")
                 == 1
             )
             assert statements.count("FROM run_files WHERE") == 1  # the ingest replay check
@@ -916,16 +1021,55 @@ def report() -> Report:
             cards = _get(origin)
             assert "Revised loss" in cards and "4 finished" in cards
 
+            recipe.write_text("raise ValueError('broken declaration')\n")
+            push(4)
+            with psycopg.connect(postgres) as db:
+                assert db.execute(
+                    """SELECT panel_definition,projection_error IS NOT NULL FROM runs
+                       WHERE address='lab/coin@4'"""
+                ).fetchone() == (None, True)
+            recipe.write_text(declaration % "Revised loss")
+            push(5)  # The successful siblings already use this definition.
+
+            def repaired() -> bool:
+                with psycopg.connect(postgres) as db:
+                    return db.execute(
+                        """SELECT panel_definition,projection_error FROM runs
+                           WHERE address='lab/coin@4'"""
+                    ).fetchone() == (revised[0][1], None)
+
+            _wait_for(repaired)
+
             entered.clear()
             release.clear()
             reprojected.clear()
             recipe.write_text(declaration % "Never published on siblings")
-            push(4)
+            push(6)
             assert entered.wait(5)
             recipe.write_text("raise ValueError('broken declaration')\n")
             release.set()
             assert reprojected.wait(5)
             assert siblings() == revised
+        finally:
+            release.set()
+
+
+def test_hosted_view_serves_health_while_startup_reconciles(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    refresh = PostgresView._refresh_projections
+
+    def reconcile(view: PostgresView, experiment: str | None = None) -> None:
+        entered.set()
+        assert release.wait(10)
+        refresh(view, experiment)
+
+    monkeypatch.setattr(PostgresView, "_refresh_projections", reconcile)
+    with _bucket_view(postgres, None, secrets.token_bytes()) as origin:
+        try:
+            assert entered.wait(5)
+            assert _get(origin + "/healthz") == "ok"
         finally:
             release.set()
 

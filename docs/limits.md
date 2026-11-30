@@ -76,9 +76,10 @@ failure recovery requires.
   for verification. A view host serving bucket-backed evals needs read-only
   bucket credentials (`etude-sdk[hosted]` includes the S3 client) and
   `etude-sdk[eval]` to build evaluation reports. The server logs missing SDK support, credentials
-  and storage outages. The bucket courier publishes attempt state and console
-  during uploads, then sends delivered evidence. It retries the closing push
-  for up to 5 seconds within its delivery allowance.
+  and storage outages. The bucket courier publishes attempt state, console,
+  sealed training metrics and run metadata during uploads. Evaluation blocks
+  and outcomes follow successful bucket delivery. The courier retries the
+  closing push for up to 5 seconds within its delivery allowance.
   A remote
   machine without a bucket pushing to an HTTPS view omits evaluation tables
   while still publishing curves, console and attempt state. View outages never

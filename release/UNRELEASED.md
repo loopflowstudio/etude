@@ -551,15 +551,17 @@ origin. `ETUDE_VIEW_URL` sets the launcher's destination and link origin.
   verification and local caching (zero bucket `LIST` calls). Install
   `etude-sdk[hosted,eval]` and supply read-only S3/R2 credentials on the view
   host to serve bucket-backed evaluation reports.
-- **Bucket delivery.** The courier publishes the attempt state, console and
-  delivered evidence. A successful exit shows **delivering** while uploads
-  finish. Heartbeats continue during uploads. With no push for 10 minutes
-  the view shows **delivery unconfirmed**. A failed or stopped run outcome
+- **Bucket delivery.** The courier publishes live curves, run metadata,
+  attempt state and console during uploads. Evaluation blocks and outcomes
+  follow bucket delivery. A successful exit shows **delivering** while uploads
+  finish. With no push for 10 minutes the view shows **delivery unconfirmed**.
+  A failed or stopped run outcome
   takes precedence over a successful process exit from the same attempt.
 - **Hosted report refresh.** Reports draw baselines from `Report(include=...)`
   and rebuild on the next visit when any of their stored inputs change. If a
-  rebuild fails, the last successful report remains available. A push after a
-  panel edit refreshes sibling charts in the background.
+  rebuild fails, the last successful report remains available. Startup
+  reconciles charts in the background. A training push after a panel edit
+  or repair refreshes affected sibling charts in the background.
 - **Stall liveness.** Once a training writer registers or evaluation reports its
   initial match tally, a running attempt that keeps heartbeating with no progress
   for 10 minutes reads `stalled` (showing **Last progress** beside **Last push**)

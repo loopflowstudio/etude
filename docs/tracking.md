@@ -415,8 +415,9 @@ origin. The launcher gives each worker a private token scoped to its run
 and attempt. Workers refuse HTTP redirects.
 
 Run `etude view-upgrade` before starting a release. The server checks the
-schema revision at startup and serves health checks at `/healthz`. Both
-commands accept `--database-url` in place of `ETUDE_VIEW_DATABASE_URL`.
+schema revision at startup and serves health checks at `/healthz` while
+reconciling charts in the background. Both commands accept `--database-url`
+in place of `ETUDE_VIEW_DATABASE_URL`.
 Only the view host needs `etude-sdk[hosted]`, which includes the S3 client.
 To serve bucket-backed evaluation results, supply read-only bucket
 credentials in the view host’s environment (AWS credentials and
@@ -467,9 +468,10 @@ canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
 in the run’s bucket (or local run directory on a loopback view) and are
 registered by exact key, byte length and SHA256 without a 32 MiB cap; the
 view reads one byte of each object directly from storage before making the
-block visible. The bucket courier publishes the attempt's state, console and
-sealed evidence selected by each successful bucket delivery. It retries its
-closing push for up to 5 seconds within the remaining delivery allowance.
+block visible. The bucket courier pushes attempt state, console, sealed
+training metrics and run metadata while uploads run. Evaluation blocks and
+outcomes follow successful bucket delivery. The courier retries its closing
+push for up to 5 seconds within the remaining delivery allowance.
 A remote machine with no
 bucket publishes curves, console and state to an HTTPS view and skips
 evaluation tables. During a view outage, training and bucket delivery
@@ -477,7 +479,8 @@ continue. A live or resumed worker catches up from its local files, including
 compacted blocks. A gap can persist if the machine exits before a push succeeds.
 Projection errors leave the last complete chart visible with the error.
 A push after a change to `report()` renders the pushing run with the new
-panels and queues its siblings for a background refresh.
+panels and queues its siblings for a background refresh. The next successful
+training push after a declaration repair also queues failed siblings.
 
 The view reads training state, curves and reports from Postgres, and reads
 registered evaluation objects from storage using read-only credentials. It

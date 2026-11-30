@@ -1,7 +1,7 @@
 """Publish attempt observations and sealed evidence from the attempt's host.
 
-Directory workers publish from disk. Bucket couriers publish from successful
-delivery snapshots and observe the attempt journal independently of uploads.
+Directory workers and bucket couriers publish live evidence from disk.
+Bucket evaluation blocks and outcomes follow canonical delivery.
 """
 
 from __future__ import annotations
@@ -269,7 +269,6 @@ def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -
     scopes = {"", *(member for member in members if member_folder(member))}
     objects: dict[str, list[str]] = {}
     indexes: list[str] = []
-    # Include declarations and writers even for members with no new block.
     keys: list[str] = []
     outcomes: list[str] = []
     for key in delivered:
@@ -283,13 +282,6 @@ def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -
         member, _, name = key.rpartition("/")
         if member in scopes and name == "outcome.json":
             outcomes.append(key)
-        elif member in scopes and name in ("run.json", "environment.json", "tournament.json"):
-            if key != "run.json":
-                keys.append(key)
-        elif member == "metrics" or member.endswith("/metrics"):
-            scope, _, _ = member.rpartition("/")
-            if scope in scopes and evaluation_file("metrics/" + name):
-                keys.append(key)
     for index in indexes:
         keys.extend(objects.get(index.rsplit("/", 1)[0], ()))
         keys.append(index)
@@ -311,7 +303,6 @@ class AttemptPublisher:
         self.heartbeat = 0.0
         self.sequence = 0
         self.halt = halt
-        self.courier = halt is None  # the courier owns its shutdown; the worker shares its halt
         self._delivery: Publication | None = None
         self._acknowledged: Publication | None = None
         self._finish_by: float | None = None
@@ -322,17 +313,32 @@ class AttemptPublisher:
         self._tally: Tally | None = None
         self._progress_at: float | None = None
 
-    def _files(self) -> Iterator[str]:
+    def _files(self, *, final: bool, delivery: Publication | None) -> Iterator[str]:
         yield "run.json"
         record = self.evidence.record
-        for member in record.members or () if record else ():
-            if not member_folder(member):
-                continue
-            root = self.evidence.root / member
-            if root.resolve() == root.absolute():
-                yield member + "/run.json"
-                yield from (member + "/" + key for key in self._run_files(root))
-        yield from self._run_files(self.evidence.root)
+        root = self.evidence.root
+        members = tuple(
+            member
+            for member in (record.members or () if record else ())
+            if member_folder(member) and (root / member).resolve() == (root / member).absolute()
+        )
+        for member in members:
+            yield member + "/run.json"
+            yield from (member + "/" + key for key in self._run_files(root / member))
+        yield from self._run_files(root)
+        if self.halt is not None:
+            for member in members:
+                yield from (member + "/" + key for key in self._local_closing_files(root / member))
+            yield from self._local_closing_files(root)
+        elif delivery is not None:
+            if record and record.kind == "evaluation":
+                yield from (
+                    key
+                    for key in _evaluation_evidence(delivery.keys, members)
+                    if final or key != "outcome.json"
+                )
+            elif final and "outcome.json" in delivery.keys:
+                yield "outcome.json"
 
     def _run_files(self, root: Path) -> Iterator[str]:
         yield "environment.json"
@@ -353,6 +359,8 @@ class AttemptPublisher:
                         for path in directory.glob("*.json")
                         if evidence_file(key := folder + "/" + path.name)
                     )
+
+    def _local_closing_files(self, root: Path) -> Iterator[str]:
         blocks = root / "blocks"
         if blocks.is_dir() and not blocks.is_symlink():
             # Prioritize the newest local seal in the final flush.
@@ -364,27 +372,6 @@ class AttemptPublisher:
                             yield key
                     yield name
         yield "outcome.json"
-
-    def _delivered_files(self, keys: tuple[str, ...], final: bool) -> Iterator[str]:
-        if "run.json" not in keys:
-            return
-        yield "run.json"
-        if (record := self.evidence.record) is None:
-            return
-        if record.kind == "evaluation":
-            yield from (
-                key
-                for key in _evaluation_evidence(keys, record.members or ())
-                if final or key != "outcome.json"
-            )
-            return
-        for key in keys:
-            if key not in ("run.json", "outcome.json") and evidence_file(key) and not parse(key):
-                yield key
-        for block in select(block for key in keys if (block := parse(key))):
-            yield block.key
-        if final and "outcome.json" in keys:
-            yield "outcome.json"
 
     def _observe(self, progress: Progress, *, awaiting_delivery: bool = False) -> None:
         now = time.monotonic()
@@ -497,27 +484,23 @@ class AttemptPublisher:
     def _publish(self, final: bool) -> tuple[bool, str | None]:
         progress = read_progress(self.journal)
         succeeded = progress.outcome == "succeeded"
-        awaiting_delivery = succeeded and self.courier and not final
+        awaiting_delivery = succeeded and self.halt is None and not final
         failure = None
         if not succeeded or awaiting_delivery:
             try:
                 self._observe(progress, awaiting_delivery=awaiting_delivery)
             except ValueError as error:
                 failure = explain(error)
-        pending = False
-        file_failure = None
-        if not self.courier:
-            pending, file_failure = self.evidence.publish(self._files(), self._stopping)
-        elif (delivery := self._delivery) is not None and (
-            final or delivery is not self._acknowledged
-        ):
-            pending, file_failure = self.evidence.publish(
-                self._delivered_files(delivery.keys, final),
-                self._stopping,
-                root_outcome=delivery.outcome,
-            )
-            if not final and not (pending or file_failure or self._stopping()):
-                self._acknowledged = delivery
+        delivery = self._delivery
+        if not final and delivery is self._acknowledged:
+            delivery = None
+        pending, file_failure = self.evidence.publish(
+            self._files(final=final, delivery=delivery),
+            self._stopping,
+            root_outcome=None if delivery is None else delivery.outcome,
+        )
+        if delivery is not None and not (pending or file_failure or self._stopping()):
+            self._acknowledged = delivery
         failure = file_failure or failure
         if succeeded and not awaiting_delivery and not (pending or failure or self._stopping()):
             self._observe(progress)

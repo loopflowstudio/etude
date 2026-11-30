@@ -243,6 +243,10 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
         )
         evidence = EvidencePublisher(root, target, journal)
         attempt = AttemptPublisher(evidence, None)
+        assert attempt._publish(final=False) == (False, None)
+        assert receiver.evidence == ["run.json"]
+        assert attempt._publish(final=True) == (False, None)
+        assert receiver.evidence == ["run.json"]
         attempt.delivered(before)
         assert attempt._publish(final=True) == (False, None)
         assert receiver.evidence == ["run.json"]

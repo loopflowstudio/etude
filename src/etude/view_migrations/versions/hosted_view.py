@@ -15,6 +15,7 @@ def upgrade() -> None:
             job text,
             latest_attempt_number integer NOT NULL,
             accepted_rev bigint NOT NULL DEFAULT 0,
+            projection_rev bigint NOT NULL DEFAULT 0,
             published_rev bigint NOT NULL DEFAULT 0,
             last_push_at timestamptz NOT NULL DEFAULT now(),
             last_progress_at timestamptz,
@@ -40,9 +41,11 @@ def upgrade() -> None:
         )
     """)
     op.execute("""
-        CREATE INDEX pending_projections ON runs(address) WHERE published_rev < accepted_rev
+        CREATE INDEX pending_projections ON runs(experiment,address)
+        WHERE published_rev < projection_rev OR projection_error IS NOT NULL
     """)
     op.execute("CREATE INDEX experiment_runs ON runs(experiment,address)")
+    op.execute("CREATE INDEX experiment_panels ON runs(experiment,panel_definition)")
     op.execute("""
         CREATE INDEX open_experiments ON runs(last_push_at,experiment)
         WHERE state IN ('running','setting_up','delivering')
