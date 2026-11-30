@@ -1,6 +1,6 @@
 """The author-facing experiment model: typed jobs and the state declarations read.
 
-`TrainingJob`, `EvalJob`, `Agents` and `ExperimentState` are defined here. Typed jobs
+`TrainingJob`, `EvalJob` and `ExperimentState` are defined here. Typed jobs
 lower to `spec.Job` for storage, transport and identity, deriving their command
 and JSON config afresh after a copy. State is observed, never stored.
 The worker calls `_hold` only when executing an evaluation; worker startup
@@ -36,7 +36,7 @@ from pydantic import (
 )
 
 from etude.cache import Artifact, Content, ContentMismatch, Corrupt
-from etude.call import Function, changed_config, config_type, validation_message
+from etude.call import Function, _locate_function, changed_config, config_type, validation_message
 from etude.carriage import CHECKPOINTS, OUT_PRESENT, checkpoint_file_name, checkpoint_key
 from etude.checkpoints import (
     CheckpointId,
@@ -48,13 +48,9 @@ from etude.checkpoints import (
     qualified,
 )
 from etude.errors import EtudeError, LauncherError, RetryRequested
-from etude.eval.game import Play, PlayMany, _match_type
-from etude.eval.loader import AgentLoader, LoaderDeclaration
+from etude.eval.pool import Terminated
 from etude.eval.records import (
     Benchmark,
-    CheckpointPlayer,
-    Code,
-    Composition,
     Line,
     Match,
     Player,
@@ -70,12 +66,12 @@ from etude.eval.records import (
 from etude.eval.result import EvalResult
 from etude.eval.run import (
     Playing,
-    Terminated,
     _group_progress,
     _terminable,
     play_together,
 )
 from etude.eval.tournament import _open_evaluation
+from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type
 from etude.experiment_file import git_checkout
 from etude.identity import run_address, stored_owner
 from etude.launch.records import Standing, Status
@@ -101,7 +97,6 @@ from etude.train.records import ParentRun
 __all__ = (
     "TrainingJob",
     "EvalJob",
-    "Agents",
     "ExperimentState",
     "continue_from",
     "TrainingRunSummary",
@@ -425,53 +420,6 @@ class JobOptions(TypedDict, total=False):
 _BENCHMARK_CHECKPOINT = "checkpoint"
 
 
-class Agents(LoaderDeclaration[Callable[..., object]]):
-    """Checkpoint forwards and optional game-side player construction."""
-
-    model_config = {"arbitrary_types_allowed": True}
-
-    @model_validator(mode="after")
-    def _validate_loading(self) -> Agents:
-        for function, parameters in (
-            (self.load, ("checkpoint",)),
-            (self.build, ("player", "leaves")),
-        ):
-            if function is None:
-                continue
-            given = inspect.signature(function).parameters.values()
-            if len(given) != len(parameters) or any(
-                p.kind not in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in given
-            ):
-                message = (
-                    "load must take one checkpoint"
-                    if len(parameters) == 1
-                    else "build must take player and leaves"
-                )
-                raise LauncherError(
-                    message, fix=f"def {function.__name__}({', '.join(parameters)}):", at=function
-                )
-        # Unused settings would still split the group key.
-        if self.load is None:
-            unused = sorted(self.model_fields_set & {"devices", "max_batch", "memory_gb"})
-            if unused:
-                raise LauncherError(
-                    f"{', '.join(unused)} requires a checkpoint loader", fix="Agents(load=load)"
-                )
-        return self
-
-    def plain(self, repo: Path | None) -> AgentLoader:
-        build = None if self.build is None else _function(self.build, repo)
-        if self.load is None:
-            return AgentLoader(build=build)
-        return AgentLoader(
-            load=_function(self.load, repo),
-            build=build,
-            devices=self.devices,
-            max_batch=self.max_batch,
-            memory_gb=self.memory_gb,
-        )
-
-
 class Evaluation(Record):
     """Resolved matches, their tournament record and portable artifact inputs.
 
@@ -482,23 +430,18 @@ class Evaluation(Record):
     tournament: TournamentRun
     experiment: str | None
     play: Function
-    streaming: bool = Field(default=False, exclude_if=lambda value: not value)
+    batch: bool = Field(default=False, exclude_if=lambda value: not value)
+    workers: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
     matches: tuple[Match, ...]
     files: dict[str, str] = {}
     run: str | None = None
-    agents: AgentLoader = Field(default_factory=AgentLoader)
 
     @model_validator(mode="before")
     @classmethod
     def _released(cls, value: object) -> object:
         if not isinstance(value, dict):
             return value
-        agents = value.get("agents")
-        if isinstance(agents, dict) and "max_delay_seconds" in agents:
-            value = {
-                **value,
-                "agents": {k: v for k, v in agents.items() if k != "max_delay_seconds"},
-            }
+        value = {k: v for k, v in value.items() if k not in ("agents", "streaming")}
         definition = value.get("tournament")
         if (
             isinstance(definition, dict)
@@ -564,7 +507,6 @@ class Evaluation(Record):
             )
             if compact
             else None,
-            agents=value.get("agents") or {},
         )
 
     @property
@@ -606,6 +548,12 @@ class EvalGroup(Record):
         if isinstance(value, dict) and "tournament" in value:
             return {"evaluations": (value,)}
         return value
+
+    @model_validator(mode="after")
+    def _check_workers(self) -> EvalGroup:
+        if len({evaluation.workers for evaluation in self.evaluations}) > 1:
+            raise ValueError("evaluations in a group must agree on workers")
+        return self
 
 
 class TrainingJob[C: BaseModel](Job):
@@ -659,18 +607,33 @@ class TrainingJob[C: BaseModel](Job):
 
 
 class EvalJob(Job):
-    """Declare matches through a generator, with their play, loading and machine needs."""
+    """Declare matches through a generator, with their play function and machine needs."""
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
-    play_many: PlayMany | None = Field(default=None, exclude=True)
+    play_batch: PlayBatch | None = Field(default=None, exclude=True)
+    workers: int | None = Field(default=None, gt=0, exclude=True)
     tournament: Benchmark | RoundRobin = Field(exclude=True)
     checkpoint: CheckpointRecord | Input | None = Field(default=None, exclude=True)
     checkpoints: Sequence[CheckpointRecord] = Field(default=(), exclude=True)
     enter: Sequence[Player] = Field(default=(), exclude=True)
-    agents: Agents = Field(default_factory=Agents, exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _synchronous(cls, value: object) -> object:
+        if isinstance(value, dict) and "play_many" in value:
+            raise LauncherError(
+                "EvalJob no longer takes play_many=; pass a synchronous play_batch=",
+                fix=_BATCH_FIX,
+            )
+        if isinstance(value, dict) and "agents" in value:
+            raise LauncherError(
+                "EvalJob no longer takes agents=; load checkpoints inside a synchronous play",
+                fix=_PLAY_FIX,
+            )
+        return value
 
     @field_validator("tournament", mode="before")
     @classmethod
@@ -712,37 +675,17 @@ class EvalJob(Job):
                 f"{self.tournament.name} is a round robin: give it entrants, no checkpoint",
                 fix="enter=(player_a, player_b)",
             )
-        _match_type(self._game(), streaming=self.play_many is not None)
-        players = list(self.enter)
-        if isinstance(self.tournament, Benchmark):
-            players.extend(
-                p
-                for seating in self.tournament.seatings
-                for p in seating.players
-                if isinstance(p, (CheckpointPlayer, Code, Composition))
-            )
-        if (
-            self.agents.load is not None
-            and self.agents.build is None
-            and any(
-                isinstance(p, (Code, Composition)) or isinstance(p, CheckpointPlayer) and p.config
-                for p in players
-            )
-        ):
-            raise LauncherError(
-                "composed and code players need Agents(build=)",
-                fix="Agents(load=load, build=build)",
-            )
+        _match_type(self._game(), batch=self.play_batch is not None)
         return self
 
-    def _game(self) -> Play | PlayMany:
-        if self.play is not None and self.play_many is None:
+    def _game(self) -> Play | PlayBatch:
+        if self.play is not None and self.play_batch is None:
             return self.play
-        if self.play_many is not None and self.play is None:
-            return self.play_many
+        if self.play_batch is not None and self.play is None:
+            return self.play_batch
         raise LauncherError(
-            "give either async def play or async def play_many",
-            fix="set play=play or play_many=play_many once",
+            "give one synchronous eval function",
+            fix="set play=play or play_batch=play_batch once",
         )
 
     def recorded(self) -> TournamentRun:
@@ -810,11 +753,11 @@ class EvalJob(Job):
         spec = Evaluation(
             tournament=bound.model_copy(update={"seated": resolved.seated}),
             experiment=experiment,
-            play=_function(game, repo),
-            streaming=self.play_many is not None,
+            play=_locate_function(game, repo),
+            batch=self.play_batch is not None,
+            workers=self.workers,
             matches=selected,
             files=files,
-            agents=self.agents.plain(repo),
         )
         options["inputs"] = tuple(inputs.values())
         return _job(
@@ -842,7 +785,7 @@ def _options(job: Job) -> JobOptions:
 def evaluation_group(job: Job) -> EvalGroup:
     """Read an eval command, including retained single-tournament launcher records."""
     job = job.plain()
-    if job.config is None or _called(_function(_hold, None)) not in job.command:
+    if job.config is None or _called(_locate_function(_hold, None)) not in job.command:
         raise EtudeError("not_an_evaluation_job", 422)
     return EvalGroup.model_validate_json(job.config)
 
@@ -861,7 +804,7 @@ def _group_key(job: Job, spec: Evaluation) -> str:
         "cleanup_seconds",
         "max_attempts",
     }
-    return job.model_dump_json(include=shared) + spec.agents.model_dump_json()
+    return job.model_dump_json(include=shared) + f":{spec.workers}"
 
 
 def hold_group(
@@ -906,7 +849,6 @@ def hold_group(
                 )
             )
             base = declared.root
-        artifacts = (base if launched else base / experiment) / "artifacts" / "agents"
         plays: list[Playing] = []
         members: list[ExitStack] = []
         for spec in group.evaluations:
@@ -930,9 +872,8 @@ def hold_group(
                 Playing(
                     run=active,
                     play=spec.play,
-                    streaming=spec.streaming,
+                    batch=spec.batch,
                     tournament=spec.definition.name,
-                    agent_loader=spec.agents,
                 )
             )
         report = progress or plays[0].run._report
@@ -941,14 +882,17 @@ def hold_group(
         for each in plays:
             each.run._report = report
         report.write()
-        outcomes = play_together(plays, artifacts=artifacts, checkout=checkout)
+        outcomes = play_together(plays, workers=group.evaluations[0].workers, checkout=checkout)
         for member, outcome in zip(members, outcomes, strict=True):
-            if isinstance(outcome, (EtudeError, RetryRequested)):
-                member.__exit__(type(outcome), outcome, outcome.__traceback__)
-                failures.append(outcome)
-            else:
-                member.close()
-                results.append(outcome)
+            try:
+                if isinstance(outcome, (EtudeError, RetryRequested)):
+                    failures.append(outcome)
+                    member.__exit__(type(outcome), outcome, outcome.__traceback__)
+                else:
+                    member.close()
+                    results.append(outcome)
+            except RetryRequested as error:
+                failures.append(error)
         if failures:
             # Stops determine the group's status. Otherwise, retryable failures take priority.
             raise max(
@@ -1290,7 +1234,7 @@ def _job(
     """The job that calls `function(config)`; `origin` is the author's function it brings."""
     text = _config_text(function, config)
     repo = _repo(origin, options)
-    called = _function(function, repo)
+    called = _locate_function(function, repo)
     sourced: JobOptions = {**options, "repo": None if repo is None else str(repo)}
     if "prepare" not in options and options.get("runtime") is None and repo is not None:
         derived = _uv_preparation(repo, extras)
@@ -1388,45 +1332,3 @@ def _repo(origin: Callable[..., object], options: JobOptions) -> Path | None:
         parts = origin.__module__.split(".")
         return file.parents[len(parts) if file.name == "__init__.py" else len(parts) - 1]
     return file.parent
-
-
-def _function(function: Callable[..., object], repo: Path | None) -> Function:
-    """Name `function` by import path, from where its module sits in `repo`.
-
-    A module installed in this environment is imported by name alone, as in
-    the job's; one in the checkout is imported from the folder its name starts in.
-    """
-    module, name = function.__module__, function.__qualname__
-    if module == "<run_path>" and "<" not in name:
-        # CLI files are executed by runpy. Their top-level functions are still
-        # importable from the source checkout under the actual file's name.
-        where = Path(inspect.getfile(inspect.unwrap(function))).resolve()
-        if repo is not None and where.is_relative_to(repo) and where.stem.isidentifier():
-            return Function(
-                module=where.stem,
-                name=name,
-                path=where.parent.relative_to(repo).as_posix().removesuffix("."),
-            )
-    if module in ("__main__", "<run_path>") or "<" in name:
-        raise LauncherError(
-            f"{name} must be defined at the top of an importable module, so the job can import it",
-            fix="move the function to the top level of an importable Python module",
-            at=function,
-        )
-    file = getattr(sys.modules.get(module), "__file__", None)
-    if repo is None or file is None:
-        return Function(module=module, name=name)
-    where = Path(file).resolve()
-    if where.is_relative_to(Path(sys.prefix).resolve()) or not where.is_relative_to(repo):
-        return Function(module=module, name=name)
-    relative = where.relative_to(repo).parts
-    named = (*module.split("."), "__init__.py") if where.name == "__init__.py" else None
-    expected = named or (*module.split(".")[:-1], module.split(".")[-1] + ".py")
-    if relative[-len(expected) :] != expected:
-        raise LauncherError(
-            f"{module} is at {'/'.join(relative)} in {repo}, where the job cannot import it"
-            f" as {module}",
-            fix=f"make the module importable as {module} from the job's checkout",
-            at=function,
-        )
-    return Function(module=module, name=name, path="/".join(relative[: -len(expected)]))

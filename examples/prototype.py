@@ -3,18 +3,16 @@
 uv run etude run examples/prototype.py
 """
 
-from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from random import Random
 
 from pydantic import BaseModel, Field
 
 from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward, ModelForward
 from etude.eval.match import environment
 from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
 from etude.eval.result import Tables
-from etude.jobs import Agents, EvalJob, ExperimentState, TrainingJob
+from etude.jobs import EvalJob, ExperimentState, TrainingJob
 from etude.report import Curve, Report, Score
 from etude.train.tracking import track
 
@@ -46,35 +44,28 @@ def train(config: Config) -> None:
         run.checkpoint(path)
 
 
-def load(checkpoint: CheckpointRef) -> ModelForward:
-    counts = Counts.model_validate_json(checkpoint.path.read_text())
-    probability = counts.heads / counts.tosses
-
-    def forward(inputs: list[object]) -> list[object]:
-        return [probability for _ in inputs]
-
-    return forward
+_PROBABILITIES: dict[str, float] = {}
 
 
-async def _fair(inputs: list[object], *, rows: int | None = None) -> list[object]:
-    return [0.5 for _ in inputs]
+def _probability(checkpoint: CheckpointRef) -> float:
+    if checkpoint.key not in _PROBABILITIES:
+        counts = Counts.model_validate_json(checkpoint.path.read_text())
+        _PROBABILITIES[checkpoint.key] = counts.heads / counts.tosses
+    return _PROBABILITIES[checkpoint.key]
 
 
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward:
-    if isinstance(player, CheckpointPlayer):
-        return leaves[player.checkpoint.key]
-    if isinstance(player, Code):
-        return _fair
-    raise TypeError(f"unknown player {type(player).__name__}")
-
-
-async def play(match: Match[Rules], agents: Sequence[Forward]) -> Tables:
+def play(match: Match[Rules]) -> Tables:
     # Keep game randomness separate from every player's action stream.
     target = Random(f"{match.seed}:game").random() < match.config.heads
     scores: list[dict[str, bool | int | float | str | None]] = []
-    for seat, agent in enumerate(agents):
-        [probability] = await agent([None])
-        action = Random(f"{match.seed}:player:{seat}").random() < float(str(probability))
+    for seat, player in enumerate(match.players):
+        if isinstance(player, CheckpointPlayer):
+            probability = _probability(player.checkpoint)
+        elif isinstance(player, Code) and player.name == "fair":
+            probability = 0.5
+        else:
+            raise ValueError(f"unsupported player {player.name}")
+        action = Random(f"{match.seed}:player:{seat}").random() < probability
         scores.append({"seat": seat, "won": action == target})
     return {"scores": scores}
 
@@ -113,7 +104,6 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
         EvalJob(
             tournament=PANEL,
             play=play,
-            agents=Agents(load=load, build=build),
             checkpoints=[c for run in state.runs for c in run.checkpoints],
             max_hours=0.01,
             max_usd=Decimal("0.50"),

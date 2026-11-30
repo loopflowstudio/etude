@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import shutil
 from hashlib import sha256
 from pathlib import Path
@@ -54,17 +53,9 @@ def rows(db: duckdb.DuckDBPyConnection) -> dict[str, list[tuple[object, ...]]]:
     }
 
 
-async def recorded(match: Match, agents: list[object]) -> Result:
-    result = await play_with_evidence(match, [])
+def recorded(match: Match) -> Result:
+    result = play_with_evidence(match)
     return Result(tables=result.tables, blobs=result.blobs, execution={"device": "cpu"})
-
-
-def report_uploads(root: Path) -> int:
-    reports = list((root / "cards" / "a" / "artifacts" / "agents").glob("*.json"))
-    games = sum(path.name.startswith("game-") for path in reports)
-    assert 1 <= games <= 3
-    assert games == len(reports)
-    return len(reports)
 
 
 def test_an_eval_run_delivers_each_match_with_packed_blobs(
@@ -74,13 +65,12 @@ def test_an_eval_run_delivers_each_match_with_packed_blobs(
     play_matches(experiment="cards", environment=DUEL, play=recorded,
              matches=deals(pair(tmp_path), 3), run="a", directory=tmp_path / "a",
              storages=[bucket])  # fmt: skip
-    # Three run records, then each match's pack, two tables and index.
-    assert bucket.uploads == 3 + 3 * 4 + report_uploads(tmp_path / "bucket")
-    indices = [key for key in bucket.keys("cards/a/blocks/") if key.endswith("/block.json")]
-    kept = [Block.model_validate_json(bucket.get(index)) for index in indices]
-    assert len(kept) == 3
-    assert all(len(block.matches) == 1 and len(block.blobs) == 2 for block in kept)
-    assert all(record.execution == {"device": "cpu"} for block in kept for record in block.matches)
+    # Three run records, then one pack, two tables and one index.
+    assert bucket.uploads == 3 + 4
+    (index,) = [key for key in bucket.keys("cards/a/blocks/") if key.endswith("/block.json")]
+    kept = Block.model_validate_json(bucket.get(index))
+    assert len(kept.matches) == 3 and len(kept.blobs) == 6
+    assert all(record.execution == {"device": "cpu"} for record in kept.matches)
     # Plain DuckDB reads the delivered tables without Etude.
     games = tmp_path / "bucket" / "cards" / "a" / "blocks" / "*" / "games.parquet"
     assert duckdb.sql(f"select count(*) from read_parquet({quote(games)})").fetchone() == (6,)
@@ -94,9 +84,9 @@ def test_an_eval_run_delivers_each_match_with_packed_blobs(
     db = statsdb("cards", reading)
     # run.json, environment.json, state.json (read once, so the run is marked ended),
     # the index and two tables; not one byte of the pack.
-    assert (reading.listings, reading.requests, reading.ranges) == (1, 3 + 3 * 3, 0)
+    assert (reading.listings, reading.requests, reading.ranges) == (1, 3 + 3, 0)
     assert db.sql("select distinct execution from matches").fetchall() == [('{"device": "cpu"}',)]
-    assert reading.bytes < sum(block.pack.size_bytes for block in kept if block.pack is not None)
+    assert kept.pack is not None and reading.bytes < kept.pack.size_bytes
     assert db.sql("select count(*), count(distinct match) from blobs").fetchone() == (6, 3)
     # Rows name their blobs, and each blob's bytes come back verified.
     named = [digest for (digest,) in db.sql("select evidence_sha256 from games").fetchall()]
@@ -104,7 +94,7 @@ def test_an_eval_run_delivers_each_match_with_packed_blobs(
     assert sorted(found) == sorted(named)
     assert all(sha256(body).hexdigest() == digest for digest, body in found.items())
     # Each pack's adjacent blobs cost one range read.
-    assert reading.ranges == 3
+    assert reading.ranges == 1
     with pytest.raises(EtudeError) as unknown:
         list(read_blobs(db, reading, ["0" * 64]))
     assert unknown.value.code == "blob_unknown"
@@ -128,10 +118,10 @@ def test_blobs_read_from_a_bucket_are_read_once_per_computer(
         named = [digest for (digest,) in db.sql("select sha256 from blobs").fetchall()]
         before = client.requests
         assert len(dict(read_blobs(db, bucket, named))) == 8
-        # Four match packs are read once each, then shared by cache location.
-        assert client.requests == before + 4
+        # All four matches share a pack, read once and kept by cache location.
+        assert client.requests == before + 1
         assert len(dict(read_blobs(db, S3Storage("runs", client=client, cache=cache), named))) == 8
-        assert client.requests == before + 4
+        assert client.requests == before + 1
         db.close()
 
 
@@ -296,7 +286,7 @@ def test_a_long_eval_run_seals_a_block_whenever_its_segment_is_old_enough(
     # Each match is delivered in a block of its own as soon as it is stored.
     indexes = [key for key in bucket.keys("cards/a/blocks/") if key.endswith("/block.json")]
     assert len(indexes) == 3
-    assert bucket.uploads == 3 + 3 * 3 + report_uploads(tmp_path / "bucket")
+    assert bucket.uploads == 3 + 3 * 3
 
 
 WINS = Rollup(
@@ -324,7 +314,7 @@ def test_a_rollup_is_summed_once_per_block_and_a_new_block_adds_only_its_own_tot
     play_matches(experiment="cards", environment=DUEL, play=play, matches=matches[:3], run="a",
              directory=tmp_path / "a", storages=[bucket], rollups=[WINS])  # fmt: skip
     # Each block: two tables, one rollup and its index.
-    assert bucket.uploads == 3 + 3 * 4 + report_uploads(tmp_path / "bucket")
+    assert bucket.uploads == 3 + 3 * 4
     db = statsdb("cards", DirectoryStorage(tmp_path / "bucket"))
     assert totals(db) == from_rows(db) and len(totals(db)) == 4
     db.close()
@@ -342,7 +332,10 @@ def test_a_rollup_is_summed_once_per_block_and_a_new_block_adds_only_its_own_tot
     db.close()
 
 
-def test_a_match_two_blocks_hold_counts_once_in_its_rollup(tmp_path: Path) -> None:
+def test_a_match_two_blocks_hold_counts_once_in_its_rollup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(block, "SEAL_SECONDS", 0.0)
     matches = deals(pair(tmp_path), 3)
     play_matches(experiment="cards", environment=DUEL, play=play, matches=matches[:2], run="a",
              directory=tmp_path, rollups=[WINS])  # fmt: skip
@@ -534,7 +527,7 @@ def test_taking_in_a_block_runs_the_same_statements_however_many_matches_and_blo
             storages=[DirectoryStorage(bucket)],
         ) as active:
             for match in active.matches:
-                active.store(match, asyncio.run(play_with_evidence(match, [])))
+                active.store(match, play_with_evidence(match))
         with monkeypatch.context() as patched:
             patched.setattr(duckdb, "connect", counted)
             db = statsdb("cards", bucket)

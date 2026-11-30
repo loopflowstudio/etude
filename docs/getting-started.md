@@ -28,8 +28,8 @@ example and the command list.
 
 The file defines `training_jobs()` (training config and independent run seeds),
 `eval_jobs(state)` (checkpoint selection and match generator), and `report()`
-(the displayed score). The actual work lives in `train(config)`,
-`play(match, agents)`, `load(checkpoint)` and `build(player, leaves)`.
+(the displayed score). The actual work lives in `train(config)` and
+`play(match)`.
 
 `etude run` trains each stage declared by `training_jobs(state)`, plays
 matches from the saved checkpoints and writes the report. To run the steps
@@ -51,9 +51,10 @@ checkpoint serve different readers. See [training](training.md).
 
 Each eval match is one config, resolved players and one index. Its seed is
 independent of the players, so opponents face the same draws. Your game splits
-that seed into config, engine and player streams. The prototype's `load`
-returns a deterministic list-in/list-out function; `build` supplies the
-baseline. See [evaluation](evaluation.md) for wrappers and model libraries.
+that seed into config, engine and player streams. Inside `play(match)`, the
+prototype reads each checkpoint's local `checkpoint.path` (cached in module
+state) and plays the `Code` baseline directly. See [evaluation](evaluation.md)
+for wrappers, vectorized `play_batch` engines and model libraries.
 
 ## Rent a GPU for the same file
 

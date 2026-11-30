@@ -56,7 +56,6 @@ def test_only_evaluation_composers_import_evaluation() -> None:
         SOURCE / "etude/controller/advance.py",
         SOURCE / "etude/controller/check.py",
         SOURCE / "etude/controller/declarations.py",
-        SOURCE / "etude/controller/import_probe.py",
         SOURCE / "etude/jobs.py",
         SOURCE / "etude/experiment.py",
         SOURCE / "etude/page.py",

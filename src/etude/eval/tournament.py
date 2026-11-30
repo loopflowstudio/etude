@@ -48,6 +48,7 @@ from etude.checkpoints import CheckpointRef, seen_from
 from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
 from etude.eval.match import KIND
+from etude.eval.pool import Terminated
 from etude.eval.query import estimate
 from etude.eval.records import (
     IDENTIFIER,
@@ -72,7 +73,7 @@ from etude.eval.records import (
     resolve_player,
     validate_checkpoints,
 )
-from etude.eval.run import ETUDE_TABLES, EvalRun, Terminated, _Report
+from etude.eval.run import ETUDE_TABLES, EvalRun, _Report
 from etude.eval.schedule import ordered
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations
@@ -244,7 +245,7 @@ def _open_evaluation(
         tuple(rollups),
         experiment=experiment,
         environment=environment,
-        matches=list(ordered(matches)),
+        matches=matches,
         progress=progress,
     )
     try:

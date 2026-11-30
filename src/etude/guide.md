@@ -81,31 +81,29 @@ uv run etude wait
   to publish immutable models for evaluation. Give every launched job a finite
   `max_hours` (and `max_usd` for rentals) and a `smoke=` config for
   `etude smoke`.
-- **Evaluation.** Write `async def play(match, agents) -> Tables` (or an async
-  generator `play_many(matches)` for vectorized engines), never a synchronous
-  `def play`. Game functions, loaders, `build` hooks and player wrapper records
-  must be importable top-level definitions. Put `load(checkpoint)` and heavy
-  model-library imports (such as `torch`) in a separate module from `play` so
-  shared-inference game processes stay light.
-- **Checkpoints and players.** `load(checkpoint: CheckpointRef) -> ModelForward`
-  returns a deterministic list-in/list-out callable. Sampling belongs in game
-  code, seeded from `match.seed`.
+- **Evaluation.** Write a plain synchronous `def play(match: Match[Rules]) -> Tables`
+  (or `def play_batch(matches: Sequence[Match[Rules]], emit: Emit[Rules]) -> None`
+  for vectorized engines), never `async def play`. Eval workers are persistent
+  spawned processes, so `play`, `play_batch` and player wrapper records must be
+  importable top-level definitions. Cache loaded models in module state keyed by
+  `checkpoint.key`, and call `restore(player)` for composed players.
+- **Checkpoints and players.** Every checkpoint leaf in `match.players` arrives
+  with its local `checkpoint.path` staged and verified. Model loading, device
+  selection, batching and sampling (seeded from `match.seed`) belong in your
+  code.
 
 ## Minimal experiment
 
 ```python
-from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from random import Random
 
 from pydantic import BaseModel, Field
 
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward, ModelForward
 from etude.eval.match import environment
 from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
 from etude.eval.result import Tables
-from etude.jobs import Agents, EvalJob, ExperimentState, TrainingJob
+from etude.jobs import EvalJob, ExperimentState, TrainingJob
 from etude.report import Curve, Report, Score
 from etude.train.tracking import track
 
@@ -137,35 +135,28 @@ def train(config: Config) -> None:
         run.checkpoint(path)
 
 
-# Keep heavy model-library imports (e.g. torch) in load's own module, not play's.
-def load(checkpoint: CheckpointRef) -> ModelForward:
-    counts = Counts.model_validate_json(checkpoint.path.read_text())
-    probability = counts.heads / counts.tosses
-
-    def forward(inputs: list[object]) -> list[object]:
-        return [probability for _ in inputs]
-
-    return forward
+_PROBABILITIES: dict[str, float] = {}
 
 
-async def _fair(inputs: list[object], *, rows: int | None = None) -> list[object]:
-    return [0.5 for _ in inputs]
-
-
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward:
-    if isinstance(player, CheckpointPlayer):
-        return leaves[player.checkpoint.key]
+def _probability(player: CheckpointPlayer | Code) -> float:
     if isinstance(player, Code):
-        return _fair
-    raise TypeError(f"unknown player {type(player).__name__}")
+        return 0.5
+    key = player.checkpoint.key
+    probability = _PROBABILITIES.get(key)
+    if probability is None:
+        counts = Counts.model_validate_json(player.checkpoint.path.read_text())
+        probability = counts.heads / counts.tosses
+        _PROBABILITIES[key] = probability
+    return probability
 
 
-async def play(match: Match[Rules], agents: Sequence[Forward]) -> Tables:
+def play(match: Match[Rules]) -> Tables:
     target = Random(f"{match.seed}:game").random() < match.config.heads
     scores: list[dict[str, bool | int | float | str | None]] = []
-    for seat, agent in enumerate(agents):
-        [probability] = await agent([None])
-        guess = Random(f"{match.seed}:player:{seat}").random() < float(str(probability))
+    for seat, player in enumerate(match.players):
+        if not isinstance(player, (CheckpointPlayer, Code)):
+            raise TypeError(f"unknown player {type(player).__name__}")
+        guess = Random(f"{match.seed}:player:{seat}").random() < _probability(player)
         scores.append({"seat": seat, "won": guess == target})
     return {"scores": scores}
 
@@ -205,7 +196,6 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
         EvalJob(
             tournament=PANEL,
             play=play,
-            agents=Agents(load=load, build=build, devices=("cpu",)),
             checkpoints=saved,
             max_hours=0.1,
             max_usd=Decimal("0.50"),

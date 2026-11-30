@@ -649,8 +649,8 @@ Queued attempts placed by `tick` still size their time limits at the machine's
 full hourly rate and can end `over_budget`. See the [three-seed quote
 example](../launcher.md#sharing-a-machine).
 
-A pass's eval jobs are one run and take one slot, whatever their number. A
-free slot on a machine training has rented is room for them, so with
-`--slots 2` evals start beside training without another rental. Each eval
-run using shared GPU inference starts its own agent process: two eval runs
-sharing a machine do not share one. CPU game processes cache forwards directly.
+A group of compatible eval jobs is one run and takes one slot. With
+`--slots 2`, the group can start beside training on its rental. Each group
+has its own pool of eval workers, each with its own model cache. Concurrent
+runs on a machine share its CPUs and accelerators. See
+[worker sizing](../evaluation.md#workers-and-routing).

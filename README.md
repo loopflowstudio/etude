@@ -12,12 +12,15 @@ credentials.
 uv add 'etude-sdk[eval]'                              # Python 3.12, in your project
 uv run etude check experiment.py                      # validate declarations offline
 uv run etude run experiment.py --open                 # train, eval and report locally
-uv add 'etude-sdk[eval,s3]'                           # S3 or R2 delivery for --gpu
+uv add 'etude-sdk[eval,s3]'                            # S3 or R2 delivery for --gpu
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo       # delivery bucket for --gpu
 uv run etude limit set experiment --max-usd 2         # set the experiment spending ceiling
 uv run etude run experiment.py --gpu L4               # same file on a rented GPU
 uv run etude view experiment.py --source "$ETUDE_STORAGE"
 ```
+
+An experiment evaluates with synchronous `play(match)` or
+`play_batch(matches, emit)`.
 
 For a local recipe you can run with `etude run recipe.py`, define only `train(config)`:
 
