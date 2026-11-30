@@ -313,7 +313,6 @@ def advance(
             each.decision.state = "not queued" if reason else None
             each.decision.reason = reason
             each.decision.launched = identity if reason is None else None
-    origin = view_url() if target is not None and not quote else None
     quoted = None
     submitted: tuple[str, ...] = ()
     if planned:
@@ -338,6 +337,11 @@ def advance(
             for decision in decisions:
                 if decision.launched:
                     decision.state = placed[decision.launched]
+    has_links = not quote and (
+        any(address is not None for _, address in lines.values())
+        or any(d.launched is not None for d in decisions)
+    )
+    origin = view_url() if target is not None and has_links else None
     for line, address in lines.values():
         print(line)
         if not quote and address is not None:
