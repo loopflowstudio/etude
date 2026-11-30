@@ -66,9 +66,9 @@ failure recovery requires.
   loopback view) and are registered by exact key, byte length and SHA256; a
   block becomes visible only after the view verifies each object is readable in
   storage (one uncached 1-byte range read). Files flags blocks that are waiting
-  for verification. A view host serving bucket-backed evals needs
-  `etude-sdk[s3]` and read-only bucket credentials (plus `etude-sdk[eval]` to
-  build evaluation reports). The server logs missing SDK support, credentials
+  for verification. A view host serving bucket-backed evals needs read-only
+  bucket credentials (`etude-sdk[hosted]` includes the S3 client) and
+  `etude-sdk[eval]` to build evaluation reports. The server logs missing SDK support, credentials
   and storage outages. The courier publishes eval blocks after bucket delivery
   and retries its closing push for up to 5 seconds within its delivery allowance.
   A remote
