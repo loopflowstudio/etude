@@ -1,4 +1,4 @@
-"""Eval runs end to end: play matches in game processes, resume from storage, query with DuckDB."""
+"""Play matches in eval workers, resume from storage, and query results with DuckDB."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from tests.eval.games import (
     play_text_hits,
     play_unkeyed,
 )
-from tests.eval.playing import play_matches, wait_for_games
+from tests.eval.playing import play_matches
 from tests.eval.stored import stored_inference
 from tests.run.storage import CountedClient, MeasuredStorage
 
@@ -96,14 +96,12 @@ def test_matches_in_the_shared_pool_resume_from_storage_without_replaying(
     progress = [line for line in capsys.readouterr().err.splitlines() if "matches played" in line]
     assert len(progress) == 24
     assert progress[-1].startswith("etude: league-1: 24/24 matches played, ")
-    # Every completed match is sealed and available before the run ends.
-    indices = [key for key in bucket.keys("league/league-1/blocks/") if key.endswith("block.json")]
-    assert len(indices) == 24
-    for index in indices:
-        folder = index.removesuffix("block.json")
-        assert sorted(bucket.keys(folder)) == [
-            folder + name for name in ("block.json", "games.parquet", "plays.parquet")
-        ]
+    # Every completed match is available in one sealed block when the run ends.
+    (index,) = [key for key in bucket.keys("league/league-1/blocks/") if key.endswith("block.json")]
+    folder = index.removesuffix("block.json")
+    assert sorted(bucket.keys(folder)) == [
+        folder + name for name in ("block.json", "games.parquet", "plays.parquet")
+    ]
 
     shutil.rmtree(tmp_path / "local")
     measured = MeasuredStorage(bucket)
@@ -112,8 +110,8 @@ def test_matches_in_the_shared_pool_resume_from_storage_without_replaying(
         run="league-1", directory=tmp_path / "local", storages=[measured],
     )  # fmt: skip
     assert (again.played, again.skipped) == (0, 24)
-    # One listing and one index read for each completed match.
-    assert (measured.listings, measured.requests) == (1, 24)
+    # One listing and one block index read to skip every completed match.
+    assert (measured.listings, measured.requests) == (1, 1)
 
     db = statsdb("league", bucket)
     assert db.sql("select count(*) from plays").fetchone() == (24 * 4 * 2,)
@@ -185,7 +183,7 @@ def test_a_row_without_seat_or_group_is_refused_and_nothing_of_its_match_is_stor
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
     players = roster(tmp_path)
     with pytest.raises(EtudeError) as refused:
         play_matches(
@@ -526,9 +524,8 @@ def test_a_launched_eval_run_reports_its_tally_a_few_times_not_once_per_match(
 def test_a_launched_eval_run_that_fails_reports_what_it_played_and_what_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
-    monkeypatch.setattr("etude.eval.resources.memory_bytes", lambda: 2 * 1024**3)
-    wait_for_games(monkeypatch, processes=2)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.memory_bytes", lambda: 2 * 1024**3)
     outputs = tmp_path / "outputs"
     outputs.mkdir()
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))

@@ -270,50 +270,26 @@ author's module.
 
 Experiment files import sibling game and loading modules by their top-level
 names; the declaration reader adds the file's directory to the import path.
-Game functions are importable top-level functions, including fixtures: the game
-pool imports their defining module and cannot inherit a parent closure.
+Play functions are importable top-level functions, including fixtures. Eval
+workers import their defining module in a fresh interpreter.
 
-Eval vocabulary: `load(checkpoint)` returns a deterministic callable from a list
-of inputs to a list of outputs. `Agents` declares it and an optional game-side
-`build(player, leaves)`, whose return value belongs to the author and is never
-called by Etude. Games await `Forward`; pre-collated inputs declare their row
-count. `play` is an async match function. `play_many` is an async generator
-that takes matches for free slots and yields each outcome with its match object.
-Sampling belongs in game code, seeded from `match.seed`. Player
-wrappers are frozen author records; checkpoint leaves share loading and batches.
-The shared agent process or each checkpoint-capable direct game process holds
-checkpoint forwards. Game processes build wrappers and play. Say neither
-"server", "worker" nor "policy" for any of these ("policy" is reserved for policy keys).
-Etude sets the model-library thread environment before importing the checkpoint
-loading module. Direct game processes load through the same cache/eviction owner
-as shared inference and report failures to the parent even when play catches
-them. Loaders must honor their inference budget when configuring the library.
-Game processes that call shared inference keep one thread each.
-`Agents.devices` declares loader capabilities in hardware terms (default
-`("cuda", "metal")`). Derive shared or direct inference from that declaration,
-detected hardware and the number of checkpoint game processes. Probe without
-importing the loader or its framework. The loader owns placement and GPU memory.
-Shared inference leaves a core for the agent process when possible and caps
-checkpoint game processes at `max_batch`. Pending matches and remaining host
-memory bound the total process count. Dedicated code-only game processes get
-an equal share of CPUs across planned game processes, with one thread minimum.
-Both play modes cap each checkpoint process's share at `max_batch` matches.
-Code-only `play` runs one match per process. On CPU, checkpoint `play_many`
-sizes for one process per `max_batch` matches, rounded up. On an accelerator
-it sizes for one process per `min(4, max_batch)` matches, rounded up. Both play
-modes size their targets and grants from their tournament's share of pending
-and held matches across processes, rounded up and reduced by what they hold.
-Grants start after game setup. Empty processes share pending matches and
-receive at least one for a positive request while work remains and grants are
-open. A stream at its share can receive an empty grant and ask again after
-finishing a held match. A final grant closes requests while held matches
-finish. Mixed groups use one placement, and direct checkpoint memory is sized
-from the processes that can load checkpoints.
-Cap merged forwards at `max_batch`. Split oversized requests with one
-input per row and preserve their reply order. Opaque oversized inputs run
-alone. An absent or undeclared accelerator plays direct. Skip the probe for
-CPU-only loaders and plays without a loader or checkpoints. Log the mode,
-reason and sizing once per group.
+In evaluation, `play(match)` returns one outcome. `play_batch(matches, emit)`
+emits each outcome with its match. Both are synchronous and run in persistent
+eval workers. Game code owns checkpoint loading, model caches, inference and
+sampling seeded from `match.seed`. Player wrappers are frozen author records
+decoded with `restore(player)`. Etude stages verified checkpoint paths and
+sets `ETUDE_EVAL_*`, private scratch and thread limits before any author
+imports. The `ETUDE_WORKER_*` prefix belongs to the launcher.
+
+The pool sizes lanes from pending matches and detected hardware, with host
+memory capping the hardware default. Probe without importing model libraries
+and skip probing for code-only work. Log the device, sizing reason, buckets
+and matches once per lane. A bucket shares its function, play mode, environment
+and checkpoint set. Each assignment has distinct match keys. The router plans
+which buckets to share once per lane and prefers warm checkpoints on eligible
+eval workers. The parent alone stores outcomes as they arrive. On a crash,
+keep emitted outcomes, make unfinished assignments retryable and release the
+crashed worker's buckets. See [Evaluation](docs/evaluation.md#workers-and-routing).
 
 Launcher vocabulary: Machine owns acquisition and provider facts; Rental owns
 only a paid window, keyed by its machine; RunAttempt is the allocation on any

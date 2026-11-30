@@ -1,14 +1,15 @@
-"""Arithmetic player trees for composition and batching fixtures."""
+"""Arithmetic players with an author-owned checkpoint cache."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from hashlib import sha256
 from pathlib import Path
 
 from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward, ModelForward
-from etude.eval.records import CheckpointPlayer, Match, Seat, checkpoint_player
-from etude.eval.result import Tables
+from etude.eval.records import CheckpointPlayer, Config, Match, Seat, checkpoint_player, restore
+from etude.eval.result import Emit, Tables
 from etude.records import ArtifactRef, Record
+
+_WEIGHTS: dict[str, int] = {}
 
 
 class Shift(Record):
@@ -16,34 +17,41 @@ class Shift(Record):
     amount: int = 1
 
 
-class Shifted:
-    def __init__(self, over: Forward, amount: int) -> None:
-        self.over = over
-        self.amount = amount
-
-    async def __call__(self, inputs: list[object], *, rows: int | None = None) -> list[object]:
-        return [int(str(value)) + self.amount for value in await self.over(inputs, rows=rows)]
-
-
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward:
+def _score(player: object, games: int) -> int:
     if isinstance(player, CheckpointPlayer):
-        return leaves[player.checkpoint.key]
+        ref = player.checkpoint
+        if ref.key == "broken":
+            raise ValueError("fixture loading error")
+        if ref.key not in _WEIGHTS:
+            _WEIGHTS[ref.key] = int(ref.path.read_text())
+            print(f"fixture loaded {ref.key}", flush=True)
+        return games + _WEIGHTS[ref.key]
     if isinstance(player, Shift):
-        return Shifted(build(player.over, leaves), player.amount)
+        return _score(player.over, games) + player.amount
     raise TypeError(f"unknown player {type(player).__name__}")
 
 
-async def play(match: Match, agents: Sequence[Forward]) -> Tables:
+def play(match: Match) -> Tables:
     return {
         "scores": [
-            {"seat": seat, "score": int(str((await agents[seat]([match.games]))[0]))}
-            for seat in range(len(match.players))
+            {"seat": seat, "score": _score(restore(player), match.games)}
+            for seat, player in enumerate(match.players)
         ]
     }
 
 
+def play_batch(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
+    for match in matches:
+        try:
+            tables = play(match)
+        except ValueError as error:
+            emit(match, error)
+        else:
+            emit(match, tables)
+
+
 def checkpoint(name: str) -> CheckpointPlayer:
-    path = Path(__file__).parents[2] / "examples/agent.txt"
+    path = Path(__file__).with_name("weights.txt")
     data = path.read_bytes()
     return checkpoint_player(
         CheckpointRef(
@@ -53,15 +61,3 @@ def checkpoint(name: str) -> CheckpointPlayer:
             ),
         )
     )
-
-
-class Adder:
-    def __init__(self, bias: int) -> None:
-        self.bias = bias
-
-    def __call__(self, inputs: list[object]) -> list[object]:
-        return [int(str(item)) + self.bias for item in inputs]
-
-
-def load(checkpoint: CheckpointRef) -> ModelForward:
-    return Adder(int(checkpoint.path.read_text()))

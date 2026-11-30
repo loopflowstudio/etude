@@ -265,62 +265,49 @@ toward a break, or `not in these matches` drawn as a line end, is a defect.
 To compare with main, `git archive main | tar -x -C DIR`, copy the lab and point
 its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
 
-## Etude: evaluation recovery and placement
+## Etude: evaluation recovery and routing
 
-Copy `examples/{agents.py,agent_game.py,agent_models.py,agent.txt}` into another
-committed lab (`vectorized.py` also needs `vector_game.py` and `vector_models.py`) to exercise wrappers and shared checkpoint leaves. Keep one
-`config={"lane": name}` per seating and indexed matches. Increasing `games`
-keeps the completed prefix; changing config or base seed changes match keys.
+Run `uv run python examples/vectorized.py` twice under a fresh `ETUDE_HOME`: the
+first prints `etude: eval: 2 workers on metal for PANEL (default), 3 buckets,
+96 matches`, three `loaded` lines and `played=96 skipped=0`; the second
+`played=0 skipped=96`. `ETUDE_EVAL_WORKERS=1` shows `(ETUDE_EVAL_WORKERS)`.
 
-- Run `uv run etude eval agents.py` twice; the second pass plays nothing.
-  Query `statsdb` from `etude.eval.query` for matches, players, seats and scores.
-- In separate fresh labs, raise `RuntimeError` or `RetryRequested` (from
-  `etude.errors`) in the checkpoint loader. Ordinary failures require
-  `--retry-failed`; transient failures retry on the next pass. Fail every
-  undelivered match using that leaf across tournaments, even when play catches
-  the error. Preserve successes delivered before the failure and unrelated
-  results. Use controlled ordering, not a timing race, to check both cases.
-- Interrupt eval after a progress line, then rerun with the same home and
-  source. Only unfinished matches should play. Relocate retained checkpoint
-  bytes and update their locators while preserving keys, digests and lengths;
-  bare and composed players retain their keys and delivered results.
-- For explicit manual match lists, use `evaluating` from
-  `etude.eval.tournament`: `with evaluating(environment, experiment=...,
-  matches=matches) as run: run.play(play, agents=Agents(...))`. Put execution
-  under `if __name__ == "__main__":`; play, load and build are importable
-  module-level functions. Use `async def play(match, agents)` or the streaming
-  form `run.play_many(play_many, agents=...)` with an async generator.
-  Set `index` to vary the computed `match.seed` or use `config={"i": n}`
-  to vary the game configuration. Outside a launch each `evaluating` call
-  opens a new run; pass `resume=True, run=NAME` to continue one.
-- Match keys exclude the environment. Give tournaments distinct configs
-  when their seatings coincide and both need to play in one pass.
-- Interrupting `etude eval` with SIGINT exits 0 with no summary line; the
-  next plain `etude eval` plays only the unfinished matches. Drive it with a
-  Python driver that reads output on a thread and sends SIGINT after N
-  `matches played` lines. A fixed sleep in async `play` finishes every match
-  together (all are in flight at once), so the signal lands after the last;
-  sleep `Random(match.seed).uniform(1, 25)` so results trickle in.
-  Read results with `statsdb(EXPERIMENT).sql(...)`;
-  `matches` has `run, match, state, retry, error`, `scores` has
-  `seat, score, run, match`.
-- Verify zero-copy claims with the game's actual nested payload. For Manabot,
-  run `uv run --no-sync python -I` in its checkout with this branch's `src`
-  first on `sys.path`. Submit a `Prepared` from `prepare(...)` with its row
-  count to a bound `LocalForwardBus` checkpoint. After the reply, check
-  `await bus.close()` for a positive `arrays` count, zero `arrays_copied`
-  and only metadata in `pickled_bytes` for eligible inputs.
+When the plan calls for a downstream smoke and the app still uses a retired
+API, point an integration branch of the app at the Etude revision under test.
+Adapt the affected call site there and run the planned workload. If the app
+will ship the integration, switch its dependency and lockfile to the published
+release before merging that branch.
 
-On arm64 macOS, use enough checkpoint matches to exercise shared Metal inference.
-Check the placement line and `artifacts/agents/batches.json`. Declare
-`devices=("cpu",)` for direct inference. Use bounded fixtures for host capacity,
-cross-tournament batching, multiple leaves, eviction and partial-batch drain.
+For failures, copy the prototype lab, set `seeds=(0, 1, 2)`, `games=48` and
+`play_batch=`, and switch behaviour with an environment variable (workers
+inherit the parent environment, and it leaves the committed source unchanged).
+A job's seeds share its `games` (16 per checkpoint here). Match a bucket with
+`"coin@1" in match.players[0].checkpoint.key`; `str(player)` does not contain it.
 
-For accelerator placement changes, replay the same seeded panel and checkpoint
-under each placement on the target hardware. Verify replay parity and report
-game process count, games/hour and rows per forward together. For staging
-changes, profile collation, host copies, device transfer and output copies
-separately from the throughput run. Rent only within an explicit allowance.
+- Crash: `os._exit(9)` at batch index 2 behind a marker file. Expect exit 1,
+  `etude: eval worker N crashed (exit status 9) in bucket … (…coin@1…)`, 34
+  stored, and the next plain `etude eval` plays exactly 14.
+- `RuntimeError` in the loader escapes `play_batch`: that batch's un-emitted
+  matches fail, a plain rerun reports `16 failed`, `--retry-failed` plays them.
+- `RetryRequested` emitted per match interrupts the whole group; the next
+  plain pass plays the rest.
+- Emitting a match twice raises `emit received an unknown or already-emitted
+  match`; earlier emits stay stored.
+- SIGINT `etude eval` (Python driver, 3 s sleep with 0.2 s per match) exits 0
+  with no summary line (pre-existing on main); the rerun plays only the rest.
+  Count with `statsdb(...).sql("select count(distinct match) from scores")`.
+- A 0.5.0 file (`git show 5d09649:examples/prototype.py`; variants with
+  `async def play`, `play_many=`, `agents=`) fails offline `etude check` with
+  the new signature as `fix:`. For a returning user, train and eval against a
+  `git archive 5d09649` export, then switch the lab's source to this checkout:
+  stored matches are skipped and more `games` plays only the new indices.
+
+For explicit match lists, `with evaluating(environment, experiment=...,
+matches=matches) as run: run.play(play)` or `run.play_batch(play_batch)`
+under `if __name__ == "__main__":`; pass `resume=True, run=NAME` to continue.
+Match keys exclude the environment. Routing and memory sizing are pinned in
+`tests/eval/test_schedule.py` and `tests/eval/test_pool.py`; never create
+resource pressure to check them.
 
 Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for
@@ -511,7 +498,7 @@ only `rentable now` under its ceiling is worth a create. A queued run needs a lo
 `etude wait` from a Python subprocess driver that samples `etude status` and sends SIGINT
 (exit 130), since `wait` keeps waiting while creates are refused. A cancelled eval run reads
 as failed: the next launch needs `--retry-failed`. `etude report FILE --source r2://… --out DIR`.
-On a GPU the job log shows `etude: agents: … N inputs in M batches` for the shared agent process.
+The job log names the pool once: `etude: eval: K workers on DEVICE for …`.
 List pods with `curl -H "Authorization: Bearer $RUNPOD_API_KEY"
 https://api.runpod.io/v2/pods` (`.pods[]`); `rest.runpod.io` does not resolve
 here. Other sessions' `etude-*` pods may be present; touch only your own.

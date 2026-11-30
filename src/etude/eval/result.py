@@ -1,12 +1,13 @@
 """Game results without the parent evaluation process or its storage machinery."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import TypeAliasType
 
-from etude.eval.records import Config, Environment
+from etude.eval.records import Config, Environment, Match, _MatchConfig
 from etude.records import Record
 
-__all__ = ("Tables", "Row", "Value", "Result")
+__all__ = ("Tables", "Row", "Value", "Result", "Emit")
 
 
 type Value = bool | int | float | str | None
@@ -27,6 +28,14 @@ class Result:
     tables: Tables = field(default_factory=dict)
     blobs: Sequence[bytes] = ()
     execution: Config = field(default_factory=dict)
+
+
+# The type statement cannot declare a default parameter in Python 3.12.
+Emit = TypeAliasType(  # noqa: UP040
+    "Emit",
+    Callable[[Match[_MatchConfig], Tables | Result | Exception], None],
+    type_params=(_MatchConfig,),
+)
 
 
 class EvalResult(Record):
