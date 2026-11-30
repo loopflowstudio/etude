@@ -216,6 +216,15 @@ printed by the next plain `etude train experiment.py`. Read
 the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
 
+`etude run` follows the same path. SIGINT prints `continue with etude run …`
+(with the file's own flags) and exits 75; the plain command resumes a stopped
+run. A failure (raise on an `os.environ` switch at update N) prints
+`resume with: etude run … --resume --job coin --seed 0`; a plain re-run then
+exits 1 without retrying. `--until updates=N` needs `--resume`. Give
+`training_jobs` parameters named `seconds`, `json` and `config` to check that
+file flags are not reserved. `etude run FILE --pool local` after no setup
+initializes the home's database and drives the launched path on this Mac.
+
 To check block selection, copy the run folder on every poll while it writes.
 The copies hold level-1 blocks and tails that the final fold replaces with a
 level-2 block. Put the older files beside the finished files in a copy and
