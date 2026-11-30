@@ -34,6 +34,19 @@ progress and accept external policy or experiment submissions under contributor
 namespaces (`users/<handle>/...`) without exposing maintainer launch keys or
 standing control cohorts.
 
+### Fundamental commitments
+
+1. **Bring Your Own Bucket (BYOB).** Canonical bulk artifacts — checkpoints,
+   raw `TABLE.parquet`, and `blobs.zip` — stay in each space's own GCS, S3 or
+   R2 bucket. The server never forces terabytes into Etude-managed storage,
+   avoids cross-cloud bulk copies, and leaves every artifact readable without
+   Etude.
+2. **Same binary hosted or self-hosted.** One server binary and Postgres schema
+   (partitioned by `space_id`, `visibility` and per-space bucket config) powers
+   both multi-tenant hosted Etude (public spaces for open research, private
+   spaces for closed teams) and self-hosted deployments inside a team's own VPC
+   for cloud egress locality, compliance or zero lock-in.
+
 ## Three-tier storage and Parquet/DuckDB layer
 
 Per-laptop bucket scans (`etude view --source r2://...`) and local
@@ -156,6 +169,27 @@ training, block canonical bucket delivery, or delay machine cleanup.
   ad-hoc DuckDB SQL queries over raw `TABLE.parquet`, and (3) optional
   post-run Parquet compaction.
 
+## Custom dashboards: static-bundle applets
+
+Coding agents make domain-specific viewers (game replay browsers, blind A/B
+arenas, model family trees, one-off investigation dashboards) cheap to build,
+without turning the Etude Server into a multi-tenant Python PaaS:
+
+- **Static bundles only.** A custom applet is a versioned static bundle
+  (`dist/` HTML, JS and CSS) uploaded to object storage and indexed in Postgres
+  (`etude app publish`), served in a sandboxed iframe at `/apps/<name>/` or
+  embedded inside an Experiment or Inquiry page. Publishing or rolling back an
+  applet requires no server redeploy and executes no arbitrary Python on the
+  server.
+- **Read-only data API.** Applets inherit the viewer's space authorization and
+  read exclusively through the server's HTTP API: Postgres summaries/charts,
+  single-blob HTTP Range reads from `blobs.zip`, and memory/time-bounded
+  read-only DuckDB SQL over that space's indexed Parquet tables.
+- **External compute stays external.** Interactive features that need live
+  server-side compute (such as live policy inference to play against a bot) run
+  as separate services that call Etude's API rather than inside the Etude
+  Server process.
+
 ## Baseline status and phased roadmap
 
 | Phase | Scope | Status |
@@ -164,5 +198,5 @@ training, block canonical bucket delivery, or delay machine cleanup.
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Stop storing raw `TABLE.parquet` in Postgres `BYTEA`; register R2 keys and blob spans in Postgres; digest `block.json` + `ROLLUP.parquet` incrementally; run server-side DuckDB with bounded cache for ad-hoc SQL, Range-read replays and post-run compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push and `last_progress_at` stall liveness on `AttemptObservation`. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |
-| **Phase 4: Unified research app & community spaces** | Spaces with `public`/`private` visibility, author/agent provenance and `users/<handle>/` namespaces, Inquiry DAG (`refines`), Curated Findings, Recommendation ledger and community policy submissions. | Follow-up task (`etude` / Studio convergence). |
+| **Phase 4: Unified research app & community spaces** | Spaces with `public`/`private` visibility and per-space BYOB bucket config, author/agent provenance and `users/<handle>/` namespaces, Inquiry DAG (`refines`), Curated Findings, Recommendation ledger, community policy submissions and static-bundle plug-in applets over the read-only data API. | Follow-up task (`b7b06c` / Studio convergence). |
 | **Deployment (`manabot`)** | Provision Fly.io + Neon Postgres for the shared Manabot server, configure controller `ETUDE_VIEW_URL`/`ETUDE_VIEW_SECRET`, run `etude view-upgrade`, verify live Colab L4 runs pushing curves and evals, and measure Neon warm/cold latency. | Follow-up task (`manabot`). |
