@@ -36,7 +36,9 @@ def _coin_recipe(*, declared: bool = True) -> str:
     model = PROTOTYPE.with_name("coin_model.py").read_text().partition("\n\n")[2]
     recipe = PROTOTYPE.read_text().replace("from coin_model import Config, Counts, Rules\n\n", "")
     recipe = recipe.replace("import etude\n", f"import etude\n\n{model}")
-    recipe = recipe.replace("games=8,", 'games=4,\n        name="prediction",')
+    recipe = recipe.replace(
+        "return etude.EvalJob(\n", 'return etude.EvalJob(\n        name="prediction",\n'
+    )
     if declared:
         recipe += """
 
