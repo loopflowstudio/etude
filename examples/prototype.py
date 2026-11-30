@@ -1,3 +1,5 @@
+from functools import cache
+from pathlib import Path
 from random import Random
 
 from coin_model import Config, Counts, Rules
@@ -18,22 +20,20 @@ def train(config: Config) -> None:
         run.checkpoint(path)
 
 
-def load(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
-    counts = Counts.model_validate_json(checkpoint.path.read_text())
-    probability = counts.heads / counts.tosses
-    return lambda inputs: [probability] * len(inputs)
+@cache
+def _probability(path: Path) -> float:
+    counts = Counts.model_validate_json(path.read_text())
+    return counts.heads / counts.tosses
 
 
-def fair(inputs: list[object]) -> list[object]:
-    return [0.5] * len(inputs)
-
-
-async def play(match: etude.Match[Rules], agents: list[etude.Forward]) -> etude.Tables:
+def play(match: etude.Match[Rules]) -> etude.Tables:
     target = Random(f"{match.seed}:game").random() < match.config.heads
     scores: list[dict[str, bool | int | float | str | None]] = []
-    for seat, agent in enumerate(agents):
-        probability = float(str(await agent.one(None)))
-        action = Random(f"{match.seed}:player:{seat}").random() < probability
+    for seat, player in enumerate(match.players):
+        p = 0.5
+        if isinstance(player, etude.CheckpointPlayer):
+            p = _probability(player.checkpoint.path)
+        action = Random(f"{match.seed}:player:{seat}").random() < p
         scores.append({"seat": seat, "won": action == target})
     return {"scores": scores}
 
@@ -41,9 +41,8 @@ async def play(match: etude.Match[Rules], agents: list[etude.Forward]) -> etude.
 def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     return etude.EvalJob(
         play=play,
-        agents=etude.Agents(load=load),
         checkpoints=state.checkpoints,
-        vs=etude.Code(name="fair", fn=fair),
+        vs=etude.Code(name="fair"),
         games=8,
         base_seed=42,
         max_hours=0.01,

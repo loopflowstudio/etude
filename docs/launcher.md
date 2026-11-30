@@ -49,8 +49,8 @@ function and validated Pydantic config; do not specify another command. Their
 $ uv run etude check exp.py
 exp.py:12: error: seeds must be nonempty and distinct
   fix: seeds=(1, 2, 3)
-game.py:6: error: play must be an async def function
-  fix: async def play(match: Match[Rules], agents: Sequence[Forward]) -> Tables:
+game.py:6: error: play must be a synchronous function
+  fix: def play(match: Match[Rules]) -> Tables:
 exp.py: 2 errors
 $ echo $?
 1
@@ -81,10 +81,7 @@ and `report()`. In a file without `training_jobs()`, `check` validates a
 config survives a JSON round trip. Both the short `EvalJob(vs=..., games=...)`
 and explicit `tournament=` forms require `max_hours`, even when no
 checkpoints are available yet.
-For eval jobs with an accelerator-capable loader or a `Code(fn=...)` baseline,
-a fresh interpreter imports the game, its optional `build` hook and its
-baseline functions. Run
-`etude check FILE --help` to see the flags defined by `training_jobs()`.
+Run `etude check FILE --help` to see the flags defined by `training_jobs()`.
 Pass those flags after `FILE`.
 A plain file defining only `train(config)` checks as a local recipe
 (`etude train FILE`). A file defining only `report()` checks as a report-only
@@ -99,14 +96,7 @@ file for `etude report FILE`.
   for bucket storage and prices.
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
-  renting refuses them). Heavy game imports produce a warning and keep exit
-  status `0` when the declarations pass. For example, a game module importing
-  `torch` through `models.py` reports:
-
-  ```text
-  models.py:3: warning: game module game: imported torch via models
-    fix: define your game function in a lightweight module and move the import to load's module
-  ```
+  renting refuses them).
 - **JSON and exit codes.** `--format json` prints one JSON object on stdout
   with `file`, `experiment`, `ok`, `issues`, `training`, `evals`, `source`,
   `kind` and `eval_skipped`. `file` keeps the supplied path. Each issue has

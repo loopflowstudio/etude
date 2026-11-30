@@ -11,15 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
-        "Agents Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
-        "Code Composition Environment Estimate EvalJob Experiment ExperimentState Forward ForwardError "
-        "Match MatchScore MatchStream ModelForward Record Report Result RetryRequested RoundRobin "
+        "Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
+        "Code Composition Emit Environment Estimate EvalJob Experiment ExperimentState "
+        "Match MatchScore Record Report Result RetryRequested RoundRobin "
         "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
-        "Until checkpoint_player compare compose continue_from environment statsdb track".split()
+        "Until checkpoint_player compare compose continue_from environment restore statsdb track".split()
     ),
     "etude.controller.inline": ("Experiment", "Arena", "MatchScore"),
     "etude.jobs": tuple(
-        "TrainingJob EvalJob Agents ExperimentState continue_from TrainingRunSummary "
+        "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()
     ),
     "etude.experiment": ("observe",),
@@ -34,14 +34,12 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.stopping": ("Stopped",),
     "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
-    "etude.eval.agents": ("Forward", "ModelForward", "ForwardError"),
-    "etude.eval.game": ("MatchStream",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose Benchmark RoundRobin Seating Seat Earlier "
+        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
         "Fraction At Final Aligned Match Environment Player Rollup".split()
     ),
     "etude.eval.match": ("environment",),
-    "etude.eval.result": tuple("Tables Row Value Result".split()),
+    "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
     "etude.eval.tournament": tuple("evaluating scores ScorePoint Scores".split()),
     "etude.eval.query": tuple("statsdb read_blobs estimate compare Estimate Comparison".split()),
     "etude.report": tuple(

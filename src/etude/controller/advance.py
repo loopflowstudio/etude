@@ -24,9 +24,9 @@ from etude.controller.diagnostics import declaration
 from etude.controller.experiment import ExperimentFile
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
+from etude.eval.pool import Terminated
 from etude.eval.records import digest, find_line_experiments
 from etude.eval.result import EvalResult
-from etude.eval.run import Terminated
 from etude.eval.tournament import StoredRuns, played
 from etude.experiment import TrainingRuns, observe, read_tournament_lines
 from etude.jobs import (

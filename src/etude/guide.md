@@ -52,12 +52,10 @@ uv run etude report experiment.py --open
   `run.checkpoint(...)` to publish immutable models for evaluation. Give every
   launched job a finite `max_hours` (and `max_usd` for rentals) and a `smoke=`
   config for `etude smoke`.
-- **Evaluation.** Write `async def play(match, agents) -> etude.Tables` (or an
-  async generator `play_many(matches)` for vectorized engines), never a
-  synchronous `def play`. Await `agent.one(x)` for a single input or
-  `forward.batch(array)` for a pre-collated array. Use
-  `etude.Code(name=..., fn=...)` for an inline baseline without `build`, and
-  `etude.EvalJob(play=..., agents=..., checkpoints=state.checkpoints, vs=..., games=...)`
+- **Evaluation.** Write a plain synchronous `def play(match: etude.Match[Rules]) -> etude.Tables`
+  (or `def play_batch(matches: Sequence[etude.Match[Rules]], emit: etude.Emit[Rules]) -> None`
+  for vectorized engines), never `async def play`. Use
+  `etude.EvalJob(play=..., checkpoints=state.checkpoints, vs=..., games=...)`
   for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
   to share an environment across evaluations or include the game's source files in its
   identity. When expanding a short job, use `etude.environment(play)` and keep
@@ -65,22 +63,22 @@ uv run etude report experiment.py --open
   matches. Set `etude.Seating(..., config=Rules())` if the short job took its
   defaults from `Match[Rules]`, or pass the config the short job supplied.
   `vs=etude.CheckpointSlot()` creates a `self` seating. Ctrl-C during `etude eval`
-  exits 75 and keeps completed matches.
-  Game functions, loaders, `Code(fn=...)` baselines, `build` hooks and player wrapper records
-  must be importable top-level definitions in a `.py` module. Put
-  `load(checkpoint)` and heavy model-library imports (such as `torch`) in a
-  separate module from `play` so shared-inference game processes stay light.
-- **Checkpoints and players.** `load(checkpoint: etude.CheckpointRef) -> etude.ModelForward`
-  returns a deterministic list-in/list-out callable. Sampling belongs in game
-  code, seeded from `match.seed`. Checkpoints coerce directly wherever a seat
-  is accepted (`vs=`, `arena.score`, `Seating.players`). `run.checkpoint(path)`
-  returns the checkpoint record for immediate use and returns `None` when
-  recording fails in non-strict mode.
+  exits 75 and keeps completed matches. Eval workers are persistent spawned
+  processes, so `play`, `play_batch` and player wrapper records must be
+  importable top-level definitions in a `.py` module. Cache loaded models in
+  module state keyed by `checkpoint.key`, and call `etude.restore(player)` for
+  composed players.
+- **Checkpoints and players.** Every checkpoint leaf in `match.players` arrives
+  with its local `checkpoint.path` staged and verified. Model loading, device
+  selection, batching and sampling (seeded from `match.seed`) belong in your
+  code. Checkpoints coerce directly wherever a seat is accepted (`vs=`,
+  `arena.score`, `Seating.players`). `run.checkpoint(path)` returns the
+  checkpoint record for immediate use and returns `None` when recording fails in
+  non-strict mode.
 
 ## Minimal experiment
 
 ```python
-from collections.abc import Sequence
 from random import Random
 
 from pydantic import BaseModel, Field
@@ -115,27 +113,28 @@ def train(config: Config) -> None:
         run.checkpoint(path)
 
 
-# Keep heavy model-library imports (e.g. torch) in load's own module, not play's.
-def load(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
-    counts = Counts.model_validate_json(checkpoint.path.read_text())
-    probability = counts.heads / counts.tosses
-
-    def forward(inputs: list[object]) -> list[object]:
-        return [probability for _ in inputs]
-
-    return forward
+_PROBABILITIES: dict[str, float] = {}
 
 
-def fair(inputs: list[object]) -> list[object]:
-    return [0.5 for _ in inputs]
+def _probability(player: etude.CheckpointPlayer | etude.Code) -> float:
+    if isinstance(player, etude.Code):
+        return 0.5
+    key = player.checkpoint.key
+    probability = _PROBABILITIES.get(key)
+    if probability is None:
+        counts = Counts.model_validate_json(player.checkpoint.path.read_text())
+        probability = counts.heads / counts.tosses
+        _PROBABILITIES[key] = probability
+    return probability
 
 
-async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
+def play(match: etude.Match[Rules]) -> etude.Tables:
     target = Random(f"{match.seed}:game").random() < match.config.heads
     scores: list[dict[str, bool | int | float | str | None]] = []
-    for seat, agent in enumerate(agents):
-        probability = await agent.one(None)
-        guess = Random(f"{match.seed}:player:{seat}").random() < float(str(probability))
+    for seat, player in enumerate(match.players):
+        if not isinstance(player, (etude.CheckpointPlayer, etude.Code)):
+            raise TypeError(f"unknown player {type(player).__name__}")
+        guess = Random(f"{match.seed}:player:{seat}").random() < _probability(player)
         scores.append({"seat": seat, "won": guess == target})
     return {"scores": scores}
 
@@ -143,9 +142,8 @@ async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> et
 def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     return etude.EvalJob(
         play=play,
-        agents=etude.Agents(load=load, devices=("cpu",)),
         checkpoints=state.checkpoints,
-        vs=etude.Code(name="fair", fn=fair),
+        vs=etude.Code(name="fair"),
         games=8,
         base_seed=42,
         max_hours=0.1,

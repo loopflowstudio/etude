@@ -26,18 +26,16 @@ from etude.controller.declarations import (
     require_training_options,
     with_queued_runs,
 )
-from etude.controller.diagnostics import Issue, declaration
+from etude.controller.diagnostics import Issue, causes, declaration
 from etude.controller.experiment import EvalFunction, declared_report, read_experiment, require_jobs
-from etude.controller.game_imports import check_game_imports
-from etude.controller.import_probe import ImportProbe
 from etude.errors import (
     EtudeError,
     LauncherError,
     SourceLocation,
-    function_location,
 )
 from etude.eval.records import Match, RoundRobin
 from etude.eval.tournament import StoredRuns, played
+from etude.eval.worker import _released_import_fix
 from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import Evaluation, ExperimentState, evaluation_group
 from etude.records import Record
@@ -101,9 +99,13 @@ def check_file(
         if definition.train is None and definition.report is None:
             require_jobs(definition)
     except (EtudeError, LauncherError) as error:
-        return Check(
-            file=file, experiment=name, source=source, issues=(Issue.from_error(error, file),)
-        )
+        issue = Issue.from_error(error, file)
+        if issue.fix is None:
+            for cause in causes(error):
+                if isinstance(cause, ImportError) and (fix := _released_import_fix(cause)):
+                    issue = issue.model_copy(update={"fix": fix})
+                    break
+        return Check(file=file, experiment=name, source=source, issues=(issue,))
 
     issues: list[Issue] = []
     training: list[PlannedRun] = []
@@ -144,14 +146,10 @@ def check_file(
     except (EtudeError, LauncherError) as error:
         issues.append(Issue.from_error(error, file))
 
-    probes: list[ImportProbe] = []
     eval_skipped = False
     if (evaluate := definition.eval) is not None:
         try:
-            for tournament, probe in _plan_evaluations(file, evaluate, state, listing):
-                evals.append(tournament)
-                if probe is not None:
-                    probes.append(probe)
+            evals.extend(_plan_evaluations(file, evaluate, state, listing))
         except EtudeError as error:
             if (
                 definition.training is not None
@@ -167,9 +165,6 @@ def check_file(
         declared_report(definition)
     except (EtudeError, LauncherError) as error:
         issues.append(Issue.from_error(error, file))
-    for issue in check_game_imports(probes):
-        if issue not in issues:
-            issues.append(issue)
     return Check(
         file=file,
         experiment=name,
@@ -184,7 +179,7 @@ def check_file(
 
 def _plan_evaluations(
     file: Path, evaluate: EvalFunction, state: ExperimentState, listing: RunListing | None
-) -> Iterator[tuple[PlannedTournament, ImportProbe | None]]:
+) -> Iterator[PlannedTournament]:
     """Yield each valid schedule even if a later tournament fails to lower."""
     with declaration(file, evaluate):
         jobs = asked(evaluate, state)
@@ -215,18 +210,7 @@ def _plan_evaluations(
             lowered = job.lower(state, matches, lines)
             require_checkout(lowered, evaluate)
             (spec,) = evaluation_group(lowered).evaluations
-            probe = None
-            if spec.code or spec.agents.load is not None and spec.agents.devices != ("cpu",):
-                game = job.play or job.play_many
-                assert game is not None  # A lowered job has one game function.
-                probe = ImportProbe(
-                    checkout=Path(lowered.repo) if lowered.repo else file.resolve().parent,
-                    play=spec.play,
-                    build=spec.agents.build,
-                    code=tuple(spec.code.values()),
-                    location=function_location(game) or SourceLocation(file, 1),
-                )
-            yield _plan_tournament(lowered, spec), probe
+            yield _plan_tournament(lowered, spec)
 
 
 def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:

@@ -47,9 +47,9 @@ from etude.train.records import ParentRun
 from etude.train.tracking import TrainingRun as Run_
 from tests.eval.games import (
     play,
-    play_catching_errors,
     play_failing_deal_one,
     play_interrupted_deal_one,
+    play_no_rows,
 )
 from tests.experiments import authored
 from tests.run.storage import MeasuredStorage
@@ -319,7 +319,7 @@ def test_a_pass_plays_only_what_eval_returns_now(tmp_path: Path) -> None:
 def test_a_failed_match_is_counted_and_not_replayed_unless_asked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
     bucket = DirectoryStorage(tmp_path / "bucket")
     training = trainer(bucket, tmp_path)
     save(training, bucket, tmp_path, range(1, 2))
@@ -373,12 +373,12 @@ def test_a_pass_whose_matches_all_return_no_rows_fails_and_a_retry_replays_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
     bucket = DirectoryStorage(tmp_path / "bucket")
     training = trainer(bucket, tmp_path)
     save(training, bucket, tmp_path, range(1, 2))
     anchor = heuristic(tmp_path)
-    games = {"play": play_catching_errors}
+    games = {"play": play_no_rows}
 
     def eval_(state: ExperimentState) -> Job:
         vs = Seating(name="vs heuristic", players=(HELD, anchor), configs=DEALS, games=2)

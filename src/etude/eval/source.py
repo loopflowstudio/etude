@@ -1,9 +1,8 @@
 """The source files that identify an environment, or version a player's code: `digest_files`.
 
 A file is named by its path below its root, so one file has one name on every
-machine. Inside a git checkout the root is the checkout and directory inputs
-count only tracked files, so caches and scratch output beside the code never
-change an identity. Explicitly named files count even before they are tracked.
+machine. Inside a git checkout the root is the checkout and only tracked files
+count, so caches and scratch output beside the code never change an identity.
 A launched job's source is an extracted commit with no `.git`; there the root
 is `ETUDE_SOURCE_DIR`, which the launcher's worker sets to it (or the working
 directory when unset), and every file below a given path counts.
@@ -73,10 +72,7 @@ def _named(paths: Sequence[Path | str]) -> dict[str, Path]:
         resolved = given.resolve()
         root = _checkout(resolved, source)
         if root is not None:
-            if resolved.is_file():
-                found[resolved.relative_to(root).as_posix()] = resolved
-            else:
-                checkouts.setdefault(root, []).append(resolved)
+            checkouts.setdefault(root, []).append(resolved)
             continue
         files = (
             sorted(p for p in resolved.rglob("*") if p.is_file()) if given.is_dir() else [resolved]

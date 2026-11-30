@@ -157,7 +157,7 @@ def weights(checkpoint: Path) -> bytes:
     return checkpoint.read_bytes()
 
 
-async def play(match: Match, agents: list[object]) -> Tables:
+def play(match: Match) -> Tables:
     # A model's checkpoint is on this machine; the row says how big its weights are.
     sizes = [
         len(weights(seated.checkpoint.path)) if isinstance(seated, CheckpointPlayer) else 0
@@ -514,7 +514,7 @@ def arena(config: ArenaConfig) -> Benchmark:
 
 
 def test_an_evaluation_holds_what_its_tournament_takes() -> None:
-    async def noop(match: Match, agents: list[object]) -> Tables:
+    def noop(match: Match) -> Tables:
         return {}
 
     progress = Benchmark(name="anchors", environment=environment("duel"))

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from etude.call import Function
+from etude.call import _locate_function
 from etude.eval.records import (
     Environment,
     as_config,
@@ -28,5 +28,5 @@ def environment(
 ) -> Environment:
     """Describe where matches play, using a name or a game function's import module."""
     if callable(name):
-        name = Function.named(name).module
+        name = _locate_function(name, None, direct=True).module
     return Environment(name=name, files=digest_files(files), config=as_config(config))

@@ -8,24 +8,24 @@ from pydantic import BaseModel
 
 from etude.errors import EtudeError
 from etude.eval.match import environment
+from etude.eval.pool import Terminated
 from etude.eval.query import statsdb
 from etude.eval.records import Benchmark, Code, Match, Rollup, Seating
 from etude.eval.result import Tables
-from etude.eval.run import Terminated
 from etude.eval.tournament import evaluating
 from etude.records import RunOutcome
 
 
-async def play_until_stopped(match: Match, agents: list[object]) -> Tables:
+def play_until_stopped(match: Match) -> Tables:
     Path(os.environ["ETUDE_STOP_FILE"]).touch()
-    return await finish_match(match, agents)
+    return finish_match(match)
 
 
-async def finish_match(match: Match, agents: list[object]) -> Tables:
+def finish_match(match: Match) -> Tables:
     return {"scores": [{"seat": 0, "score": 1}]}
 
 
-async def score_seven(match: Match, agents: list[object]) -> Tables:
+def score_seven(match: Match) -> Tables:
     return {"scores": [{"seat": 0, "score": 7}]}
 
 
@@ -46,7 +46,7 @@ def test_evaluation_stop_resume_and_refused_attempt_preserve_results(
             ),
         ),
     )
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
     with (
         pytest.raises(Terminated),
         evaluating(tournament, experiment="pilot", run="arena", directory=tmp_path) as active,
@@ -113,7 +113,7 @@ class Deal(BaseModel):
     deal: int
 
 
-async def play_typed(match: Match[Deal], agents: list[object]) -> Tables:
+def play_typed(match: Match[Deal]) -> Tables:
     return {"scores": [{"seat": 0, "score": match.config.deal}]}
 
 

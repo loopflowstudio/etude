@@ -25,16 +25,15 @@ matches. If a declaration fails, it points to the source line and shows a fix
 when one is available. Run `uv run etude guide` for a complete example and the
 command list.
 
-The file imports `etude` and defines `train(config)`, `load(checkpoint)`,
-`fair(inputs)`, `async def play(match, agents)`, and a short `eval_jobs(state)`:
+The file imports `etude` and defines `train(config)`, synchronous `play(match)`,
+and a short `eval_jobs(state)`:
 
 ```python
 def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     return etude.EvalJob(
         play=play,
-        agents=etude.Agents(load=load),
         checkpoints=state.checkpoints,
-        vs=etude.Code(name="fair", fn=fair),
+        vs=etude.Code(name="fair"),
         games=8,
         base_seed=42,
         max_hours=0.01,
@@ -54,11 +53,10 @@ checkpoint serve different readers. See [training](training.md).
 
 Each eval match is one config, resolved players and one index. Its seed is
 independent of the players, so opponents face the same draws. Your game splits
-that seed into config, engine and player streams. `load` returns a deterministic
-list-in/list-out function, `play` awaits `agent.one(None)`, and
-`etude.Code(name="fair", fn=fair)` runs the baseline directly in the game
-process. See [evaluation](evaluation.md) for wrappers, `Agents(build=...)` and
-model libraries.
+that seed into config, engine and player streams. Inside `play(match)`, the
+prototype reads each checkpoint's local `checkpoint.path` (cached in module
+state) and plays the `Code` baseline directly. See [evaluation](evaluation.md)
+for wrappers, vectorized `play_batch` engines and model libraries.
 
 ## Own the loop from Python
 

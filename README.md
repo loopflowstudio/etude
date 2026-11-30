@@ -8,6 +8,7 @@ and resume unfinished work. You own the learning algorithm and game rules.
 uv add 'etude-sdk[eval]'                 # Python 3.12, in your project
 uv run etude check experiment.py         # validate declarations offline
 uv run etude train experiment.py         # your train(config), locally
+uv run etude eval experiment.py          # your play(match) or play_batch(matches, emit), locally
 uv run etude report experiment.py --open
 ```
 

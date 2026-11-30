@@ -3,7 +3,7 @@
 from random import Random
 
 from coin_model import Config, Counts
-from prototype import fair, load, play
+from prototype import play
 from prototype import train as train
 
 import etude
@@ -33,11 +33,10 @@ def main() -> None:
     assert stage2.final is not None
     arena = experiment.arena(
         play=play,
-        agents=etude.Agents(load=load),
         measure=etude.Score(table="scores", value="won"),
         games=64,
     )
-    scored = arena.score(stage2.final, vs=etude.Code(name="fair", fn=fair))
+    scored = arena.score(stage2.final, vs=etude.Code(name="fair"))
     print(
         f"win_rate={scored.value} interval={scored.interval} "
         f"played={scored.played} reused={scored.reused}"

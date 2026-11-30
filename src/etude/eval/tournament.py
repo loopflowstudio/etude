@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -48,8 +48,8 @@ from etude.call import Function
 from etude.checkpoints import CheckpointRef, seen_from
 from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
-from etude.eval.loader import AgentLoader
 from etude.eval.match import KIND
+from etude.eval.pool import Terminated
 from etude.eval.query import estimate
 from etude.eval.records import (
     IDENTIFIER,
@@ -74,7 +74,7 @@ from etude.eval.records import (
     resolve_player,
     validate_checkpoints,
 )
-from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, Terminated, _Report
+from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations
@@ -245,7 +245,7 @@ def _open_evaluation(
         tuple(rollups),
         experiment=experiment,
         environment=environment,
-        matches=list(ordered(matches)),
+        matches=matches,
         assigned=assigned,
         progress=progress,
     )
@@ -269,11 +269,8 @@ def _open_play(
     run: str,
     matches: Sequence[Match],
     play: Function,
-    streaming: bool,
-    agents: AgentLoader,
-    code: dict[str, Function],
+    batch: bool,
     directory: Path,
-    checkpoint_paths: Mapping[str, str] | None = None,
     storages: Sequence[Storage] = (),
     assigned: bool = False,
     progress: _Report | None = None,
@@ -293,15 +290,12 @@ def _open_play(
         yield Playing(
             run=active,
             play=play,
-            streaming=streaming,
+            batch=batch,
             tournament=(
                 definition.tournament.name
                 if isinstance(definition, TournamentRun)
                 else definition.name
             ),
-            agent_loader=agents,
-            code=code,
-            checkpoint_paths=checkpoint_paths or {},
         )
 
 

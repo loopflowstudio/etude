@@ -5,7 +5,7 @@ import runpy
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import cast
@@ -16,8 +16,8 @@ from pydantic import BaseModel
 import etude
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.eval.game import Play
 from etude.eval.tournament import evaluating
+from etude.eval.worker import Play
 from etude.page import Pages
 from etude.records import ArtifactRef, RunRecord
 from etude.storage import DirectoryStorage
@@ -42,32 +42,30 @@ class InterruptRules(BaseModel, frozen=True):
     marker: Path
 
 
-def one(inputs: list[object]) -> list[object]:
-    return [1] * len(inputs)
+def _player_value(player: etude.CheckpointPlayer | etude.Code | etude.Composition) -> int:
+    if isinstance(player, etude.CheckpointPlayer):
+        return int(player.checkpoint.path.read_text())
+    if isinstance(player, etude.Code):
+        return {"one": 1, "zero": 0}[player.name]
+    raise ValueError(f"unsupported player {player.name}")
 
 
-def zero(inputs: list[object]) -> list[object]:
-    return [0] * len(inputs)
-
-
-async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
+def play(match: etude.Match[Rules]) -> etude.Tables:
     if match.config.fail_if_present and Path(match.config.fail_if_present).is_file():
         if match.config.retryable:
             raise etude.RetryRequested("deliberate game error")
         raise ValueError("deliberate game error")
-    left, right = [int(str(await agent.one(None))) for agent in agents]
+    left, right = [_player_value(player) for player in match.players]
     return {"scores": [{"seat": 0, "won": left > right}, {"seat": 1, "won": right > left}]}
 
 
-async def play_group(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
+def play_group(match: etude.Match[Rules]) -> etude.Tables:
     return {"scores": [{"group": "all", "won": 1, "rounds": 4}]}
 
 
-async def play_with_interrupt(
-    match: etude.Match[InterruptRules], agents: Sequence[etude.Forward]
-) -> etude.Tables:
+def play_with_interrupt(match: etude.Match[InterruptRules]) -> etude.Tables:
     _interrupt_once(match.config.marker)
-    return {"scores": [{"seat": 0, "won": int(str(await agents[0].one(None)))}]}
+    return {"scores": [{"seat": 0, "won": _player_value(match.players[0])}]}
 
 
 def _interrupt_once(marker: Path) -> None:
@@ -78,22 +76,9 @@ def _interrupt_once(marker: Path) -> None:
         os.killpg(parent, signal.SIGINT)
 
 
-def unused_loader(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
-    raise AssertionError("a code-only match has no checkpoints to load")
-
-
-def load_value(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
-    value = int(checkpoint.path.read_text())
-
-    def forward(inputs: list[object]) -> list[object]:
-        return [value] * len(inputs)
-
-    return forward
-
-
 MEASURE = etude.Score(table="scores", value="won")
-ONE = etude.Code(name="one", fn=one)
-ZERO = etude.Code(name="zero", fn=zero)
+ONE = etude.Code(name="one")
+ZERO = etude.Code(name="zero")
 
 
 def test_experiment_trains_in_process_and_reuses_finished_runs(tmp_path: Path) -> None:
@@ -142,9 +127,7 @@ def train_selfplay(config: TrainingConfig) -> None:
         model.write_text(str(config.value))
         saved = run.checkpoint(model)
         assert saved is not None and saved.path == model
-        arena = etude.Experiment(run.experiment).arena(
-            play=play, agents=etude.Agents(load=load_value), games=2, measure=MEASURE
-        )
+        arena = etude.Experiment(run.experiment).arena(play=play, games=2, measure=MEASURE)
         assert arena.score(saved, vs=ONE) == etude.MatchScore(
             value=1, interval=(1, 1), matches=2, played=2, reused=0
         )
@@ -159,9 +142,7 @@ def test_checkpoints_are_promoted_in_training_and_reused_between_stages(
     measured = MeasuredStorage(DirectoryStorage(root))
     monkeypatch.setattr(experiment, "_storage", measured)
     monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
-    arena = experiment.arena(
-        play=play, agents=etude.Agents(load=load_value), games=2, measure=MEASURE
-    )
+    arena = experiment.arena(play=play, games=2, measure=MEASURE)
     reused = etude.MatchScore(value=1, interval=(1, 1), matches=2, played=0, reused=2)
 
     first = experiment.train(train_selfplay, TrainingConfig(), job="stage1")
@@ -203,22 +184,21 @@ def test_a_short_eval_graduates_to_explicit_seating_and_reuses_matches(
     experiment.train(train, TrainingConfig())
     file = tmp_path / "graduation.py"
     declarations = """\
-from collections.abc import Sequence
-
 import etude
-from tests.test_inline import ONE, Rules, load_value
+from tests.test_inline import ONE, Rules
 
-async def play(match: etude.Match[Rules], agents: Sequence[etude.Forward]) -> etude.Tables:
-    value = int(str(await agents[0].one(None)))
+def play(match: etude.Match[Rules]) -> etude.Tables:
+    player = match.players[0]
+    assert isinstance(player, etude.CheckpointPlayer)
+    value = int(player.checkpoint.path.read_text())
     return {"scores": [{"seat": 0, "won": value == 2}]}
 
 def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
-    agents = etude.Agents(load=load_value)
 """
     file.write_text(
         declarations
         + """\
-    return etude.EvalJob(play=play, agents=agents, checkpoints=state.checkpoints,
+    return etude.EvalJob(play=play, checkpoints=state.checkpoints,
                          vs=ONE, games=2, repo=None)
 """
     )
@@ -226,9 +206,7 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     assert "2 played" in capsys.readouterr().out
     script_play = cast(Play, runpy.run_path(str(file), run_name="__main__")["play"])
     candidate = experiment.state().checkpoints[0]
-    arena = experiment.arena(
-        play=script_play, agents=etude.Agents(load=load_value), games=2, measure=MEASURE
-    )
+    arena = experiment.arena(play=script_play, games=2, measure=MEASURE)
     assert arena.score(candidate, vs=ONE) == etude.MatchScore(
         value=1, interval=(1, 1), matches=2, played=0, reused=2
     )
@@ -236,7 +214,7 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     seating = etude.Seating(name="one", players=(etude.CheckpointSlot(), ONE), games={games}{config})
     benchmark = etude.Benchmark(name="graduation", environment=etude.environment(play),
                                 seatings=(seating,))
-    return etude.EvalJob(play=play, agents=agents, checkpoints=state.checkpoints,
+    return etude.EvalJob(play=play, checkpoints=state.checkpoints,
                          tournament=benchmark, repo=None)
 """
     file.write_text(declarations + explicit.format(games=2, config=""))
@@ -359,29 +337,40 @@ def test_ctrl_c_during_arena_score_recovers_on_an_unedited_rerun(tmp_path: Path,
     script = tmp_path / "recipe.py"
     script.write_text(
         """
+import os
+import signal
 import sys
 from multiprocessing import active_children
 from pathlib import Path
 
 import etude
-from etude.eval import resources
+from etude.eval import pool
 from tests.test_inline import (
-    InterruptRules, MEASURE, ONE, ZERO, TrainingConfig, _interrupt_once, play_with_interrupt
+    InterruptRules, MEASURE, ONE, ZERO, TrainingConfig, play_with_interrupt
 )
 
 
-if __name__ == "__mp_main__" and sys.argv[2] == "startup":
-    _interrupt_once(Path(sys.argv[1]) / "interrupt-sent")
-
-
 def main() -> None:
-    resources.available_cpus = lambda: 1
     root = Path(sys.argv[1])
+    mode = sys.argv[2]
+    marker = root / "interrupt-sent"
+    if mode == "startup":
+        spawn = pool._spawn
+
+        def interrupt_on_spawn(*args: object, **kwargs: object) -> object:
+            child = spawn(*args, **kwargs)
+            if not marker.exists():
+                marker.touch()
+                os.killpg(os.getpid(), signal.SIGINT)
+            return child
+
+        pool._spawn = interrupt_on_spawn  # type: ignore[assignment]
     experiment = etude.Experiment("interrupted", directory=root)
     arena = experiment.arena(
         play=play_with_interrupt,
-        config=InterruptRules(marker=root / "interrupt-sent"),
-        games=1 if sys.argv[2] == "last-match" else 2,
+        workers=1,
+        config=InterruptRules(marker=marker),
+        games=1 if mode == "last-match" else 2,
         measure=MEASURE,
     )
 
@@ -394,7 +383,7 @@ def main() -> None:
             score()
 
     try:
-        if sys.argv[2] == "during-training":
+        if mode == "during-training":
             experiment.train(train, TrainingConfig())
         else:
             score()
@@ -462,7 +451,6 @@ from pathlib import Path
 import sys
 import etude
 from etude.cli import main
-from etude.eval import resources
 from tests.test_inline import InterruptRules, ONE, ZERO, play_with_interrupt
 
 def eval_jobs(state):
@@ -471,10 +459,9 @@ def eval_jobs(state):
     benchmark = etude.Benchmark(name="interrupt",
                                 environment=etude.environment(play_with_interrupt),
                                 seatings=(seating,))
-    return etude.EvalJob(play=play_with_interrupt, tournament=benchmark, repo=None)
+    return etude.EvalJob(play=play_with_interrupt, tournament=benchmark, workers=1, repo=None)
 
 if __name__ == "__main__":
-    resources.available_cpus = lambda: 1
     status = main(["eval", __file__, "--source", sys.argv[1]])
     assert not active_children()
     raise SystemExit(status)
@@ -536,17 +523,6 @@ def test_arena_checks_checkpoint_contents_before_reusing_a_match_key(
     with pytest.raises(EtudeError, match="checkpoint_key_conflict"):
         experiment.arena(play=play, games=1, measure=MEASURE).score(ONE, vs=opponents)
     assert not experiment.state().eval_runs
-
-
-def test_arena_refuses_a_missing_code_forward_before_opening_a_run(tmp_path: Path) -> None:
-    experiment = etude.Experiment("guarded", directory=tmp_path / "runs")
-    arena = experiment.arena(
-        play=play, agents=etude.Agents(load=unused_loader), games=1, measure=MEASURE
-    )
-    with pytest.raises(LauncherError, match="code player 'zero' needs fn= or Agents"):
-        arena.score(ONE, vs=etude.Code(name="zero"))
-    assert not experiment.directory.exists()
-    assert arena.score(ONE, vs=ZERO).played == 1
 
 
 def test_arena_names_available_score_tables_and_reuses_the_results(tmp_path: Path) -> None:
@@ -630,12 +606,9 @@ def test_arena_reuses_tournament_matches_and_only_scores_the_requested_seat(
     record = RunRecord.model_validate_json(eval_file.read_bytes())
     assert record.job is record.job_name is record.start is None
     assert record.seed is None
-    game_reports = set((tmp_path / "pairs" / "artifacts" / "agents").glob("game-*.json"))
-    assert len(game_reports) == 1
     assert arena.score(ONE, vs=ONE) == etude.MatchScore(
         value=0, interval=None, matches=1, played=0, reused=1
     )
-    assert set((tmp_path / "pairs" / "artifacts" / "agents").glob("game-*.json")) == game_reports
     assert measured.listed == ["", ""]
     with experiment.db() as db:
         assert db.sql("select count(*) from schedule").fetchone() == (1,)
@@ -681,7 +654,7 @@ def test_arena_accepts_a_per_call_measure_for_group_rows(tmp_path: Path) -> None
 
 def test_arena_refuses_a_notebook_cell_before_playing(tmp_path: Path) -> None:
     namespace: dict[str, object] = {"__name__": "__main__"}
-    exec(compile("async def play(match, agents): pass", "<ipython-input-1>", "exec"), namespace)
+    exec(compile("def play(match): pass", "<ipython-input-1>", "exec"), namespace)
     experiment = etude.Experiment("notebook", directory=tmp_path)
     with pytest.raises(LauncherError, match="defined at the top of an importable module") as raised:
         experiment.arena(play=cast(Play, namespace["play"]), measure=MEASURE, games=1)

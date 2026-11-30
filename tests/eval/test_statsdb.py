@@ -8,7 +8,6 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import duckdb
@@ -26,6 +25,7 @@ from etude.eval.query import compare, statsdb
 from etude.eval.records import Benchmark, CheckpointPlayer, Code, Match, Rollup, Seating
 from etude.eval.result import Tables
 from etude.eval.tournament import evaluating, played, scores
+from etude.eval.worker import Play
 from etude.jobs import EvalGroup, Evaluation, hold_group
 from etude.records import ArtifactRef
 from etude.storage import DirectoryStorage
@@ -168,7 +168,7 @@ def test_a_match_counts_once_from_the_latest_block_holding_it(tmp_path: Path) ->
         assert held("cards", bucket) == (1, 2, 2 * 2 * 2)
 
 
-async def broken(match: Match, agents: list[object]) -> Tables:
+def broken(match: Match) -> Tables:
     raise RuntimeError("engine crashed")
 
 
@@ -180,9 +180,9 @@ def test_a_failed_match_retried_counts_once_as_done(tmp_path: Path) -> None:
         play_matches(experiment="cards", environment=DUEL, play=broken, matches=matches, run="a",
                  directory=tmp_path / "a", storages=[bucket])  # fmt: skip
     db = statsdb("cards", bucket)
-    assert db.sql("select state, error from matches").fetchall() == [
-        ("failed", "RuntimeError: engine crashed")
-    ]
+    [(state, error)] = db.sql("select state, error from matches").fetchall()
+    assert state == "failed"
+    assert error.splitlines()[0] == "RuntimeError: engine crashed"
     db.close()
     play_matches(experiment="cards", environment=DUEL, play=play, matches=matches, run="a",
              directory=tmp_path / "a", storages=[bucket])  # fmt: skip
@@ -260,7 +260,7 @@ def _as_published(folder: Path) -> None:
         )
 
 
-def _published(tmp_path: Path, play: Callable[..., Awaitable[Tables]]) -> tuple[Path, Path]:
+def _published(tmp_path: Path, play: Play) -> tuple[Path, Path]:
     """Run `a` played as blocks (`now`), and the same run as published etude-sdk stored it, converted."""
     players = pair(tmp_path)
     now = tmp_path / "now"

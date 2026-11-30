@@ -6,16 +6,21 @@ See docs/hanabi.md. The SDK and its offline tests never import OpenSpiel.
 
 from __future__ import annotations
 
-import asyncio
 import random
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 import pyspiel
 import torch
 from pydantic import BaseModel, Field
 
-import etude
+from etude.eval.match import environment
+from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
+from etude.eval.result import Tables
+from etude.jobs import EvalJob, ExperimentState
+from etude.train.tracking import track
 
 
 class Rules(BaseModel, frozen=True):
@@ -39,7 +44,7 @@ class Counts(BaseModel):
     transitions: int = 0
 
 
-class EvalConfig(BaseModel):
+class ArenaConfig(BaseModel):
     base_seed: int = 101
     games: int = Field(default=2, ge=1)
 
@@ -59,9 +64,9 @@ def _policy(game: pyspiel.Game) -> torch.nn.Linear:
     return torch.nn.Linear(game.observation_tensor_shape()[0], game.num_distinct_actions())
 
 
-async def _episode(
+def _episode(
     game: pyspiel.Game,
-    policies: Sequence[Callable[[torch.Tensor], Awaitable[torch.Tensor]] | None],
+    policies: Sequence[torch.nn.Linear | None],
     *,
     seed: int,
     learn: bool = False,
@@ -88,7 +93,7 @@ async def _episode(
             action = chance.choice(legal)
         else:
             observation = torch.tensor(state.observation_tensor(player), dtype=torch.float32)
-            logits = await policy(observation)
+            logits = policy(observation)
             mask = torch.full_like(logits, -torch.inf)
             mask[legal] = 0
             distribution = torch.distributions.Categorical(logits=logits + mask)
@@ -111,19 +116,13 @@ async def _episode(
 def train(config: Config) -> None:
     torch.set_num_threads(1)
     game = _game()
-    with etude.track(config=config) as run, asyncio.Runner() as loop:
+    with track(config=config) as run:
         torch.manual_seed(run.seed)
         policy = _policy(game)
-
-        async def forward(observation: torch.Tensor) -> torch.Tensor:
-            return policy(observation)
-
         optimizer = torch.optim.Adam(policy.parameters(), lr=config.lr)
         counts = run.resume(policy=policy, optimizer=optimizer, extra=Counts())
         for update in run.steps("updates", to=config.updates, save_every=1):
-            episode = loop.run(
-                _episode(game, (forward, forward), seed=run.seed + update, learn=True)
-            )
+            episode = _episode(game, (policy, policy), seed=run.seed + update, learn=True)
             if episode.loss is None:
                 raise RuntimeError("Hanabi ended without a policy decision")
             optimizer.zero_grad()
@@ -144,22 +143,22 @@ def train(config: Config) -> None:
         run.checkpoint(policy=policy)
 
 
-def benchmark(config: EvalConfig) -> etude.Benchmark:
+def arena(config: ArenaConfig) -> Benchmark:
     # Environment config fixes the public game rules; no game is run or read here.
-    return etude.Benchmark(
+    return Benchmark(
         name="Hanabi team",
-        environment=etude.environment("tiny-hanabi", config=RULES),
+        environment=environment("tiny-hanabi", config=RULES),
         seatings=(
-            etude.Seating(
+            Seating(
                 name="self-play",
-                players=(etude.CheckpointSlot(), etude.CheckpointSlot()),
+                players=(CheckpointSlot(), CheckpointSlot()),
                 config={},
                 base_seed=config.base_seed,
                 games=config.games,
             ),
-            etude.Seating(
+            Seating(
                 name="random teammate",
-                players=(etude.CheckpointSlot(), etude.Code(name="random")),
+                players=(CheckpointSlot(), Code(name="random")),
                 config={},
                 base_seed=config.base_seed,
                 games=config.games,
@@ -168,53 +167,36 @@ def benchmark(config: EvalConfig) -> etude.Benchmark:
     )
 
 
-def load(checkpoint: etude.CheckpointRef) -> etude.ModelForward:
-    torch.set_num_threads(1)
+@lru_cache(maxsize=4)
+def _load(path: Path) -> torch.nn.Linear:
     policy = _policy(_game())
-    policy.load_state_dict(
-        torch.load(checkpoint.path / "policy.pt", map_location="cpu", weights_only=True)
-    )
+    policy.load_state_dict(torch.load(path / "policy.pt", map_location="cpu", weights_only=True))
     policy.eval()
-
-    def forward(inputs: list[object]) -> list[object]:
-        with torch.no_grad():
-            return list(policy(torch.tensor(inputs, dtype=torch.float32)).tolist())
-
-    return forward
+    return policy
 
 
-def build(player: object, leaves: Mapping[str, etude.Forward]) -> etude.Forward | None:
-    if isinstance(player, etude.Code):
-        return None  # The game owns its random teammate.
-    if isinstance(player, etude.CheckpointPlayer):
-        return leaves[player.checkpoint.key]
-    raise TypeError(f"unknown player {type(player).__name__}")
-
-
-class Policy:
-    def __init__(self, forward: etude.Forward) -> None:
-        self.forward = forward
-
-    async def __call__(self, observation: torch.Tensor) -> torch.Tensor:
-        return torch.tensor(await self.forward.one(observation.tolist()))
-
-
-async def play(match: etude.Match, agents: Sequence[etude.Forward | None]) -> etude.Tables:
-    torch.set_num_threads(1)
+def play(match: Match) -> Tables:
     game = _game()
-    policies = [Policy(agent) if agent is not None else None for agent in agents]
-    episode = await _episode(game, policies, seed=match.seed)
+    policies: list[torch.nn.Linear | None] = []
+    for player in match.players:
+        if isinstance(player, CheckpointPlayer):
+            policies.append(_load(player.checkpoint.path))
+        elif isinstance(player, Code) and player.name == "random":
+            policies.append(None)
+        else:
+            raise ValueError(f"unsupported player {player.name}")
+    with torch.no_grad():
+        episode = _episode(game, policies, seed=match.seed)
     return {"teams": [{"group": "all", "score": episode.score, "transitions": episode.transitions}]}
 
 
-def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+def eval_jobs(state: ExperimentState) -> EvalJob:
     checkpoints = tuple(
         c for run in state.runs for c in run.checkpoints if c.ordinal == 1 or c == run.final
     )
-    return etude.EvalJob(
-        tournament=benchmark(EvalConfig()),
+    return EvalJob(
+        tournament=arena(ArenaConfig()),
         play=play,
-        agents=etude.Agents(load=load, build=build),
         checkpoints=checkpoints,
         max_hours=0.01,
     )

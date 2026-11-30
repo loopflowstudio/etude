@@ -21,42 +21,35 @@ failure recovery requires.
 - Code and environment source versions are provenance. Change identifying
   config or names when new behavior should be a new scientific condition.
   Keep published checkpoint contents fixed under their keys.
-- Game functions (`play`, `play_many`), loaders, `Code(fn=...)` baselines,
-  build hooks and wrapper records must be importable top-level definitions from
-  a `.py` module (not a notebook cell or file-less `__main__`). Games run in
-  spawned processes.
-  Multiple `async def play` matches share one `asyncio` event loop per game
-  process; blocking the loop without awaiting—including with a slow synchronous
-  `Code(fn=...)` baseline—stalls the other games in that process until the run
-  deadline. Keep synchronous `Code(fn=...)` functions cheap or use `async def`.
-  Checkpoint workloads with a declared,
-  detected CUDA or Metal accelerator and multiple checkpoint game processes
-  use one shared agent process. Other checkpoint workloads use direct inference
-  in the game processes assigned checkpoint work. Your loader must honor the
-  thread environment and owns device selection and GPU memory residency. If a
-  game process crashes during play, queued and in-flight matches are recorded
-  as retryable failures.
-  Tournaments that already finished or failed keep their status.
+- Eval functions (`play`, `play_batch`) and player wrapper records must be
+  importable top-level definitions from a `.py` module (not a notebook cell or
+  file-less `__main__`). Matches run in persistent spawned eval
+  workers; module state persists across batches and tournaments within a lane
+  until the worker exits or is recycled after a batch failure. Your code owns
+  model loading, device placement, accelerator memory residency and batching.
+  Etude sizes default worker counts from hardware, CPUs and host RAM (80%
+  budget, 2 GiB plus checkpoint bytes per checkpoint worker), not GPU memory;
+  override with `workers=N` or `ETUDE_EVAL_WORKERS` when a model needs fewer or
+  more workers. Setting `workers=N` on one `EvalJob` keeps it out of the
+  machine-wide group of jobs that leave `workers=None`.
 - `Experiment` and `Arena` run locally against a directory (`default_root()` or
   `directory=`). `Experiment` cannot launch or queue remote runs; use
   `etude launch` or `etude.launch.client`. Calling `arena.score` inside a local
   `with etude.track()` run writes a separate eval run, but eval runs written
   inside a *launched* remote training job are not delivered by the worker
   courier and are lost when the rented machine terminates.
-- Direct inference isolates loaded models on the inference thread, but a game
-  module that defines `load` (or imports the same stateful module) still shares
-  Python module globals with it inside one interpreter. The in-flight read-only
-  lock covers the `numpy.ndarray` object handed to `forward(...)`, not slices
-  taken earlier from the same buffer or native pointers. In `play`, call-time
-  locking covers `numpy.ndarray` objects immediately while mutable containers
-  (`dict`, `list`, `bytearray`) snapshot when the zero-delay barrier flushes
-  (versus on call in `play_many`).
-- A match must return rows to count as done. In `play`, caught `ForwardError`s
-  still fail the match; in `play_many`, yield `(match, error)` for failed slots
-  or let the error escape to fail held matches. An escaped checkpoint load
-  error leaves healthy pending matches available to other processes.
-  Ordinary game failures need `--retry-failed`. An inference retry leaves
-  unfinished matches eligible for automatic retry even when the game catches it.
+- A match must return rows to count as done. In `play`, an ordinary exception
+  fails that match; in `play_batch`, call `emit(match, error)` to fail one
+  match while finishing the batch. An uncaught exception escaping `play_batch`,
+  returning with un-emitted matches, or passing an unknown or duplicate match
+  to `emit` fails the un-emitted matches in that batch and recycles the worker;
+  later waves of the bucket still run. If a worker crashes (OOM kill,
+  segfault, unexpected exit), already-emitted matches stay stored and only
+  un-emitted matches in its batch are recorded as retryable (`retry=True`).
+  Ordinary game failures need `--retry-failed`. Raising or emitting
+  `RetryRequested` interrupts the group and leaves unfinished matches eligible
+  for automatic retry. Tournaments that already finished or failed keep their
+  status.
 - Logs, status and `etude view` show retained evidence, not live remote probes.
   Reads show freshness. Only explicit waits collect remote facts; expiry of a
   wait does not prove remote work was cancelled.

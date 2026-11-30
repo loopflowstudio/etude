@@ -34,10 +34,10 @@ since, so its matches stay readable and are never counted as played again.
 
 from __future__ import annotations
 
-import inspect
+import importlib
 import json
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from hashlib import sha256
 from itertools import combinations, islice, product
 from math import prod
@@ -60,7 +60,6 @@ from pydantic import (
 )
 from typing_extensions import TypeVar
 
-from etude.call import Function
 from etude.checkpoints import (
     CheckpointId,
     CheckpointRecord,
@@ -79,6 +78,7 @@ __all__ = (
     "checkpoint_player",
     "Composition",
     "compose",
+    "restore",
     "Benchmark",
     "RoundRobin",
     "Seating",
@@ -321,10 +321,6 @@ def _tree_name(value: JsonValue) -> str:
 
 
 def _encode_tree(value: object) -> JsonValue:
-    if isinstance(value, Code) and value.fn is not None:
-        raise LauncherError(
-            "Code(fn=) cannot be composed", fix="build the composed baseline with Agents(build=)"
-        )
     if isinstance(value, (CheckpointPlayer, Code, CheckpointSlot, Composition, *_RELATIVE)):
         return _JSON.validate_python(value.model_dump(mode="json"))
     if isinstance(value, BaseModel):
@@ -347,9 +343,6 @@ def _encode_tree(value: object) -> JsonValue:
     return _JSON.validate_json(TypeAdapter(type(value)).dump_json(value))
 
 
-type CodeForward = Callable[[list[object]], list[object] | Awaitable[list[object]]]
-
-
 class Code(Record):
     """Code that plays, such as a heuristic, by its author's `name`, with its config."""
 
@@ -357,7 +350,6 @@ class Code(Record):
     name: Name
     config: _GivenConfig = {}
     version: Version = Version()
-    fn: CodeForward | None = Field(default=None, exclude=True, repr=False)
 
     if TYPE_CHECKING:
         # What a person writes; the validators below make the stored fields of it.
@@ -368,35 +360,12 @@ class Code(Record):
             source: Sequence[Path | str] = (),
             config: Mapping[str, object] | BaseModel | None = None,
             version: Version = ...,
-            fn: CodeForward | None = None,
         ) -> None: ...
 
     @model_validator(mode="before")
     @classmethod
     def versioned(cls, data: Any) -> Any:
-        data = _versioned(data)
-        if not isinstance(data, dict) or (function := data.get("fn")) is None:
-            return data
-        if data.get("config") is not None:
-            raise LauncherError(
-                "Code(fn=) cannot take config", fix="use Code(config=...) with Agents(build=)"
-            )
-        authored = inspect.unwrap(function)
-        if not inspect.isfunction(authored) or "." in authored.__qualname__:
-            raise LauncherError(
-                "Code(fn=) requires a top-level function",
-                fix="define the baseline with def or async def in an importable .py file",
-            )
-        Function.named(function)
-        return data
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Code):
-            return NotImplemented
-        return (self.name, self.config, self.version) == (other.name, other.config, other.version)
-
-    def __hash__(self) -> int:
-        return hash(self.key)
+        return _versioned(data)
 
     @property
     def key(self) -> str:
@@ -462,6 +431,57 @@ def _player(data: Any) -> Any:
 type Player = Annotated[
     CheckpointPlayer | Code | Composition, Field(discriminator="kind"), BeforeValidator(_player)
 ]
+
+
+_FIELDS: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
+
+
+def _decode(value: JsonValue) -> object:
+    if isinstance(value, list):
+        return [_decode(each) for each in value]
+    if not isinstance(value, dict):
+        return value
+    if value.get("kind") == "mapping":
+        items = _FIELDS.validate_python(value["items"])
+        return {key: _decode(each) for key, each in items.items()}
+    if value.get("kind") == "composition":
+        return _restore(Composition.model_validate(value))
+    if value.get("kind") in ("model", "code"):
+        return _PLAYER.validate_python(value)
+    return {key: _decode(each) for key, each in value.items()}
+
+
+def _restore(value: object) -> object:
+    if isinstance(value, Composition):
+        if value.type == "etude:configured":
+            return value
+        module, name = value.type.split(":", 1)
+        kind: object = importlib.import_module(module)
+        for part in name.split("."):
+            kind = getattr(kind, part)
+        if not isinstance(kind, type) or not issubclass(kind, BaseModel):
+            raise TypeError(f"player type {value.type} must be a Pydantic record")
+        value = kind.model_validate(
+            {key: _decode(each) for key, each in value.fields.items()}, by_name=True
+        )
+    if isinstance(value, BaseModel):
+        # Seat validation lowers nested author records. Restore those after validation,
+        # preserving the author's tuple/container types and field defaults.
+        return value.model_copy(
+            update={key: _restore(getattr(value, key)) for key in type(value).model_fields}
+        )
+    if isinstance(value, tuple):
+        return tuple(_restore(each) for each in value)
+    if isinstance(value, list):
+        return [_restore(each) for each in value]
+    if isinstance(value, dict):
+        return {key: _restore(each) for key, each in value.items()}
+    return value
+
+
+def restore(player: Player) -> object:
+    """Restore a composed author record with its portable player leaves intact."""
+    return _restore(player) if isinstance(player, Composition) else player
 
 
 class Environment(Record):
@@ -1317,19 +1337,6 @@ def as_opponents(vs: Opponent | Sequence[Opponent]) -> tuple[Seat, ...]:
     # A misspelled string player should be diagnosed as one value.
     given = vs if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)) else (vs,)
     return tuple(as_seat(player) for player in given)
-
-
-def code_functions(players: Iterable[Seat], repo: Path | None = None) -> dict[str, Function]:
-    """Keep executable code beside the game, outside portable player records."""
-    found: dict[str, Function] = {}
-    for player in players:
-        if isinstance(player, Code) and player.fn is not None:
-            function = Function.named(player.fn, repo)
-            if found.setdefault(player.key, function) != function:
-                raise LauncherError(
-                    f"{player.key} names two functions", fix="give each baseline a distinct name"
-                )
-    return found
 
 
 def _map_fields(

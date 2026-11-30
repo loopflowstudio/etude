@@ -7,8 +7,6 @@ if TYPE_CHECKING:
     from etude.checkpoints import CheckpointRecord, CheckpointRef
     from etude.controller.inline import Arena, Experiment, MatchScore
     from etude.errors import RetryRequested
-    from etude.eval.agents import Forward, ForwardError, ModelForward
-    from etude.eval.game import MatchStream
     from etude.eval.match import environment
     from etude.eval.query import Estimate, compare, statsdb
     from etude.eval.records import (
@@ -24,10 +22,10 @@ if TYPE_CHECKING:
         Seating,
         checkpoint_player,
         compose,
+        restore,
     )
-    from etude.eval.result import Result, Tables
+    from etude.eval.result import Emit, Result, Tables
     from etude.jobs import (
-        Agents,
         EvalJob,
         ExperimentState,
         TrainingJob,
@@ -41,7 +39,6 @@ if TYPE_CHECKING:
     from etude.train.tracking import track
 
 __all__ = (
-    "Agents",
     "Arena",
     "Benchmark",
     "CheckpointPlayer",
@@ -50,17 +47,14 @@ __all__ = (
     "CheckpointSlot",
     "Code",
     "Composition",
+    "Emit",
     "Environment",
     "Estimate",
     "EvalJob",
     "Experiment",
     "ExperimentState",
-    "Forward",
-    "ForwardError",
     "Match",
     "MatchScore",
-    "MatchStream",
-    "ModelForward",
     "Record",
     "Report",
     "Result",
@@ -79,12 +73,12 @@ __all__ = (
     "compose",
     "continue_from",
     "environment",
+    "restore",
     "statsdb",
     "track",
 )
 
 _EXPORTS = {
-    "Agents": "etude.jobs",
     "Arena": "etude.controller.inline",
     "Benchmark": "etude.eval.records",
     "CheckpointPlayer": "etude.eval.records",
@@ -93,17 +87,14 @@ _EXPORTS = {
     "CheckpointSlot": "etude.eval.records",
     "Code": "etude.eval.records",
     "Composition": "etude.eval.records",
+    "Emit": "etude.eval.result",
     "Environment": "etude.eval.records",
     "Estimate": "etude.eval.query",
     "EvalJob": "etude.jobs",
     "Experiment": "etude.controller.inline",
     "ExperimentState": "etude.jobs",
-    "Forward": "etude.eval.agents",
-    "ForwardError": "etude.eval.agents",
     "Match": "etude.eval.records",
     "MatchScore": "etude.controller.inline",
-    "MatchStream": "etude.eval.game",
-    "ModelForward": "etude.eval.agents",
     "Record": "etude.records",
     "Report": "etude.report",
     "Result": "etude.eval.result",
@@ -122,6 +113,7 @@ _EXPORTS = {
     "compose": "etude.eval.records",
     "continue_from": "etude.jobs",
     "environment": "etude.eval.match",
+    "restore": "etude.eval.records",
     "statsdb": "etude.eval.query",
     "track": "etude.train.tracking",
 }
