@@ -2650,6 +2650,16 @@ def _waiting_for_push() -> str:
     return _observation("run", "waiting", "Waiting for the run to appear in the hosted push feed.")
 
 
+_WAITING_FOR_METRICS = "<p>Waiting for sealed metrics.</p>"
+
+
+def _hosted_run_summary(chart: RunDetail, state: str) -> str:
+    facts = (chart.summary or f"Attempt {chart.attempt_number}", chart.position)
+    return " · ".join(
+        (f'<span class="pill">{escape(state)}</span>', *(escape(f) for f in facts if f))
+    )
+
+
 class _HostedPages:
     """Render a single committed push snapshot with the same routes as the pull view."""
 
@@ -2691,12 +2701,10 @@ class _HostedPages:
             return notice
         evaluation = chart.kind == "evaluation"
         title = ("Evaluation · " if evaluation else "") + escape(address)
-        facts = [chart.summary or f"Attempt {chart.attempt_number}", chart.position]
-        summary = " · ".join(escape(fact) for fact in facts if fact)
         heading = (
             _breadcrumbs(chart.experiment, run=address)
             + f'<header class="head"><h1>{title}</h1></header>'
-            + f'<p><span class="pill">{escape(state)}</span> · {summary}</p>'
+            + f"<p>{_hosted_run_summary(chart, state)}</p>"
         )
         if evaluation:
             heading += _unverified_blocks(chart)
@@ -2711,7 +2719,7 @@ class _HostedPages:
                 chart.payload,
                 heading,
                 _attempt_panel(chart, tab) if tab == "overview" else "",
-                "<p>Waiting for sealed metrics.</p>",
+                _WAITING_FOR_METRICS,
             )
         return _document(address, heading + _attempt_panel(chart, tab))
 
@@ -2784,13 +2792,13 @@ class _HostedPages:
         for row in rows:
             short = row.address.removeprefix(experiment + "/")
             pick = f"/experiments/{quote(experiment)}?run={quote(row.address, safe='@')}&amp;tab="
-            state = escape(row.display_state(now))
+            state = row.display_state(now)
             current = ' aria-current="true"' if row.address == selected else ""
             metric = row.latest if (row.definition, row.order) == panel else None
             freshness = _hosted_freshness(row.received, row.last_progress_at, now)
             body.append(
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
-                f'<small>{escape(row.job or "")}</small></td><td><span class="pill">{state}</span></td>'
+                f'<small>{escape(row.job or "")}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
                 f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td><td>—</td></tr>"
             )
@@ -2798,14 +2806,23 @@ class _HostedPages:
                 found = self.view.detail(selected, tab=tab, observe=observe, mounted=curves)
                 assert found is not None
                 if tab == "curves":
-                    section = _curves_section(found.kind, str(found.revision), found.payload)
+                    generation = str(found.revision)
+                    section = (
+                        _curves_section(found.kind, generation, found.payload)
+                        if found.kind == "evaluation" or found.payload or curves == generation
+                        else _WAITING_FOR_METRICS
+                    )
                 else:
                     section = _attempt_panel(found, tab)
                 if found.kind == "evaluation":
                     section += _unverified_blocks(found)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
-                detail = _run_detail(selected, pick, tab, section, state)
+                detail = _run_detail(
+                    selected, pick, tab, section, _hosted_run_summary(found, state)
+                )
+        if run and selected is None:
+            detail = "<p>The selected run is unavailable in this experiment.</p>"
         return _live_status(_experiment_table(body, detail, "Waiting for the first push."))
 
 

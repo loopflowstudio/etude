@@ -231,16 +231,19 @@ The scope includes the experiment, its `Report.include` experiments and the
 run and checkpoint records needed to resolve relative seats. A saved report
 records the revisions of its inputs. The next visit after any input changes
 builds again and retains the last successful page if that build fails.
+Chart projections have their own revisions, so a panel refresh leaves saved
+reports that include that experiment cached.
 An explicit refresh returns 404 while waiting for run files, 500 on a
 declaration or render error, and 503 when Postgres or registered evaluation
 storage cannot serve the evidence.
 
 Each attempt has one publisher. The session worker publishes from disk for
-directory and SSH work. In bucket sessions the courier starts the publisher
-when it places work. The publisher streams state, console, metadata and
-sealed training metrics from disk. Evaluation blocks and outcomes follow
-successful bucket delivery. The final flush sends the root outcome after
-the files it closes.
+directory and SSH work. In bucket sessions the courier starts bootstrap
+publishers after storing the start receipt and spawning the worker. Each
+publisher waits for its attempt's start marker, including publishers for work
+placed through the inbox. It then streams state, console, metadata and sealed
+training metrics from disk. Evaluation blocks and outcomes follow successful
+bucket delivery. The final flush sends the root outcome after the files it closes.
 
 Ingest projects the receiving run and queues a background refresh for
 siblings with changed panels or unfinished projections. Startup reconciles

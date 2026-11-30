@@ -470,7 +470,7 @@ class Courier:
             (self._home / "finish").touch()  # after any work, so the session runs it first
 
     def start_view(self, attempt: str, run: str) -> None:
-        if view := AttemptPublisher.start(self._home, attempt, run):
+        if view := AttemptPublisher.start(self._home, attempt, run, courier=True):
             self._views[attempt] = view
 
     def _unsent(self, path: Path, run: str, key: str) -> _Upload | None:
@@ -871,8 +871,6 @@ def _serve(
                 courier.initialize_out(work)
         write_log("source fetch", "completed")
         packet.place(home, bootstrap.view_grants)
-        for work in packet.work:
-            courier.start_view(work.attempt, work.run)
         # Persist start intent before user code can run. A lost write reply must not
         # leave running code with no durable evidence that it might have started.
         startup_timeout()
@@ -898,6 +896,8 @@ def _serve(
         write(home / "pid", str(process.pid))
         if owned_setup:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        for work in packet.work:
+            courier.start_view(work.attempt, work.run)
         while process.poll() is None:
             for step in (courier.bring_in, courier.carry_out):
                 try:

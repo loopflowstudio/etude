@@ -302,7 +302,13 @@ class _ReportLines(Exception):
         self.names = names
 
 
-def _lock_run(db: Connection, grant: ViewGrant) -> int:
+@dataclass(frozen=True)
+class _LockedRun:
+    attempt_number: int
+    kind: str | None
+
+
+def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
     """All evidence for an address is ordered by the same row lock."""
     db.execute(
         """INSERT INTO runs(address,experiment,latest_attempt_number)
@@ -310,7 +316,7 @@ def _lock_run(db: Connection, grant: ViewGrant) -> int:
         (grant.run, grant.experiment, grant.attempt_number),
     )
     row = db.execute(
-        "SELECT latest_attempt_number FROM runs WHERE address=%s FOR UPDATE", (grant.run,)
+        "SELECT latest_attempt_number,kind FROM runs WHERE address=%s FOR UPDATE", (grant.run,)
     ).fetchone()
     assert row is not None
     if grant.attempt_number > row[0]:
@@ -319,7 +325,7 @@ def _lock_run(db: Connection, grant: ViewGrant) -> int:
                attempt_state=NULL,machine=NULL,attempt_position=NULL WHERE address=%s""",
             (grant.attempt_number, grant.run),
         )
-    return max(int(row[0]), grant.attempt_number)
+    return _LockedRun(max(int(row[0]), grant.attempt_number), row[1])
 
 
 def _check_member(
@@ -463,7 +469,7 @@ class PostgresView:
             if part
         )
         with self.pool.connection() as db:
-            if number < _lock_run(db, grant):
+            if number < _lock_run(db, grant).attempt_number:
                 raise EtudeError("superseded_attempt", 409)
             accepted = db.execute(
                 """INSERT INTO attempts(address,number,attempt_id,producer_seq,console_position,finished,summary,observation)
@@ -524,8 +530,8 @@ class PostgresView:
         if file.objects:
             self._probe_objects(address, file.objects)
         with self.pool.connection() as db:
-            latest = _lock_run(db, grant)
-            if not immutable(key) and grant.attempt_number < latest:
+            run = _lock_run(db, grant)
+            if not immutable(key) and grant.attempt_number < run.attempt_number:
                 raise EtudeError("superseded_attempt", 409)
             _check_member(db, address, file.member, file.record)
             old = db.execute(
@@ -586,31 +592,33 @@ class PostgresView:
                     block.level if block else None,
                 ),
             )
+            kind = run.kind
             if (record := file.record) and not file.member:
+                kind = record.kind
                 db.execute(
                     "UPDATE runs SET experiment=%s,job=%s,kind=%s WHERE address=%s",
                     (
                         record.experiment or address,
                         record.job_name or record.name,
-                        record.kind,
+                        kind,
                         address,
                     ),
                 )
             # Report freshness includes every file. An eval table, block index
             # or member file cannot change the run's own status projection.
-            affects_eval = not file.member and (
-                key in ("run.json", "outcome.json") or key.startswith("metrics/")
+            projects = not file.member and (
+                kind != "evaluation"
+                or key in ("run.json", "outcome.json")
+                or key.startswith("metrics/")
             )
-            projection = db.execute(
+            db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
-                       projection_rev=CASE WHEN NOT %s AND (%s OR kind IS DISTINCT FROM 'evaluation')
-                                          THEN accepted_rev+1 ELSE projection_rev END,
+                       projection_rev=projection_rev+%s,
                        last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END
-                   WHERE address=%s RETURNING projection_rev=accepted_rev""",
-                (bool(file.member), affects_eval, grant.attempt_number, address),
-            ).fetchone()
-            assert projection is not None
-        if projection[0] and (changed := self._project(address)):
+                   WHERE address=%s""",
+                (int(projects), grant.attempt_number, address),
+            )
+        if projects and (changed := self._project(address)):
             self._queue_projections(*changed)
 
     def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None:
@@ -752,7 +760,7 @@ class PostgresView:
                 # Fence concurrent projections and preserve a new ingest's ownership of its run.
                 with self.pool.connection() as db:
                     row = db.execute(
-                        """UPDATE runs SET accepted_rev=accepted_rev+1,projection_rev=accepted_rev+1
+                        """UPDATE runs SET projection_rev=projection_rev+1
                            WHERE address=%s AND projection_rev=%s RETURNING projection_rev""",
                         (address, revision),
                     ).fetchone()
@@ -792,7 +800,11 @@ class PostgresView:
             report = DEFAULT_REPORT if evaluation else report or self._panels(record.experiment)
             default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
             clock = report.clock or default_clock
-            charts = None if evaluation else run_chart_data(storage, data, report, clock)
+            charts = (
+                run_chart_data(storage, data, report, clock)
+                if not evaluation and data.blocks
+                else None
+            )
             checkpoints = checkpoint_table(data)
             definition = None if evaluation else panel_definition(report)
             headline = charts.headline if charts else None
@@ -829,13 +841,19 @@ class PostgresView:
             )
             if not published.rowcount:
                 return None
-            if charts is not None:
+            if not evaluation:
+                # Keep checkpoints available while the run waits for its first block.
                 db.execute(
                     """
                     INSERT INTO run_charts(address,overview,payload,checkpoints) VALUES (%s,%s,%s,%s)
                     ON CONFLICT(address) DO UPDATE SET overview=excluded.overview,payload=excluded.payload, checkpoints=excluded.checkpoints
                     """,
-                    (address, charts.overview, charts.payload, checkpoints),
+                    (
+                        address,
+                        charts.overview if charts else "",
+                        charts.payload if charts else "",
+                        checkpoints,
+                    ),
                 )
             if definition is not None:
                 return record.experiment, definition
@@ -1018,6 +1036,7 @@ class PostgresSnapshot:
             ).fetchone()
         if row is None:
             return None
+        row["payload"] = row["payload"] or None
         if row["attempt"] is not None:
             row["attempt"] = AttemptObservation.model_validate_json(row["attempt"])
         return RunDetail.model_validate(row)

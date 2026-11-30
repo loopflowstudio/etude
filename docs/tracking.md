@@ -445,11 +445,13 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 | Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. Files flags registered objects awaiting verification. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
-The run page waits for the first push. The worker sends sealed evidence before
-reporting a successful exit. A run reads **finished** once the view has its
-successful outcome file or a successful exit with no delivery pending. A
-failed or stopped outcome recorded by that attempt can refine a successful
-process exit. A bucket-backed run reads **delivering** after a successful
+The run page waits for the first push. A replacement becomes current when its
+attempt starts publishing. The run page and experiment Status show the attempt
+summary while curves wait for the first sealed metrics. The worker sends sealed
+evidence before reporting a successful exit. A run reads **finished** once the
+view has its successful outcome file or a successful exit with no delivery
+pending. A failed or stopped outcome recorded by that attempt can refine a
+successful process exit. A bucket-backed run reads **delivering** after a successful
 exit while the courier uploads its files. The courier keeps sending
 heartbeats and the final console during delivery. The run reads **finished**
 once the view has accepted its closing evidence.
@@ -481,6 +483,8 @@ Projection errors leave the last complete chart visible with the error.
 A push after a change to `report()` renders the pushing run with the new
 panels and queues its siblings for a background refresh. The next successful
 training push after a declaration repair also queues failed siblings.
+Panel refreshes leave cached reports that include the experiment available
+until new evidence arrives or someone refreshes the report.
 
 The view reads training state, curves and reports from Postgres, and reads
 registered evaluation objects from storage using read-only credentials. It

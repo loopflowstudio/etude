@@ -294,7 +294,9 @@ class AttemptPublisher:
     def __init__(
         self,
         evidence: EvidencePublisher,
-        halt: threading.Event | None,
+        *,
+        courier: bool = False,
+        halt: threading.Event | None = None,
     ) -> None:
         self.evidence = evidence
         self.journal = evidence.journal
@@ -302,6 +304,7 @@ class AttemptPublisher:
         self.last: AttemptObservation | None = None
         self.heartbeat = 0.0
         self.sequence = 0
+        self.courier = courier
         self.halt = halt
         self._delivery: Publication | None = None
         self._acknowledged: Publication | None = None
@@ -326,7 +329,7 @@ class AttemptPublisher:
             yield member + "/run.json"
             yield from (member + "/" + key for key in self._run_files(root / member))
         yield from self._run_files(root)
-        if self.halt is not None:
+        if not self.courier:
             for member in members:
                 yield from (member + "/" + key for key in self._local_closing_files(root / member))
             yield from self._local_closing_files(root)
@@ -433,12 +436,18 @@ class AttemptPublisher:
 
     @classmethod
     def start(
-        cls, session: Path, attempt: str, run: str, halt: threading.Event | None = None
+        cls,
+        session: Path,
+        attempt: str,
+        run: str,
+        *,
+        courier: bool = False,
+        halt: threading.Event | None = None,
     ) -> AttemptPublisher | None:
         evidence = EvidencePublisher.open(session, attempt, run)
         if evidence is None:
             return None
-        publisher = cls(evidence, halt)
+        publisher = cls(evidence, courier=courier, halt=halt)
         publisher._thread.start()
         return publisher
 
@@ -460,6 +469,13 @@ class AttemptPublisher:
             self.close()
 
     def run(self) -> None:
+        # A placed attempt may never get a slot. Only the session worker can
+        # start it, and a push would supersede the run's previous attempt.
+        while self.courier and not (self.journal / "run").exists():
+            self._wake.clear()
+            if self._stopping() or self._finish_by is not None:
+                return
+            self._wake.wait(0.25)
         delay = 1
         while not self._stopping():
             self._wake.clear()
@@ -484,7 +500,7 @@ class AttemptPublisher:
     def _publish(self, final: bool) -> tuple[bool, str | None]:
         progress = read_progress(self.journal)
         succeeded = progress.outcome == "succeeded"
-        awaiting_delivery = succeeded and self.halt is None and not final
+        awaiting_delivery = succeeded and self.courier and not final
         failure = None
         if not succeeded or awaiting_delivery:
             try:
@@ -514,7 +530,7 @@ def publish_attempt(
     if (session / "courier-claim").exists():
         yield
         return
-    publisher = AttemptPublisher.start(session, attempt, run, halt)
+    publisher = AttemptPublisher.start(session, attempt, run, halt=halt)
     if publisher is None:
         yield
         return
