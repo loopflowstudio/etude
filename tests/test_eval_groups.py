@@ -29,6 +29,7 @@ from etude.experiment import observe, state_of
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
+from etude.launch.target import ConfiguredTarget
 from etude.page import build as build_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
@@ -92,9 +93,9 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
     decisions = advance(
         Experiment(name="grouped", eval=declare),
         source=DirectoryStorage(tmp_path / "source"),
-        pool="waiting",
-        mode="queue",
-    )
+        target=ConfiguredTarget(pool="waiting"),
+        queued=True,
+    ).tournaments
     records = b.scheduler.runs()
     assert len(records) == 2
     assert decisions[0].launched == decisions[1].launched != decisions[2].launched
@@ -142,10 +143,9 @@ def test_pending_group_queues_during_training_within_budget(
             decisions = advance(
                 definition,
                 source=measured,
-                pool="waiting",
-                rent="l4",
-                mode="queue",
-            )
+                target=ConfiguredTarget(pool="waiting", rent="l4"),
+                queued=True,
+            ).tournaments
         assert (measured.listings, measured.requests) == (1, 10 if history else 2)
         assert all(measured.got.count(key) == 1 for key in measured.got)
         observed = counts.snapshot()
@@ -163,10 +163,9 @@ def test_pending_group_queues_during_training_within_budget(
             again = advance(
                 definition,
                 source=source,
-                pool="waiting",
-                rent="l4",
-                mode="queue",
-            )
+                target=ConfiguredTarget(pool="waiting", rent="l4"),
+                queued=True,
+            ).tournaments
             assert all(d.new == 0 and d.running == 1 and d.launched is None for d in again)
             assert len(b.scheduler.runs()) == 1
 
@@ -196,9 +195,9 @@ def test_pending_group_uses_existing_room_or_one_rental(
         decisions = advance(
             definition,
             source=source,
-            rent="l4",
-            mode="queue" if capacity == "unavailable" else "launch",
-        )
+            target=ConfiguredTarget(rent="l4"),
+            queued=capacity == "unavailable",
+        ).tournaments
         assert decisions[0].launched == decisions[1].launched
         if capacity == "unavailable":
             assert b.service.creates == 0
@@ -209,7 +208,9 @@ def test_pending_group_uses_existing_room_or_one_rental(
         records = b.scheduler.runs()
         assert len([r for r in records if r.experiment == "grouped"]) == 1
         creates = b.service.creates
-        again = advance(definition, source=source, rent="l4", mode="queue")
+        again = advance(
+            definition, source=source, target=ConfiguredTarget(rent="l4"), queued=True
+        ).tournaments
         assert all(d.new == 0 and d.running == 1 and d.launched is None for d in again)
         assert b.scheduler.runs() == records
         assert b.service.creates == creates
@@ -271,13 +272,19 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
         return jobs
 
     definition = Experiment(name="grouped", eval=declare)
-    decisions = advance(definition, source=source, pool="waiting", mode="queue")
+    decisions = advance(
+        definition, source=source, target=ConfiguredTarget(pool="waiting"), queued=True
+    ).tournaments
     if not transient:
         assert all(d.new == 0 and d.failed == 1 for d in decisions)
         assert b.scheduler.runs() == ()
         decisions = advance(
-            definition, source=source, pool="waiting", mode="queue", retry_failed=True
-        )
+            definition,
+            source=source,
+            target=ConfiguredTarget(pool="waiting"),
+            queued=True,
+            retry_failed=True,
+        ).tournaments
     assert all(d.new == 1 and d.state == "queued" for d in decisions)
     (record,) = b.scheduler.runs()
     pending = {
@@ -477,8 +484,11 @@ def test_unknown_durations_rent_instead_of_stranding_new_tournaments(
 
     with open_run(experiment="grouped", run="training", directory=source.root):
         decisions = advance(
-            Experiment(name="grouped", eval=declare), source=source, pool="waiting", mode="queue"
-        )
+            Experiment(name="grouped", eval=declare),
+            source=source,
+            target=ConfiguredTarget(pool="waiting"),
+            queued=True,
+        ).tournaments
         assert decisions[0].launched is not None
         assert len(b.scheduler.runs()) == 1
 
@@ -628,7 +638,9 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     source = DirectoryStorage(default_root())
     definition = read_experiment(repo / "launched_batch.py")
     try:
-        decisions = advance(definition, source=source, pool="local", mode="launch")
+        decisions = advance(
+            definition, source=source, target=ConfiguredTarget(pool="local")
+        ).tournaments
         assert decisions[0].launched == decisions[1].launched
         (status,) = scheduler.wait(str(decisions[0].launched), every=0.05, timeout=30)
         assert status.outcome == "succeeded", job_text(scheduler.logs(refresh=True, run=status.run))
@@ -638,7 +650,9 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
         assert "4 matches" in log
         with statsdb("launched_batch", source.root) as db:
             assert db.sql("select score from scores").fetchall() == [(2,)] * 8
-        again = advance(definition, source=source, pool="local", mode="launch")
+        again = advance(
+            definition, source=source, target=ConfiguredTarget(pool="local")
+        ).tournaments
         assert all(d.new == 0 and d.launched is None for d in again)
         assert len(scheduler.runs(done=True)) == 1
     finally:

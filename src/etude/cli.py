@@ -20,7 +20,7 @@ from typer.exceptions import TyperException
 
 from etude.errors import EtudeError, LauncherError, RetryRequested, sanitize
 from etude.launch import cli as launch_cli
-from etude.launch.commands import Kind, kind
+from etude.launch.commands import Kind, ProviderKind, kind
 from etude.train.cli import checkpoints, sync
 
 app = launch_cli.app
@@ -28,6 +28,9 @@ app = launch_cli.app
 
 ExperimentOption = Annotated[
     str | None, typer.Option(help="experiment label, defaulting to the file stem")
+]
+SourceOption = Annotated[
+    str | None, typer.Option(help="a bucket URI, stored storage name or runs directory")
 ]
 FileHelp = Annotated[
     bool, typer.Option("--help", "-h", help="show these options, then the file's own parameters")
@@ -48,6 +51,17 @@ def _experiment_file(ctx: typer.Context, file: Path | None, help: bool = False) 
     return file
 
 
+def _training_file(ctx: typer.Context, file: Path | None, help: bool) -> Path:
+    file = _experiment_file(ctx, file, help)
+    if help:
+        # File help loads the declaration parser without starting the command.
+        from etude.controller.declarations import show_training_options
+
+        show_training_options(file)
+        raise typer.Exit()
+    return file
+
+
 @app.command(
     "check",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
@@ -63,17 +77,30 @@ def check_experiment(
     help: FileHelp = False,
 ) -> None:
     """Validate an experiment file offline before launching it."""
-    file = _experiment_file(ctx, file, help)
+    file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    if help:
-        from etude.controller.declarations import show_training_options
-
-        show_training_options(file)
-        return
     from etude.controller.check import show_check
 
+    directory = None
+    if source is not None:
+        import shlex
+
+        from etude.controller.source import open_directory
+
+        storage = open_directory(source)
+        if storage is None:
+            command = shlex.join(["etude", "run", str(file), "--gpu", "NAME", "--quote"])
+            raise typer.BadParameter(
+                f"expected a local directory. Use {command} for bucket storage.",
+                param_hint="--source",
+            )
+        if not storage.root.is_dir():
+            raise typer.BadParameter(
+                f"{source}: expected an existing directory", param_hint="--source"
+            )
+        directory = storage.root
     raise typer.Exit(
-        show_check(file, ctx.args, experiment=experiment, source=source, format=format)
+        show_check(file, ctx.args, experiment=experiment, source=directory, format=format)
     )
 
 
@@ -106,19 +133,24 @@ def _guide_commands(group: TyperGroup, prefix: str) -> Iterator[str]:
             yield from _guide_commands(subgroup, path)
 
 
-@app.command("train")
+@app.command(
+    "train",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    add_help_option=False,
+)
 @kind(Kind.wait)
 def train_recipe(
     ctx: typer.Context,
     file: Annotated[
-        Path, typer.Argument(help="a Python file defining train(config) or training_jobs()")
-    ],
+        Path | None, typer.Argument(help="a Python file defining train(config) or training_jobs()")
+    ] = None,
     config: Annotated[
         str | None, typer.Option(help="JSON config fields; omitted on resume keeps stored config")
     ] = None,
     seed: Annotated[int | None, typer.Option(help="the run's seed")] = None,
     job: Annotated[str | None, typer.Option(help="select a job defined in training_jobs()")] = None,
     experiment: ExperimentOption = None,
+    source: Annotated[str | None, typer.Option(help="the local runs directory")] = None,
     resume: Annotated[
         bool, typer.Option(help="resume the selected runs on current source")
     ] = False,
@@ -127,11 +159,12 @@ def train_recipe(
         float | None, typer.Option(help="execution allowance before a saved stop")
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="print a JSON result")] = False,
+    help: FileHelp = False,
 ) -> None:
     """Train a recipe on this computer; 0 finished, 75 stopped, other failed."""
-    file = _experiment_file(ctx, file)
+    file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    from etude.controller.local import train
+    from etude.controller.local import train, training_source
     from etude.spec import Until
 
     target = Until.model_validate(until) if until is not None else None
@@ -146,8 +179,18 @@ def train_recipe(
             until=target,
             seconds=seconds,
             json_output=json_output,
+            given=ctx.args,
+            directory=training_source(source).root if source is not None else None,
         )
     )
+
+
+def _reject_max_usd(file: Path | None, args: Sequence[str]) -> None:
+    # Click can bind an unknown option before FILE to the positional argument.
+    if any(arg.partition("=")[0] == "--max-usd" for arg in (str(file), *args)):
+        raise LauncherError(
+            "experiment spending limits are stored; run `etude limit set EXPERIMENT --max-usd D`"
+        )
 
 
 def _submit(
@@ -166,28 +209,17 @@ def _submit(
     seed: int | None = None,
     until: str | None = None,
     source: str | None = None,
-    watch: float | None = None,
     retry_failed: bool = False,
 ) -> None:
-    # Click can bind an unknown option before FILE to the positional argument.
-    if any(arg.partition("=")[0] == "--max-usd" for arg in (str(file), *ctx.args)):
-        raise LauncherError(
-            "experiment spending limits are stored; run `etude limit set EXPERIMENT --max-usd D`"
-        )
-    file = _experiment_file(ctx, file, help)
-    # File help only needs the declaration parser.
-    if help:
-        from etude.controller.declarations import show_training_options
-
-        show_training_options(file)
-        return
-    import time
-
-    from etude.controller.advance import advance, source_for
+    _reject_max_usd(file, ctx.args)
+    file = _training_file(ctx, file, help)
+    # Entry points load only the command being run.
+    from etude.controller.advance import advance
     from etude.controller.declarations import require_training_options
     from etude.controller.experiment import read_experiment, require_jobs
+    from etude.controller.source import open_source
+    from etude.launch.target import ConfiguredTarget
     from etude.spec import Until
-    from etude.storage import storage_from_uri
 
     definition = read_experiment(file, experiment=experiment)
     require_training_options(ctx.args, definition)
@@ -196,30 +228,26 @@ def _submit(
         raise LauncherError("--until needs --resume")
     if resume and quote:
         raise LauncherError("--resume cannot be combined with --quote")
-    if resume and watch is not None:
-        raise LauncherError("--resume cannot be combined with --watch")
-    storage = storage_from_uri(source_for(pool, rent, source))
+    target = ConfiguredTarget(pool=pool, rent=rent)
+    storage = open_source(source, target=target)
     try:
-        while True:
-            advance(
-                definition,
-                source=storage,
-                pool=pool,
-                rent=rent,
-                mode="queue" if queued else "launch",
-                quote=quote,
-                smoke_file_first=smoke,
-                given=ctx.args,
-                job=job,
-                seed=seed,
-                resume=resume,
-                until=None if until is None else Until.parse(until),
-                retry_failed=retry_failed,
-                scoped=source is None,
-            )
-            if watch is None:
-                break
-            time.sleep(watch)
+        result = advance(
+            definition,
+            source=storage,
+            target=target,
+            queued=queued,
+            quote=quote,
+            smoke_file_first=smoke,
+            given=ctx.args,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=None if until is None else Until.parse(until),
+            retry_failed=retry_failed,
+            scoped=source is None,
+        )
+        if not quote:
+            result.require_eval_delivery()
     except KeyboardInterrupt:
         return
 
@@ -247,11 +275,69 @@ JobOption = Annotated[str | None, typer.Option(help="select a declared job")]
 SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
 UntilOption = Annotated[str | None, typer.Option(help="absolute target for the resumed run")]
-SourceOption = Annotated[str | None, typer.Option(help="where experiment runs are delivered")]
 RetryFailedOption = Annotated[bool, typer.Option(help="retry failed eval matches")]
-WatchOption = Annotated[
-    float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
-]
+
+
+@app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    add_help_option=False,
+)
+@kind(Kind.wait)
+def run_experiment(
+    ctx: typer.Context,
+    file: FileArgument = None,
+    pool: PoolOption = None,
+    rent: RentOption = None,
+    source: SourceOption = None,
+    gpu: Annotated[str | None, typer.Option(help="rent a GPU of this model")] = None,
+    spot: Annotated[bool, typer.Option(help="rent interruptible capacity")] = False,
+    provider: Annotated[
+        ProviderKind | None, typer.Option(help="only consider this rental provider")
+    ] = None,
+    quote: Annotated[
+        bool, typer.Option(help="preview experiment placement and cost without renting")
+    ] = False,
+    experiment: ExperimentOption = None,
+    job: Annotated[str | None, typer.Option(help="select a job with --resume")] = None,
+    seed: Annotated[int | None, typer.Option(help="select a seed with --resume")] = None,
+    resume: Annotated[bool, typer.Option(help="resume interrupted or failed training")] = False,
+    until: UntilOption = None,
+    retry_failed: RetryFailedOption = False,
+    detach: Annotated[bool, typer.Option(help="submit the first pass and exit")] = False,
+    timeout: Annotated[float | None, typer.Option(help="stop waiting after SECONDS")] = None,
+    open_: Annotated[bool, typer.Option("--open", help="show the report in the browser")] = False,
+    help: FileHelp = False,
+) -> None:
+    """Train, evaluate and write the report here or on another machine."""
+    _reject_max_usd(file, ctx.args)
+    file = _training_file(ctx, file, help)
+    # Entry points load only the command being run.
+    from etude.controller.complete import complete
+    from etude.spec import Until
+
+    raise typer.Exit(
+        complete(
+            file,
+            ctx.args,
+            experiment=experiment,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=Until.parse(until) if until is not None else None,
+            pool=pool,
+            rent=rent,
+            source=source,
+            detach=detach,
+            timeout=timeout,
+            open_=open_,
+            retry_failed=retry_failed,
+            gpu=gpu,
+            spot=spot,
+            provider=provider,
+            quote=quote,
+        )
+    )
 
 
 @app.command(
@@ -276,7 +362,6 @@ def launch(
     until: UntilOption = None,
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
-    watch: WatchOption = None,
 ) -> None:
     """Queue a file's runs and get the machines to start them now, or fail and queue nothing."""
     _submit(
@@ -295,7 +380,6 @@ def launch(
         until=until,
         source=source,
         retry_failed=retry_failed,
-        watch=watch,
     )
 
 
@@ -318,7 +402,6 @@ def queue(
     until: UntilOption = None,
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
-    watch: WatchOption = None,
 ) -> None:
     """Add a file's runs to the queue. They start when a machine has room or can be rented."""
     _submit(
@@ -336,7 +419,6 @@ def queue(
         until=until,
         source=source,
         retry_failed=retry_failed,
-        watch=watch,
     )
 
 
@@ -356,7 +438,7 @@ def smoke_experiment(
     source: Annotated[
         str | None,
         typer.Option(
-            help="without --step train: the s3://bucket/prefix or runs directory whose "
+            help="without --step train: the bucket URI, stored storage name or runs directory whose "
             "checkpoints eval and report read; nothing is delivered there"
         ),
     ] = None,
@@ -371,7 +453,7 @@ def smoke_experiment(
 
     from etude.controller.declarations import show_training_options
     from etude.controller.smoke import STEPS, Step, smoke_file
-    from etude.storage import storage_from_uri
+    from etude.controller.source import open_source
 
     steps = step or list(STEPS)
     unknown = sorted(set(steps) - set(STEPS))
@@ -384,7 +466,7 @@ def smoke_experiment(
         file,
         given=ctx.args,
         steps=[cast(Step, each) for each in steps],
-        source=storage_from_uri(source) if source else None,
+        source=open_source(source) if source is not None else None,
         keep=keep,
     )
 
@@ -395,19 +477,17 @@ def view(
     path: Annotated[
         Path | None, typer.Argument(exists=True, readable=True, help="an experiment file or folder")
     ] = None,
-    source: Annotated[
-        str | None,
-        typer.Option(help="a runs directory or bucket URI"),
-    ] = None,
+    source: SourceOption = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
 ) -> None:
     """Serve live run charts and experiment reports from the selected source."""
     # This command alone loads the live index and HTTP server.
-    from etude.storage import default_root, storage_from_uri
+    from etude.controller.source import open_source
     from etude.view import serve
 
-    serve(storage_from_uri(source or default_root()), path, (host, port))
+    storage = open_source(source)
+    serve(storage, path, (host, port))
 
 
 @app.command()
@@ -423,13 +503,7 @@ def report(
     experiment: Annotated[
         str | None, typer.Option(help="override the file’s experiment name")
     ] = None,
-    source: Annotated[
-        str | None,
-        typer.Option(
-            help="a runs directory, s3://bucket/prefix or r2://bucket/prefix, searched at any "
-            "depth; default: where runs are written on this computer"
-        ),
-    ] = None,
+    source: SourceOption = None,
     out: Annotated[
         Path | None,
         typer.Option(
@@ -455,12 +529,12 @@ def report(
     import time
     import webbrowser
 
+    from etude.controller.source import open_source
     from etude.page import Page, Pages, index, render, render_index, target, write
-    from etude.storage import default_root, storage_from_uri
 
     if experiment is not None and path.is_dir():
         raise ValueError("--experiment needs one Python file")
-    storage = storage_from_uri(source or default_root())
+    storage = open_source(source)
     shown: object = None
     pages = Pages(storage)
     try:
@@ -513,14 +587,10 @@ def eval_experiment(
         ),
     ],
     experiment: ExperimentOption = None,
-    source: Annotated[
-        str | None,
-        typer.Option(
-            help="where training and eval runs are: s3://bucket/prefix or a runs directory; "
-            "default: where runs are written on this computer"
-        ),
+    source: SourceOption = None,
+    watch: Annotated[
+        float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
     ] = None,
-    watch: WatchOption = None,
     retry_failed: Annotated[
         bool,
         typer.Option(
@@ -536,11 +606,11 @@ def eval_experiment(
 
     from etude.controller.advance import advance
     from etude.controller.experiment import read_experiment, require_eval
-    from etude.storage import default_root, storage_from_uri
+    from etude.controller.source import open_source
 
     definition = read_experiment(file, experiment=experiment)
     require_eval(definition)
-    storage = storage_from_uri(source or default_root())
+    storage = open_source(source)
     try:
         while True:
             advance(
@@ -548,7 +618,7 @@ def eval_experiment(
                 source=storage,
                 retry_failed=retry_failed,
                 scoped=source is None,
-            )
+            ).require_eval_delivery()
             if watch is None:
                 break
             time.sleep(watch)
@@ -560,14 +630,16 @@ def eval_experiment(
 @kind(Kind.wait)
 def convert_eval(
     run: Annotated[str, typer.Argument(help="the eval run, by name")],
-    source: Annotated[str, typer.Option(help="s3://bucket/prefix or a runs directory")],
+    source: Annotated[
+        str, typer.Option(help="a bucket URI, stored storage name or runs directory")
+    ],
     experiment: ExperimentOption = None,
 ) -> None:
     """Write blocks holding an eval run's per-file records, beside them; nothing is deleted."""
+    from etude.controller.source import open_source
     from etude.eval.convert import convert
-    from etude.storage import storage_from_uri
 
-    done = convert(run, storage_from_uri(source), experiment=experiment)
+    done = convert(run, open_source(source), experiment=experiment)
     print(
         f"{run}: {done.blocks} blocks, {done.matches} matches, {done.blobs} blobs,"
         f" replacing {done.replaced} files"
@@ -578,16 +650,17 @@ def convert_eval(
 @kind(Kind.wait)
 def delete_eval_files(
     run: Annotated[str, typer.Argument(help="the eval run, by name")],
-    source: Annotated[str, typer.Option(help="s3://bucket/prefix or a runs directory")],
+    source: Annotated[
+        str, typer.Option(help="a bucket URI, stored storage name or runs directory")
+    ],
     experiment: ExperimentOption = None,
 ) -> None:
     """Delete an eval run's per-file records that its blocks in SOURCE replace; refuses before."""
+    from etude.controller.source import open_source
     from etude.eval.convert import delete_files
-    from etude.storage import storage_from_uri
 
-    print(
-        f"{run}: deleted {delete_files(run, storage_from_uri(source), experiment=experiment)} files"
-    )
+    removed = delete_files(run, open_source(source), experiment=experiment)
+    print(f"{run}: deleted {removed} files")
 
 
 @app.command("continue")
@@ -598,8 +671,8 @@ def continue_run(
     source: Annotated[
         str | None,
         typer.Option(
-            help="where the parents' tracked folders are: s3://bucket/prefix, or a runs "
-            "directory; default: where runs are written on this computer, else the "
+            help="where the parents' tracked folders are: a bucket URI, stored storage name or "
+            "runs directory; default: where runs are written on this computer, else the "
             "machine that last ran the parent"
         ),
     ] = None,
@@ -624,11 +697,12 @@ def continue_run(
     from contextlib import ExitStack
 
     from etude.carriage import put_back
+    from etude.controller.source import open_source
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
     from etude.run import RunListing
-    from etude.storage import DirectoryStorage, default_root, storage_from_uri
+    from etude.storage import DirectoryStorage
     from etude.view_link import print_view
 
     scheduler = launch_cli.default()
@@ -637,7 +711,7 @@ def continue_run(
     except LauncherError as error:
         raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
     name = parent.id.rsplit("/", 1)[-1]
-    listing = RunListing.read(storage_from_uri(source or default_root()), run=name)
+    listing = RunListing.read(open_source(source), run=name)
     with ExitStack() as relay:
         if source is None and not any(item.file.id == parent.id for item in listing.declarations):
             # A parent on another owned host can supply its own records.
@@ -662,7 +736,7 @@ app.command()(kind(Kind.wait)(checkpoints))
 app.command()(kind(Kind.wait)(sync))
 
 
-_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "smoke", "train", "eval")
+_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
 
 # Commands that run on this computer even when a server is chosen: they read
 # local files or a bucket, run a machine's worker, or submit through the server

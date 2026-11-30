@@ -574,10 +574,6 @@ def test_quote_prints_planned_first_wave_costs_and_rents_nothing(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
@@ -591,7 +587,19 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     )
     counting = Counting(b.store, b.service)
     with counting.record():
-        code = main(["launch", str(path), "--pool", "lab", "--rent", "l4"] + ["--quote"])
+        code = main(
+            [
+                "launch",
+                str(path),
+                "--pool",
+                "lab",
+                "--rent",
+                "l4",
+                "--source",
+                str(tmp_path / "track"),
+                "--quote",
+            ]
+        )
     assert code == 0
     assert counting.snapshot().provider == 1  # one price; nothing created
     output = capsys.readouterr().out
@@ -613,10 +621,6 @@ def test_availability_asks_the_provider_once_and_rents_nothing(
     b.scheduler.rent("l4", hours=1)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
@@ -642,10 +646,6 @@ def test_machines_shows_an_owned_machines_cost_and_expiry(
     b.scheduler.add_pool(Pool(name="lab"))
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )

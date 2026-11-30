@@ -180,12 +180,16 @@ experiment limit stays on `Scheduler` and the CLI. An explicitly constructed
 Launch reads the experiment file and config on the client and runs the
 controller's pass there. The server reserves the requests in `prepare_launch`
 before the client freezes and publishes source and sends the frozen runs
-and one source archive per repository/commit. The server stores archives
-under `ETUDE_HOME/sources` and can launch or continue without a repository
-checkout. A pass reads the experiment's standing from the server. For an
+and one source archive per repository/commit.
+The server stores archives under `ETUDE_HOME/sources` and can launch or
+continue without a repository checkout. A pass reads the experiment's
+standing from the server. For an
 on-demand or a default target, one further read returns the applicable spending
-limit. With a server selected, `--source` locates the stored experiment data.
-Logs stream back over SSH. Fetch copies to the client's chosen directory and
+limit. With a server selected, a bare `--source` name takes one read to
+resolve the server's stored bucket and region before the pass reads standing.
+An explicit path or URI skips that lookup.
+Each attached `etude run` poll reads standings and incremental retained job
+output in one SSH exchange. Fetch copies to the client's chosen directory and
 checks the returned digest before replacing its output.
 A lost SSH reply is an error; launch is not automatically retried.
 
@@ -282,10 +286,13 @@ etude database upgrade
 etude status
 ```
 
-Package installation and database upgrade are separate actions. Reads and ordinary
-library opens never initialize, migrate or select a different database. All
-compatible clients and experiments share `$ETUDE_HOME/launcher.sqlite` (default
-`~/.etude`). Workers and their deadline guardians keep running during an upgrade.
+Package installation and database upgrade are separate actions. Reads never
+create a database. Ordinary opens never migrate or select a different database.
+Commands that add launcher records may initialize an absent `launcher.sqlite`.
+Commands that change existing records open the database directly.
+All compatible clients and experiments share
+`$ETUDE_HOME/launcher.sqlite` (default `~/.etude`). Workers and their deadline
+guardians keep running during an upgrade.
 
 `database status` reads local schema evidence without credentials, network or
 record changes. SQLite provides a consistent snapshot of committed data, including
@@ -479,20 +486,18 @@ ordinals. `etude continue` instead goes further than the
 target or branches from a completed run, making a new run with a parent.
 
 A run that ended unfinished, because it failed, was cancelled, or used up its
-hours, dollars or attempts, is given another attempt by name: `etude launch
-job.py --resume`, or `etude queue job.py --resume` when it should wait for
-capacity. The file is given because the attempt runs its current
+hours, dollars or attempts, is given another attempt with `etude run
+job.py --resume`. Use `etude queue job.py --resume` to record one retry and
+return while it waits for capacity. The attempt runs the file's current
 commit, which is what a fixed bug needs; the attempt records that commit. The
 run keeps its id, seed, config, out and checkpoint ordinals, and the job's
 limits as the file now states them bound the whole run, earlier attempts
 included, so raise `max_hours`, `max_usd` or `max_attempts` there to give it
 more. `--resume --until updates=6400` gives the same run a later target,
 and is how a finished run goes further without becoming a new one. `--resume`
-cannot be combined with `--watch` or `--quote`. A resume
-is refused before anything is rented when the run finished and no later
-target is given, when the file's config or the seed differs from the run's
-(the error names the fields), or while an attempt of the run is still
-allocated. A refusal changes nothing recorded about the run.
+cannot be combined with `--quote`. Admission checks the requested target,
+config, seed and existing allocations before renting. A refusal changes
+nothing recorded about the run.
 
 Run addresses print as `EXPERIMENT/JOB@SEED`, in full; a run stored under a shorter spelling keeps it. Commands accept that address;
 `etude status RUN --experiment EXPERIMENT` and `etude continue --run RUN --experiment
@@ -837,8 +842,9 @@ provisioning and execution, while provisioners and workers remain independent.
   An unsettled rental acquired by the launch retains the reservation even
   after lease expiry. Logs recognize an abandoned launch at expiry and the
   scheduler records its failure on the next tick. The transaction that writes
-  admitted runs replaces the reservation with their commitment. `quote`
-  checks the same limit on a read snapshot.
+  admitted runs replaces the reservation with their commitment. Automatic
+  GPU rentals require a stored ceiling in the reservation transaction.
+  `quote` checks any stored ceiling on a read snapshot.
   `costs.py` holds dollar arithmetic and `placement.py`
   holds placement values; neither owns lifecycle state. `executor.py` composes
   startup (`startup.py`, `ssh.py`) with directory, SSH or bucket journals.
@@ -1056,15 +1062,14 @@ loop's last pass and prints when that was (`last loop: ...`); run `etude wait` o
 | --- | --- | --- | --- |
 | Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `server`, `usage`, `limits` | database only | immediate answer with freshness |
 | Ask | `queue`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `limit set`, `limit unset`, `default`, `machine add`, `provider set`, `storage add` | database only | recorded intent and an id where applicable |
-| Wait | `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
+| Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
 
 Server selection mutations are asks. `worker` and `server run` are waits
 because they deliberately execute long-lived loops; they retain their existing
 lifetime rules. An experiment file's `training_jobs()` and `eval_jobs(state)` are input
 functions, not launcher commands. `queue` stays an ask for a file that takes no state;
-for one whose declarations take `state` it reads the source once before recording
-(and `queue --watch SECONDS` repeats passes until interrupted, refusing
-`--resume` combined with `--watch`). Omitting `--source` on `launch`, `queue` or
+for one whose declarations take `state` it reads the source once before
+recording. `run` repeats passes while attached. Omitting `--source` on `launch`, `queue` or
 `eval` derives the delivery storage and scopes listing to `EXPERIMENT/` and
 `EXPERIMENT@` (plus any extra experiment named by cross-experiment relative
 slots in `eval_jobs`), whereas an explicit `--source` lists its whole prefix. `eval`
@@ -1077,7 +1082,11 @@ directory, and needs no provider key, launcher database or network; `--seconds`
 is its optional limit. `queue --smoke` and
 `launch --smoke` run it first, on this computer. `view` is a wait because it
 reads buckets and serves HTTP until interrupted; it advances nothing, rents
-nothing, never migrates the database and needs no provider key.
+nothing, never migrates the database and needs no provider key. `run` is a wait
+that runs in process on this computer with no target flags (needing no database,
+key, git or network), or observes, probes when renting, advances passes, streams
+retained logs and waits for rented machines to be deleted on `--gpu`, `--rent`
+or `--pool` (bounded by `--timeout`).
 
 The full expectation also gives external work to the scheduler loop, makes asks
 safe to repeat with caller-chosen identities, restricts waits to watching, bounds

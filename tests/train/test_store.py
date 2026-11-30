@@ -545,6 +545,38 @@ def test_s3_reads_use_one_request_and_normalize_missing_objects() -> None:
         assert requests == 4
 
 
+def test_refused_bucket_credentials_are_one_diagnostic_with_a_fix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="etude-keys")
+        storage = S3Storage("etude-keys", client=client)
+        monkeypatch.setattr(client._request_signer, "_credentials", None)
+        with pytest.raises(EtudeError) as missing:
+            storage.versions("experiment/")
+        assert missing.value.code == "storage_credentials_refused"
+        assert "NoCredentialsError" in str(missing.value)
+        assert missing.value.fix is not None
+
+
+def test_incomplete_bucket_credentials_are_reported_before_the_first_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    with pytest.raises(EtudeError) as incomplete:
+        S3Storage("etude-keys", region="us-east-1")
+    assert incomplete.value.code == "storage_credentials_refused"
+    assert "PartialCredentialsError" in str(incomplete.value)
+    assert incomplete.value.fix is not None
+
+
 def test_destination_without_delete_keeps_covered_blocks_readable(tmp_path: Path) -> None:
     bucket = AppendOnlyDirectory(tmp_path / "bucket")
     run = open_run(
@@ -1129,7 +1161,7 @@ def test_placing_a_checkpoint_verifies_and_reuses_its_bytes(
         client = CountedClient(boto3.client("s3", region_name="us-east-1"))
         client.create_bucket(Bucket="runs")
         client.put_object(Bucket="runs", Key="producer/out/weights%?#.pt", Body=body)
-        monkeypatch.setattr("etude.storage._client", lambda provider: client)
+        monkeypatch.setattr("etude.storage._client", lambda provider, *, region: client)
         if uri == "file":
             path = tmp_path / "weights%?#.pt"
             path.write_bytes(body)

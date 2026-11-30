@@ -124,6 +124,7 @@ if TYPE_CHECKING:
 
     from etude.eval.tournament import Played
     from etude.jobs import ExperimentState
+    from etude.launch.records import Standing
 
 
 # An authored file and its sibling imports share sys.modules across request threads.
@@ -556,6 +557,7 @@ class _ReportRuns:
     source: RunListing
     local_storage: DirectoryStorage | None
     local_declarations: DeclarationCache
+    include_standing: bool = True
 
     @cached_property
     def local(self) -> RunListing | None:
@@ -588,13 +590,28 @@ class Pages:
         self._built: dict[tuple[Path | None, str], _BuiltPage] = {}
         self._known: set[Path] = set()
 
-    def build(self, file: Path | Experiment | None, *, experiment: str | None = None) -> Page:
+    def build(
+        self,
+        file: Path | Experiment | None,
+        *,
+        experiment: str | None = None,
+        retained: tuple[Standing, ...] | None = None,
+        allow_empty: bool = False,
+    ) -> Page:
         """`build`'s page, kept from the last call while its inputs are the same."""
         runs = self._listings()
         if isinstance(file, Experiment):
-            # Smoke has already executed the file for this pass.
+            # A controller pass has already executed this file.
             sources = _source_versions(file.file, ())
-            return _build_page(file.name, _ReportFile(file.file, sources, file), runs).page
+            if retained is not None:
+                runs = replace(runs, include_standing=False)
+            return _build_page(
+                file.name,
+                _ReportFile(file.file, sources, file),
+                runs,
+                retained=retained,
+                allow_empty=allow_empty,
+            ).page
         return self._build(file, runs, experiment)
 
     def build_each(self, directory: Path) -> dict[Path, Page | str]:
@@ -893,6 +910,9 @@ def _build_page(
     experiment: str,
     loaded: _ReportFile,
     runs: _ReportRuns,
+    *,
+    retained: tuple[Standing, ...] | None = None,
+    allow_empty: bool = False,
 ) -> _BuiltPage:
     source = runs.source
     storage = source.storage
@@ -906,7 +926,7 @@ def _build_page(
         metrics=metrics_filter,
         prefixes=flames,
     )
-    if not data:
+    if not data and not allow_empty:
         held = sorted({run.file.experiment for run in source.declarations})
         raise ValueError(
             f"no runs of {experiment!r} in {_source_name(storage)}"
@@ -931,7 +951,7 @@ def _build_page(
         # Only reports with evaluations need the optional eval dependency.
         from etude.experiment import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment)
+        state = state_of(data, experiment, retained=retained)
         wanted = loaded.tournaments(state)
     local_versions = runs.local_versions(experiment) if state is not None else None
     referenced = {experiment, *(inc.experiment for inc in report.include)} | find_line_experiments(
@@ -1569,7 +1589,12 @@ def _held_tournaments(
                     f" eval_jobs(state) now defines it otherwise ({error.code})."
                 )
         wanted[name] = recorded
-    lines = read_tournament_lines(listings.source, state, wanted.values())
+    lines = read_tournament_lines(
+        listings.source,
+        state,
+        wanted.values(),
+        include_standing=listings.include_standing,
+    )
     held_tournaments = []
     for name, given in sorted(wanted.items()):
         try:
@@ -1618,7 +1643,12 @@ def _held_tournaments(
                     f"Included tournament {t_name} ({inc.experiment}) is not shown:"
                     f" its eval runs disagree ({error.code})."
                 )
-        inc_lines = read_tournament_lines(source, state, inc_wanted.values())
+        inc_lines = read_tournament_lines(
+            source,
+            state,
+            inc_wanted.values(),
+            include_standing=listings.include_standing,
+        )
         for t_name, given in sorted(inc_wanted.items()):
             if any(h.name == t_name for h in held_tournaments):
                 continue
@@ -2671,11 +2701,11 @@ def _inline(
 
 
 def target(storage: Storage, experiment: str, out: Path | None = None) -> Path:
-    """Where the page is written: `out`, else `reports/` beside a directory's runs or here."""
+    """The absolute report path, keeping the directory spelling the caller used."""
     directory = out or (
         storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
     )
-    return directory / f"{experiment}.html"
+    return directory.absolute() / f"{experiment}.html"
 
 
 def write(html: str, path: Path) -> Path:

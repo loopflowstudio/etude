@@ -10,10 +10,9 @@
     print(wait(*runs))
 
 Each function uses the selected SSH server, or a launcher under ETUDE_HOME
-(default ~/.etude) with an initial pool, "local", holding this computer. A
-call names a pool (`pool=`), an on-demand to rent from (`rent=`), or both.
-`etude launch FILE --smoke` first smokes a whole experiment file here
-(`etude.controller.smoke.smoke_file`).
+(default ~/.etude). It can name a pool (`pool=`), an on-demand (`rent=`), or
+both. The scheduler and automatic discovery use the same provider table.
+`etude launch FILE --smoke` first smokes the file on this computer.
 """
 
 from __future__ import annotations
@@ -21,20 +20,19 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
 from etude.errors import LauncherError
 from etude.home import home
-from etude.launch.aws import Keys
-from etude.launch.database import open_home
+from etude.launch.aws import AWS_KEYS, Keys
+from etude.launch.commands import ProviderKind
+from etude.launch.database import launcher_file, open_home, upgrade
 from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.provisioner.machines import Machines, OwnedMachine, Safeguards
-from etude.launch.provisioner.providers.colab.api import ColabAPI
-from etude.launch.provisioner.providers.colab.api import (
-    validate_template as validate_colab,
-)
-from etude.launch.provisioner.providers.colab.http import load_credentials as colab_credentials
+from etude.launch.provisioner.providers.colab.api import ColabAPI, validate_template
+from etude.launch.provisioner.providers.colab.http import load_credentials
 from etude.launch.provisioner.providers.colab.machines import ColabMachines
 from etude.launch.provisioner.providers.ec2.api import EC2API, location
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
@@ -54,6 +52,7 @@ from etude.launch.records import (
     OnDemand,
     Provider,
     Quote,
+    RunObservation,
     Standing,
     Status,
     Storage,
@@ -69,7 +68,7 @@ from etude.launch.server import (
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.s3 import Bucket, _send, open_bucket
-from etude.launch.storage.transport import HTTPReply, observe
+from etude.launch.storage.transport import HTTPReply, Send, observe
 from etude.launch.usage import Usage
 from etude.spec import Job, RunRequest
 
@@ -90,6 +89,89 @@ __all__ = (
 )
 
 
+_RUNPOD_KEY = "RUNPOD_API_KEY"
+_VAST_KEY = "VAST_API_KEY"
+_LIUM_KEY = "LIUM_API_KEY"
+_LAMBDA_KEY = "LAMBDA_API_KEY"
+_LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
+
+
+def _key(name: str) -> str:
+    if key := os.environ.get(name):
+        return key
+    raise LauncherError(f"{name} is not set")
+
+
+@dataclass(frozen=True)
+class RentalProvider:
+    machines: Callable[[Provider, MachineTemplate, Bucket, Storage, Send], Machines]
+    safeguards: Safeguards
+    required: tuple[str, ...] = ()
+    spot: bool = False
+    stock_image: bool = True
+    validate: Callable[[MachineTemplate], str | None] | None = None
+
+    def missing(self) -> str | None:
+        """The first missing variable needed to choose and rent from this provider."""
+        return next((name for name in self.required if not os.environ.get(name)), None)
+
+
+def _ec2(
+    account: Provider, template: MachineTemplate, bucket: Bucket, storage: Storage, send: Send
+) -> Machines:
+    region, zone = location(template, storage.region)
+    return EC2Machines(
+        template, EC2API(Keys.from_environment("s3"), region, send), zone, bucket, storage.prefix
+    )
+
+
+RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
+    "runpod": RentalProvider(
+        lambda account, template, bucket, storage, _: RunPodMachines(
+            account, template, RunPodAPI(_key(_RUNPOD_KEY)), bucket, storage.prefix
+        ),
+        RunPodMachines.safeguards,
+        (_RUNPOD_KEY,),
+    ),
+    "vast": RentalProvider(
+        lambda _, template, bucket, storage, send: VastMachines(
+            template, VastAPI(_key(_VAST_KEY)), bucket, storage.prefix
+        ),
+        VastMachines.safeguards,
+        (_VAST_KEY,),
+        spot=True,
+    ),
+    "lium": RentalProvider(
+        lambda _, template, bucket, storage, send: LiumMachines(
+            template, LiumAPI(_key(_LIUM_KEY)), bucket, storage.prefix
+        ),
+        LiumMachines.safeguards,
+        (_LIUM_KEY, "LIUM_SSH_PUBLIC_KEY"),
+        spot=True,
+    ),
+    "lambda": RentalProvider(
+        lambda _, template, bucket, storage, send: LambdaMachines(
+            template,
+            LambdaAPI(_key(_LAMBDA_KEY)),
+            os.environ.get(_LAMBDA_TERMINATE),
+            bucket,
+            storage.prefix,
+        ),
+        LambdaMachines.safeguards,
+        (_LAMBDA_KEY, _LAMBDA_TERMINATE),
+    ),
+    "ec2": RentalProvider(_ec2, EC2Machines.safeguards, AWS_KEYS, spot=True),
+    "colab": RentalProvider(
+        lambda _, template, bucket, storage, send: ColabMachines(
+            template, ColabAPI(load_credentials()), bucket, storage.prefix
+        ),
+        ColabMachines.safeguards,
+        stock_image=False,
+        validate=validate_template,
+    ),
+}
+
+
 @cache
 def _open(home: Path) -> Scheduler:
     store = open_home(home)
@@ -104,44 +186,21 @@ def _open(home: Path) -> Scheduler:
         with observe(store.retain_transfer_json):
             return _send(method, url, body, headers)
 
-    def api_key(name: str) -> str:
-        if key := os.environ.get(name):
-            return key
-        raise LauncherError(f"{name} is not set")
-
-    def provider[K](
-        credentials: Callable[[], K],
-        make: Callable[[K, Provider, MachineTemplate, Bucket, Storage], Machines],
-        safeguards: Safeguards,
-        *,
-        stock_image: bool = True,
-        validate: Callable[[MachineTemplate], str | None] | None = None,
-    ) -> ProviderService:
+    def provider(service: RentalProvider) -> ProviderService:
         def rented(held: Machine | OnDemand) -> Execution:
             if not isinstance(held, OnDemand) or held.storage is None:
                 raise LauncherError("rentals need an on-demand with storage")
-            keys = credentials()
             account = store.provider(held.template.provider)
             storage = store.storage(held.storage)
             bucket = open_bucket(storage, send)
             return Executor(
-                make(keys, account, held.template, bucket, storage),
+                service.machines(account, held.template, bucket, storage, send),
                 None,
                 BucketJournal(storage, bucket),
             )
 
-        return ProviderService(rented, safeguards, stock_image=stock_image, validate=validate)
-
-    def ec2(
-        keys: Keys, account: Provider, template: MachineTemplate, bucket: Bucket, storage: Storage
-    ) -> Machines:
-        region, zone = location(template, storage.region)
-        return EC2Machines(
-            template,
-            EC2API(keys, region, send),
-            zone,
-            bucket,
-            storage.prefix,
+        return ProviderService(
+            rented, service.safeguards, stock_image=service.stock_image, validate=service.validate
         )
 
     def ssh(machine: Machine | OnDemand) -> Execution:
@@ -165,52 +224,7 @@ def _open(home: Path) -> Scheduler:
         {
             "local": lambda machine: here,
             "ssh": ssh,
-            "runpod": provider(
-                lambda: api_key("RUNPOD_API_KEY"),
-                lambda key, account, template, bucket, storage: RunPodMachines(
-                    account,
-                    template,
-                    RunPodAPI(key),
-                    bucket,
-                    storage.prefix,
-                ),
-                RunPodMachines.safeguards,
-            ),
-            "vast": provider(
-                lambda: api_key("VAST_API_KEY"),
-                lambda key, _, template, bucket, storage: VastMachines(
-                    template, VastAPI(key), bucket, storage.prefix
-                ),
-                VastMachines.safeguards,
-            ),
-            "lium": provider(
-                lambda: api_key("LIUM_API_KEY"),
-                lambda key, _, template, bucket, storage: LiumMachines(
-                    template, LiumAPI(key), bucket, storage.prefix
-                ),
-                LiumMachines.safeguards,
-            ),
-            "lambda": provider(
-                lambda: api_key("LAMBDA_API_KEY"),
-                lambda key, _, template, bucket, storage: LambdaMachines(
-                    template,
-                    LambdaAPI(key),
-                    os.environ.get("LAMBDA_TERMINATE_KEY"),
-                    bucket,
-                    storage.prefix,
-                ),
-                LambdaMachines.safeguards,
-            ),
-            "ec2": provider(lambda: Keys.from_environment("s3"), ec2, EC2Machines.safeguards),
-            "colab": provider(
-                colab_credentials,
-                lambda creds, _, template, bucket, storage: ColabMachines(
-                    template, ColabAPI(creds), bucket, storage.prefix
-                ),
-                ColabMachines.safeguards,
-                stock_image=False,
-                validate=validate_colab,
-            ),
+            **{kind: provider(service) for kind, service in RENTAL_PROVIDERS.items()},
         },
     )
     if os.environ.get("ETUDE_SERVER_LOCAL"):
@@ -220,6 +234,15 @@ def _open(home: Path) -> Scheduler:
 
 def default() -> Scheduler:
     return _open(home())
+
+
+def writable() -> Scheduler:
+    root = home()
+    if not launcher_file(root).exists():
+        initialized = upgrade(root, initialize_only=True)
+        if initialized.applied:
+            print(f"initialized {initialized.path}", flush=True)
+    return default()
 
 
 def _client() -> Scheduler | PythonClient:
@@ -250,9 +273,10 @@ def quote(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    refresh: bool = True,
 ) -> Quote:
     """Quote first-wave placements and rental costs without renting."""
-    return _client().quote(runs, pool, rent=rent)
+    return _client().quote(runs, pool, rent=rent, refresh=refresh)
 
 
 def status(run: str) -> Status:
@@ -296,6 +320,22 @@ def standing(
         return PythonClient(address).standing(experiment, job=job)
     with retained_scheduler() as reader:
         return reader.standing(experiment, job=job) if reader is not None else ()
+
+
+def observe_runs(
+    experiment: str, positions: dict[str, dict[str, int]] | None = None, *, refresh: bool = False
+) -> RunObservation:
+    """Read the experiment's standing and watched consoles, optionally after a tick."""
+    if address := selected():
+        return PythonClient(address).observe_runs(experiment, positions, refresh=refresh)
+    if refresh:
+        return default().observe_runs(experiment, positions, refresh=True)
+    with retained_scheduler() as reader:
+        return (
+            reader.observe_runs(experiment, positions, refresh=False)
+            if reader is not None
+            else RunObservation()
+        )
 
 
 def limit(experiment: str) -> ExperimentLimit | None:

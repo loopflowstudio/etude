@@ -15,6 +15,8 @@ from etude.launch.records import GPU, MachineTemplate, Offer
 from etude.launch.storage.transport import Send
 from etude.spec import Record
 
+BASE = "https://cloud.lambda.ai/api/v1/"
+
 
 class _Specs(Record):
     vcpus: int
@@ -113,7 +115,7 @@ class LambdaAPI:
             reply = call(
                 lambda: self._send(
                     "POST" if body else "GET",
-                    "https://cloud.lambda.com/api/v1/" + path,
+                    BASE + path,
                     data,
                     self._headers,
                 )

@@ -216,6 +216,18 @@ printed by the next plain `etude train experiment.py`. Read
 the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
 
+Capture `etude run` with stdout and stderr on one pipe. Check that the state
+line arrives before job output or a later error. Open the printed report path
+and compare its spelling with `etude report` from the same directory.
+SIGINT prints `continue with etude run …`
+(with the file's own flags) and exits 75; the plain command resumes a stopped
+run. A failure (raise on an `os.environ` switch at update N) prints
+`resume with: etude run … --resume --job coin --seed 0`; a plain re-run then
+exits 1 without retrying. `--until updates=N` needs `--resume`. Give
+`training_jobs` parameters named `seconds`, `json` and `config` to check that
+file flags are not reserved. `etude run FILE --pool local` after no setup
+initializes the home's database and drives the launched path on this Mac.
+
 To check block selection, copy the run folder on every poll while it writes.
 The copies hold level-1 blocks and tails that the final fold replaces with a
 level-2 block. Put the older files beside the finished files in a copy and
@@ -351,11 +363,10 @@ home and storage prefix isolated and remove only its own resources.
 To hold the local pool busy, add a second `TrainingJob` (`slow`) whose config
 sleeps 1 s per update for 40 updates, and `launch --job slow` first: the local
 pool has one place, so `launch --resume --job coin …` fails with `no free
-machine; etude queue would wait`, while `queue` records it. Drive `queue
---watch 5` with a Python subprocess driver and SIGINT (exit 0). The prototype
-rewrites `out/coin.json` on every attempt, so evals of a pre-resume checkpoint
-fail as `input_undelivered`; that is the example breaking the "keep it
-unchanged" contract, not the launcher.
+machine; etude queue would wait`, while `queue --resume --job coin …` records
+it. Drive the queue with `wait`. Extending a finished prototype seed with
+`run --resume --job coin --seed 0 --until updates=25` should preserve its
+20-update checkpoint and play eight new matches for its 25-update checkpoint.
 
 For `etude view` disconnects, open 30 raw
 sockets that send a GET and close with `SO_LINGER (1, 0)` (RST), then require
@@ -402,7 +413,7 @@ Controlled faults, all on the real path:
 - Late flush: give the lab an append-only out file (a `flush` job appending a
   line per update), delete the host's `track/experiment/RUN` folder, freeze the
   resume's courier, append to the stored object, continue. Do not append to
-  `out/coin.json`: it is a by-reference checkpoint, so restore refuses it and
+  an `out/coin-*.json` file: it is a by-reference checkpoint, so restore refuses it and
   the retry's final delivery then fails forever, leaving the run `stopping`.
 
 A run stuck in delivery keeps `etude wait` waiting: bound waits with a Python
@@ -485,6 +496,16 @@ etude provider set runpod --kind runpod --storage r2
 etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 --max 1 --max-usd-per-hour 0.20
 etude ondemand add demo-gpu --provider runpod --gpu "NVIDIA RTX A6000" --vcpus 4 --memory-gb 16 --max 1 --max-usd-per-hour 0.75
 etude launch examples/prototype.py --rent demo-cpu --max-usd 0.50 && etude wait
+```
+
+With the R2 and RunPod credentials loaded, use a fresh `ETUDE_HOME` to check
+automatic GPU setup. Repeat `etude run` without `RUNPOD_API_KEY` to confirm
+that completed work can be reopened without a provider key.
+
+```sh
+export ETUDE_STORAGE=r2://YOUR_BUCKET/launch/QA_PREFIX
+etude limit set prototype --max-usd 2
+etude run examples/prototype.py --gpu L4 --provider runpod --timeout 1800
 etude machines --all                     # ended rentals read `deleted, …, ended`
 ```
 
@@ -509,8 +530,9 @@ Shared slots cost cents on CPU: `ondemand add cpu3 … --slots 3`, then copy the
 with `seeds=(0, 1, 2)` and `max_usd=Decimal("0.006")` (a share of 0.26 h at $0.06 is
 $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in the clone.
 `etude rent cpu3 --hours 0.3 --max-usd 0.02` gives a manual machine whose free slots a
-launch fills; `etude terminate MACHINE` ends it. Read exact run dollars with
-`etude.launch.client.status(RUN).usd` (status rounds to cents). Open the lab
+launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
+completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
+after settlement. The machine total includes idle time. Open the lab
 `launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
 
 ## Etude: a live Lium check, when a Task authorizes spend

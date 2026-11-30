@@ -23,11 +23,15 @@ class Workspace:
     def __init__(self) -> None:
         self.calls: Counter[str] = Counter()
         self.state: str | None = None
+        self.user_data: str | None = None
 
     def __call__(
         self, method: str, url: str, body: bytes | None, headers: dict[str, str]
     ) -> HTTPReply:
-        path = urlsplit(url).path.removeprefix("/api/v1/")
+        endpoint = urlsplit(url)
+        if endpoint.netloc != "cloud.lambda.ai":
+            return HTTPReply(403, b"Unexpected API host")
+        path = endpoint.path.removeprefix("/api/v1/")
         self.calls[path] += 1
         data: object
         if path == "instance-types":
@@ -54,6 +58,8 @@ class Workspace:
         elif path == "ssh-keys":
             data = [{"name": "test"}]
         elif path == "instance-operations/launch":
+            assert body is not None
+            self.user_data = str(json.loads(body)["user_data"])
             self.state = "active"
             raise OSError("reply lost")
         elif path == "instances/one":
@@ -128,6 +134,8 @@ def test_lost_launch_reply_recovers_by_name_and_waits_for_absence(
     assert machines.find("test") == "one"
     allocation = machines.create(request)
     assert allocation.id == "one" and allocation.usd_per_hour == Decimal("1.29")
+    assert workspace.user_data is not None
+    assert "https://cloud.lambda.ai/api/v1/instance-operations/terminate" in workspace.user_data
     # The account key can still end an acquired rental when the guardian credential is removed.
     machines = LambdaMachines(machines.template, machines.api, None, bucket, "test")
     assert machines.offer().reason == "LAMBDA_TERMINATE_KEY is not set"

@@ -1,8 +1,6 @@
 """Fit a coin's bias, compare predictions and render a report without a model library.
 
-uv run etude train examples/prototype.py
-uv run etude eval examples/prototype.py
-uv run etude report examples/prototype.py
+uv run etude run examples/prototype.py
 """
 
 from decimal import Decimal
@@ -41,7 +39,7 @@ def train(config: Config) -> None:
             counts.tosses += 1
             run.log({"heads": counts.heads / counts.tosses})
             run.save()
-        path = run.out / "coin.json"
+        path = run.out / f"coin-{counts.tosses}.json"
         path.write_text(counts.model_dump_json())
         run.checkpoint(path)
 
@@ -96,7 +94,7 @@ def training_jobs() -> list[TrainingJob[Config]]:
             smoke=Config(updates=1),
             seeds=(0,),
             max_hours=0.01,
-            max_usd=Decimal("0.10"),
+            max_usd=Decimal("0.50"),
         )
     ]
 
@@ -108,7 +106,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
             play=play,
             checkpoints=[c for run in state.runs for c in run.checkpoints],
             max_hours=0.01,
-            max_usd=Decimal("0.10"),
+            max_usd=Decimal("0.50"),
         )
     ]
 

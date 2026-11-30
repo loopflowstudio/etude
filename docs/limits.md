@@ -12,8 +12,10 @@ failure recovery requires.
   delivered save. Etude cannot recover files that never left a destroyed disk.
 - A spot machine can be taken back at any moment and gives no time to save.
   Each loss is retried without counting toward `max_attempts`; only the run's
-  hours and dollars end a spot run that never reaches a save. Etude does not
-  fall back from spot to the standard price or to another provider.
+  hours and dollars end a spot run that never reaches a save. `etude run --gpu`
+  picks the cheapest rentable provider once before renting; Etude does not fall
+  back from spot to the standard price or fail over to another provider after a
+  create refusal or spot loss.
 - Successful matches are reused by identity within one experiment and
   environment. A game/API call can execute again after process loss before
   its result was retained. External side effects need your own idempotency;
@@ -64,7 +66,9 @@ failure recovery requires.
   fall outside the limit. A limit spanning separate launcher databases, or one
   an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). Queues require a scheduling loop to keep advancing.
+  on S3). Queues and detached or interrupted `etude run` invocations require a
+  scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
+  advancing; otherwise a rented machine runs to its deadline guardian.
 - `etude launch` targeting an on-demand renews its five-minute reservation
   before each source archive upload. If one upload outlasts the lease, the
   launch fails before renting, even for a label with no spending limit.

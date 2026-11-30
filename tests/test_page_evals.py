@@ -1016,7 +1016,9 @@ def test_a_report_draws_what_eval_runs_recorded_after_the_file_changes(
     trained = open_run(experiment="lab", run="a", job="a", clocks=CLOCKS, directory=runs)
     save(trained, tmp_path, range(100, 300, 100))
     trained.finish(timeout=30)
-    (first,) = advance(read_experiment(file), source=DirectoryStorage(runs), directory=runs)
+    (first,) = advance(
+        read_experiment(file), source=DirectoryStorage(runs), directory=runs
+    ).tournaments
     assert first.played == 2
     drawn = build(runs, file)
 
@@ -1082,7 +1084,9 @@ def test_a_seating_pools_every_tournament_and_setup_that_played_it(
     trained = open_run(experiment="lab", run="a", job="a", clocks=CLOCKS, directory=runs)
     save(trained, tmp_path, range(100, 300, 100))
     trained.finish(timeout=30)
-    passes = advance(read_experiment(file), source=DirectoryStorage(runs), directory=runs)
+    passes = advance(
+        read_experiment(file), source=DirectoryStorage(runs), directory=runs
+    ).tournaments
     # The CUDA ladder reuses the match the CPU one played for 100: one match, one setup apart.
     assert {each.tournament: each.played for each in passes} == {"cpu": 1, "cuda": 1}
     page = build(runs, file)
