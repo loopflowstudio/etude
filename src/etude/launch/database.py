@@ -33,6 +33,7 @@ from uuid import uuid4
 
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError
+from etude.home import LAUNCHER_DATABASE
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.logging import bounded
 from etude.launch.provenance import frontier
@@ -61,6 +62,7 @@ from etude.launch.records import (
     Storage,
     Supply,
     Target,
+    require_spending_limit,
 )
 from etude.launch.usage import Transfer
 from etude.records import RunRecord, RunWriter, Tally
@@ -308,7 +310,7 @@ def _body(record: type[Record], row: sqlite3.Row) -> Record:
 
 def launcher_file(home: Path) -> Path:
     """The single operational launcher file shared by compatible clients."""
-    return home / "launcher.sqlite"
+    return home / LAUNCHER_DATABASE
 
 
 def _iso(at: datetime | None) -> str | None:
@@ -503,6 +505,8 @@ class Database:
         launch: Launch,
         clock: Callable[[], datetime],
         check: Callable[[Sequence[LaunchRequest], datetime], None],
+        *,
+        require_ceiling: str | None = None,
     ) -> Launch:
         """Reserve the requests against one snapshot before source preparation can begin."""
         refused: LauncherError | None = None
@@ -528,6 +532,8 @@ class Database:
                         f"run {request.run!r}: reconciling existing request {previous[0]}"
                     )
             try:
+                if require_ceiling is not None:
+                    require_spending_limit(require_ceiling, self.limit(require_ceiling))
                 check(launch.requests, now)
             except LauncherError as error:
                 refused = error
@@ -654,14 +660,14 @@ class Database:
             LaunchRequest.model_validate_json(row[0])
             for row in self._db.execute(
                 f"""WITH live AS (
-                        SELECT l.id FROM launches l WHERE {_LIVE_LAUNCH_LEASE}
-                        UNION
-                        SELECT l.id FROM sessions w INDEXED BY sessions_open_machines
-                        CROSS JOIN machines m ON m.name = w.machine
-                        CROSS JOIN launch_sessions s ON s.session = w.id
-                        CROSS JOIN launches l ON l.id = s.launch
-                        WHERE {_UNSETTLED_LAUNCH_RENTAL}
-                    )
+                       SELECT l.id FROM launches l WHERE {_LIVE_LAUNCH_LEASE}
+                       UNION
+                       SELECT l.id FROM sessions w INDEXED BY sessions_open_machines
+                       CROSS JOIN machines m ON m.name = w.machine
+                       CROSS JOIN launch_sessions s ON s.session = w.id
+                       CROSS JOIN launches l ON l.id = s.launch
+                       WHERE {_UNSETTLED_LAUNCH_RENTAL}
+                   )
                     SELECT request.value FROM live
                     JOIN launches l ON l.id = live.id, json_each(l.body, '$.requests') request
                     WHERE json_extract(request.value, '$.experiment') = :experiment""",
@@ -877,16 +883,38 @@ class Database:
         if self.storage(storage.name) != storage:
             raise LauncherError(f"storage {storage.name!r} already exists with other settings")
 
-    def storage(self, name: str) -> Storage:
+    def find_storage(self, name: str) -> Storage | None:
         row = self._db.execute("SELECT * FROM storages WHERE name = ?", (name,)).fetchone()
-        if row is None:
+        return None if row is None else Storage.model_validate(dict(row))
+
+    def storage(self, name: str) -> Storage:
+        storage = self.find_storage(name)
+        if storage is None:
             raise LauncherError(f"no storage named {name!r}")
-        return Storage.model_validate(dict(row))
+        return storage
 
     def storages(self) -> tuple[Storage, ...]:
         return tuple(
             Storage.model_validate(dict(row)) for row in self._db.execute("SELECT * FROM storages")
         )
+
+    @contextmanager
+    def configuring_rental(
+        self,
+        storage: Storage,
+        account: Provider,
+        ondemand: OnDemand,
+    ) -> Iterator[None]:
+        """Store a chosen rental when its launch reserves funds, preserving concurrent edits."""
+        with self._together():
+            self.add_storage(storage)
+            provider = self.find_provider(account.name)
+            if provider is None:
+                self.set_provider(account)
+            elif provider.kind != account.kind:
+                raise LauncherError(f"provider {account.name!r} has kind {provider.kind}")
+            self.add_ondemand(ondemand)
+            yield
 
     def _unnamed(self, name: str) -> None:
         """Pools and on-demands share one namespace, so a name refers to one supply."""
@@ -1845,27 +1873,34 @@ def _authorize_upgrade(state: Schema, development: bool, catalog: dict[str, str]
         )
 
 
-def upgrade(home: Path, *, timeout: float | None = None, development: bool = False) -> Upgrade:
+def upgrade(
+    home: Path,
+    *,
+    timeout: float | None = None,
+    development: bool = False,
+    initialize_only: bool = False,
+) -> Upgrade:
     """Explicitly initialize or advance local state; never schedule or contact a worker.
 
     Development permits unmerged SQL only in an empty fixture home. Existing
-    operational state requires packaged merged-frontier evidence.
+    operational state requires packaged merged-frontier evidence. An
+    initialize-only write leaves any existing schema for an explicit upgrade.
     """
     with limit_time(timeout):
         home = home.resolve()
         state = inspect(home)
         if state.problem:
             raise LauncherError(state.problem)
-        if not state.pending:
+        if not state.pending or (initialize_only and state.path.exists()):
             return Upgrade(path=state.path, backups=(), applied=(), floor=None)
         from_catalog = {} if development else _merged()
         _authorize_upgrade(state, development, from_catalog)
         home.mkdir(parents=True, exist_ok=True)
         with _upgrade_lock(home):
             state = inspect(home)
-            _authorize_upgrade(state, development, from_catalog)
-            if not state.pending:
+            if not state.pending or (initialize_only and state.path.exists()):
                 return Upgrade(path=state.path, backups=(), applied=(), floor=None)
+            _authorize_upgrade(state, development, from_catalog)
             backups: tuple[Path, ...] = ()
             exports: list[Path] = []
             path = state.path

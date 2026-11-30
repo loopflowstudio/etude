@@ -130,7 +130,7 @@ class Experiment:
         self, attempt: _Training, parent_inputs: tuple[Input, ...], folder: Path
     ) -> Iterator[None]:
         if parent_inputs:
-            _place_inputs(parent_inputs, folder / "inputs", folder / "artifacts")
+            _place_inputs(parent_inputs, folder / "inputs", folder / "artifacts", self.directory)
         try:
             with _training_attempt(attempt):
                 yield
@@ -166,6 +166,7 @@ class Experiment:
         with TemporaryDirectory(prefix="etude-inputs-") as folder:
             root = Path(folder)
             attempt = _prepare(
+                self.directory,
                 None,
                 None,
                 label=self.name,
@@ -177,7 +178,6 @@ class Experiment:
                 resume=resume,
                 until=until,
                 seconds=None,
-                directory=self.directory,
                 script=True,
                 environment=parent_env,
                 inputs_directory=root / "inputs" if parent_inputs else None,
@@ -212,6 +212,7 @@ class Experiment:
         with TemporaryDirectory(prefix="etude-inputs-") as folder:
             root = Path(folder)
             attempt = _prepare(
+                self.directory,
                 None,
                 fn,
                 label=self.name,
@@ -223,7 +224,6 @@ class Experiment:
                 resume=resume,
                 until=until,
                 seconds=None,
-                directory=self.directory,
                 script=True,
                 environment=parent_env,
                 inputs_directory=root / "inputs" if parent_inputs else None,

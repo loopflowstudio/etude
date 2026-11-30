@@ -190,8 +190,8 @@ def test_a_bucket_report_is_written_here_and_a_directorys_beside_its_runs(
     for name in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "testing")
     # Making a client reaches no network: only reading the bucket would.
-    assert target(storage_from_uri("r2://bucket/runs"), "lab") == Path("reports/lab.html")
-    assert target(storage_from_uri("s3://bucket/runs"), "lab") == Path("reports/lab.html")
+    assert target(storage_from_uri("r2://bucket/runs"), "lab") == Path.cwd() / "reports/lab.html"
+    assert target(storage_from_uri("s3://bucket/runs"), "lab") == Path.cwd() / "reports/lab.html"
     assert target(DirectoryStorage(tmp_path), "lab") == tmp_path / "reports/lab.html"
     assert target(DirectoryStorage(tmp_path), "lab", tmp_path / "out") == tmp_path / "out/lab.html"
 

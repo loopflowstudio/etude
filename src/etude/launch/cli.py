@@ -25,6 +25,12 @@ def default() -> Scheduler:
     return open_scheduler()
 
 
+def _writable() -> Scheduler:
+    from etude.launch.client import writable
+
+    return writable()
+
+
 def _app(*, help: str | None = None, invoke_without_command: bool = False) -> typer.Typer:
     return typer.Typer(
         rich_markup_mode=None,
@@ -340,7 +346,7 @@ def limit_set(
         amount = Decimal(max_usd)
     except InvalidOperation:
         raise LauncherError("--max-usd must be a dollar amount") from None
-    limit = default().set_limit(experiment, amount)
+    limit = _writable().set_limit(experiment, amount)
     print(f"{experiment}  limited to {limit.format_usd(limit.max_usd)}; {limit.format_committed()}")
 
 
@@ -439,7 +445,7 @@ def provider_set(
         )
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    default().set_provider(account)
+    _writable().set_provider(account)
     providers()
 
 
@@ -472,7 +478,7 @@ def storage_add(
         place = Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    default().add_storage(place)
+    _writable().add_storage(place)
     storages()
 
 
@@ -498,7 +504,7 @@ def pool_add(
     """Add a pool: a named set of machines you own that runs are sent to."""
     from etude.launch.records import Pool
 
-    default().add_pool(
+    _writable().add_pool(
         Pool(
             name=name,
             startup_seconds=startup_seconds or None,
@@ -555,7 +561,7 @@ def ondemand_add(
     """Add an on-demand: a machine template to rent and a budget for renting it."""
     from etude.launch.records import Image, MachineTemplate, OnDemand
 
-    default().add_ondemand(
+    _writable().add_ondemand(
         OnDemand(
             name=name,
             template=MachineTemplate(
@@ -654,7 +660,7 @@ def machine_add(
     ] = None,
 ) -> None:
     """Add a machine you own, reached by SSH."""
-    default().add_machine(
+    _writable().add_machine(
         name,
         address,
         pool=pool,
@@ -706,7 +712,7 @@ def server_run() -> None:
     """Keep matching waiting runs to machines until stopped. Run this on the server."""
     from etude.launch.server import loop
 
-    loop(default())
+    loop(_writable())
 
 
 @app.command()

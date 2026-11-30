@@ -324,7 +324,7 @@ through Lambda's API, and needs a key to do it. Make that key once. These
 calls change your Lambda account; Etude never does.
 
 ```sh
-api=https://cloud.lambda.com/api/v1
+api=https://cloud.lambda.ai/api/v1
 auth="Authorization: Bearer $LAMBDA_API_KEY"
 json="Content-Type: application/json"
 

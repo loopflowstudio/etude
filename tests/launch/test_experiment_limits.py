@@ -97,7 +97,7 @@ def test_limit_validation(tmp_path: Path, experiment: str, usd: str, message: st
     assert b.scheduler.limits() == ()
 
 
-@pytest.mark.parametrize("command", ["launch", "queue"])
+@pytest.mark.parametrize("command", ["run", "launch", "queue"])
 @pytest.mark.parametrize("switch", [("--max-usd", "1"), ("--max-usd=1",)])
 @pytest.mark.parametrize("before_file", [False, True])
 def test_removed_limit_flag_is_refused_on_an_eval_only_file(

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import shlex
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from etude.controller.diagnostics import declaration
-from etude.errors import EtudeError, LauncherError, SourceLocation
+from etude.errors import EtudeError, LauncherError, SourceLocation, sanitize
 from etude.experiment_file import execute_file
 from etude.report import Report
 
@@ -17,6 +18,35 @@ if TYPE_CHECKING:
 
 
 type EvalFunction = Callable[[ExperimentState], object]
+
+
+@dataclass(frozen=True)
+class ExperimentCommand:
+    """The file as invoked (possibly a symlink) and its authored CLI arguments."""
+
+    file: Path
+    given: Sequence[str]
+
+    def format(self, verb: str, **options: str | Path | int | bool | None) -> str:
+        args = ["etude", verb, str(self.file)]
+        for name, value in options.items():
+            if value is None or value is False:
+                continue
+            args.append("--" + name.replace("_", "-"))
+            if value is not True:
+                args.append(str(value))
+        return shlex.join([*args, *self.given])
+
+
+def show_resume(reattach: str, *, job: str | None = None, seed: int | str | None = None) -> None:
+    """Use the same file, source and target when recovering a training run."""
+    options = ["--resume"]
+    if job is not None:
+        options.extend(("--job", job))
+    if seed is not None:
+        options.extend(("--seed", str(seed)))
+    command = sanitize(f"{reattach} {shlex.join(options)}")
+    print(f"resume with:\n{command}", flush=True)
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,57 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## One streaming command: `etude run`
+
+```sh
+uv run etude run examples/prototype.py --open
+
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+uv run etude run experiment.py --gpu L4 --quote
+uv run etude limit set experiment --max-usd 2
+uv run etude run experiment.py --gpu L4
+```
+
+`etude run FILE.py` trains every available stage, evaluates saved checkpoints
+and writes the report. Local training needs only a records directory. On a
+rental, Etude streams job output, queues evals as checkpoints arrive and
+waits for confirmed machine deletion. Repeat the command to follow active
+work or rebuild the report after completion.
+
+- **Renting.** Set the experiment ceiling with `etude limit set`. With
+  `--gpu NAME`, Etude checks providers with credentials in the environment,
+  chooses the cheapest available offer and saves its configuration.
+  `ETUDE_STORAGE` supplies the delivery bucket for automatic rentals.
+  Existing targets work with `--rent NAME` and `--pool NAME`.
+- **Records.** Bucket-backed commands accept stored storage names and use the
+  region configured on the selected launcher. Local training and `check`
+  interpret `--source` as a directory. Launched targets reject unknown bare
+  names before admitting work.
+- **Recovery.** Repeat `run` after a saved local stop. Use the printed
+  `run --resume` command to retry failed or interrupted training and finish
+  the experiment. With `--resume`, select a run with `--job` and `--seed`
+  and extend its absolute target with `--until`. An attached `run --resume`
+  streams the new attempts. `--detach` and `--timeout` print a reattachment
+  command when work remains. On a launched target, Ctrl-C cancels runs
+  submitted by the current invocation and waits for cleanup.
+- **Training options.** `etude run FILE --help` shows the file's own flags,
+  including authored `config`, `seconds` or `json` options.
+- **Watching an experiment.** Use `etude run` to stream progress and submit
+  eval passes as checkpoints land. With a selected SSH server, each poll
+  carries statuses and new job output together. The `--watch` flag was removed
+  from `etude launch` and `etude queue`.
+- **Spend.** Positive sub-cent costs stay visible in run, machine and limit
+  output when a late finish revises the running estimate.
+- **Launcher database.** Commands that add records can initialize a missing
+  `launcher.sqlite`. Existing databases still require `etude database upgrade`
+  for schema changes.
+The prototype includes the update count in checkpoint filenames so an extended
+run keeps its earlier checkpoints. The getting-started guide shows the
+declarations and budgets to add before running it on a rental.
+
+The launcher guide covers GPU names, placement, exit codes and recovery.
+[Running an experiment](../docs/launcher.md#running-an-experiment)
+
 ## Short evaluation declarations
 
 `import etude` gives access to the common author API. A benchmark against a
@@ -72,8 +123,6 @@ recording can fail in non-strict mode.
 
 Ctrl-C during `etude eval` now exits 75 and keeps completed matches available
 on the next run.
-
-## One experiment-file model
 
 An experiment file declares training with `training_jobs()`, evaluation with
 `eval_jobs(state)` and optional report panels with `report()`. Return every
@@ -160,7 +209,7 @@ cohorts, which sat between, are removed.
   again. A plain `train(config)` file trained with `etude train` is still
   addressed `EXPERIMENT`.
 - **`etude eval` only plays here.** Renting and queueing evals moved to
-  `etude launch` and `etude queue`, which take `--source`, `--watch` and
+  `etude launch` and `etude queue`, which take `--source` and
   `--retry-failed`. Without `--source` they read state where the target's
   machines deliver.
 - **`training_jobs` may take `state`**, and `ExperimentState.eval_runs` lists

@@ -327,8 +327,7 @@ class Bucket:
         Cloudflare's `temp-access-credentials` call; the keys inherit no more
         than the parent access key the bucket was opened with.
         """
-        if not self._token:
-            raise StorageUnavailable("R2_API_TOKEN is not set; R2 grants need a Cloudflare token")
+        token = _r2_token(self._token)
         body = {
             "bucket": self.name,
             "parentAccessKeyId": self._keys.access_key,
@@ -337,7 +336,7 @@ class Bucket:
             "prefixes": [prefix],
         }
         url = f"https://api.cloudflare.com/client/v4/accounts/{self.account}/r2/temp-access-credentials"
-        headers = {"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"}
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         try:
             # The usage journal names the call, not the account in its path.
             with attribute(purpose="control", key="/r2/temp-access-credentials"):
@@ -495,6 +494,18 @@ class Bucket:
             url=f"https://{self.host}/",
             fields={**fields, "policy": encoded, "x-amz-signature": signature},
         )
+
+
+def _r2_token(token: str | None) -> str:
+    if not token:
+        raise StorageUnavailable("R2_API_TOKEN is not set; R2 grants need a Cloudflare token")
+    return token
+
+
+def require_grant_credentials(storage: Storage) -> None:
+    """Check for the separate credential needed to grant temporary access."""
+    if storage.provider == "r2":
+        _r2_token(os.environ.get("R2_API_TOKEN"))
 
 
 def open_bucket(storage: Storage, send: Send = _send) -> Bucket:

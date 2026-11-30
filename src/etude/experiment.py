@@ -37,6 +37,7 @@ def observe(
     *,
     keys: Sequence[str] | None = None,
     declarations: Sequence[LocatedRun] | None = None,
+    retained: tuple[Standing, ...] | None = None,
 ) -> jobs.ExperimentState:
     """The experiment's training runs under a directory or bucket and their stored checkpoints.
 
@@ -47,7 +48,7 @@ def observe(
     return state_of(
         read_all(source, experiment, metrics=frozenset(), keys=keys, declarations=declarations),
         experiment,
-        retained=client.standing(experiment),
+        retained=client.standing(experiment) if retained is None else retained,
     )
 
 

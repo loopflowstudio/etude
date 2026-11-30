@@ -4,24 +4,35 @@ Offline reference for experiment authors and coding agents.
 
 ## Workflow
 
-Save the example below as `experiment.py` in a Git checkout and install
-`etude-sdk[eval]` in its uv project.
+Save the example below as `experiment.py` in a uv project with
+`etude-sdk[eval]` installed.
 
 ```sh
 uv run etude check experiment.py
-uv run etude train experiment.py
-uv run etude eval experiment.py
-uv run etude report experiment.py --open
+uv run etude run experiment.py --open
 ```
 
 - `etude check` executes the declarations locally and prints planned runs
   and matches. Errors name the source line and include a fix when available.
-  Pass `--source DIR` to count remaining work from local results.
-- `etude launch --quote` reads storage and provider availability to price the
-  pass without submitting or renting.
-- `etude launch` starts what fits and queues the rest; `etude queue` records
-  intent without waiting for a provider. Running either again submits only
-  missing work.
+  Pass `--source ./runs` to count remaining work from local results.
+- `etude run` trains, evaluates and writes the report in one command. With no
+  target flags it runs in process on this computer (with no database, keys,
+  git or network). Pass `--source DIR` to choose where those records go.
+  With `--gpu NAME` it uses `ETUDE_STORAGE` unless you pass `--source`, probes
+  providers whose keys are set,
+  rents the cheapest available, streams job output, queues eval as checkpoints
+  land and waits for rented machines to be deleted. Add `--quote` to check
+  prices without writing or renting, `--spot` for spot instances, `--provider
+  KIND` to pin a provider, `--detach` to submit the first pass and exit, or
+  `--timeout SECONDS` to bound the wait. Set the experiment spending ceiling
+  with `etude limit set` before renting with `--gpu`. Follow the printed
+  `etude run --resume` command to recover failed or interrupted training
+  and finish the experiment.
+- `etude train`, `etude eval` and `etude report` run those local steps
+  individually.
+- `etude launch` starts what fits and queues the rest (`--quote` prices the
+  pass without submitting or renting); `etude queue` records intent without
+  waiting for a provider. Running either again submits only missing work.
 - Every command is one of three kinds: **read** (answers locally, never waits
   on another machine), **ask** (records intent and returns ids) or **wait**
   (contacts another machine and accepts an optional time limit).
@@ -35,6 +46,8 @@ uv run etude report experiment.py --open
   `eval_jobs(state: etude.ExperimentState)` to select matches.
   `training_jobs()` declares runs for the launcher and can take
   `state: etude.ExperimentState`. Use `report() -> etude.Report` to pick panels.
+  `etude run FILE --help` shows the file's training options, including authored
+  `config`, `seconds` and `json` flags.
 - **Imperative scripts.** To own `main()` locally (curricula, self-play loops,
   notebooks), hold `experiment = etude.Experiment(name)` and
   `arena = experiment.arena(...)`, calling `experiment.train(...)` (reuses
@@ -112,7 +125,7 @@ def train(config: Config) -> None:
             counts.tosses += 1
             run.log({"heads": counts.heads / counts.tosses})
             run.save()
-        path = run.out / "coin.json"
+        path = run.out / f"coin-{counts.tosses}.json"
         path.write_text(counts.model_dump_json())
         run.checkpoint(path)
 
@@ -175,16 +188,20 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Substitute your configured on-demand name for `gpu`.
+Set your bucket URI and inject bucket credentials and a provider key through
+your secret store. Quote first and set the experiment ceiling before renting.
 
 ```sh
-uv run etude check experiment.py
-uv run etude limit set 'experiment' --max-usd 5
-uv run etude launch experiment.py --rent gpu --quote
-uv run etude launch experiment.py --rent gpu
-uv run etude wait
+uv add 'etude-sdk[eval,s3]'
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+uv run etude run experiment.py --gpu L4 --quote
+uv run etude limit set experiment --max-usd 5
+uv run etude run experiment.py --gpu L4
 ```
 
-Launch can reuse seed 0 from the compact local `experiment` run once that
-run is in the launch source. Seed 1 trains independently. Repeat launch and
-wait to evaluate newly published checkpoints.
+For a configured on-demand use `etude run experiment.py --rent NAME`.
+To drive passes individually, use `etude launch experiment.py --rent NAME`
+and `etude wait`. Repeat launch and wait to evaluate new checkpoints.
+
+Either workflow can reuse seed 0 from the compact local `experiment` run
+once that run is in the launch source. Seed 1 trains independently.

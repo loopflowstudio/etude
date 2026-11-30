@@ -126,7 +126,8 @@ def test_ask_wait_counts(tmp_path: Path) -> None:
     # Creation also reads provider safeguards for affordable time and the reserved budget,
     # and the status it returns reads the machine's attempts for how many shared it.
     # Refusal pause and shutdown settlement add three indexed local reads.
-    assert wait == Counts(provider=4, bucket=1, database=106)  # known debt: wait advances work
+    # Wait first reads the run and its attempts so a settled run can return without a tick.
+    assert wait == Counts(provider=4, bucket=1, database=108)
 
 
 @pytest.mark.parametrize("history", [1, 4096])

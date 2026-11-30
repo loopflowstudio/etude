@@ -7,7 +7,6 @@ this path.
 
 from __future__ import annotations
 
-import shlex
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import nullcontext, redirect_stdout
@@ -15,7 +14,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-import typer
 from pydantic import computed_field, field_serializer
 
 from etude.call import changed_config, config_type
@@ -27,7 +25,13 @@ from etude.controller.declarations import (
     with_queued_runs,
 )
 from etude.controller.diagnostics import Issue, causes, declaration
-from etude.controller.experiment import EvalFunction, declared_report, read_experiment, require_jobs
+from etude.controller.experiment import (
+    EvalFunction,
+    ExperimentCommand,
+    declared_report,
+    read_experiment,
+    require_jobs,
+)
 from etude.errors import (
     EtudeError,
     LauncherError,
@@ -235,24 +239,11 @@ def show_check(
     given: Sequence[str],
     *,
     experiment: str | None,
-    source: str | None,
+    source: Path | None,
     format: Literal["text", "json"],
 ) -> int:
-    directory = None
-    if source is not None:
-        if "://" in source:
-            raise typer.BadParameter(
-                f"expected a local directory. Use etude launch {shlex.quote(str(file))} --quote "
-                "for bucket storage.",
-                param_hint="--source",
-            )
-        directory = Path(source)
-        if not directory.is_dir():
-            raise typer.BadParameter(
-                f"{directory}: expected an existing directory", param_hint="--source"
-            )
     with redirect_stdout(sys.stderr) if format == "json" else nullcontext():
-        checked = check_file(file, given, experiment=experiment, source=directory)
+        checked = check_file(file, given, experiment=experiment, source=source)
     if format == "json":
         print(checked.model_dump_json())
     else:
@@ -278,11 +269,15 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
         print(f"{file}: {', '.join(counts)}")
     if not checked.ok:
         return
+    arguments = list(given)
+    if checked.experiment != file.stem:
+        arguments.extend(("--experiment", checked.experiment))
+    command = ExperimentCommand(file, arguments)
     if checked.kind == "local_recipe":
-        print(f"{file}: ok, local recipe: {_command(checked, 'train')}; nothing to launch")
+        print(f"{file}: ok, local recipe: {command.format('run')}; nothing to launch")
         return
     if checked.kind == "report_only":
-        print(f"{file}: ok, report only: {_command(checked, 'report')}; nothing to launch")
+        print(f"{file}: ok, report only: {command.format('report')}; nothing to launch")
         return
     if checked.source is not None:
         print(f"{file}: ok, from local runs in {checked.source}")
@@ -318,7 +313,8 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
                 f"  {_budget(tournament.max_hours, tournament.max_usd)}"
             )
     if checked.training or any(tournament.matches for tournament in checked.evals):
-        print(f"next: {_command(checked, 'launch', '--quote', *given)}")
+        print(f"next: {command.format('run', source=checked.source)}")
+        print(f"GPU quote: {command.format('run', gpu='NAME', quote=True)}")
     else:
         print("nothing to launch" if checked.source is None else "nothing left to launch")
 
@@ -326,14 +322,6 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
 def _budget(hours: float, usd: Decimal | None) -> str:
     cap = f"max_usd {usd:.2f}" if usd is not None else "no max_usd: owned pools only"
     return f"max_hours {hours:g}  {cap}"
-
-
-def _command(checked: Check, verb: str, *flags: str) -> str:
-    """Spell the command that repeats this check's pass, quoted for a shell."""
-    command = ["etude", verb, str(checked.file), *flags]
-    if checked.experiment != checked.file.stem:
-        command.extend(("--experiment", checked.experiment))
-    return shlex.join(command)
 
 
 def _count(number: int, noun: str, *, plural: str | None = None) -> str:

@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -28,7 +28,7 @@ from pydantic import Field, RootModel, TypeAdapter, field_validator
 
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, explain, sanitize
-from etude.home import home
+from etude.home import SERVER_FILE, home
 from etude.launch.database import launcher_file, open_home
 from etude.launch.errors import LaunchError, SchemaAdvanced
 from etude.launch.logs import ConsoleTail
@@ -40,8 +40,10 @@ from etude.launch.records import (
     LogSnapshot,
     MachineStatus,
     Quote,
+    RunObservation,
     Standing,
     Status,
+    Storage,
 )
 from etude.launch.scheduler.loop import Pacer, Scheduler
 from etude.launch.source import freeze, retain, source_archive, stored
@@ -111,6 +113,7 @@ class FetchRequest(Record):
 class SubmissionRequest(Record):
     operation: Literal["launch", "prepare_launch", "quote", "missing_sources"]
     submission: LaunchInput
+    refresh: bool = True  # a quote may use only retained machine state
 
 
 class FailLaunchRequest(Record):
@@ -136,6 +139,30 @@ class StandingRequest(Record):
     job: str | None = None
 
 
+class RunObservationRequest(Record):
+    operation: Literal["observe_runs"] = "observe_runs"
+    experiment: str
+    positions: dict[str, dict[str, int]] | None
+    refresh: bool
+
+
+class StorageRequest(Record):
+    operation: Literal["storage"] = "storage"
+    name: str
+
+    def read(self) -> Storage | None:
+        if address := selected():
+            return TypeAdapter(Storage | None).validate_json(PythonClient(address)._request(self))
+        return self.read_local()
+
+    def read_local(self) -> Storage | None:
+        root = home()
+        if not launcher_file(root).is_file():
+            return None
+        with closing(open_home(root)) as store:
+            return store.find_storage(self.name)
+
+
 class LimitsRequest(Record):
     operation: Literal["limits"] = "limits"
     experiment: str | None = None
@@ -150,9 +177,9 @@ class LimitsRequest(Record):
 
     def read_local(self) -> tuple[ExperimentLimit, ...]:
         with retained_scheduler() as scheduler:
-            if scheduler is None or (
-                self.for_default_target and scheduler.default_target().rent is None
-            ):
+            if scheduler is None:
+                return ()
+            if self.for_default_target and scheduler.default_target().rent is None:
                 return ()
             if self.experiment is None:
                 return scheduler.limits()
@@ -241,6 +268,8 @@ type Request = Annotated[
     | OutputRequest
     | RunOperation
     | StandingRequest
+    | RunObservationRequest
+    | StorageRequest
     | LimitsRequest
     | ObservationRequest
     | WaitRequest
@@ -261,9 +290,12 @@ type Response = (
     | Usage
     | LogSnapshot
     | LauncherObservation
+    | RunObservation
     | tuple[ExperimentLimit, ...]
     | tuple[RunRecord, ...]
     | tuple[Standing, ...]
+    | Storage
+    | None
     | Launch
     | Quote
     | str
@@ -277,7 +309,7 @@ class ServerReply(RootModel[Response]):
 def selected() -> str | None:
     if os.environ.get("ETUDE_SERVER_LOCAL"):
         return None
-    path = home() / "server"
+    path = home() / SERVER_FILE
     return path.read_text().strip() if path.exists() else None
 
 
@@ -288,11 +320,11 @@ def set_address(address: str, *, startup_seconds: float | None = None) -> None:
         address, startup_seconds=startup_seconds
     )  # fails here, with a reason, if the machine cannot be a server
     home().mkdir(parents=True, exist_ok=True, mode=0o700)
-    write(home() / "server", address)
+    write(home() / SERVER_FILE, address)
 
 
 def unset() -> None:
-    (home() / "server").unlink(missing_ok=True)
+    (home() / SERVER_FILE).unlink(missing_ok=True)
 
 
 # The server runs the client's own code, sent over SSH and kept by digest
@@ -476,10 +508,13 @@ class PythonClient:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        refresh: bool = True,
     ) -> Quote:
         submission = LaunchInput(runs=tuple(runs), pool=pool, rent=rent)
         return Quote.model_validate_json(
-            self._request(SubmissionRequest(operation="quote", submission=submission))
+            self._request(
+                SubmissionRequest(operation="quote", submission=submission, refresh=refresh)
+            )
         )
 
     def standing(
@@ -487,6 +522,15 @@ class PythonClient:
     ) -> tuple[Standing, ...]:
         return TypeAdapter(tuple[Standing, ...]).validate_json(
             self._request(StandingRequest(experiment=experiment, job=job))
+        )
+
+    def observe_runs(
+        self, experiment: str, positions: dict[str, dict[str, int]] | None, *, refresh: bool
+    ) -> RunObservation:
+        return RunObservation.model_validate_json(
+            self._request(
+                RunObservationRequest(experiment=experiment, positions=positions, refresh=refresh)
+            )
         )
 
     def observation(self, consoles: tuple[str, ...]) -> LauncherObservation:
@@ -551,7 +595,7 @@ def receive(open_scheduler: Callable[[], Scheduler]) -> int:
     response: Response
     if isinstance(request, ObservationRequest):
         response = LauncherObservation.read(request.consoles)
-    elif isinstance(request, LimitsRequest):
+    elif isinstance(request, (LimitsRequest, StorageRequest)):
         response = request.read_local()
     else:
         response = _answer(open_scheduler(), request)
@@ -588,8 +632,13 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 queued=submission.queued,
                 retain_source=submission.retain_sources,
             )
-        case SubmissionRequest(operation="quote", submission=submission):
-            response = scheduler.quote(submission.runs, submission.pool, rent=submission.rent)
+        case SubmissionRequest(operation="quote", submission=submission, refresh=refresh):
+            response = scheduler.quote(
+                submission.runs,
+                submission.pool,
+                rent=submission.rent,
+                refresh=refresh,
+            )
         case FailLaunchRequest():
             scheduler.fail_launch(request.launch, request.message)
             response = "failed; no run admitted"
@@ -608,6 +657,10 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
             response = scheduler.cancel(request.run)
         case StandingRequest():
             response = scheduler.standing(request.experiment, job=request.job)
+        case RunObservationRequest():
+            response = scheduler.observe_runs(
+                request.experiment, request.positions, refresh=request.refresh
+            )
         case WaitRequest():
             response = scheduler.wait(*request.runs, every=request.every, timeout=request.timeout)
         case EvidenceRequest():

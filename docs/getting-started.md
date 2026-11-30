@@ -1,16 +1,18 @@
 # Your first experiment
 
 This guide takes an author from a local training/eval prototype to the same
-experiment on one rented machine.
+experiment on rented GPUs.
 
 From this repository checkout, run:
 
-```sh
-uv sync
-uv run etude check examples/prototype.py
-uv run etude train examples/prototype.py
-uv run etude eval examples/prototype.py
-uv run etude report examples/prototype.py --open
+```text
+$ uv sync
+$ uv run etude check examples/prototype.py
+$ uv run etude run examples/prototype.py --open
+prototype
+... training output ...
+eval prototype: 8 new, 0 running, 0 failed, 8 played
+report: ~/.etude/track/reports/prototype.html
 ```
 
 [`examples/prototype.py`](../examples/prototype.py) is the local
@@ -40,11 +42,15 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-`etude train` calls `train(config)` under the run address `prototype`.
-`etude eval` reads `state.checkpoints` and plays them against `fair`.
-`etude report` renders the logged metrics and numeric eval columns. Run
-`etude eval` again to skip delivered matches. Increase `games` to add seed
-indices while keeping the matches you've already played.
+`etude run` trains at the compact address `prototype`, plays the matches from
+`state.checkpoints` against `fair`, and renders the report. Repeat it to skip
+completed training and delivered matches. Increase `games` to add seed
+indices while keeping matches you've already played. Use `--source DIR` to
+choose where the records and report go. To run the steps separately, use
+`etude train`, `etude eval` and `etude report`.
+
+Repeat the same `etude run` command after a saved stop. For a failed run, use
+the printed `etude run --resume` command to finish in the same records directory.
 
 `etude.track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable
@@ -82,12 +88,11 @@ stages. `arena.score` reuses delivered matches in the game's environment and
 returns a `MatchScore`. See
 [Owning the loop with Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena).
 
-## Put the same file on one rental
+## Rent a GPU for the same experiment
 
-To run training and evaluation on a rented machine, add `training_jobs()` (with
-explicit seeds and time/dollar caps) and `max_usd` on `eval_jobs` to your
-`experiment.py`. Use the file stem as the job name so seed 0 can reuse the
-compact run from local training.
+To run the prototype on a rental, add the declaration below to
+`examples/prototype.py`. Import `Decimal` at the top of the file, add
+`max_usd=Decimal("0.50")` to its `EvalJob`, and commit the changes.
 
 ```python
 from decimal import Decimal
@@ -97,68 +102,40 @@ import etude
 
 def training_jobs() -> etude.TrainingJob[Config]:
     return etude.TrainingJob(
-        name="experiment",
+        name="prototype",
         train=train,
         config=Config(),
         smoke=Config(updates=1),
         seeds=(0,),
         max_hours=0.01,
-        max_usd=Decimal("0.10"),
+        max_usd=Decimal("0.50"),
     )
 ```
 
-First configure your own bucket and inject provider/bucket credentials through
-your secret store. Substitute your bucket name below; these commands can spend
-money.
+Set your bucket URI in `ETUDE_STORAGE` and inject the provider and bucket
+credentials through your secret store. Substitute your bucket and region.
 
 ```sh
-uv run etude database upgrade
-uv run etude storage add demo --bucket YOUR_BUCKET --prefix etude/demo --provider s3 --region us-west-2
-uv run etude provider set runpod --kind runpod --storage demo
-uv run etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 \
-    --max 1 --max-usd-per-hour 0.40
-uv run etude limit set experiment --max-usd 0.20
+uv sync --extra s3
+export AWS_REGION=us-west-2
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+uv run etude run examples/prototype.py --gpu L4 --quote
+uv run etude limit set prototype --max-usd 2
+uv run etude run examples/prototype.py --gpu L4 --open
 ```
 
-To reuse a local run, train this file before adding `training_jobs()`, then
-sync its runs directory to the configured bucket. Use a directory containing
-the runs you intend to upload.
+The quote previews offers. The last command rents the cheapest available L4,
+streams job output, queues evals as checkpoints land, and confirms the
+rentals were deleted. Repeat it to rebuild the report from delivered results.
+
+If you've synced the compact local run to the delivery bucket, seed 0 can
+reuse that run by job name and seed. A fresh rental trains at
+`prototype/prototype@0`. Fetch its checkpoint with:
 
 ```sh
-uv run etude sync --directory "${ETUDE_TRACK_DIR:-$HOME/.etude/track}" --to s3://YOUR_BUCKET/etude/demo
+uv run etude fetch prototype/prototype@0 coin-20.json fetched
 ```
 
-Launch matches the compact `experiment` run by job name and seed. If it has
-no matching run in the source, it schedules `experiment/experiment@0`.
-
-```sh
-uv run etude launch experiment.py --rent demo-cpu --quote
-uv run etude launch experiment.py --rent demo-cpu
-uv run etude wait
-```
-
-`limit set` stores the spending limit for the `experiment` label in the launcher
-database so it holds across both launches. A synced checkpoint lets the first
-launch schedule its eval matches. If the first launch trains a fresh run,
-launch again after that run finishes.
-
-```sh
-uv run etude launch experiment.py --rent demo-cpu
-uv run etude wait
-uv run etude report experiment.py --source s3://YOUR_BUCKET/etude/demo --open
-```
-
-Each `wait` returns once its runs are done and the machine rented for them is
-deleted, so the next launch can rent again under `--max 1`. If the rental
-trained the model, `uv run etude fetch experiment/experiment@0 coin.json fetched`
-copies its checkpoint to `fetched/coin.json`.
-
-A quote rents nothing: check offline first (`etude check`), quote before
-spending (`--quote`), then launch and wait. Dollar and time caps bound
-admission, not the provider's final bill. [The launcher guide](launcher.md)
-explains `check`, storage, credentials, owned machines and cancellation;
-[limits](limits.md) lists the sharp edges.
-
-For a bounded wait from Python, call `etude.launch.client.wait(timeout=120)`;
-the CLI `etude wait` waits until its selected runs finish and their rented
-machines are deleted.
+See the [launcher guide](launcher.md#running-an-experiment) for configured targets,
+GPU names and recovery. Dollar and time caps bound admission. Your provider
+determines the final bill. See [limits](limits.md).
