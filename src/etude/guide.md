@@ -195,7 +195,7 @@ your secret store. Quote first and set the experiment ceiling before renting.
 uv add 'etude-sdk[eval,s3]'
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
-uv run etude limit set experiment --max-usd 5
+uv run etude limit set --max-usd 5 experiment
 uv run etude run experiment.py --gpu L4
 ```
 
