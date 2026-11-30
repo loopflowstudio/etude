@@ -386,6 +386,10 @@ selected server and directs you to `etude machines`.
 
 ### Hosted view
 
+Use a worker on the view host in an existing pool named `lab`. Add a
+`training_jobs()` declaration to the prototype.
+[Declare jobs for the prototype](getting-started.md#rent-a-gpu-for-the-same-experiment)
+
 ```text
 # On the view host, install etude-sdk[hosted].
 # Add the eval extra to build evaluation reports.
@@ -398,14 +402,13 @@ http://127.0.0.1:8765/
 # In the submitting terminal or SSH `etude server` environment
 $ export ETUDE_VIEW_URL=http://127.0.0.1:8765
 $ export ETUDE_VIEW_SECRET=...
-$ uv run etude run examples/prototype.py --pool lab
+$ uv run etude launch examples/prototype.py --pool lab --job prototype --seed 0
 ...
 view: http://127.0.0.1:8765/runs/prototype/prototype@0
 ```
 
-This example uses a worker on the view host. For remote workers, set
-`ETUDE_VIEW_URL` to the reachable HTTPS origin. Supply the same
-`ETUDE_VIEW_SECRET` to the launcher and the view from your secret store.
+For remote workers, set `ETUDE_VIEW_URL` to the reachable HTTPS origin. Supply
+the same `ETUDE_VIEW_SECRET` to the launcher and the view from your secret store.
 The launcher requires the URL and secret together. Set `ETUDE_VIEW_URL` on
 the view host as well to accept grants only for that origin. It must be an
 HTTPS origin or loopback HTTP origin. The launcher gives each worker a private

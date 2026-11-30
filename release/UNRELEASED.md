@@ -518,6 +518,9 @@ See the [live view guide](../docs/tracking.md#live-view).
 
 ### Hosted view
 
+This example uses the prototype with a `training_jobs()` declaration and an
+existing pool named `lab`. [Declare jobs for the prototype](../docs/getting-started.md#rent-a-gpu-for-the-same-experiment)
+
 ```sh
 # On the view host, install etude-sdk[hosted].
 # Add the eval extra to build evaluation reports.
@@ -529,7 +532,7 @@ uv run --extra hosted etude view examples/prototype.py --push --host 127.0.0.1 -
 # Submitting terminal or SSH `etude server` environment
 export ETUDE_VIEW_URL=http://127.0.0.1:8765
 export ETUDE_VIEW_SECRET=...
-uv run etude run examples/prototype.py --pool lab
+uv run etude launch examples/prototype.py --pool lab --job prototype --seed 0
 ```
 
 `etude view --push` serves a Postgres-backed view that receives live curves,
