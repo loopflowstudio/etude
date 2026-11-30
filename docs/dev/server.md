@@ -71,18 +71,20 @@ Etude's evaluation writer ([evaluation.md](evaluation.md)) already writes
 disjoint, lock-free `blocks/WRITTEN.WRITER/` folders that separate small
 pre-aggregated totals from bulk rows and replays:
 
-- **`block.json` + `ROLLUP.parquet` (small):** per-match outcomes and additive
-  `partial_totals`. The eval runner pushes these directly to the server as each
-  block seals. The server deduplicates retried matches by newest block and folds
-  partial totals incrementally into Postgres summary tables, updating tournament
-  scorecards, win-rate curves and gate verdicts in milliseconds with no raw
-  table scans.
-- **`TABLE.parquet` + `blobs.zip` (bulk):** uploaded once by the eval runner to
-  the object store and registered in Postgres by exact key, SHA256 and blob
-  byte-spans. Normal page loads never touch them. Inspecting a single game
-  replay issues one HTTP Range read against `blobs.zip` at `(offset,
-  size_bytes)`; ad-hoc SQL queries run in server-side DuckDB over the indexed
-  Parquet keys.
+- **`block.json` (small index):** pushed to Postgres `run_files` once the
+  block's Parquet tables and `blobs.zip` are registered in `run_objects` and
+  verified readable in storage (one 1-byte range read per object).
+- **`*.parquet` (`TABLE.parquet` and `ROLLUP.parquet`) + `blobs.zip` (bucket
+  objects):** uploaded once by the courier to the object store and registered
+  in Postgres `run_objects` by exact key, SHA256 and byte length against the
+  grant's signed `storage_root`. Normal page loads never touch them. Baseline
+  reports fetch registered Parquet tables on demand by exact key with SHA256
+  verification and local caching (zero bucket `LIST` calls). In Phase 1, the
+  server digests `ROLLUP.parquet` from the object store by exact key into
+  Postgres summary tables (deduplicating retried matches by newest block and
+  folding `partial_totals` for millisecond scorecards and gate verdicts),
+  serves single game replays via one HTTP Range read against `blobs.zip`, and
+  runs ad-hoc SQL in server-side DuckDB over indexed `TABLE.parquet` keys.
 
 Lock-free block writers stay untouched (no single-file CAS contention on eval
 workers). When a finished eval run accumulates many small blocks, an optional
@@ -108,11 +110,11 @@ training, block canonical bucket delivery, or delay machine cleanup.
   └──────────────────────────────────────────────────────────┘
        ▲                                       ▲
        │ scoped push (observations,            │ canonical bulk
-       │ metrics, block.json + ROLLUP.parquet) │ (weights, .blk,
-       │                                       │  TABLE.parquet, blobs.zip)
+       │ metrics, block.json, object locators) │ (weights, .blk,
+       │                                       │  *.parquet, blobs.zip)
   Worker / Eval Runner / Standalone track() ───┘
        ▲
-       │ pure Python (train(config) / play(match, agents))
+       │ pure Python (train(config) / play(match) / play_batch(matches, emit))
   Author Training & Eval Job Code
 ```
 
@@ -133,15 +135,20 @@ training, block canonical bucket delivery, or delay machine cleanup.
 
 - **Object store:** `Courier` delivers canonical checkpoints, save-state and
   sealed `.blk` files unchanged.
-- **Server (attempt-scoped `ViewGrant`):**
+- **Server (attempt-scoped `ViewGrant`, with optional signed `storage_root`):**
   - `POST /api/observations` — coalesced `AttemptObservation`: `phase`,
-    `started_at`, `last_progress_at` (last clock advance, distinct from HTTP
-    heartbeat so the server separates `initializing_stale`, `training_stalled`
-    and `telemetry_gone`), `clocks`, `tally`, `outcome`, `cause`, `exit_code`,
-    display `ViewContext` and incremental sanitized console tail.
+    `started_at`, `last_progress_at` (last clock or tally advance once
+    `etude-result.json` reports progress, distinct from HTTP heartbeat so the
+    server separates `stalled` from `no end recorded` without flagging setup),
+    `clocks`, `tally`, `outcome`, `cause`, `exit_code`, display `ViewContext`
+    and incremental sanitized console tail.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
-    checkpoint *descriptors* with URI and SHA256, never model weights).
+    `block.json` eval indexes, checkpoint *descriptors* with URI and SHA256;
+    never model weights or Parquet bytes).
+  - `POST /api/observations/object` — registers `blocks/NAME/*.parquet` and
+    `blocks/NAME/blobs.zip` locators (`key`, `sha256`, `size_bytes`,
+    `modified_at`) under the grant's signed `storage_root` into `run_objects`.
 - **Standalone SDK (`track()`):** uses the exact same HTTP push protocol with a
   scoped project/run token, allowing runs launched on external schedulers
   (Slurm, Kubernetes, Ray, Iris or standalone Colab notebooks) to stream live
@@ -149,25 +156,34 @@ training, block canonical bucket delivery, or delay machine cleanup.
 
 ### Eval Job <-> Eval Runner -> Object Store and Server
 
-- **Eval Job (author code):** synchronous `play(match, agents)` and
-  `Agents(load, build)` with zero knowledge of object storage, DuckDB, Postgres
-  or HTTP.
-- **Eval Runner:** owns the persistent game pool and dedicated inference thread,
-  stages matches locally, computes `partial_totals`, and seals immutable blocks:
-  1. Uploads `blobs.zip`, `TABLE.parquet`, `ROLLUP.parquet` and `block.json` to
-     the object store.
-  2. Pushes `block.json`, `ROLLUP.parquet` and the R2 locators/digests/blob
-     spans for `TABLE.parquet` and `blobs.zip` to the server.
-  3. Evicts local scratch and delivered blocks immediately after canonical
-     upload and server acknowledgement so evaluation hosts do not fill disk.
+- **Eval Job (author code):** synchronous `play(match)` or
+  `play_batch(matches, emit)` with zero knowledge of object storage, DuckDB,
+  Postgres or HTTP.
+- **Eval Runner:** owns the persistent eval worker pool, stages matches locally,
+  computes `partial_totals`, and seals immutable blocks:
+  1. Uploads `blobs.zip`, `*.parquet` (`TABLE.parquet` and `ROLLUP.parquet`)
+     and `block.json` to the object store through the courier.
+  2. Registers `*.parquet` and `blobs.zip` locators via
+     `POST /api/observations/object` and pushes `block.json` via
+     `POST /api/observations/file`. The server probes 1 byte of each registered
+     object in storage before committing the block visible (returning 409 while
+     objects are still in transit); after confirming final bucket delivery, the
+     courier runs one bounded best-effort view flush so short eval runs still
+     commit their closing block.
+  3. (Phase 1) Digests `ROLLUP.parquet` from the object store by exact key into
+     Postgres summary tables and evicts local scratch and delivered blocks
+     immediately after canonical upload and server acknowledgement so
+     evaluation hosts do not fill disk.
 
 ### Server -> Object Store
 
 - Read-only and strictly key-addressed via Postgres metadata (zero `LIST`
-  operations).
-- Touched only for: (1) single-replay HTTP Range reads from `blobs.zip`, (2)
-  ad-hoc DuckDB SQL queries over raw `TABLE.parquet`, and (3) optional
-  post-run Parquet compaction.
+  operations), using credentials from the server's environment.
+- Touched only for: (1) 1-byte range probes when committing `block.json`, (2)
+  verified, locally cached reads of registered `*.parquet` tables for on-demand
+  reports (baseline) and `ROLLUP.parquet` digestion (Phase 1), (3)
+  single-replay HTTP Range reads from `blobs.zip`, and (4) ad-hoc DuckDB SQL
+  queries over raw `TABLE.parquet` and optional post-run Parquet compaction.
 
 ## Custom dashboards: static-bundle applets
 
@@ -194,9 +210,9 @@ without turning the Etude Server into a multi-tenant Python PaaS:
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | Postgres 5-table push store (`runs`, `run_files`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant`, worker `AttemptPublisher` across local/SSH/bucket sessions, shared `ViewReader` pages. | Implemented on this branch; raw eval `TABLE.parquet` is still temporarily held in `run_files` and local SQLite `ChartIndex` still coexists. |
-| **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Stop storing raw `TABLE.parquet` in Postgres `BYTEA`; register R2 keys and blob spans in Postgres; digest `block.json` + `ROLLUP.parquet` incrementally; run server-side DuckDB with bounded cache for ad-hoc SQL, Range-read replays and post-run compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
-| **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push and `last_progress_at` stall liveness on `AttemptObservation`. | Follow-up task (`etude`). |
+| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, worker `AttemptPublisher` and courier final flush across local/SSH/bucket sessions, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` stall liveness (`stalled` vs `no end recorded`), shared `ViewReader` pages. | Target baseline for PR #140; local SQLite `ChartIndex` still coexists. |
+| **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
+| **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |
 | **Phase 4: Unified research app & community spaces** | Spaces with `public`/`private` visibility and per-space BYOB bucket config, author/agent provenance and `users/<handle>/` namespaces, Inquiry DAG (`refines`), Curated Findings, Recommendation ledger, community policy submissions and static-bundle plug-in applets over the read-only data API. | Follow-up task (`b7b06c` / Studio convergence). |
 | **Deployment (`manabot`)** | Provision Fly.io + Neon Postgres for the shared Manabot server, configure controller `ETUDE_VIEW_URL`/`ETUDE_VIEW_SECRET`, run `etude view-upgrade`, verify live Colab L4 runs pushing curves and evals, and measure Neon warm/cold latency. | Follow-up task (`manabot`). |

@@ -380,7 +380,8 @@ selected server and directs you to `etude machines`.
 ### Hosted view
 
 ```text
-# On the view host (install etude-sdk[hosted], plus eval for evaluation results)
+# On the view host (install etude-sdk[hosted]; add s3 for bucket-backed evals
+# and eval to build evaluation reports)
 $ export ETUDE_VIEW_DATABASE_URL=postgresql://user@host/etude_view
 $ export ETUDE_VIEW_SECRET=...
 $ uv run --extra hosted etude view-upgrade
@@ -404,8 +405,12 @@ private token scoped to its run and attempt. Workers refuse HTTP redirects.
 Run `etude view-upgrade` before starting a release. The server checks the
 schema revision at startup and serves health checks at `/healthz`. Both
 commands accept `--database-url` in place of `ETUDE_VIEW_DATABASE_URL`.
-Only the view host needs the hosted extra. Install the eval extra there
-to receive Parquet tables and build evaluation reports.
+Only the view host needs `etude-sdk[hosted]`. To serve bucket-backed
+evaluation results, install `etude-sdk[s3]` and supply read-only bucket
+credentials in the view host’s environment (AWS credentials and
+`AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or `R2_ACCOUNT_ID`,
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2); install
+`etude-sdk[eval]` to build evaluation reports.
 
 Plain `etude view [PATH] [--source SOURCE]` reads its local index even with a
 database URL in the environment. Use `--push` to receive observations.
@@ -413,31 +418,46 @@ The two modes have separate data sources. `--push` with `--source` and
 `--database-url` without `--push` are errors. A push view leaves the local
 address in `ETUDE_HOME/view` available.
 
-Open the link printed by `launch`, `queue`, `continue` or `status RUN`.
-The selected launcher supplies the hosted origin, including over SSH.
-Without a configured origin, the command uses the invoking computer’s local
-view. `quote` prints no link. Plain `etude train` publishes only to its
-configured tracking destinations.
+Open the link printed by `run` (on a launched target), `launch`, `queue`,
+`continue` or `status RUN`. The selected launcher supplies the hosted origin,
+including over SSH. Without a configured origin, the command uses the invoking
+computer’s local view. `quote` prints no link. Plain `etude train` and local
+`etude run` publish only to their configured tracking destinations.
 
 | Surface | Evidence at the shared URL |
 | --- | --- |
-| Run | Every tab shows the latest attempt’s state, machine and reported position. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report and show Console and Files. |
-| Experiments | Each card shows its first drawable metric panel. The table shows the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
-| Report | The first visit builds from Postgres. **Refresh report** picks up new results and edits to the declaration on the view host. The last successful build survives declaration errors and web restarts. |
-| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables. Eval groups include tournament and environment records. A sealed eval block appears once its index and every referenced Parquet table have arrived. |
+| Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report and show Console and Files. |
+| Experiments | Each card shows its first drawable metric panel and run states (including `stalled` and `no end recorded`). The table shows the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
+| Report | The first visit builds from Postgres and any registered evaluation tables in storage (fetched by exact key, verified by SHA256 and cached locally; zero bucket `LIST` calls). **Refresh report** picks up new results and declaration edits on the view host without re-downloading unchanged tables. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
+| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
 The run page waits for the first push. The active attempt’s stored outcome
 can close the run if its final status update is lost. A replacement attempt
-reopens it. After 10 minutes of silence an unfinished attempt shows **no end recorded**.
+reopens it. Once tracking or evaluation starts reporting clocks or a match
+tally, a running attempt whose progress stays unchanged for 10 minutes while
+heartbeats keep arriving reads **stalled** (with **Last progress** beside
+**Last push**) and keeps its experiment Open; setup, non-tracking scripts and
+console output alone do not trigger or clear `stalled`. An unfinished attempt
+with no push at all for 10 minutes reads **no end recorded** and stops holding
+the experiment Open.
 
-Each pushed file can be up to 32 MiB. Weights, job outputs and packed match
-blobs stay in canonical storage. During a view outage, training and bucket
-delivery continue. A live or resumed worker catches up from its local files,
-including compacted blocks. If the machine is lost, a gap can persist.
-Projection errors leave the last complete chart visible with the error.
+Each pushed file can be up to 32 MiB. Model weights and `out/` stay in
+canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
+in the run’s bucket (or local run directory on a loopback view) and are
+registered by exact key, byte length and SHA256 without a 32 MiB cap; the
+view reads one byte of each object from storage before making the block
+visible, and the courier runs a bounded final push after confirming bucket
+delivery so short eval runs keep their scores. A remote machine with no
+bucket publishes curves, console and state to an HTTPS view and skips
+evaluation tables. During a view outage, training and bucket delivery
+continue. A live or resumed worker catches up from its local files, including
+compacted blocks. If the machine is lost, a gap can persist. Projection
+errors leave the last complete chart visible with the error.
 
-The view reads all run data from Postgres. Ingest requires an attempt token.
-The UI has no login. Use authentication or a private network when exposing it
-beyond loopback. See [the server architecture reference](dev/server.md) for the
-storage tiers, evaluation digestion protocols and roadmap.
+The view reads training state, curves and reports from Postgres, and reads
+registered evaluation objects from storage using read-only credentials. It
+never reads `launcher.sqlite` or lists buckets. Ingest requires an attempt
+token. The UI has no login. Use authentication or a private network when
+exposing it beyond loopback. See [the server architecture reference](dev/server.md)
+for the storage tiers, evaluation digestion protocols and roadmap.

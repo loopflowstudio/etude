@@ -58,15 +58,26 @@ failure recovery requires.
   run’s previous observation across restarts. A later write can reopen the
   experiment.
 - Hosted view (`etude view --push`) receives best-effort HTTP pushes from
-  launched workers only (not plain `etude train`), authenticated by
-  attempt-scoped tokens signed with `ETUDE_VIEW_SECRET`; workers refuse HTTP
-  redirects. Pushed files are capped at 32 MiB and exclude weights, `out/` and
-  `blobs.zip`. View outages never block training or bucket delivery, but a lost
-  machine can leave a permanent gap on the hosted view while the bucket remains
-  the portable scientific record. Because push mode reads neither buckets nor
-  `launcher.sqlite`, machine inventory and dollar totals are unavailable.
-  An unfinished attempt with no push for 10 minutes
-  shows **no end recorded**.
+  launched workers only (not plain `etude train` or local `etude run`),
+  authenticated by attempt-scoped tokens signed with `ETUDE_VIEW_SECRET`;
+  workers refuse HTTP redirects. Pushed files are capped at 32 MiB and exclude
+  weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`. Evaluation
+  tables and packs stay in the run's bucket (or local run directory on a
+  loopback view) and are registered by exact key, byte length and SHA256; a
+  block becomes visible only after the view verifies each object is readable in
+  storage (one 1-byte range read), so undelivered blocks stay hidden and a view
+  host serving bucket-backed evals needs `etude-sdk[s3]` and read-only bucket
+  credentials (plus `etude-sdk[eval]` to build evaluation reports). A remote
+  machine without a bucket pushing to an HTTPS view omits evaluation tables
+  while still publishing curves, console and attempt state. View outages never
+  block training or bucket delivery, but a lost machine can leave a permanent
+  gap on the hosted view while the bucket remains the portable scientific
+  record. Because push mode never reads `launcher.sqlite`, machine inventory
+  and dollar totals are unavailable. Once tracking or evaluation reports clocks
+  or a match tally, 10 minutes without progress while heartbeats continue reads
+  **stalled** (console output does not count as progress, and a job that seals
+  less often than every 10 minutes reads **stalled** between seals); 10 minutes
+  with no push at all reads **no end recorded**.
 - Time/dollar caps bound admitted rental allocations, not provider bills.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2

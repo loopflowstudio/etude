@@ -451,6 +451,45 @@ their windows and costs, and which runs occupy their slots.
 need `etude database upgrade` for the new machine inventory indexes.
 See the [live view guide](../docs/tracking.md#live-view).
 
+### Hosted view
+
+```sh
+# View host (install etude-sdk[hosted]; add s3 and eval for bucket-backed eval reports)
+export ETUDE_VIEW_DATABASE_URL=postgresql://user@host/etude_view
+export ETUDE_VIEW_SECRET=...
+uv run --extra hosted etude view-upgrade
+uv run --extra hosted etude view examples/prototype.py --push --host 127.0.0.1 --port 8765
+
+# Submitting terminal or SSH `etude server` environment
+export ETUDE_VIEW_URL=http://127.0.0.1:8765
+export ETUDE_VIEW_SECRET=...
+uv run etude launch examples/prototype.py --pool lab --job coin --seed 0
+```
+
+`etude view --push` serves a Postgres-backed view that receives live curves,
+attempt state, console tails and checkpoint records directly from launched
+workers over HTTP, using attempt-scoped tokens signed with `ETUDE_VIEW_SECRET`.
+Run `etude view-upgrade` to apply its Alembic migrations before starting the
+server; plain `etude view` keeps its local index behavior unless `--push` is
+passed.
+
+- **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
+  `blobs.zip` stay in the run's bucket (or local run directory on a loopback
+  view) and are registered in Postgres by exact key, byte length and SHA256.
+  Each sealed block becomes visible once the view confirms its objects are
+  readable in storage; reports fetch each table by exact key with SHA256
+  verification and local caching (zero bucket `LIST` calls). Install
+  `etude-sdk[s3,eval]` and supply read-only S3/R2 credentials on the view host
+  to serve bucket-backed evaluation reports.
+- **Stall liveness.** Once tracking or evaluation reports clocks or a match
+  tally, a running attempt that keeps heartbeating with no progress for 10
+  minutes reads `stalled` (showing **Last progress** beside **Last push**)
+  while keeping its experiment Open; 10 minutes with no push at all reads
+  `no end recorded`.
+
+See the [hosted view guide](../docs/tracking.md#hosted-view) and
+[limits](../docs/limits.md).
+
 ## Offline validation and guide
 
 ```sh
