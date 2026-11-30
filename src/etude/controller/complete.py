@@ -113,10 +113,9 @@ def complete(
     if source is None and gpu is not None:
         source = os.environ.get("ETUDE_STORAGE")
 
-    command = ExperimentCommand(file, given)
     selection = _TrainingSelection(job=job, seed=seed, resume=resume, until=until)
     run_command = partial(
-        command.format,
+        ExperimentCommand(file, given).format,
         "run",
         pool=pool,
         rent=rent,
@@ -142,17 +141,12 @@ def complete(
             definition = read_experiment(file.resolve(), experiment=experiment)
             label = definition.name  # A symlink can have a different stem.
             require_training_options(given, definition)
-            if (
-                selection != _TrainingSelection()
-                and definition.training is None
-                and (launched or definition.train is None)
-            ):
+            if resume and definition.training is None and (launched or definition.train is None):
                 raise BadParameter("training options need a training recipe")
             if not launched:
                 if definition.train is None:
                     require_jobs(definition)
                 return _complete_here(
-                    file,
                     definition,
                     given,
                     source,
@@ -192,13 +186,10 @@ def complete(
                 )
                 remaining()
                 return int(bool(result.refused))
-            report = _Report(definition, storage, open_=open_)
             return _follow(
                 definition,
                 given,
                 storage,
-                report,
-                client.observe_runs(label),
                 submitted,
                 unfinished,
                 target=launch_target,
@@ -208,6 +199,7 @@ def complete(
                 reattach=reattach,
                 selected_reattach=selected_reattach,
                 detach=detach,
+                open_=open_,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         if timeout is None:
@@ -229,7 +221,6 @@ def complete(
 
 
 def _complete_here(
-    file: Path,
     definition: Experiment,
     given: Sequence[str],
     source: str | None,
@@ -248,8 +239,7 @@ def _complete_here(
     if trains:
         assert directory is not None
         training = train(
-            file,
-            definition=definition,
+            definition,
             given=given,
             experiment=experiment,
             job=selection.job,
@@ -289,8 +279,6 @@ def _follow(
     definition: Experiment,
     given: Sequence[str],
     source: Storage,
-    report: _Report,
-    observed: RunObservation,
     submitted: list[str],
     unfinished: list[str],
     *,
@@ -301,24 +289,26 @@ def _follow(
     reattach: str,
     selected_reattach: str,
     detach: bool,
+    open_: bool,
 ) -> int:
+    report = _Report(definition, source, open_=open_)
+    observed = client.observe_runs(definition.name)
     pacer = Pacer()
     stream = _RunStream()
     pass_at = time.monotonic()
-    seen = observed.runs
-    active = _active(seen)
-    stream.watch(*(item.record.id for item in active))
+    stream.watch(*observed.consoles)
     while True:
+        active = observed.active
+        finishing = observed.finishing
         unfinished[:] = [item.record.id for item in active]
         remaining()
         stream.show(observed)
         result: Pass | None = None
-        finishing = any(item.status.rental_ended is False for item in seen)
         # Checkpoint passes are periodic during training. When the last rental
         # is gone, reconcile immediately before declaring the experiment done.
         due = time.monotonic() >= pass_at if active else not finishing
         if due and isinstance(target, AutomaticRental):
-            due = target.follow(seen) or not active
+            due = target.follow(observed.runs) or not active
         if due:
             with _defer_interrupt():
                 result = advance(
@@ -329,7 +319,7 @@ def _follow(
                     queued=bool(active),
                     retry_failed=retry_failed,
                     scoped=scoped,
-                    retained=seen,
+                    retained=observed.runs,
                     job=selection.job,
                     seed=selection.seed,
                     resume="unfinished"
@@ -341,66 +331,32 @@ def _follow(
                 unfinished.extend(result.submitted)
                 stream.watch(*result.submitted)
             pass_at = time.monotonic() + _PASS_SECONDS
-            if selection != _TrainingSelection():
+            if selection.resume:
                 selection = _TrainingSelection()
                 if not unfinished and not finishing:
                     continue  # A selected pass never decides whether the experiment is done.
         if detach and unfinished:
-            print(f"{definition.name}: detached", flush=True)
-            if result is None or not result.submitted:
-                print("no new runs submitted", flush=True)
-            follow = reattach if selection == _TrainingSelection() else selected_reattach
-            print(f"continue with {follow}", flush=True)
-            wait = shlex.join(["etude", "wait", "--experiment", definition.name])
-            print(
-                f"use {wait} to finish submitted work and clean up. "
-                "Otherwise, rentals can stay up until their deadlines.",
-                flush=True,
+            return _detach(
+                definition.name, result, selected_reattach if selection.resume else reattach
             )
-            if result is not None:
-                result.require_eval_delivery()
-                if result.refused or result.failed_training:
-                    return 1
-            return _UNFINISHED
         if not unfinished and not finishing:
             assert result is not None
-            ids = tuple(item.record.id for item in seen)
-            settled = client.wait(*ids, timeout=remaining()) if ids else []
-            if positions := stream.positions():
-                stream.show(client.observe_runs(definition.name, positions), final=True)
-            if result.failed_training:
-                _show_training_retries(result.failed_training, reattach)
-            report.show(seen, final=True)
-            summary = []
-            if limit := client.limit(definition.name):
-                summary.append(limit.format_committed(show_limit=True))
-            if any(status.rental_ended is True for status in settled):
-                summary.append("rented machines deleted")
-            if summary:
-                print(f"{definition.name}: {', '.join(summary)}", flush=True)
-            result.require_eval_delivery()
-            return int(
-                bool(
-                    result.refused
-                    or result.failed_training
-                    or any(each.new or each.running or each.failed for each in result.tournaments)
-                )
-            )
+            return _finish(definition.name, result, observed.runs, stream, report, reattach)
         if result is not None and result.has_results:
-            report.show(seen, final=False)
+            report.show(observed.runs, final=False)
         observed = _refresh(definition.name, pacer, active, stream.positions())
-        fresh = observed.runs
-        next_active = _active(fresh)
-        next_finishing = any(item.status.rental_ended is False for item in fresh)
+        next_active = observed.active
+        active_ids = {item.record.id for item in active}
+        next_ids = {item.record.id for item in next_active}
         # A tick plans before it confirms deletions. Give queued work a tick
         # with the slot already free before deciding it cannot move.
         if (
             next_active
             and not finishing
-            and not next_finishing
+            and not observed.finishing
+            and active_ids == next_ids
             and all(item.status.phase == "queued" for item in (*active, *next_active))
             and all(item.status.blocked for item in next_active)
-            and [item.record.id for item in active] == [item.record.id for item in next_active]
         ):
             for item in next_active:
                 run = item.record.id
@@ -411,14 +367,62 @@ def _follow(
                     ),
                     file=sys.stderr,
                 )
-            report.show(fresh, final=True)
+            report.show(observed.runs, final=True)
             return 1
-        completed = {item.record.id for item in active} - {item.record.id for item in next_active}
-        if completed:
+        if active_ids - next_ids:
             pass_at = time.monotonic()
-        seen, active = fresh, next_active
-        if active or next_finishing:
-            _pause(pacer, active)
+        if next_active or observed.finishing:
+            _pause(pacer, next_active)
+
+
+def _detach(experiment: str, result: Pass | None, reattach: str) -> int:
+    print(f"{experiment}: detached", flush=True)
+    if result is None or not result.submitted:
+        print("no new runs submitted", flush=True)
+    print(f"continue with {reattach}", flush=True)
+    wait = shlex.join(["etude", "wait", "--experiment", experiment])
+    print(
+        f"use {wait} to finish submitted work and clean up. "
+        "Otherwise, rentals can stay up until their deadlines.",
+        flush=True,
+    )
+    if result is not None:
+        result.require_eval_delivery()
+        if result.refused or result.failed_training:
+            return 1
+    return _UNFINISHED
+
+
+def _finish(
+    experiment: str,
+    result: Pass,
+    seen: tuple[Standing, ...],
+    stream: _RunStream,
+    report: _Report,
+    reattach: str,
+) -> int:
+    ids = tuple(item.record.id for item in seen)
+    settled = client.wait(*ids, timeout=remaining()) if ids else []
+    if positions := stream.positions():
+        stream.show(client.observe_runs(experiment, positions), final=True)
+    if result.failed_training:
+        _show_training_retries(result.failed_training, reattach)
+    report.show(seen, final=True)
+    summary = []
+    if limit := client.limit(experiment):
+        summary.append(limit.format_committed(show_limit=True))
+    if any(status.rental_ended is True for status in settled):
+        summary.append("rented machines deleted")
+    if summary:
+        print(f"{experiment}: {', '.join(summary)}", flush=True)
+    result.require_eval_delivery()
+    return int(
+        bool(
+            result.refused
+            or result.failed_training
+            or any(each.new or each.running or each.failed for each in result.tournaments)
+        )
+    )
 
 
 def _show_training_retries(
@@ -433,10 +437,6 @@ def _show_training_retries(
         show_resume(reattach, job=failure.job, seed=failure.seed)
     else:
         show_resume(reattach)
-
-
-def _active(seen: Sequence[Standing]) -> tuple[Standing, ...]:
-    return tuple(item for item in seen if not item.status.done)
 
 
 def _refresh(
@@ -497,7 +497,7 @@ def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched:
         )
         if len(interrupted) > len(find_eval_groups(interrupted)):
             show_resume(reattach)
-        if _active(seen):
+        if any(not row.status.done for row in seen):
             print(f"continue with {reattach}", flush=True)
             print(shlex.join(["etude", "cancel", "--experiment", label]), flush=True)
             return _UNFINISHED

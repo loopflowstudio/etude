@@ -9,12 +9,13 @@ $ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 $ uv run etude check experiment.py
 $ uv run etude limit set experiment --max-usd 2
 $ uv run etude run experiment.py --gpu L4
+experiment: state from s3://YOUR_BUCKET/etude/demo: 0 training runs, 0 eval runs; $0.00 of $2.00 committed
 gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
-  ec2     L4         $0.8226/hour  rentable now
   vast    no key: VAST_API_KEY is not set
+  ...
+  ec2     L4         $0.8226/hour  rentable now
 renting from runpod at $0.43/hour; records in s3://YOUR_BUCKET/etude/demo
-experiment: limited to $2.00; $0.00 committed
 experiment/base@0  new, running
 experiment/base@0 | ... job output as it arrives ...
 experiment/base@0  running, steps 1400, ~$0.11, machine runpod-l4-41840a01c3b1

@@ -188,9 +188,8 @@ def training_jobs(state: ExperimentState, *, fail_seed: bool = False) -> list[Tr
     assert (records / "local_stages/belief@0/out/learned.pack").read_bytes() == b"games"
     if fail_seed:
         assert "local_stages/player@1 failed: RuntimeError: player failed" in out.err
-        assert "resume with:" in out.out
-        assert "write the report with:\netude run " in out.out
-        assert "finish eval" not in out.out
+        (retry,) = [line for line in out.out.splitlines() if line.startswith("etude run ")]
+        assert shlex.split(retry) == ["etude", *args, "--resume", "--job", "player", "--seed", "1"]
     assert (records / "reports/local_stages.html").is_file()
 
 

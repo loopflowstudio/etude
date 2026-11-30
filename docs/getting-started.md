@@ -64,27 +64,13 @@ your secret store. Substitute your bucket name and region below. The prototype
 caps each job at $0.50 and 0.01 hours. Preview the offers with `--quote`, set the
 experiment ceiling, then run with `--gpu L4 --open` to rent a machine.
 
-```text
-$ uv sync --extra s3
-$ export AWS_REGION=us-west-2
-$ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
-$ uv run etude run examples/prototype.py --gpu L4 --quote
-$ uv run etude limit set prototype --max-usd 2
-$ uv run etude run examples/prototype.py --gpu L4 --open
-gpu L4
-  runpod  NVIDIA L4  $0.43/hour  rentable now
-  ec2     L4         $0.8226/hour  rentable now
-  vast    no key: VAST_API_KEY is not set
-renting from runpod at $0.43/hour; records in s3://YOUR_BUCKET/etude/demo
-prototype: limited to $2.00; $0.00 committed
-prototype/coin@0  new, running
-prototype/coin@0 | ... job output as it arrives ...
-prototype/coin@0  running, steps 20, ~$0.04, machine runpod-l4-41840a01c3b1
-prototype/coin@0  finished
-eval prediction: 8 new, 0 running, 0 failed, running prototype/evals-a1b2c3d4e5f6
-...
-report: /path/to/checkout/reports/prototype.html
-prototype: $0.14 of $2.00 committed, rented machines deleted
+```sh
+uv sync --extra s3
+export AWS_REGION=us-west-2
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+uv run etude run examples/prototype.py --gpu L4 --quote
+uv run etude limit set prototype --max-usd 2
+uv run etude run examples/prototype.py --gpu L4 --open
 ```
 
 Etude rents the cheapest available L4, streams job output and queues evals
@@ -97,9 +83,6 @@ Fetch the published checkpoint to inspect it locally:
 uv run etude fetch prototype/coin@0 coin.json fetched
 ```
 
-Check offline first (`etude check`), quote before spending (`--quote`), then
-run with a spending limit. Dollar and time caps bound admission, not the
-provider's final bill. [The launcher guide](launcher.md) explains canonical GPU
-names, `--spot`, `--timeout`, configuring pools and on-demands by hand,
-explicit `launch`/`queue`/`wait`, and cancellation; [limits](limits.md) lists
-the sharp edges.
+For GPU names, sample output and cancellation, see the [launcher guide](launcher.md).
+Etude checks the dollar and time caps at admission. Your provider determines
+the final bill. See [limits](limits.md).

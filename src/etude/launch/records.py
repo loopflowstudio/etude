@@ -908,6 +908,14 @@ class RunObservation(Record):
     runs: tuple[Standing, ...] = ()
     consoles: dict[str, RunConsole] = Field(default_factory=dict)
 
+    @property
+    def active(self) -> tuple[Standing, ...]:
+        return tuple(run for run in self.runs if not run.status.done)
+
+    @property
+    def finishing(self) -> bool:
+        return any(run.status.rental_ended is False for run in self.runs)
+
 
 def group_standing(runs: Sequence[Standing]) -> dict[str, list[Standing]]:
     """Group a launcher snapshot by experiment label, preserving run order."""

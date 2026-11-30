@@ -216,9 +216,11 @@ class AutomaticRental:
     def _choose(self) -> Candidate:
         candidates = self._probe()
         print(f"gpu {self.gpu}", flush=True)
-        priced_gpus = [row.gpu or "" for row in candidates if row.offer is not None]
+        gpu_width = max(
+            (len(row.gpu or "") for row in candidates if row.offer is not None), default=0
+        )
         for candidate in candidates:
-            candidate.show(max(map(len, priced_gpus), default=0))
+            candidate.show(gpu_width)
         priced = [(price, row) for row in candidates if (price := row.price) is not None]
         if not priced:
             raise LauncherError(f"no provider can rent {self.gpu} now")

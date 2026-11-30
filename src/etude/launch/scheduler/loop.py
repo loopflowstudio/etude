@@ -744,7 +744,7 @@ class Scheduler:
         rent: str | None = None,
     ) -> tuple[str, ...]:
         """Record runs for the next free slots, without requiring capacity now."""
-        return self.submit(expand_runs(runs), pool, rent, queued=True)
+        return self._submit(expand_runs(runs), pool, rent, queued=True)
 
     def launch(
         self,
@@ -754,7 +754,7 @@ class Scheduler:
         rent: str | None = None,
     ) -> tuple[str, ...]:
         """Place the runs that fit now and queue the rest; refuse if none fit."""
-        return self.submit(expand_runs(runs), pool, rent, queued=False)
+        return self._submit(expand_runs(runs), pool, rent, queued=False)
 
     def quote(
         self,
@@ -818,13 +818,8 @@ class Scheduler:
                 else sum((_limit_usd(r.launch.spec) for r in records), Decimal(0)),
             )
 
-    def submit(
-        self,
-        runs: Sequence[RunRequest],
-        pool: str | None,
-        rent: str | None,
-        *,
-        queued: bool,
+    def _submit(
+        self, runs: Sequence[RunRequest], pool: str | None, rent: str | None, *, queued: bool
     ) -> tuple[str, ...]:
         launch = self.prepare_launch(runs, pool, rent=rent)
         return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
@@ -1260,15 +1255,14 @@ class Scheduler:
         if pool is not None and pool.off:
             raise LauncherError(f"pool {pool.name!r} is turned off")
 
-        def place(
+        def place_on_machine(
             supply: Supply,
             free: int,
-            machine: Machine | None,
-            session: Session | None,
-            rate: HourlyRate,
-            rental: Rental | None = None,
-        ) -> bool:
+            machine: Machine,
+            session: Session | None = None,
+        ) -> None:
             nonlocal reason, underfunded
+            rental = self._store.rental_for(session) if session is not None else None
             available = budgets
             peers: Collection[Place] = ()
             if session and rental:
@@ -1284,7 +1278,8 @@ class Scheduler:
             first = next(eligible, None)
             if first is None:
                 reason = "rented machine has too little time remaining"
-                return False
+                return
+            rate = rental or HourlyRate(usd_per_hour=Decimal(0))
             planned = funded_group(
                 chain([first], eligible),
                 free,
@@ -1297,7 +1292,7 @@ class Scheduler:
             )
             if not planned:
                 underfunded = True
-                return False
+                return
             placements.append(
                 Placement(
                     runs=planned,
@@ -1310,7 +1305,6 @@ class Scheduler:
             )
             for p in planned:
                 del pending[p.run.id]
-            return True
 
         for supply in (pool, ondemand):
             if supply is None:
@@ -1320,24 +1314,27 @@ class Scheduler:
                     continue
                 if not pending:
                     break
-                rental = self._store.rental_for(session)
-                place(
+                place_on_machine(
                     supply,
                     free,
                     self._store.machine(session.machine),
                     session,
-                    rental or HourlyRate(usd_per_hour=Decimal(0)),
-                    rental=rental,
                 )
         used: set[str] = set(excluded_machines)
-        if pool is not None and pending:
+
+        def place_owned(pool: Pool, *, allow_refused: bool) -> None:
+            nonlocal reason
             while pending:
-                owned = self._free_owned(pool, now, excluded=used, allow_refused=False)
+                owned = self._free_owned(pool, now, excluded=used, allow_refused=allow_refused)
                 if owned is None:
-                    reason = self._trouble[pool.name].message
+                    if not allow_refused:
+                        reason = self._trouble[pool.name].message
                     break
                 used.add(owned.name)
-                place(pool, pool.slots, owned, None, HourlyRate(usd_per_hour=Decimal(0)))
+                place_on_machine(pool, pool.slots, owned)
+
+        if pool is not None:
+            place_owned(pool, allow_refused=False)
         if ondemand is not None and pending:
             wave = rental_wave(
                 ondemand,
@@ -1358,12 +1355,7 @@ class Scheduler:
             if wave.failure == "out of time":
                 reason = "rented machine has too little time remaining"
         if pool is not None and not placements:
-            while pending:
-                owned = self._free_owned(pool, now, excluded=used, allow_refused=True)
-                if owned is None:
-                    break
-                used.add(owned.name)
-                place(pool, pool.slots, owned, None, HourlyRate(usd_per_hour=Decimal(0)))
+            place_owned(pool, allow_refused=True)
         if not placements:
             if underfunded:
                 reason = "job dollars do not cover the hours"
@@ -1791,12 +1783,12 @@ class Scheduler:
         if last is not None and not retry:
             return seen.model_copy(update={"phase": "done", "outcome": last.outcome})
         targets = [name for name in (record.launch.pool, record.launch.rent) if name is not None]
-        problems = {name: self._trouble[name] for name in targets if name in self._trouble}
         blocked = bool(targets) and all(
-            name in problems and problems[name].blocked for name in targets
+            name in self._trouble and self._trouble[name].blocked for name in targets
         )
         waits = [
-            f"{name}: {problems[name].message}" if name in problems else name for name in targets
+            f"{name}: {wait.message}" if (wait := self._trouble.get(name)) else name
+            for name in targets
         ]
         waiting = "waiting for " + "; ".join(waits)
         reason = waiting

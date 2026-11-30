@@ -458,7 +458,7 @@ class PythonClient:
                     sources[key] = Source.read(*key)
         return prepared.model_copy(update={"sources": tuple(sources.values())})
 
-    def submit(self, submission: LaunchInput) -> tuple[str, ...]:
+    def _submit(self, submission: LaunchInput) -> tuple[str, ...]:
         launch = Launch.model_validate_json(
             self._request(SubmissionRequest(operation="prepare_launch", submission=submission))
         )
@@ -489,7 +489,7 @@ class PythonClient:
         *,
         rent: str | None = None,
     ) -> tuple[str, ...]:
-        return self.submit(
+        return self._submit(
             LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent, queued=True)
         )
 
@@ -500,7 +500,7 @@ class PythonClient:
         *,
         rent: str | None = None,
     ) -> tuple[str, ...]:
-        return self.submit(LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent))
+        return self._submit(LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent))
 
     def quote(
         self,

@@ -276,9 +276,6 @@ SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
 UntilOption = Annotated[str | None, typer.Option(help="absolute target for the resumed run")]
 RetryFailedOption = Annotated[bool, typer.Option(help="retry failed eval matches")]
-WatchOption = Annotated[
-    float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
-]
 
 
 @app.command(
@@ -591,7 +588,9 @@ def eval_experiment(
     ],
     experiment: ExperimentOption = None,
     source: SourceOption = None,
-    watch: WatchOption = None,
+    watch: Annotated[
+        float | None, typer.Option(min=1, help="pass again every SECONDS until Ctrl-C")
+    ] = None,
     retry_failed: Annotated[
         bool,
         typer.Option(

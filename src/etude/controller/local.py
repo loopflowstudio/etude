@@ -60,9 +60,8 @@ def training_source(source: str | None) -> DirectoryStorage:
 
 
 def train(
-    path: Path,
+    path: Path | Experiment,
     *,
-    definition: Experiment | None = None,
     config: str | None = None,
     seed: int | None = None,
     job: str | None = None,
@@ -84,8 +83,9 @@ def train(
     """
     if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
         raise ValueError("--seconds must be finite and positive")
-    if definition is None:
-        definition = read_experiment(path.resolve(), experiment=experiment)
+    definition = (
+        read_experiment(path.resolve(), experiment=experiment) if isinstance(path, Path) else path
+    )
     file = definition.file
     assert file is not None
     require_training_options(given, definition)
@@ -354,6 +354,9 @@ class _Training:
     experiment: str
     seconds: float | None
 
+    def show_resume(self, reattach: str) -> None:
+        show_resume(reattach, job=self.values["ETUDE_JOB_NAME"], seed=self.values.get("ETUDE_SEED"))
+
 
 def _train_each(
     attempts: list[_Training | _Finished],
@@ -362,46 +365,40 @@ def _train_each(
     reattach: str | None,
 ) -> int:
     """End at a saved stop; an experiment run can continue after a recipe fails."""
-    complete = reattach is not None
     failed = False
     for attempt in attempts:
-        if isinstance(attempt, _Training):
-            directory = Path(attempt.values["ETUDE_TRACK_DIR"])
-            retry_after_interrupt = False
-            try:
-                status = _train(attempt, json_output=json_output, complete=complete)
-            except KeyboardInterrupt:
-                if reattach is None:
-                    raise
-                data = read(directory, attempt.experiment, attempt.address)
-                retry_after_interrupt = data.file is not None and (
-                    data.outcome is None or data.outcome.state == "failed"
+        if isinstance(attempt, _Finished):
+            finished = f"finished at {attempt.position}"
+            if len(attempts) == 1:
+                raise EtudeError(
+                    "run_already_finished", detail=f"{finished}; give --until with a later target"
                 )
-                status = 1 if retry_after_interrupt else 75
-            if status == 75:
-                if reattach is not None:
-                    remaining()
-                    print(f"continue with {reattach}", flush=True)
-                return 75
-            if status != 0 and reattach is not None:
-                show_resume(
-                    reattach,
-                    job=attempt.values["ETUDE_JOB_NAME"],
-                    seed=attempt.values.get("ETUDE_SEED"),
-                )
-            if retry_after_interrupt:
-                return 75
-            failed |= status != 0
+            print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
+            print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
+            if json_output:
+                _print_outcome(attempt.address, attempt.experiment, stopped=False)
             continue
-        finished = f"finished at {attempt.position}"
-        if len(attempts) == 1:
-            raise EtudeError(
-                "run_already_finished", detail=f"{finished}; give --until with a later target"
-            )
-        print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
-        print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
-        if json_output:
-            _print_outcome(attempt.address, attempt.experiment, stopped=False)
+        try:
+            status = _train(attempt, json_output=json_output, complete=reattach is not None)
+        except KeyboardInterrupt:
+            if reattach is None:
+                raise
+            directory = Path(attempt.values["ETUDE_TRACK_DIR"])
+            data = read(directory, attempt.experiment, attempt.address)
+            # A hard interrupt can leave an open writer. Its next attempt
+            # needs explicit recovery before any other seed may start.
+            if data.file is not None and (data.outcome is None or data.outcome.state == "failed"):
+                attempt.show_resume(reattach)
+                return 75
+            status = 75
+        if status == 75:
+            if reattach is not None:
+                remaining()
+                print(f"continue with {reattach}", flush=True)
+            return 75
+        if status != 0 and reattach is not None:
+            attempt.show_resume(reattach)
+        failed |= status != 0
     return int(failed)
 
 
