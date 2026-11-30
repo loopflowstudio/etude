@@ -11,11 +11,13 @@ import os
 import stat
 import sys
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
@@ -405,6 +407,10 @@ class PostgresView:
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             url, min_size=0, max_size=8, open=True
         )
+        self._projecting = Lock()
+        self._queued: dict[str, str] = {}
+        self._projector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="etude-view-panels")
+        self._closed = False
         try:
             with self.pool.connection() as db:
                 revision = db.execute("SELECT to_regclass('alembic_version')").fetchone()
@@ -427,6 +433,10 @@ class PostgresView:
             raise
 
     def close(self) -> None:
+        with self._projecting:
+            self._closed = True
+            self._queued.clear()
+        self._projector.shutdown(cancel_futures=True)
         self.pool.close()
 
     def refresh_files(self) -> None:
@@ -586,14 +596,22 @@ class PostgresView:
                         address,
                     ),
                 )
-            db.execute(
-                """UPDATE runs SET accepted_rev=accepted_rev+1,
-                       last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END
-                   WHERE address=%s""",
-                (grant.attempt_number, address),
+            # Report freshness includes every file. An eval table, block index
+            # or member file cannot change the run's own status projection.
+            affects_eval = not file.member and (
+                key in ("run.json", "outcome.json") or key.startswith("metrics/")
             )
-        if experiment := self._project(address):
-            self._refresh_projections(experiment, exclude=address)
+            projection = db.execute(
+                """UPDATE runs SET accepted_rev=accepted_rev+1,
+                       projection_rev=CASE WHEN NOT %s AND (%s OR kind IS DISTINCT FROM 'evaluation')
+                                          THEN accepted_rev+1 ELSE projection_rev END,
+                       last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END
+                   WHERE address=%s RETURNING projection_rev=accepted_rev""",
+                (bool(file.member), affects_eval, grant.attempt_number, address),
+            ).fetchone()
+            assert projection is not None
+        if projection[0] and (changed := self._project(address)):
+            self._queue_projections(*changed)
 
     def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None:
         if grant.storage_root is None:
@@ -665,50 +683,95 @@ class PostgresView:
             self._declarations[file] = accepted
             return accepted.report
 
-    def _refresh_projections(
-        self, experiment: str | None = None, *, exclude: str | None = None
-    ) -> None:
+    def _queue_projections(self, experiment: str, definition: str) -> None:
+        # Two index ranges avoid walking matching siblings on every new run.
+        with self.pool.connection() as db:
+            row = db.execute(
+                """SELECT EXISTS(
+                       SELECT 1 FROM runs WHERE experiment=%s AND panel_definition<%s
+                       UNION ALL
+                       SELECT 1 FROM runs WHERE experiment=%s AND panel_definition>%s
+                   )""",
+                (experiment, definition, experiment, definition),
+            ).fetchone()
+        assert row is not None
+        if not row[0]:
+            return
+        with self._projecting:
+            if self._closed:
+                return
+            queued = experiment in self._queued
+            self._queued[experiment] = definition
+            if not queued:
+                self._projector.submit(self._reproject, experiment)
+
+    def _reproject(self, experiment: str) -> None:
+        while True:
+            with self._projecting:
+                if (definition := self._queued.get(experiment)) is None:
+                    return
+            try:
+                self._refresh_projections(experiment)
+            except (Exception, SystemExit) as error:
+                print("hosted view: " + explain(error), file=sys.stderr, flush=True)
+            with self._projecting:
+                if self._queued.get(experiment) == definition:
+                    self._queued.pop(experiment)
+                    return
+
+    def _refresh_projections(self, experiment: str | None = None) -> None:
         # Find changed definitions from small summaries before reading any metric blocks.
         where = "AND experiment=%s" if experiment is not None else ""
         args: tuple[str, ...] = (experiment,) if experiment is not None else ()
-        if exclude is not None:
-            where += " AND address<>%s"
-            args += (exclude,)
         with self.pool.connection() as db:
             rows = db.execute(
-                f"""SELECT address,experiment,run_clock,panel_definition,accepted_rev,
-                           published_rev<accepted_rev OR projection_error IS NOT NULL
-                    FROM runs WHERE accepted_rev>0 {where} ORDER BY experiment""",
+                f"""SELECT address,experiment,kind,panel_definition,projection_rev,
+                           published_rev<projection_rev OR projection_error IS NOT NULL
+                    FROM runs WHERE projection_rev>0 {where}
+                    ORDER BY experiment,(kind='evaluation') IS TRUE""",
                 args,
             ).fetchall()
-        for address, name, default_clock, definition, revision, pending in rows:
-            if not pending:
+        for (name, evaluation), siblings in groupby(
+            rows, key=lambda row: (row[1], row[2] == "evaluation")
+        ):
+            report = None
+            definition = None
+            if not evaluation:
                 try:
                     report = self._panels(name)
-                    if panel_definition(report, report.clock or default_clock) == definition:
-                        continue
                 except (Exception, SystemExit):
-                    pass  # Projection records the sanitized failure and leaves the chart intact.
-            # Fence any projection in flight with an older declaration, including across web processes.
-            with self.pool.connection() as db:
-                db.execute(
-                    "UPDATE runs SET accepted_rev=accepted_rev+1 WHERE address=%s AND accepted_rev=%s",
-                    (address, revision),
-                )
-            self._project(address)
+                    continue  # Keep sibling charts and revisions on the last readable declaration.
+                definition = panel_definition(report)
+            for address, _, _, previous, revision, pending in siblings:
+                if not pending and previous == definition:
+                    continue
+                # Fence concurrent projections and preserve a new ingest's ownership of its run.
+                with self.pool.connection() as db:
+                    row = db.execute(
+                        """UPDATE runs SET accepted_rev=accepted_rev+1,projection_rev=accepted_rev+1
+                           WHERE address=%s AND projection_rev=%s RETURNING projection_rev""",
+                        (address, revision),
+                    ).fetchone()
+                if row is not None:
+                    self._project(address, report=report, expected_revision=row[0])
 
-    def _project(self, address: str) -> str | None:
-        """Publish a run and return its experiment if the panel definition changed."""
+    def _project(
+        self, address: str, *, report: Report | None = None, expected_revision: int | None = None
+    ) -> tuple[str, str] | None:
+        """Publish one run and return a changed training panel definition."""
         with self.snapshot() as view:
             rows = view.db.execute(
-                """SELECT accepted_rev,panel_definition,key,sha256,modified_at,body,attempt_number
-                   FROM runs LEFT JOIN run_files USING(address)
-                   WHERE address=%s AND (kind IS DISTINCT FROM 'evaluation'
-                     OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))""",
+                """SELECT projection_rev,panel_definition,key,sha256,modified_at,body,attempt_number
+                   FROM runs LEFT JOIN run_files ON runs.address=run_files.address
+                     AND (kind IS DISTINCT FROM 'evaluation'
+                          OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))
+                   WHERE runs.address=%s""",
                 (address,),
             ).fetchall()
             assert rows
             revision, previous_definition = rows[0][:2]
+            if expected_revision is not None and expected_revision != revision:
+                return None
             outcome_attempt = next((row[6] for row in rows if row[2] == "outcome.json"), None)
             storage = EvidenceSnapshot(
                 view.db,
@@ -721,16 +784,13 @@ class PostgresView:
             run = LocatedRun(name=address.rsplit("/", 1)[-1], file=record, folders=("",))
             data = read_located(storage, run, storage.keys(""), whole_blocks=True)
             file_state = data.stored_state
-            report = self._panels(record.experiment)
+            evaluation = record.kind == "evaluation"
+            report = DEFAULT_REPORT if evaluation else report or self._panels(record.experiment)
             default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
             clock = report.clock or default_clock
-            charts = (
-                None
-                if record.kind == "evaluation"
-                else run_chart_data(storage, data, report, clock)
-            )
+            charts = None if evaluation else run_chart_data(storage, data, report, clock)
             checkpoints = checkpoint_table(data)
-            definition = panel_definition(report, clock)
+            definition = None if evaluation else panel_definition(report)
             headline = charts.headline if charts else None
             position = format_position(data.reached, clock)
             error = None
@@ -742,14 +802,14 @@ class PostgresView:
             if error is not None:
                 db.execute(
                     """UPDATE runs SET projection_error=%s,outcome_attempt=%s,file_state=%s
-                       WHERE address=%s AND accepted_rev=%s""",
+                       WHERE address=%s AND projection_rev=%s""",
                     (error, outcome_attempt, file_state, address, revision),
                 )
                 return None
             published = db.execute(
-                """UPDATE runs SET published_rev=accepted_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
+                """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
                        position=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s
-                   WHERE address=%s AND accepted_rev=%s""",
+                   WHERE address=%s AND projection_rev=%s""",
                 (
                     outcome_attempt,
                     file_state,
@@ -758,7 +818,7 @@ class PostgresView:
                     " · ".join(headline.latest()) if headline else None,
                     headline.order if headline else None,
                     definition,
-                    default_clock,
+                    clock,
                     address,
                     revision,
                 ),
@@ -773,7 +833,9 @@ class PostgresView:
                     """,
                     (address, charts.overview, charts.payload, checkpoints),
                 )
-            return record.experiment if definition != previous_definition else None
+            if definition is not None and definition != previous_definition:
+                return record.experiment, definition
+            return None
 
     @contextmanager
     def snapshot(self) -> Iterator[PostgresSnapshot]:
@@ -876,11 +938,13 @@ class PostgresSnapshot:
 
     def rows(self, experiment: str | None) -> list[RunRow]:
         # Cards need downsampled headlines; the experiment table only needs their latest values.
+        # Definitions are shared across a report, but only like clocks can share a chart.
         panel = "headline,NULL" if experiment is None else "NULL,latest"
         where = "" if experiment is None else "WHERE experiment=%s"
         rows = self.db.execute(
             f"""SELECT experiment,address,job,state,last_push_at,last_progress_at,
-                   coalesce(nullif(attempt_position,''),position),machine,panel_order,panel_definition,{panel}
+                   coalesce(nullif(attempt_position,''),position),machine,panel_order,
+                   panel_definition || ':' || run_clock,{panel}
                 FROM runs {where} ORDER BY experiment,address""",
             () if experiment is None else (experiment,),
         )

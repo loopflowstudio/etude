@@ -128,9 +128,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         )
         attempt = AttemptPublisher(
             EvidencePublisher(tmp_path / "track", target, journal),
-            journal,
             threading.Event(),
-            courier=False,
         )
 
         def observe() -> None:
@@ -244,7 +242,10 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
             ),
         )
         evidence = EvidencePublisher(root, target, journal)
-        evidence.publish_delivered(before, final=False)
+        attempt = AttemptPublisher(evidence, None)
+        attempt.delivered(before)
+        assert attempt._publish(final=True) == (False, None)
         assert receiver.evidence == ["run.json"]
-        evidence.publish_delivered(after, final=True)
+        attempt.delivered(after)
+        assert attempt._publish(final=True) == (False, None)
         assert receiver.evidence == ["run.json", "outcome.json"]

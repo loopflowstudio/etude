@@ -179,7 +179,6 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
     out = shared / work.run / "out"
     out.mkdir(parents=True, exist_ok=True)
     environment["ETUDE_OUT"] = str(out)
-    write(home / "run", work.run)  # the courier reads it while this runs
     environment["ETUDE_ATTEMPT"] = work.attempt
     for name, value in (
         ("ETUDE_RUN", work.run.rsplit("/", 1)[-1]),
@@ -620,6 +619,7 @@ def _attempt(session: Path, packet: Packet, work: Work) -> None:
     if packet.deadline is not None and _now() >= packet.deadline:
         return  # no time left: the launcher decides what that means
     home.mkdir(parents=True, exist_ok=True)
+    write(home / "run", work.run)  # visible even if cancelled before layout
     with publish_attempt(session, work.attempt, work.run, _halt, packet.deadline):
         _run_attempt(session, home, stop, packet, work)
 

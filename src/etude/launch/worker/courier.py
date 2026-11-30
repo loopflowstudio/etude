@@ -46,7 +46,7 @@ from etude.carriage import (
     save_pointer,
     within,
 )
-from etude.deadline import limit_time
+from etude.deadline import limit_time, remaining
 from etude.errors import explain
 from etude.launch.environment import startup_timeout
 from etude.launch.logging import CLOSED, Console, bounded, log_to, publish, write_log
@@ -78,7 +78,7 @@ from etude.launch.storage.s3 import (
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
 from etude.launch.worker.attempts import input_path, remove_tree, seed_out
-from etude.launch.worker.publisher import EvidencePublisher
+from etude.launch.worker.publisher import AttemptPublisher
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.storage_timeout import StorageUnavailable
 
@@ -232,7 +232,7 @@ class Courier:
         # membership by content; other files by their size and mtime then.
         self._sent: dict[tuple[str, str], str | tuple[int, float]] = {}
         self._logs: dict[str, _Log] = {}
-        self._views: dict[str, EvidencePublisher | None] = {}
+        self._views: dict[str, AttemptPublisher | None] = {}
         self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
@@ -662,17 +662,25 @@ class Courier:
 
     def _carry_files(self, final: bool) -> None:
         failure: Exception | None = None
+        attempts = self._home / "attempts"
+        placed: dict[Path, str] = {}
+        for home in sorted(attempts.iterdir()) if attempts.is_dir() else []:
+            if home.name in self._delivered or not (home / "run").exists():
+                continue
+            try:
+                run = (home / "run").read_text()
+                if home.name not in self._views:
+                    self._views[home.name] = AttemptPublisher.start(self._home, home.name, run)
+                placed[home] = run
+            except (OSError, ValueError) as error:
+                _diagnose("output delivery", error, home.name)
+                failure = failure or error
         with observe(self._retain_transfer), attribute(session=self._home.name):
             self.carry_console()
-            attempts = self._home / "attempts"
-            for home in sorted(attempts.iterdir()) if attempts.is_dir() else []:
-                if not (home / "run").exists():
-                    continue  # not set up yet
+            for home, run in placed.items():
                 try:
-                    with attribute(
-                        run=(home / "run").read_text(), attempt=home.name, purpose="result"
-                    ):
-                        self._carry_attempt(home, final)
+                    with attribute(run=run, attempt=home.name, purpose="result"):
+                        self._carry_attempt(home, run, final)
                 except (StorageUnavailable, OSError, ValueError) as error:
                     _diagnose("output delivery", error, home.name)
                     failure = failure or error
@@ -713,12 +721,9 @@ class Courier:
             if final:
                 self._console.write(b"", final=True)
 
-    def _carry_attempt(self, home: Path, final: bool) -> None:
+    def _carry_attempt(self, home: Path, run: str, final: bool) -> None:
         """Publish how an attempt ended, then its files, then its completion record."""
         attempt = home.name
-        if attempt in self._delivered:
-            return
-        run = (home / "run").read_text()
         done = (home / "finished.json").exists()
         claim, outputs = home / "claim", home / "outputs"
         entry = Finished.model_validate_json((home / "finished.json").read_text()) if done else None
@@ -742,10 +747,15 @@ class Courier:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
         self._note(run, attempt, record)
-        if attempt not in self._views:
-            self._views[attempt] = EvidencePublisher.open(self._home, attempt, run)
         if view := self._views[attempt]:
-            view.publish_delivered(delivery, final=done or final)
+            view.delivered(delivery)
+            if done:
+                try:
+                    allowance = remaining(5)
+                    assert allowance is not None
+                except TimeoutError:
+                    allowance = 0
+                view.finish(allowance)
         if done:
             self._delivered.add(attempt)
             self._views.pop(attempt)
@@ -753,8 +763,15 @@ class Courier:
 
     def clean_session(self) -> None:
         """Remove session payloads after confirmed final delivery, keeping small control files."""
+        self.close_views()
         for name in ("sources", "inputs", "attempts"):
             remove_tree(self._home / name)
+
+    def close_views(self) -> None:
+        for view in self._views.values():
+            if view is not None:
+                view.close()
+        self._views.clear()
 
     def _note(self, run: str, attempt: str, record: AttemptRecord) -> None:
         """Publish changes even when the exit and delivery records have the same size."""
@@ -936,6 +953,8 @@ def _serve(
             _diagnose("final delivery", error)
             failure = failure or error
         finally:
+            if courier is not None:
+                courier.close_views()
             if owned_setup:
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if failure is not None and original_error is None:

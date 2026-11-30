@@ -156,13 +156,19 @@ class ViewGrant(Record):
 
 
 def configured_origin() -> str | None:
-    origin = os.environ.get("ETUDE_VIEW_URL")
+    return _configured_origin("ETUDE_VIEW_URL")
+
+
+def configured_audience() -> str | None:
+    return _configured_origin("ETUDE_VIEW_AUDIENCE")
+
+
+def _configured_origin(name: str) -> str | None:
+    origin = os.environ.get(name)
     try:
         return _origin(origin) if origin else None
     except ValueError:
-        raise LauncherError(
-            "ETUDE_VIEW_URL must be an HTTPS origin or loopback HTTP origin"
-        ) from None
+        raise LauncherError(f"{name} must be an HTTPS origin or loopback HTTP origin") from None
 
 
 class ViewSigner(Record):

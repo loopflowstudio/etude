@@ -540,7 +540,8 @@ attempt state, console tails and checkpoint records directly from launched
 workers over HTTP, using attempt-scoped tokens signed with `ETUDE_VIEW_SECRET`.
 Run `etude view-upgrade` to apply its Alembic migrations before starting the
 server; plain `etude view` keeps its local index behavior unless `--push` is
-passed.
+passed. The view host can set `ETUDE_VIEW_AUDIENCE` to restrict grants to one
+origin. `ETUDE_VIEW_URL` sets the launcher's destination and link origin.
 
 - **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
   `blobs.zip` stay in the run's bucket (or local run directory on a loopback
@@ -549,16 +550,16 @@ passed.
   readable in storage; reports fetch each table by exact key with SHA256
   verification and local caching (zero bucket `LIST` calls). Install
   `etude-sdk[hosted,eval]` and supply read-only S3/R2 credentials on the view
-  host to serve bucket-backed evaluation reports. Successful bucket-backed
-  evaluations show **delivering** until their closing evidence arrives. With
-  no push for 10 minutes they show **delivery unconfirmed**.
-- **Training catch-up.** The bucket courier publishes delivered metric blocks,
-  checkpoint and table records, and the run outcome when the view missed the
-  worker's final push. A failed or stopped run outcome takes precedence over a
-  successful process exit from the same attempt.
+  host to serve bucket-backed evaluation reports.
+- **Bucket delivery.** The courier publishes the attempt state, console and
+  delivered evidence. A successful exit shows **delivering** while uploads
+  finish. Heartbeats continue during uploads. With no push for 10 minutes
+  the view shows **delivery unconfirmed**. A failed or stopped run outcome
+  takes precedence over a successful process exit from the same attempt.
 - **Hosted report refresh.** Reports draw baselines from `Report(include=...)`
   and rebuild on the next visit when any of their stored inputs change. If a
-  rebuild fails, the last successful report remains available.
+  rebuild fails, the last successful report remains available. A push after a
+  panel edit refreshes sibling charts in the background.
 - **Stall liveness.** Once a training writer registers or evaluation reports its
   initial match tally, a running attempt that keeps heartbeating with no progress
   for 10 minutes reads `stalled` (showing **Last progress** beside **Last push**)

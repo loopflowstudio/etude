@@ -409,10 +409,10 @@ view: http://127.0.0.1:8765/runs/prototype/prototype@0
 
 For remote workers, set `ETUDE_VIEW_URL` to the reachable HTTPS origin. Supply
 the same `ETUDE_VIEW_SECRET` to the launcher and the view from your secret store.
-The launcher requires the URL and secret together. Set `ETUDE_VIEW_URL` on
-the view host as well to accept grants only for that origin. It must be an
-HTTPS origin or loopback HTTP origin. The launcher gives each worker a private
-token scoped to its run and attempt. Workers refuse HTTP redirects.
+The launcher requires the URL and secret together. Set `ETUDE_VIEW_AUDIENCE`
+on the view host to accept grants only for that HTTPS or loopback HTTP
+origin. The launcher gives each worker a private token scoped to its run
+and attempt. Workers refuse HTTP redirects.
 
 Run `etude view-upgrade` before starting a release. The server checks the
 schema revision at startup and serves health checks at `/healthz`. Both
@@ -448,9 +448,10 @@ The run page waits for the first push. The worker sends sealed evidence before
 reporting a successful exit. A run reads **finished** once the view has its
 successful outcome file or a successful exit with no delivery pending. A
 failed or stopped outcome recorded by that attempt can refine a successful
-process exit. A bucket-backed evaluation reads **delivering**
-after the worker reports a successful exit. It reads **finished** after the
-courier publishes the outcome and the view has accepted the closing blocks.
+process exit. A bucket-backed run reads **delivering** after a successful
+exit while the courier uploads its files. The courier keeps sending
+heartbeats and the final console during delivery. The run reads **finished**
+once the view has accepted its closing evidence.
 After 10 minutes without a push, it reads **delivery unconfirmed** and stops
 holding its experiment Open. A replacement attempt reopens the run. Once a
 training writer registers or evaluation reports its initial
@@ -466,15 +467,17 @@ canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
 in the run’s bucket (or local run directory on a loopback view) and are
 registered by exact key, byte length and SHA256 without a 32 MiB cap; the
 view reads one byte of each object directly from storage before making the
-block visible. After each successful bucket delivery, the courier publishes
-sealed training and evaluation evidence, including any files the view missed
-while the worker was online. It retries its closing push for up to 5 seconds
-within the remaining delivery allowance. A remote machine with no
+block visible. The bucket courier publishes the attempt's state, console and
+sealed evidence selected by each successful bucket delivery. It retries its
+closing push for up to 5 seconds within the remaining delivery allowance.
+A remote machine with no
 bucket publishes curves, console and state to an HTTPS view and skips
 evaluation tables. During a view outage, training and bucket delivery
 continue. A live or resumed worker catches up from its local files, including
 compacted blocks. A gap can persist if the machine exits before a push succeeds.
 Projection errors leave the last complete chart visible with the error.
+A push after a change to `report()` renders the pushing run with the new
+panels and queues its siblings for a background refresh.
 
 The view reads training state, curves and reports from Postgres, and reads
 registered evaluation objects from storage using read-only credentials. It

@@ -1,7 +1,7 @@
 """Publish attempt observations and sealed evidence from the attempt's host.
 
-The session worker sends observations and live training curves. The courier
-publishes delivered evidence, including evaluation members, through the same transport.
+Directory workers publish from disk. Bucket couriers publish from successful
+delivery snapshots and observe the attempt journal independently of uploads.
 """
 
 from __future__ import annotations
@@ -122,32 +122,6 @@ class EvidencePublisher:
             return None
         return cls(session.parent.parent / "track" / run, target, session / "attempts" / attempt)
 
-    def publish_delivered(self, delivered: Publication, *, final: bool) -> None:
-        """Publish evidence selected by the courier's successful upload pass."""
-        if "run.json" not in delivered.keys:
-            return
-        try:
-            with limit_time(5):
-                while True:
-                    pending, failure = self.publish(
-                        self._delivered_files(delivered.keys), root_outcome=delivered.outcome
-                    )
-                    self._diagnose(failure)
-                    if not final or not (pending or failure):
-                        return
-                    pause = remaining(0.25)
-                    assert pause is not None
-                    time.sleep(pause)
-        except (OSError, ValueError, HTTPException) as error:
-            self._diagnose(explain(error))
-
-    def _delivered_files(self, keys: tuple[str, ...]) -> Iterator[str]:
-        yield "run.json"
-        if (record := self.record) is not None and record.kind == "evaluation":
-            yield from _evaluation_evidence(keys, record.members or ())
-        else:
-            yield from (key for key in keys if key != "run.json" and evidence_file(key))
-
     def _diagnose(self, failure: str | None) -> None:
         if failure and not self._failed:
             print("hosted view: " + failure, file=sys.stderr, flush=True)
@@ -234,7 +208,8 @@ class EvidencePublisher:
 
     def post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
         # Even a peer that slowly drips bytes cannot hold up final delivery.
-        call(lambda: self._exchange(route, body, headers))
+        with limit_time(5):
+            call(lambda: self._exchange(route, body, headers))
 
     def _exchange(self, route: str, body: bytes, headers: dict[str, str]) -> None:
         url = urlsplit(self.target.origin)
@@ -327,21 +302,22 @@ class AttemptPublisher:
     def __init__(
         self,
         evidence: EvidencePublisher,
-        journal: Path,
-        halt: threading.Event,
-        *,
-        courier: bool,
+        halt: threading.Event | None,
     ) -> None:
         self.evidence = evidence
-        self.journal = journal
+        self.journal = evidence.journal
         self.console = _JobConsole()
         self.last: AttemptObservation | None = None
         self.heartbeat = 0.0
         self.sequence = 0
         self.halt = halt
-        self.courier = courier
-        self.finish = threading.Event()
-        self.stop = threading.Event()
+        self.courier = halt is None  # the courier owns its shutdown; the worker shares its halt
+        self._delivery: Publication | None = None
+        self._acknowledged: Publication | None = None
+        self._finish_by: float | None = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = threading.Thread(target=self.run, daemon=True, name="etude-view-publish")
         self._clocks: dict[str, float] = {}
         self._tally: Tally | None = None
         self._progress_at: float | None = None
@@ -349,8 +325,6 @@ class AttemptPublisher:
     def _files(self) -> Iterator[str]:
         yield "run.json"
         record = self.evidence.record
-        if self.courier and (record is None or record.kind == "evaluation"):
-            return  # The courier owns evaluation members and their closing evidence.
         for member in record.members or () if record else ():
             if not member_folder(member):
                 continue
@@ -380,7 +354,7 @@ class AttemptPublisher:
                         if evidence_file(key := folder + "/" + path.name)
                     )
         blocks = root / "blocks"
-        if not self.courier and blocks.is_dir() and not blocks.is_symlink():
+        if blocks.is_dir() and not blocks.is_symlink():
             # Prioritize the newest local seal in the final flush.
             for index in sorted(blocks.glob("*/block.json"), reverse=True):
                 name = index.relative_to(root).as_posix()
@@ -391,7 +365,28 @@ class AttemptPublisher:
                     yield name
         yield "outcome.json"
 
-    def _observe(self, progress: Progress) -> None:
+    def _delivered_files(self, keys: tuple[str, ...], final: bool) -> Iterator[str]:
+        if "run.json" not in keys:
+            return
+        yield "run.json"
+        if (record := self.evidence.record) is None:
+            return
+        if record.kind == "evaluation":
+            yield from (
+                key
+                for key in _evaluation_evidence(keys, record.members or ())
+                if final or key != "outcome.json"
+            )
+            return
+        for key in keys:
+            if key not in ("run.json", "outcome.json") and evidence_file(key) and not parse(key):
+                yield key
+        for block in select(block for key in keys if (block := parse(key))):
+            yield block.key
+        if final and "outcome.json" in keys:
+            yield "outcome.json"
+
+    def _observe(self, progress: Progress, *, awaiting_delivery: bool = False) -> None:
         now = time.monotonic()
         # Keep the last known position across unreadable results and HTTP failures.
         if (progress.writers or progress.clocks or progress.tally is not None) and (
@@ -416,12 +411,7 @@ class AttemptPublisher:
             progress_idle_seconds=0 if self._progress_at is not None else None,
             context=self.evidence.target.context,
             console=self.console.collect(self.journal / "log", done),
-            awaiting_delivery=(
-                self.courier
-                and progress.outcome == "succeeded"
-                and (record := self.evidence.record) is not None
-                and record.kind == "evaluation"
-            ),
+            awaiting_delivery=awaiting_delivery,
         )
         # The advancing idle duration alone does not trigger a push.
         if observation == self.last and now < self.heartbeat:
@@ -443,31 +433,57 @@ class AttemptPublisher:
         self.last = observation
         self.heartbeat = time.monotonic() + 60
 
-    def stopping(self) -> bool:
+    def _stopping(self) -> bool:
         # An owned host receives TERM on normal completion, while final evidence is in flight.
         return (
-            self.stop.is_set()
-            or self.halt.is_set()
+            self._stop.is_set()
+            or self._finish_by is not None
+            and time.monotonic() >= self._finish_by
+            or self.halt is not None
+            and self.halt.is_set()
             and not (self.journal / "finished.json").exists()
         )
 
+    @classmethod
+    def start(
+        cls, session: Path, attempt: str, run: str, halt: threading.Event | None = None
+    ) -> AttemptPublisher | None:
+        evidence = EvidencePublisher.open(session, attempt, run)
+        if evidence is None:
+            return None
+        publisher = cls(evidence, halt)
+        publisher._thread.start()
+        return publisher
+
+    def delivered(self, snapshot: Publication) -> None:
+        self._delivery = snapshot
+        self._wake.set()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def finish(self, seconds: float) -> None:
+        until = self._finish_by = time.monotonic() + seconds
+        self._wake.set()
+        try:
+            while self._thread.is_alive() and not self._stopping():
+                self._thread.join(min(0.1, max(0, until - time.monotonic())))
+        finally:
+            self.close()
+
     def run(self) -> None:
         delay = 1
-        while not self.stopping():
-            final = self.finish.is_set()
+        while not self._stopping():
+            self._wake.clear()
+            until = self._finish_by
+            final = until is not None
             failure: str | None = None
             pending = False
             try:
-                progress = read_progress(self.journal)
-                if progress.outcome != "succeeded":
-                    try:
-                        self._observe(progress)
-                    except ValueError as error:
-                        failure = explain(error)
-                pending, file_failure = self.evidence.publish(self._files(), self.stopping)
-                failure = file_failure or failure
-                if progress.outcome == "succeeded" and not (pending or failure or self.stopping()):
-                    self._observe(progress)
+                # Reuse the closing allowance for every file and the final observation.
+                with limit_time(None if until is None else until - time.monotonic()):
+                    pending, failure = self._publish(final)
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
             self.evidence._diagnose(failure)
@@ -476,29 +492,52 @@ class AttemptPublisher:
             delay = min(delay * 2, 30) if failure or pending else 1
             # The final flush retries within its allowance: a receiver restart must not
             # leave a finished run reading as running.
-            (self.stop if final else self.finish).wait(0.25 if final else delay)
+            self._wake.wait(0.25 if final else delay)
+
+    def _publish(self, final: bool) -> tuple[bool, str | None]:
+        progress = read_progress(self.journal)
+        succeeded = progress.outcome == "succeeded"
+        awaiting_delivery = succeeded and self.courier and not final
+        failure = None
+        if not succeeded or awaiting_delivery:
+            try:
+                self._observe(progress, awaiting_delivery=awaiting_delivery)
+            except ValueError as error:
+                failure = explain(error)
+        pending = False
+        file_failure = None
+        if not self.courier:
+            pending, file_failure = self.evidence.publish(self._files(), self._stopping)
+        elif (delivery := self._delivery) is not None and (
+            final or delivery is not self._acknowledged
+        ):
+            pending, file_failure = self.evidence.publish(
+                self._delivered_files(delivery.keys, final),
+                self._stopping,
+                root_outcome=delivery.outcome,
+            )
+            if not final and not (pending or file_failure or self._stopping()):
+                self._acknowledged = delivery
+        failure = file_failure or failure
+        if succeeded and not awaiting_delivery and not (pending or failure or self._stopping()):
+            self._observe(progress)
+        return pending, failure
 
 
 @contextmanager
 def publish_attempt(
     session: Path, attempt: str, run: str, halt: threading.Event, deadline: datetime | None
 ) -> Iterator[None]:
-    evidence = EvidencePublisher.open(session, attempt, run)
-    if evidence is None:
+    if (session / "courier-claim").exists():
         yield
         return
-    publisher = AttemptPublisher(
-        evidence, session / "attempts" / attempt, halt, courier=(session / "courier-claim").exists()
-    )
-    thread = threading.Thread(target=publisher.run, daemon=True, name="etude-view-publish")
-    thread.start()
+    publisher = AttemptPublisher.start(session, attempt, run, halt)
+    if publisher is None:
+        yield
+        return
     try:
         yield
     finally:
-        publisher.finish.set()
-        until = time.monotonic() + min(
-            5, max(0, (deadline - datetime.now(UTC)).total_seconds()) if deadline else 5
+        publisher.finish(
+            min(5, max(0, (deadline - datetime.now(UTC)).total_seconds())) if deadline else 5
         )
-        while thread.is_alive() and not publisher.stopping() and time.monotonic() < until:
-            thread.join(min(0.1, max(0, until - time.monotonic())))
-        publisher.stop.set()

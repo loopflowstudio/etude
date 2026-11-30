@@ -1571,7 +1571,8 @@ def _stage_discovery(
     return None
 
 
-def panel_definition(report: Report, clock: str) -> str:
+def panel_definition(report: Report, clock: str = "") -> str:
+    """Fingerprint the panel settings, including the effective clock when supplied."""
     return sha256(
         (clock + "\0" + report.model_dump_json(include=report.model_fields_set)).encode()
     ).hexdigest()
@@ -2814,10 +2815,10 @@ class PushServer(_ViewServer):
         address: tuple[str, int],
         store: PostgresView,
         secret: bytes,
-        origin: str | None,
+        audience: str | None,
     ) -> None:
         self.store = store
-        self.secret, self.audience = secret, origin
+        self.secret, self.audience = secret, audience
         super().__init__(address, _PushHandler)
 
 

@@ -497,10 +497,10 @@ def view(
         # Only the push receiver needs the hosted dependencies.
         from contextlib import closing
 
-        from etude.observations import configured_origin
+        from etude.observations import configured_audience
         from etude.view import PushServer, run_view
 
-        origin = configured_origin()
+        audience = configured_audience()
 
         try:
             from etude.view_postgres import PostgresView
@@ -509,7 +509,7 @@ def view(
 
         with (
             closing(PostgresView(url, path)) as store,
-            PushServer((host, port), store, secret.encode(), origin) as server,
+            PushServer((host, port), store, secret.encode(), audience) as server,
         ):
             run_view(server, server.origin)
         return

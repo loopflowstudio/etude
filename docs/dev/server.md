@@ -145,9 +145,9 @@ training, block canonical bucket delivery, or delay machine cleanup.
     push to distinguish `stalled` from `no end recorded`. A replacement attempt
     starts with no progress timestamp. A successful attempt appears as
     `finished` when its outcome file arrives or its final attempt observation
-    confirms there is no delivery pending. For a bucket-backed evaluation that
-    has exited successfully, the observation records `delivering` until the
-    courier's root outcome arrives. Ten minutes without a push changes its
+    confirms there is no delivery pending. After a successful exit on a
+    bucket-backed machine, the courier reports `delivering` and heartbeats
+    while uploading. Ten minutes without a push changes its
     displayed state to `delivery unconfirmed` and closes its Open listing.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
@@ -235,18 +235,18 @@ An explicit refresh returns 404 while waiting for run files, 500 on a
 declaration or render error, and 503 when Postgres or registered evaluation
 storage cannot serve the evidence.
 
-The session worker sends sealed files before a successful exit observation.
-After each successful bucket delivery, the courier sends the selected training
-and evaluation evidence and publishes the root outcome last. Evaluation member
-files belong to the courier in bucket sessions, so the session worker can send
-its final console while bucket delivery is still in flight. A change to the
-experiment's metric panels reprojects its sibling runs from committed evidence.
+Each attempt has one publisher. The session worker publishes from disk for
+directory and SSH work. In bucket sessions the courier publishes status and
+console while uploads run, then sends sealed evidence from each successful
+delivery. Its final flush sends the root outcome after the files it closes.
+Ingest projects the receiving run. A changed panel definition queues one
+background refresh per experiment so siblings draw from committed evidence.
 
 ## Baseline status and phased roadmap
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, worker `AttemptPublisher` and courier publication after bucket delivery, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` for stall liveness, and shared view rendering. | Target baseline for PR #140; local SQLite `ChartIndex` still coexists. |
+| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, one `AttemptPublisher` owned by the worker or bucket courier, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` for stall liveness, and shared view rendering. | Target baseline for PR #140. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |
