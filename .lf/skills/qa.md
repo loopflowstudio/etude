@@ -216,7 +216,10 @@ printed by the next plain `etude train experiment.py`. Read
 the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
 
-`etude run` follows the same path. SIGINT prints `continue with etude run …`
+Capture `etude run` with stdout and stderr on one pipe. Check that the state
+line arrives before job output or a later error. Open the printed report path
+and compare its spelling with `etude report` from the same directory.
+SIGINT prints `continue with etude run …`
 (with the file's own flags) and exits 75; the plain command resumes a stopped
 run. A failure (raise on an `os.environ` switch at update N) prints
 `resume with: etude run … --resume --job coin --seed 0`; a plain re-run then
@@ -527,8 +530,9 @@ Shared slots cost cents on CPU: `ondemand add cpu3 … --slots 3`, then copy the
 with `seeds=(0, 1, 2)` and `max_usd=Decimal("0.006")` (a share of 0.26 h at $0.06 is
 $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in the clone.
 `etude rent cpu3 --hours 0.3 --max-usd 0.02` gives a manual machine whose free slots a
-launch fills; `etude terminate MACHINE` ends it. Read exact run dollars with
-`etude.launch.client.status(RUN).usd` (the CLI display rounds). Open the lab
+launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
+completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
+after settlement. The machine total includes idle time. Open the lab
 `launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
 
 ## Etude: a live Lium check, when a Task authorizes spend
