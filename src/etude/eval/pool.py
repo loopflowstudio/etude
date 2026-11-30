@@ -28,6 +28,7 @@ from etude.eval.resources import (
 )
 from etude.eval.schedule import Batch, Bucket, Router, Scheduled, bucket_matches
 from etude.eval.worker import Assign, BatchEnd, Fault, Outcome, Stop
+from etude.stopping import _block_interrupt
 
 if TYPE_CHECKING:
     from etude.eval.records import Match
@@ -147,7 +148,7 @@ def _spawn(lane: _Lane, index: int, scratch: Path, checkout: str | None) -> _Chi
     directory = Path(tempfile.mkdtemp(prefix=f"{index}-", dir=scratch))
     pipe, remote = Pipe()
     try:
-        with remote:
+        with remote, _block_interrupt():
             fd = remote.fileno()
             # A fresh interpreter runs no entry script before the thread
             # environment is set and the worker imports the assigned module.

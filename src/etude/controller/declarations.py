@@ -18,7 +18,7 @@ import typer
 from typer.main import get_command
 
 from etude.controller.diagnostics import declaration
-from etude.controller.experiment import EvalFunction, Experiment, read_experiment
+from etude.controller.experiment import EvalFunction, ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
 from etude.experiment import observe
 from etude.experiment_file import git_checkout
@@ -263,7 +263,7 @@ def with_queued_runs(state: ExperimentState, requests: Sequence[RunRequest]) -> 
 
 
 def require_training_options(
-    given: Sequence[str], experiment: Experiment, *, read_training: bool = True
+    given: Sequence[str], experiment: ExperimentFile, *, read_training: bool = True
 ) -> None:
     """File options must reach the training declaration for this invocation."""
     if not given:
@@ -282,6 +282,7 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
         returned = function(state)
         given = returned if isinstance(returned, (list, tuple)) else [returned]
         jobs: list[EvalJob] = []
+        names: dict[str, bool] = {}
         for each in given:
             if not isinstance(each, EvalJob):
                 raise LauncherError(
@@ -289,6 +290,14 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
                     fix="return EvalJob(tournament=tournament, play=play, max_hours=1)",
                     at=function,
                 )
+            name = each.tournament.name if each.tournament is not None else state.experiment
+            if name in names and (names[name] or each._uses_short_form):
+                raise LauncherError(
+                    f"{path.name}: eval_jobs() declares tournament {name!r} more than once",
+                    fix="give each short EvalJob a distinct name= or use distinct tournament names",
+                    at=function,
+                )
+            names[name] = each._uses_short_form
             if not local:
                 each.require_hours()
             jobs.append(each)

@@ -5,16 +5,17 @@ and choosing a report; [training](training.md) owns learning state and
 checkpoints.
 
 ```python
-from etude.train.tracking import track
+import etude
 
-with track(config=config) as run:
+with etude.track(config=config) as run:
     run.log({"loss": 0.42, "entropy": 1.3}, updates=1, learner_transitions=128)
     run.log_table("episodes", [{"reward": 4.0}, {"reward": 7.0}])
 ```
 
-Call track inside `train(config)`. Etude supplies experiment, job, seed and
-output paths. A process without an Etude assignment is refused; standalone
-tracking is not a supported entry point.
+Call `track` inside `train(config)`, run through `etude train`, `etude launch`,
+or `Experiment.train`. Etude supplies experiment, job, seed and output paths. A
+process without an Etude assignment is refused; standalone tracking is not a
+supported entry point.
 
 ## Rows and clocks
 
@@ -75,16 +76,18 @@ used in declarations. [Evaluation](evaluation.md#querying) owns match SQL.
 ## Reports
 
 ```python
-from etude.report import Curve, Report, Score, Series
+import etude
+from etude.report import Curve, Series
 
 
-def report() -> Report:
-    return Report(
-        score=Score(table="scores", value="won", reference=0.5),
+def report() -> etude.Report:
+    return etude.Report(
+        score=etude.Score(table="scores", value="won", reference=0.5),
         evals=(
             Curve(title="Win rate"),
             Curve(
-                title="Actions taken", score=Score(table="actions", value="taken", per="offered")
+                title="Actions taken",
+                score=etude.Score(table="actions", value="taken", per="offered"),
             ),
         ),
         ml=(Series(title="Loss", keys=("loss",)),),
@@ -93,13 +96,16 @@ def report() -> Report:
 
 ```sh
 uv run etude report examples/prototype.py --open
+uv run etude report --experiment coin --open
 uv run etude report examples/prototype.py --source s3://bucket/runs
 uv run etude report examples --open
 ```
 
 `etude report` writes a self-contained, printable HTML page you can archive or
-commit to git. For a folder, it writes one page per experiment file and an
-`index.html` with their scores. `--watch SECONDS` rewrites on change.
+commit to git. Omit the file path and pass `--experiment NAME` to build the
+default report for an experiment driven by `etude.Experiment(NAME)`. For a
+folder, it writes one page per experiment file and an `index.html` with their
+scores. `--watch SECONDS` rewrites on change.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude
@@ -145,7 +151,7 @@ uv run etude view examples/prototype.py
 ```
 
 In a second terminal, run `uv run etude train examples/prototype.py`. Open the
-link it prints, `http://127.0.0.1:8765/runs/prototype/coin@0`, to see the
+link it prints, `http://127.0.0.1:8765/runs/prototype`, to see the
 coin's training curve, config and checkpoint.
 
 `etude view [PATH] [--source SOURCE] [--host HOST] [--port PORT]` serves a
@@ -180,10 +186,11 @@ The [hosted view](#hosted-view) receives updates directly from launched workers.
 A local view advertises its address in `ETUDE_HOME/view`. While it runs,
 `train`, `launch`, `queue`, `continue` and `status RUN` print a `view:` link.
 Launchers configured for a hosted view print its address. A declared run uses
-`EXPERIMENT/JOB@SEED`, such as `prototype/coin@0`. For a file defining only
-`train(config)`, the address is the experiment name. `train --json` prints the
-link on stderr. Starting a second local view redirects links to it. When it
-closes, a surviving view advertises again at its next index pass. A link
+`EXPERIMENT/JOB@SEED`, such as `experiment/base@0`. For a file defining
+`train(config)` with optional `eval_jobs`, `etude train` uses the experiment
+name, such as `prototype`. `train --json` prints the link on stderr. Starting
+a second local view redirects links to it. When it closes, a surviving view
+advertises again at its next index pass. A link
 opened before the run appears names the source the view is watching.
 
 | Path | What you see |
@@ -248,7 +255,7 @@ A panel without a curve leaves the run summary on its own. Each dot links to
 a run and names its state. Dollars sum the launcher’s recorded run costs,
 with `~` when any share is estimated.
 
-Open `/experiments/prototype?run=coin@0&tab=curves` to see the coin’s curves
+Open `/experiments/prototype?run=prototype&tab=curves` to see the coin’s curves
 beside the run table. Each row shows the run and job, state or queue reason,
 clock, last file write, **Latest metric** from training, machine and dollars.
 **Not loaded** in the Clock column means the run’s charts have yet to load.
@@ -274,7 +281,7 @@ that interval from the last write to the start of the listing that supplied
 the run’s file facts. During a storage outage, the run keeps its last
 observed file state.
 
-**Runs.** Open `/runs/prototype/coin@0` for **Overview**. It shows the
+**Runs.** Open `/runs/prototype` for **Overview**. It shows the
 clock, **Latest metric**, mean pace, dollars spent, occupied machine’s
 rental rate and last file write. The first two report panels with data sit
 beside the console tail and saved checkpoints. A dashed line marks the
@@ -391,9 +398,9 @@ http://127.0.0.1:8765/
 # In the submitting terminal or SSH `etude server` environment
 $ export ETUDE_VIEW_URL=http://127.0.0.1:8765
 $ export ETUDE_VIEW_SECRET=...
-$ uv run etude launch examples/prototype.py --pool lab --job coin --seed 0
+$ uv run etude run examples/prototype.py --pool lab
 ...
-view: http://127.0.0.1:8765/runs/prototype/coin@0
+view: http://127.0.0.1:8765/runs/prototype/prototype@0
 ```
 
 This example uses a worker on the view host. For remote workers, set

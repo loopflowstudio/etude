@@ -31,6 +31,23 @@ from tests.train.tracking import open_run
 
 PROTOTYPE = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
 
+
+def _coin_recipe(*, declared: bool = True) -> str:
+    model = PROTOTYPE.with_name("coin_model.py").read_text().partition("\n\n")[2]
+    recipe = PROTOTYPE.read_text().replace("from coin_model import Config, Counts, Rules\n\n", "")
+    recipe = recipe.replace("import etude\n", f"import etude\n\n{model}")
+    recipe = recipe.replace(
+        "return etude.EvalJob(\n", 'return etude.EvalJob(\n        name="prediction",\n'
+    )
+    if declared:
+        recipe += """
+
+def training_jobs() -> etude.TrainingJob[Config]:
+    return etude.TrainingJob(name="coin", train=train, config=Config(), seeds=(0,))
+"""
+    return recipe
+
+
 IMPORTS = """from decimal import Decimal
 
 from etude.eval.match import environment
@@ -94,6 +111,8 @@ def test_run_trains_and_evaluates_without_a_launcher(
 ) -> None:
     file = tmp_path / PROTOTYPE.name
     file.write_bytes(PROTOTYPE.read_bytes())
+    model = PROTOTYPE.with_name("coin_model.py")
+    file.with_name(model.name).write_bytes(model.read_bytes())
     home = tmp_path / "fresh"
     records = tmp_path / "records"
     records.mkdir()
@@ -102,14 +121,16 @@ def test_run_trains_and_evaluates_without_a_launcher(
     monkeypatch.setenv("ETUDE_STORAGE", "s3://does-not-exist/offline")
     assert main(["run", str(file)]) == 0
     out = capsys.readouterr().out
-    assert "prototype/coin@0" in out
+    assert "prototype\n" in out
     assert "8 played" in out
     assert f"report: {home / 'track/reports/prototype.html'}" in out
     assert (home / "track/reports/prototype.html").is_file()
     assert not (home / "launcher.sqlite").exists()
     assert main(["run", str(file)]) == 0
-    assert "eval prediction: nothing to play" in capsys.readouterr().out
+    assert "eval prototype: nothing to play" in capsys.readouterr().out
     assert main(["report", str(file)]) == 0
+    assert capsys.readouterr().out.strip() == str(home / "track/reports/prototype.html")
+    assert main(["report", "--experiment", "prototype"]) == 0
     assert capsys.readouterr().out.strip() == str(home / "track/reports/prototype.html")
 
 
@@ -230,7 +251,7 @@ def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
     monkeypatch.setenv("TEST_SECRET", "fixture-sensitive-value")
     file = tmp_path / "local_seeds.py"
     file.write_text(
-        PROTOTYPE.read_text()
+        _coin_recipe()
         .replace("seeds=(0,)", "seeds=(0, 1)")
         .replace(
             "        counts = run.resume",
@@ -275,9 +296,7 @@ def test_local_interrupt_resumes_at_its_saved_step(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], declared: bool, interrupts: int
 ) -> None:
     file = tmp_path / "local_stop.py"
-    text = PROTOTYPE.read_text()
-    if not declared:
-        text = text.partition("\ndef training_jobs")[0]
+    text = _coin_recipe(declared=declared)
     file.write_text(
         "import os\nimport signal\n"
         + text.replace("seeds=(0,)", "seeds=(0, 1)").replace(
@@ -324,7 +343,7 @@ def test_local_failed_seed_hint_resumes_from_its_records_directory(
     file.parent.mkdir()
     file.write_text(
         "import os\n"
-        + PROTOTYPE.read_text()
+        + _coin_recipe()
         .replace("def training_jobs()", "def training_jobs(*, config: int)")
         .replace("seeds=(0,)", "seeds=tuple(range(config))")
         .replace(
@@ -359,16 +378,15 @@ def test_plain_recipe_resume_hint_retries_a_failure_before_tracking(
     file = tmp_path / "before_tracking.py"
     file.write_text(
         "from pathlib import Path\n"
-        + PROTOTYPE.read_text()
-        .partition("\ndef training_jobs")[0]
+        + _coin_recipe(declared=False)
         .replace("default=20", "default=2")
         .replace(
-            "    with track(config=config) as run:",
+            "    with etude.track(config=config) as run:",
             """    marker = Path(__file__).with_suffix(".failed")
     if not marker.exists():
         marker.touch()
         raise RuntimeError("failed before tracking")
-    with track(config=config) as run:""",
+    with etude.track(config=config) as run:""",
         )
     )
     records = tmp_path / "records with spaces"
@@ -395,7 +413,7 @@ def test_run_resumes_one_seed_to_an_absolute_target_then_evaluates(
 ) -> None:
     file = tmp_path / "local_until.py"
     file.write_text(
-        PROTOTYPE.read_text()
+        _coin_recipe()
         .replace("default=20", "default=2")
         .replace("seeds=(0,)", "seeds=(0, 1)")
         .replace(

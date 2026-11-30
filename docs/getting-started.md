@@ -9,42 +9,50 @@ From this repository checkout, run:
 $ uv sync
 $ uv run etude check examples/prototype.py
 $ uv run etude run examples/prototype.py --open
-prototype/coin@0
+prototype
 ... training output ...
-eval prediction: 8 new, 0 running, 0 failed, 8 played
+eval prototype: 8 new, 0 running, 0 failed, 8 played
 report: ~/.etude/track/reports/prototype.html
 ```
 
-[`examples/prototype.py`](../examples/prototype.py) is the complete experiment.
-It learns a coin's bias, publishes a JSON checkpoint, compares its predictions
-with a fair-coin baseline, and reports the success rate. It needs no model
-library. For a separate project, copy it as `experiment.py`, run
-`uv init` if needed, then `uv add 'etude-sdk[eval]'`.
+[`examples/prototype.py`](../examples/prototype.py) is the local
+experiment. It learns a coin's bias, publishes a JSON checkpoint, compares its
+predictions with a fair-coin baseline, and reports the win rate without a model
+library. For a separate project, copy it as `experiment.py` and copy
+[`coin_model.py`](../examples/coin_model.py) beside it. Run `uv init` if needed, then
+`uv add 'etude-sdk[eval]'`.
 
 `etude check` runs the file's declarations locally and prints the planned
-runs and matches. If a declaration fails, it points to the source line and
-shows a fix when one is available. Run `uv run etude guide` for a complete
-example and the command list.
+matches. If a declaration fails, it points to the source line and shows a fix
+when one is available. Run `uv run etude guide` for a complete example and the
+command list.
 
-The file defines `training_jobs()` (training config and independent run seeds),
-`eval_jobs(state)` (checkpoint selection and match generator), and `report()`
-(the displayed score). The actual work lives in `train(config)` and
-`play(match)`.
+The file imports `etude` and defines `train(config)`, synchronous `play(match)`,
+and a short `eval_jobs(state)`:
 
-`etude run` trains each stage declared by `training_jobs(state)`, plays
-matches from the saved checkpoints and writes the report. To run the steps
-one at a time, use `etude train`, `etude eval` and `etude report`. Run
-`etude run` again to skip completed runs and delivered matches.
-Increase the seating's `games` to add seed indices without replaying its
-prefix. To keep the local training records, eval results and report together
-in a directory you choose, pass `--source DIR`.
+```python
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair"),
+        games=8,
+        base_seed=42,
+        max_hours=0.01,
+    )
+```
 
-After a saved stop, repeat the same `etude run` command to resume training
-and finish the remaining seeds and evals. For a failed seed, use the printed
-`etude run --resume` command. It uses the same records directory and
-continues through eval and the report.
+`etude run` trains at the compact address `prototype`, plays the matches from
+`state.checkpoints` against `fair`, and renders the report. Repeat it to skip
+completed training and delivered matches. Increase `games` to add seed
+indices while keeping matches you've already played. Use `--source DIR` to
+choose where the records and report go. To run the steps separately, use
+`etude train`, `etude eval` and `etude report`.
 
-`track(config=config)` gets the run's identity and seed from Etude.
+Repeat the same `etude run` command after a saved stop. For a failed run, use
+the printed `etude run --resume` command to finish in the same records directory.
+
+`etude.track(config=config)` gets the run's identity and seed from Etude.
 `run.resume(extra=Counts())` restores counters; `run.save()` keeps resumable
 state; `run.checkpoint(path)` publishes the model for other runs. A save and a
 checkpoint serve different readers. See [training](training.md).
@@ -56,13 +64,56 @@ prototype reads each checkpoint's local `checkpoint.path` (cached in module
 state) and plays the `Code` baseline directly. See [evaluation](evaluation.md)
 for wrappers, vectorized `play_batch` engines and model libraries.
 
-## Rent a GPU for the same file
+## Own the loop from Python
 
-Export your bucket URI in `ETUDE_STORAGE` and inject a provider key (for example
-`RUNPOD_API_KEY`, `VAST_API_KEY`, or `AWS_*`) and bucket credentials through
-your secret store. Substitute your bucket name and region below. The prototype
-caps each job at $0.50 and 0.01 hours. Preview the offers with `--quote`, set the
-experiment ceiling, then run with `--gpu L4 --open` to rent a machine.
+When you want to control training and evaluation from your own script—for a
+curriculum, a self-play loop or a notebook—hold an `etude.Experiment` and an
+`Arena`:
+
+```sh
+ETUDE_TRACK_DIR=/tmp/demo uv run python examples/curriculum.py
+ETUDE_TRACK_DIR=/tmp/demo uv run python examples/curriculum.py
+```
+
+```text
+# first run: trains each stage and plays 64 matches against fair
+win_rate=0.484375 interval=(0.359375, 0.609375) played=64 reused=0
+
+# second run: finished runs and delivered matches are reused
+win_rate=0.484375 interval=(0.359375, 0.609375) played=0 reused=64
+```
+
+`experiment.train` resumes stopped stages on re-run and reuses finished
+stages. `arena.score` reuses delivered matches in the game's environment and
+returns a `MatchScore`. See
+[Owning the loop with Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena).
+
+## Rent a GPU for the same experiment
+
+To run the prototype on a rental, add the declaration below to
+`examples/prototype.py`. Import `Decimal` at the top of the file, add
+`max_usd=Decimal("0.50")` to its `EvalJob`, and commit the changes.
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> etude.TrainingJob[Config]:
+    return etude.TrainingJob(
+        name="prototype",
+        train=train,
+        config=Config(),
+        smoke=Config(updates=1),
+        seeds=(0,),
+        max_hours=0.01,
+        max_usd=Decimal("0.50"),
+    )
+```
+
+Set your bucket URI in `ETUDE_STORAGE` and inject the provider and bucket
+credentials through your secret store. Substitute your bucket and region.
 
 ```sh
 uv sync --extra s3
@@ -73,16 +124,18 @@ uv run etude limit set prototype --max-usd 2
 uv run etude run examples/prototype.py --gpu L4 --open
 ```
 
-Etude rents the cheapest available L4, streams job output and queues evals
-as checkpoints arrive. The closing line confirms the rentals were deleted.
-Repeat the command to rebuild the report from the delivered results.
+The quote previews offers. The last command rents the cheapest available L4,
+streams job output, queues evals as checkpoints land, and confirms the
+rentals were deleted. Repeat it to rebuild the report from delivered results.
 
-Fetch the published checkpoint to inspect it locally:
+If you've synced the compact local run to the delivery bucket, seed 0 can
+reuse that run by job name and seed. A fresh rental trains at
+`prototype/prototype@0`. Fetch its checkpoint with:
 
 ```sh
-uv run etude fetch prototype/coin@0 coin-20.json fetched
+uv run etude fetch prototype/prototype@0 coin-20.json fetched
 ```
 
-For GPU names, sample output and cancellation, see the [launcher guide](launcher.md).
-Etude checks the dollar and time caps at admission. Your provider determines
-the final bill. See [limits](limits.md).
+See the [launcher guide](launcher.md#running-an-experiment) for configured targets,
+GPU names and recovery. Dollar and time caps bound admission. Your provider
+determines the final bill. See [limits](limits.md).

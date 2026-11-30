@@ -62,11 +62,12 @@ from typing_extensions import TypeVar
 
 from etude.checkpoints import (
     CheckpointId,
+    CheckpointRecord,
     CheckpointRef,
     PolicyKey,
     seen_from,
 )
-from etude.errors import EtudeError
+from etude.errors import EtudeError, LauncherError
 from etude.eval.source import digest_files, source_commit
 from etude.records import BUILT_IN_NAMES, Digest, Name, Record
 
@@ -230,8 +231,10 @@ def compose(player: BaseModel) -> Composition:
     return Composition.model_validate(_encode_tree(player))
 
 
-def checkpoint_player(checkpoint: CheckpointRef) -> CheckpointPlayer:
+def checkpoint_player(checkpoint: CheckpointRef | CheckpointRecord) -> CheckpointPlayer:
     """Seat a checkpoint directly, without an inference configuration."""
+    if isinstance(checkpoint, CheckpointRecord):
+        checkpoint = checkpoint.ref
     return CheckpointPlayer(
         name=re.sub(r"\s", "_", (checkpoint.name or checkpoint.key).rstrip("/").rsplit("/", 1)[-1]),
         checkpoint=checkpoint,
@@ -356,6 +359,7 @@ class Code(Record):
             name: str,
             source: Sequence[Path | str] = (),
             config: Mapping[str, object] | BaseModel | None = None,
+            version: Version = ...,
         ) -> None: ...
 
     @model_validator(mode="before")
@@ -377,7 +381,16 @@ def _player(data: Any) -> Any:
     which becomes the checkpoint address or code name `etude-sdk-0.2:DIGEST`,
     equal to no key since, so its matches are never counted as played again.
     """
-    if isinstance(data, BaseModel) and not isinstance(data, (CheckpointPlayer, Code, Composition)):
+    if isinstance(data, (CheckpointRef, CheckpointRecord)):
+        return checkpoint_player(data)
+    if isinstance(data, BaseModel) and not isinstance(
+        data, (CheckpointPlayer, Code, Composition, CheckpointSlot, *_RELATIVE)
+    ):
+        if type(data).__module__.startswith("etude."):
+            raise LauncherError(
+                f"{type(data).__name__} cannot take a seat",
+                fix="pass a checkpoint from run.checkpoints() or a player",
+            )
         return _encode_tree(data)
     if not isinstance(data, dict) or data.get("kind") == "model":
         return data
@@ -1009,31 +1022,31 @@ class Seating(Record, Generic[_SeatingConfig]):
     @property
     def definition(self) -> Digest:
         """What two eval runs must agree on to share the name: keys, not versions."""
+        # Keep the released digest's ordered values.
+        return digest(list(self._definition_fields().values()))
+
+    def _definition_fields(self) -> dict[str, object]:
+        fields: dict[str, object] = {
+            "name": self.name,
+            "players": [_seat_definition(each) for each in self.players],
+        }
         if self.config is not None:
-            return digest(
-                [
-                    self.name,
-                    [_seat_definition(each) for each in self.players],
-                    as_config(self.config),
-                    self.base_seed,
-                    self.tags,
-                    self.seeds,
-                ]
+            fields.update(
+                config=as_config(self.config),
+                base_seed=self.base_seed,
+                tags=self.tags,
+                seeds=self.seeds,
             )
-        # Preserve the released definitions of held and relative seats.
-        players = [_seat_definition(each) for each in self.players]
-        # Default seeds leave the definition every seating was first held with.
-        seeds = [] if self.seeds == "every" else [self.seeds]
-        return digest(
-            [
-                self.name,
-                players,
-                [as_config(each) for each in self.configs],
-                self.games,
-                self.tags,
-                *seeds,
-            ]
-        )
+        else:
+            # Preserve the released definitions of held and relative seats.
+            fields.update(
+                configs=[as_config(each) for each in self.configs],
+                games=self.games,
+                tags=self.tags,
+            )
+            if self.seeds != "every":
+                fields["seeds"] = self.seeds
+        return fields
 
     def matches(
         self, checkpoint: CheckpointRef | None = None, seated: Seated | None = None
@@ -1305,9 +1318,25 @@ def _seat_value(value: object) -> object:
 
 
 type Seat = Annotated[Player | CheckpointSlot | Relative, BeforeValidator(_seat_value)]
+type Opponent = Seat | CheckpointRef | CheckpointRecord
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _PLAYER: TypeAdapter[Player] = TypeAdapter(Player)
 _SEAT: TypeAdapter[Seat] = TypeAdapter(Seat)
+
+
+def as_seat(value: Opponent) -> Seat:
+    if isinstance(value, (str, bytes)):
+        raise LauncherError(
+            f"{value!r} is not a player",
+            fix="seat a checkpoint, etude.Code(name=..., fn=...) or a composed player",
+        )
+    return _SEAT.validate_python(value)
+
+
+def as_opponents(vs: Opponent | Sequence[Opponent]) -> tuple[Seat, ...]:
+    # A misspelled string player should be diagnosed as one value.
+    given = vs if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)) else (vs,)
+    return tuple(as_seat(player) for player in given)
 
 
 def _map_fields(
@@ -1367,6 +1396,12 @@ def player_checkpoint(player: Player) -> CheckpointRef | None:
     """The checkpoint of a single-network player; multiple different leaves have no primary."""
     found = {checkpoint.key: checkpoint for checkpoint in player_checkpoints(player)}
     return next(iter(found.values())) if len(found) == 1 else None
+
+
+def relocate_match(match: Match, here: Mapping[str, str]) -> Match:
+    return match.model_copy(
+        update={"players": tuple(relocate_player(player, here) for player in match.players)}
+    )
 
 
 def relocate_player(player: Player, here: Mapping[str, str]) -> Player:
@@ -1804,6 +1839,8 @@ def validate_checkpoints(checkpoints: Iterable[CheckpointRef]) -> None:
                 409,
                 detail=f"{checkpoint.key}: different contents at {a.uri} and {b.uri}",
             )
+        if a.size_bytes is None and b.size_bytes is not None:
+            found[checkpoint.key] = checkpoint
 
 
 def _checkpoint_refs(run: TournamentRun) -> Iterable[CheckpointRef]:
@@ -1852,9 +1889,21 @@ def assemble(held: Iterable[TournamentRun]) -> Tournament:
             first = first.model_copy(update={"games": max(first.games, given.games)})
         if isinstance(given, Benchmark):
             for each in given.seatings:
-                if seatings.setdefault(each.name, each).definition != each.definition:
-                    raise EtudeError("seating_conflict", 409) from ValueError(each.name)
-                prior = seatings[each.name]
+                prior = seatings.setdefault(each.name, each)
+                if prior.definition != each.definition:
+                    before, after = prior._definition_fields(), each._definition_fields()
+                    changed = [
+                        field
+                        for field in before.keys() | after.keys()
+                        if field not in before
+                        or field not in after
+                        or digest(before[field]) != digest(after[field])
+                    ]
+                    raise EtudeError(
+                        "seating_conflict",
+                        409,
+                        detail=f"seating {each.name!r} differs in {', '.join(sorted(changed))}",
+                    )
                 seatings[each.name] = (
                     each.model_copy(update={"games": max(prior.games, each.games)})
                     if each.config is not None

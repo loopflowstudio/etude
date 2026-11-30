@@ -10,6 +10,7 @@ imports neither this module nor the state reader in `etude.experiment`.
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import runpy
 import shlex
@@ -24,11 +25,13 @@ from fnmatch import fnmatchcase
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import Literal, SupportsIndex, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Literal, SupportsIndex, TypedDict, Unpack, cast, overload
 
 from pydantic import (
     BaseModel,
     Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
     TypeAdapter,
     ValidationError,
     field_validator,
@@ -48,19 +51,30 @@ from etude.checkpoints import (
     qualified,
 )
 from etude.errors import EtudeError, LauncherError, RetryRequested
+from etude.eval.match import environment
 from etude.eval.pool import Terminated
 from etude.eval.records import (
     Benchmark,
+    CheckpointPlayer,
+    CheckpointSlot,
+    Code,
+    Composition,
+    Config,
+    Environment,
     Line,
     Match,
+    Opponent,
     Player,
     RoundRobin,
+    Seat,
+    Seating,
     TournamentRun,
+    as_opponents,
     assemble,
     digest,
     folder_name,
     player_checkpoints,
-    relocate_player,
+    relocate_match,
     select_policy,
 )
 from etude.eval.result import EvalResult
@@ -70,10 +84,10 @@ from etude.eval.run import (
     _terminable,
     play_together,
 )
-from etude.eval.tournament import _open_evaluation
-from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type
+from etude.eval.tournament import _open_play
+from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type, game_config
 from etude.experiment_file import git_checkout
-from etude.identity import run_address, stored_owner
+from etude.identity import SAFE_NAME, run_address, stored_owner
 from etude.launch.records import Standing, Status
 from etude.out import MEMBERSHIP, OutFile, OutFiles, OutMember
 from etude.records import ArtifactRef, Continuation, Record, RunRecord
@@ -90,6 +104,7 @@ from etude.spec import (
     Variable,
     number,
 )
+from etude.stopping import Stopped
 from etude.storage import Storage, default_root, place_artifact
 from etude.train.read import RunData, read_located
 from etude.train.records import ParentRun
@@ -272,6 +287,10 @@ class ExperimentState:
     eval_runs: tuple[EvalRunSummary, ...] = ()
     committed_usd: Decimal = Decimal(0)
 
+    @property
+    def checkpoints(self) -> Checkpoints:
+        return Checkpoints(checkpoint for run in self.runs for checkpoint in run.checkpoints)
+
     def run(self, name: str) -> TrainingRunSummary:
         """The training run named `name`; raises `EtudeError("run_not_found")` without one."""
         for each in self.runs:
@@ -339,7 +358,7 @@ class ExperimentState:
 
 def checkpoint_inputs(
     matches: Iterable[Match],
-    state: ExperimentState,
+    state: ExperimentState | None,
     checkpoints: Sequence[CheckpointRecord] = (),
 ) -> dict[str, CheckpointRecord | CheckpointRef]:
     """The checkpoints seated, keeping producer records where available.
@@ -353,7 +372,7 @@ def checkpoint_inputs(
         for ref in (c for player in match.players for c in player_checkpoints(player)):
             if ref.key in found:
                 continue
-            record = declared.get(ref.key) or state.checkpoint(ref.key)
+            record = declared.get(ref.key) or (state.checkpoint(ref.key) if state else None)
             # Compact checkpoint keys can coincide across experiments. The
             # seated artifact, not this experiment's matching spelling, owns the bytes.
             saved = record if record is not None and record.artifact == ref.artifact else ref
@@ -365,7 +384,7 @@ def checkpoint_inputs(
 
 def fetch_checkpoints(
     matches: Sequence[Match],
-    state: ExperimentState,
+    state: ExperimentState | None,
     checkpoints: Sequence[CheckpointRecord],
     folder: Path,
 ) -> dict[str, str]:
@@ -388,17 +407,9 @@ def fetch_checkpoints(
     return here
 
 
-class JobOptions(TypedDict, total=False):
-    """How a typed job is launched: every `Job` field except those it derives.
-
-    It derives the command and config, the experiment (an evaluation's own,
-    else the one `etude launch` reads from the experiment file's name) and the
-    smoke form: a training job's `smoke` config; an evaluation's is Etude's.
-    """
-
+class _JobOptions(TypedDict, total=False):
     max_hours: float | None
     max_usd: Decimal | None
-    name: str
     seeds: tuple[int, ...]
     until: Until | None
     # A local git repository; None runs in an empty directory. Omitted: the
@@ -406,7 +417,6 @@ class JobOptions(TypedDict, total=False):
     repo: str | None
     revision: str | None
     inputs: tuple[Input, ...]
-    environment: tuple[Variable, ...]
     runtime: Runtime | None
     prepare: Preparation | None
     setup: str | None
@@ -414,6 +424,13 @@ class JobOptions(TypedDict, total=False):
     stop_seconds: float | None
     cleanup_seconds: float | None
     max_attempts: int
+
+
+class JobOptions(_JobOptions, total=False):
+    """Launch fields the typed jobs do not derive from their Python declarations."""
+
+    name: str
+    environment: tuple[Variable, ...]
 
 
 # The job input that carries a benchmark's `CheckpointRecord`, before a member's suffix.
@@ -525,14 +542,7 @@ class Evaluation(Record):
     def relocate(self, files: Mapping[str, str]) -> Evaluation:
         """Locate checkpoint leaves without changing scientific match identity."""
         return self.model_copy(
-            update={
-                "matches": tuple(
-                    match.model_copy(
-                        update={"players": tuple(relocate_player(p, files) for p in match.players)}
-                    )
-                    for match in self.matches
-                )
-            }
+            update={"matches": tuple(relocate_match(match, files) for match in self.matches)}
         )
 
 
@@ -564,7 +574,10 @@ class TrainingJob[C: BaseModel](Job):
     train: Callable[[C], None] = Field(exclude=True)
     config: C  # type: ignore[assignment]  # Lowered to JSON text only by plain().
     smoke: C | None = Field(default=None, exclude=True)  # type: ignore[assignment]
-    start: CheckpointRecord | None = Field(default=None, exclude=True)
+    start: CheckpointRecord | CheckpointRef | None = Field(default=None, exclude=True)
+    parents: Mapping[str, CheckpointRecord | CheckpointRef] = Field(
+        default_factory=dict, exclude=True
+    )
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
 
@@ -585,12 +598,18 @@ class TrainingJob[C: BaseModel](Job):
         if not self.name:
             raise LauncherError("TrainingJob requires name=", fix='name="base"')
         options = _options(self)
-        if self.start is not None:
-            options["inputs"] = (*self.inputs, *checkpoint_inputs_for(self.start, "start"))
-            options["environment"] = (
-                *self.environment,
-                Variable(name="ETUDE_START", value=self.start.key),
-            )
+        parent_inputs, parent_env = parent_checkpoints(self.start, self.parents)
+        if parent_inputs:
+            seen = {item.name for item in self.inputs}
+            for item in parent_inputs:
+                if item.name in seen:
+                    raise LauncherError(
+                        f"parent input {item.name!r} collides with inputs=",
+                        fix="choose a distinct parent role or input name",
+                    )
+                seen.add(item.name)
+            options["inputs"] = (*self.inputs, *parent_inputs)
+            options["environment"] = (*self.environment, *parent_env)
         job = _job(
             self.train,
             self.config,
@@ -607,33 +626,107 @@ class TrainingJob[C: BaseModel](Job):
 
 
 class EvalJob(Job):
-    """Declare matches through a generator, with their play function and machine needs."""
+    """Declare a tournament or a benchmark with vs= and games=."""
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
     play_batch: PlayBatch | None = Field(default=None, exclude=True)
     workers: int | None = Field(default=None, gt=0, exclude=True)
-    tournament: Benchmark | RoundRobin = Field(exclude=True)
+    tournament: Benchmark | RoundRobin | None = Field(default=None, exclude=True)
     checkpoint: CheckpointRecord | Input | None = Field(default=None, exclude=True)
     checkpoints: Sequence[CheckpointRecord] = Field(default=(), exclude=True)
     enter: Sequence[Player] = Field(default=(), exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
+    _uses_short_form: bool = PrivateAttr(default=False)
+    # An unnamed short job has seatings before its experiment supplies a name.
+    _seatings: tuple[Seating, ...] = PrivateAttr(default=())
 
-    @model_validator(mode="before")
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            play: Play | None = None,
+            play_batch: PlayBatch | None = None,
+            workers: int | None = None,
+            tournament: Benchmark | RoundRobin | None = None,
+            vs: Opponent | Sequence[Opponent] | None = None,
+            games: int | None = None,
+            config: BaseModel | Mapping[str, object] | None = None,
+            base_seed: int | None = None,
+            name: str | None = None,
+            environment: tuple[Variable, ...] | None = None,
+            checkpoint: CheckpointRecord | Input | None = None,
+            checkpoints: Sequence[CheckpointRecord] = (),
+            enter: Sequence[Player | CheckpointRecord | CheckpointRef] = (),
+            extras: tuple[str, ...] = (),
+            **options: Unpack[_JobOptions],
+        ) -> None: ...
+
+    @model_validator(mode="wrap")
     @classmethod
-    def _synchronous(cls, value: object) -> object:
-        if isinstance(value, dict) and "play_many" in value:
+    def _short_form(cls, value: object, validate: ModelWrapValidatorHandler[EvalJob]) -> EvalJob:
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            return validate(value)
+        if "play_many" in value:
             raise LauncherError(
                 "EvalJob no longer takes play_many=; pass a synchronous play_batch=",
                 fix=_BATCH_FIX,
             )
-        if isinstance(value, dict) and "agents" in value:
+        if "agents" in value:
             raise LauncherError(
                 "EvalJob no longer takes agents=; load checkpoints inside a synchronous play",
                 fix=_PLAY_FIX,
             )
-        return value
+        short = {"vs", "games", "config", "base_seed", "name"}
+        optional = short | {"environment"}
+        value = {
+            key: item for key, item in value.items() if item is not None or key not in optional
+        }
+        if isinstance(value.get("environment"), Environment):
+            raise LauncherError(
+                "EvalJob environment= sets process variables",
+                fix="set the game environment on Benchmark(environment=...) or "
+                "RoundRobin(environment=...) and pass it as tournament=",
+            )
+        if value.get("tournament") is not None:
+            if short & value.keys():
+                raise LauncherError(
+                    "tournament= already sets the name and seatings",
+                    fix="put the name and seating options on the tournament",
+                )
+            return validate(value)._validate_evaluation()
+        opponents = value.get("vs")
+        games = value.get("games")
+        if not opponents or games is None:
+            raise LauncherError(
+                "an EvalJob needs an opponent and a game count",
+                fix="set vs= and games=, or supply tournament=",
+            )
+        game = _game_function(value.get("play"), value.get("play_batch"))
+        kind = _match_type(game, batch=value.get("play_batch") is not None).kind
+        config = TypeAdapter(BaseModel | Mapping[str, object] | None).validate_python(
+            value.get("config")
+        )
+        world = environment(game)
+        name = value.get("name")
+        seatings = _seatings(
+            as_opponents(opponents),
+            config=game_config(kind, config),
+            games=games,
+            base_seed=value.get("base_seed", 0),
+        )
+        options = {key: item for key, item in value.items() if key not in short}
+        if name is not None:
+            options["tournament"] = Benchmark(name=name, environment=world, seatings=seatings)
+        job = validate(options)
+        job._uses_short_form = True
+        if name is None:
+            job._seatings = seatings
+        return job._validate_evaluation()
 
     @field_validator("tournament", mode="before")
     @classmethod
@@ -645,22 +738,18 @@ class EvalJob(Job):
             )
         return value
 
-    @model_validator(mode="after")
     def _validate_evaluation(self) -> EvalJob:
         if self.experiment is not None:
             raise LauncherError(
                 "EvalJob belongs to its file's experiment; use experiment= or policy= on a seat",
                 fix="remove experiment= from EvalJob",
             )
-        if self.name and self.name != self.tournament.name:
-            raise LauncherError(
-                "an EvalJob is named by its tournament", fix="remove name= from EvalJob"
-            )
-        object.__setattr__(self, "name", self.tournament.name)
+        if self.tournament is not None:
+            object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
-        if isinstance(self.tournament, Benchmark) and self.enter:
+        if not isinstance(self.tournament, RoundRobin) and self.enter:
             raise LauncherError(
-                f"{self.tournament.name} is a benchmark: give it checkpoints, no entrants",
+                "a benchmark takes checkpoints",
                 fix="replace enter= with checkpoints=",
             )
         if self.checkpoint is not None and self.checkpoints:
@@ -679,25 +768,24 @@ class EvalJob(Job):
         return self
 
     def _game(self) -> Play | PlayBatch:
-        if self.play is not None and self.play_batch is None:
-            return self.play
-        if self.play_batch is not None and self.play is None:
-            return self.play_batch
-        raise LauncherError(
-            "give one synchronous eval function",
-            fix="set play=play or play_batch=play_batch once",
-        )
+        return _game_function(self.play, self.play_batch)
 
-    def recorded(self) -> TournamentRun:
-        """The author's selection; no scheduling, source lookup or executable payload."""
+    def recorded(self, experiment: str = "") -> TournamentRun:
+        """The selection before scheduling. An unnamed job defaults to the experiment or game name."""
         refs = tuple(each.ref for each in self.checkpoints)
         if isinstance(self.checkpoint, CheckpointRecord):
             refs = (self.checkpoint.ref,)
         elif isinstance(self.checkpoint, Input):
             refs = (_input_checkpoint(self.checkpoint),)
-        return TournamentRun(
-            tournament=self.tournament, checkpoints=refs, entrants=tuple(self.enter)
-        )
+        tournament = self.tournament
+        if tournament is None:
+            world = environment(self._game())
+            tournament = Benchmark(
+                name=experiment or world.name.rsplit(".", 1)[-1],
+                environment=world,
+                seatings=self._seatings,
+            )
+        return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
     def plain(self) -> Job:
         return self.lower(ExperimentState(experiment=self.experiment or ""))
@@ -717,10 +805,10 @@ class EvalJob(Job):
                 fix='state.run("base@0").checkpoints',
             )
         options = _options(self)
-        options["name"] = self.tournament.name
+        recorded = self.recorded(state.experiment)
+        options["name"] = recorded.tournament.name
         game = self._game()
         repo = _repo(game, options)
-        recorded = self.recorded()
         experiment = state.experiment or None
         bound = recorded.bind(lines, experiment=experiment) if experiment is not None else recorded
         resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
@@ -768,6 +856,50 @@ class EvalJob(Job):
             experiment=experiment,
             extras=self.extras,
         )
+
+
+def _game_function(play: Play | None, play_batch: PlayBatch | None) -> Play | PlayBatch:
+    if callable(play) and play_batch is None:
+        return play
+    if callable(play_batch) and play is None:
+        return play_batch
+    raise LauncherError(
+        "give one synchronous eval function",
+        fix="set play=play or play_batch=play_batch once",
+    )
+
+
+def _seatings(
+    opponents: Sequence[Seat], *, config: Config, games: int, base_seed: int
+) -> tuple[Seating, ...]:
+    names: set[str] = set()
+    seatings: list[Seating] = []
+    for opponent in opponents:
+        if isinstance(opponent, CheckpointPlayer):
+            label = opponent.checkpoint.key
+        elif isinstance(opponent, (Code, Composition)):
+            label = opponent.name
+        elif isinstance(opponent, CheckpointSlot):
+            label = "self"
+        else:
+            label = opponent.kind
+        name = label[:200]
+        suffix = 1
+        while name in names:
+            suffix += 1
+            ending = f" ({suffix})"
+            name = label[: 200 - len(ending)] + ending
+        names.add(name)
+        seatings.append(
+            Seating(
+                name=name,
+                players=(CheckpointSlot(), opponent),
+                config=config,
+                games=games,
+                base_seed=base_seed,
+            )
+        )
+    return tuple(seatings)
 
 
 def _options(job: Job) -> JobOptions:
@@ -819,10 +951,30 @@ def hold_group(
     A launch owns the aggregate tally and closes its root after every tournament
     and shared resource closes. Each tournament keeps its scientific result files.
     """
-    results: list[EvalResult] = []
-    failures: list[EtudeError | RetryRequested] = []
     # A launched attempt's courier collects only below its assigned track folder.
     launched = os.environ.get("ETUDE_RUN_ADDRESS") or os.environ.get("ETUDE_RUN")
+    return _hold_group(
+        group,
+        launched=launched,
+        checkout=checkout,
+        directory=directory,
+        storages=storages,
+        assigned=True,
+    )
+
+
+def _hold_group(
+    group: EvalGroup,
+    *,
+    launched: str | None,
+    checkout: str | None,
+    directory: Path | str | None,
+    storages: Sequence[Storage],
+    assigned: bool,
+    stop: Path | None = None,
+) -> tuple[EvalResult, ...]:
+    results: list[EvalResult] = []
+    failures: list[EtudeError | RetryRequested] = []
     base = Path(directory) if directory is not None else default_root()
     with _terminable(), ExitStack() as lifetime:
         progress = None
@@ -855,27 +1007,23 @@ def hold_group(
             if spec.experiment is None:
                 raise EtudeError("evaluation_names_no_experiment", 422)
             member = lifetime.enter_context(ExitStack())
-            active = member.enter_context(
-                _open_evaluation(
-                    spec.tournament,
-                    experiment=spec.experiment,
-                    matches=spec.matches,
-                    run=spec.address,
-                    directory=base,
-                    storages=() if launched else storages,
-                    progress=progress,
-                    resume=True,
+            plays.append(
+                member.enter_context(
+                    _open_play(
+                        spec.tournament,
+                        experiment=spec.experiment,
+                        matches=spec.matches,
+                        run=spec.address,
+                        play=spec.play,
+                        batch=spec.batch,
+                        directory=base,
+                        storages=() if launched else storages,
+                        assigned=assigned,
+                        progress=progress,
+                    )
                 )
             )
             members.append(member)
-            plays.append(
-                Playing(
-                    run=active,
-                    play=spec.play,
-                    batch=spec.batch,
-                    tournament=spec.definition.name,
-                )
-            )
         report = progress or plays[0].run._report
         report.total = sum(len(each.run.matches) for each in plays)
         report.done = sum(each.skipped for each in plays)
@@ -883,6 +1031,13 @@ def hold_group(
             each.run._report = report
         report.write()
         outcomes = play_together(plays, workers=group.evaluations[0].workers, checkout=checkout)
+        # The final match can finish after Ctrl-C without leaving pending work.
+        if (
+            stop is not None
+            and stop.exists()
+            and all(isinstance(outcome, EvalResult) for outcome in outcomes)
+        ):
+            raise Stopped("evaluation stopped on request")
         for member, outcome in zip(members, outcomes, strict=True):
             try:
                 if isinstance(outcome, (EtudeError, RetryRequested)):
@@ -944,6 +1099,39 @@ def _input_checkpoint(given: Input) -> CheckpointRef:
             uri=given.uri or given.key, sha256=given.sha256, size_bytes=given.size_bytes
         ),
     )
+
+
+def parent_checkpoints(
+    start: CheckpointRecord | CheckpointRef | None,
+    parents: Mapping[str, CheckpointRecord | CheckpointRef] | None = None,
+) -> tuple[tuple[Input, ...], tuple[Variable, ...]]:
+    """Stage and record named parent checkpoints as verified inputs and lineage env."""
+    roles = dict(parents) if parents else {}
+    if start is not None and "start" in roles:
+        raise LauncherError(
+            "pass start= or parents['start'], not both",
+            fix="keep only one of start= and parents={'start': ...}",
+        )
+    for role in roles:
+        if not SAFE_NAME.fullmatch(role):
+            raise LauncherError(
+                f"invalid parent role {role!r}",
+                fix="use a safe identifier such as 'teacher' or 'init'",
+            )
+    inputs: list[Input] = []
+    environment: list[Variable] = []
+    if start is not None:
+        inputs.extend(checkpoint_inputs_for(start, "start"))
+        environment.append(Variable(name="ETUDE_START", value=start.key))
+    if roles:
+        recorded: dict[str, str] = {}
+        for role, checkpoint in sorted(roles.items()):
+            inputs.extend(checkpoint_inputs_for(checkpoint, role))
+            recorded[role] = checkpoint.key
+        environment.append(
+            Variable(name="ETUDE_PARENTS", value=json.dumps(recorded, sort_keys=True))
+        )
+    return tuple(inputs), tuple(environment)
 
 
 def checkpoint_inputs_for(

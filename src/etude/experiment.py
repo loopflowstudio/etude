@@ -53,7 +53,7 @@ def observe(
 
 
 def stored_state(listing: RunListing, experiment: str) -> jobs.ExperimentState:
-    """Read training records for an offline check, excluding launcher standings."""
+    """Observe an experiment from delivered files alone."""
     return state_of(read_all(listing, experiment, metrics=frozenset()), experiment, retained=())
 
 

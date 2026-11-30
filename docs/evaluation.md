@@ -4,17 +4,49 @@ This guide is for authors defining players, matches and the game that produces
 results; [the first experiment](getting-started.md) supplies a runnable file.
 
 ```python
-from etude.eval.match import environment
-from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating
+import etude
 
-PANEL = Benchmark(
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair"),
+        games=100,
+        base_seed=42,
+        max_hours=0.5,
+    )
+```
+
+A **match** is the unit: players in, tables out, counted once by its key.
+The short `EvalJob` form above takes `vs=` (one opponent or a sequence of
+opponents) and `games=`. `config=` defaults to the default instance of `play`'s
+`Match[Rules]` annotation, `base_seed=` to `0` and `name=` to the experiment's
+name. Its game environment is `etude.environment(play)`. To include
+game files in the environment's identity, use an explicit `Benchmark` with
+`environment=etude.environment("coin-prediction", files=[...])`. The short form builds one
+`(CheckpointSlot(), opponent)` seating per opponent. `vs=etude.CheckpointSlot()`
+seats the same checkpoint on both sides and names the seating `self`.
+`state.checkpoints` lists every training run's checkpoints in run
+order. Give each short job a distinct `name=` when one declaration returns
+several tournaments. One job can take the experiment's name by default.
+
+Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
+a custom game environment, seat orders, seating names or tags, or a round robin.
+This example expands a short job named `prediction` with `games=100`,
+`base_seed=42` and the `fair` baseline as its opponent. Its `play` takes `Match[Rules]`.
+
+```python
+import etude
+
+PANEL = etude.Benchmark(
     name="prediction",
-    environment=environment("coin-prediction"),
+    environment=etude.environment(play),
     seatings=(
-        Seating(
-            name="fair baseline",
-            players=(CheckpointSlot(), Code(name="fair")),
-            config={"heads": 0.7},
+        etude.Seating(
+            name="fair",
+            players=(etude.CheckpointSlot(), etude.Code(name="fair")),
+            config=Rules(),
             base_seed=42,
             games=100,
         ),
@@ -22,28 +54,34 @@ PANEL = Benchmark(
 )
 ```
 
-A **match** is the unit: players in, tables out, counted once by its key.
-`Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
-checkpoint. `RoundRobin` generates matches for every unordered pair of entrants.
-Neither designates a player as the subject: both sides contribute results, and
-your report chooses whose score to show.
+To reuse results from the short form, keep the tournament name, environment,
+seating name, players and base seed. Set `config=Rules()` when the short job used
+the defaults from `Match[Rules]`. An explicit `Seating` defaults to an empty
+mapping. If the short job supplied a config, pass that config to the seating.
 
-An `EvalJob(tournament=PANEL, play=play, checkpoints=saved)` declares the match
-generator and how to play: pass `play=` for a one-match function
-`def play(match) -> Tables`, or `play_batch=` for a vectorized engine
-`def play_batch(matches, emit) -> None`. Both are plain synchronous functions
-and mutually exclusive. For a round robin, pass `enter=(a, b, c)` instead of
-checkpoints. Optional `workers=N` overrides the worker pool size. Local
-`etude eval` can run with `max_hours` omitted. Set a positive, finite
-`max_hours` for `etude check`, `etude launch`, `etude queue` and `etude smoke`.
-Compatible jobs share compute automatically. `workers=` is part of that
-grouping: jobs that leave `workers=None` share one machine-wide pool, while a
-job that sets `workers=N` only shares a machine with jobs setting the same
-value. The launcher prints one run address for the group. Its directory holds
-the launch declaration, writer and outcome, with the tournaments’ result
+`Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
+checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
+(pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
+as the subject: both sides contribute results, and your report chooses whose
+score to show. With `tournament=`, set the game environment and seating options
+on the tournament. On every job, `environment=` sets process variables.
+
+An `EvalJob` declares the match generator and how to play: pass `play=` for a
+one-match function `def play(match) -> Tables`, or `play_batch=` for a
+vectorized engine `def play_batch(matches, emit) -> None`. Both are plain
+synchronous functions and mutually exclusive. Optional `workers=N` overrides the
+worker pool size. Local `etude eval` can run with `max_hours` omitted. Set a
+positive, finite `max_hours` for `etude check`, `etude launch`, `etude queue`
+and `etude smoke`. Compatible jobs share compute automatically. `workers=` is
+part of that grouping: jobs that leave `workers=None` share one machine-wide
+pool, while a job that sets `workers=N` only shares a machine with jobs setting
+the same value. The launcher prints one run address for the group. Its directory
+holds the launch declaration, writer and outcome, with the tournaments’ result
 directories beneath it. A retry can reuse their sealed matches on a fresh
-machine. Queries and reports keep the original tournament and match
-identifiers.
+machine. Queries and reports keep the original tournament and match identifiers.
+
+Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
+Re-run the same command to play the remaining matches.
 
 ## Config and seeds
 
@@ -373,6 +411,111 @@ before an abrupt exit. If delivery fails, `etude sync` can upload the local bloc
   tournaments keep their outcomes.
 
 [Limits](limits.md) covers process isolation and API side effects.
+
+## Owning the loop with Experiment and Arena
+
+When your script owns `main()`—for a curriculum, a self-play promotion loop or
+a notebook—use `etude.Experiment` and `Arena` directly:
+
+```python
+import etude
+
+
+if __name__ == "__main__":
+    experiment = etude.Experiment("coin")
+    stage1 = experiment.train(train, Config(updates=20), job="stage1")
+    assert stage1.final is not None
+    stage2 = experiment.train(
+        train_from_start,
+        Config(updates=40),
+        job="stage2",
+        start=stage1.final,
+    )
+    assert stage2.final is not None
+    arena = experiment.arena(
+        play=play,
+        measure=etude.Score(table="scores", value="won"),
+        games=64,
+    )
+    scored = arena.score(stage2.final, vs=etude.Code(name="fair"))
+    print(scored.value, scored.interval, scored.played, scored.reused)
+    with experiment.db() as db:
+        print(
+            db.sql("select seat, avg(won::int) from scores group by seat order by seat").fetchall()
+        )
+```
+
+```text
+# first run
+0.484375 (0.359375, 0.609375) 64 0
+[(0, 0.484375), (1, 0.515625)]
+
+# second run: finished runs and delivered matches are reused without spawning
+0.484375 (0.359375, 0.609375) 0 64
+[(0, 0.484375), (1, 0.515625)]
+```
+
+- **`etude.Experiment(name, *, directory=None)`** binds an experiment to local
+  storage (`directory` defaults to `~/.etude/track` / `ETUDE_TRACK_DIR`). It
+  runs locally and never launches or queues remote machines; use `etude launch`
+  or `etude.launch.client` for remote runs.
+- **`experiment.train(fn, config, *, seed=0, job=None, start=None, parents=None, resume=False, until=None)`**
+  assigns run address `NAME/JOB@SEED` (`job` defaults to `fn.__name__`) and
+  returns an `etude.TrainingRunSummary`. Re-running the script resumes a
+  stopped run and reuses a finished run at the same address and config.
+  Ctrl-C propagates `etude.Stopped`. A failed run requires `resume=True`,
+  as does extending a finished run with a later `until=`. `resume=True`
+  also works when a stage starts for the first time. Pass
+  `start=checkpoint` for `run.input("start")` or `parents={"teacher": checkpoint}`
+  for named parent checkpoints read via `run.input("teacher")`. Keep the same
+  parent checkpoints when resuming or reusing a stage. After a stage runs,
+  the experiment refreshes its listing so its arenas can reuse matches played
+  by the training recipe.
+- **`with experiment.track(config=None, *, job, seed=0, start=None, parents=None, resume=False, until=None, clocks=None, strict=False) as run:`**
+  opens an `etude.TrainingRun` directly in your own training loop without
+  wrapping it in a callback function. It shares the same `NAME/JOB@SEED`
+  addressing, parent staging, and Ctrl-C stop/resume rules as
+  `experiment.train`, but raises `run_already_finished` instead of silently
+  skipping a finished run (pass `resume=True` with a later `until=` to extend).
+- **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
+  **`experiment.db()`** opens the DuckDB match database reusing the
+  experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
+  installed by default for `.df()`.
+- **`experiment.arena(*, play=... | play_batch=..., workers=None, measure=None, config=..., games=..., base_seed=0, environment=None)`**
+  binds the game and an `etude.Environment` (default `etude.environment(play)`)
+  to the experiment. `config` defaults to the default instance of `play`'s
+  `Match[Rules]` annotation. All arenas in an experiment share its listing
+  and add their completed runs to it.
+- **`arena.score(player, vs, *, games=None, measure=None, retry_failed=False)`**
+  takes a checkpoint, `Code` or composed player in either seat. Give one opponent
+  or a sequence with `vs=`. For each pair it requests indices `0..games-1` and
+  reuses matches already delivered in the environment, including tournament
+  matches. It plays missing matches in a standalone eval run. When all are
+  available, it returns with `played=0` and starts no eval workers.
+
+  The returned `MatchScore` counts `matches`, `played` and `reused`. Its
+  `value` measures seat 0 and groups containing that seat. Its `interval`
+  resamples whole matches. Set `measure=` on the arena or the call. A missing
+  table or column error lists the available names. Correct the measure and
+  call again to score the same results.
+
+  Ctrl-C raises `etude.Stopped` after in-flight matches finish. Re-run the
+  script to continue. Retryable failures replay automatically. Other failures
+  report their count and first error and require `retry_failed=True` to replay.
+  Standalone results appear under matches outside tournaments in `etude report`.
+- **Inside `with etude.track()`:** calling `arena.score` during a training
+  run writes an independent eval run with its own identity and progress. Pass
+  the checkpoint from `run.checkpoint(path)` directly to `arena.score` after
+  checking that it is present. Ctrl-C during scoring stops both runs. Re-running the script
+  resumes training and reuses any matches that finished before the stop.
+  Inside a launched remote training job for the same experiment, the eval run
+  nests beneath the launched run's folder so the worker courier delivers it.
+- **Scripts and notebooks:** eval workers run in fresh spawned processes, so
+  guard `arena.score` under `if __name__ == "__main__":`. In a notebook or
+  interactive session, put `play`, `play_batch` and wrapper records in a `.py`
+  module imported by the notebook; Etude refuses cell-defined play functions
+  before spawning. `experiment.train` runs in process, so a cell-defined
+  `train` works.
 
 ## Querying
 

@@ -94,6 +94,7 @@ class EvalRun(Run):
         experiment: str,
         environment: Environment,
         matches: Sequence[Match],
+        assigned: bool,
         progress: _Report | None = None,
     ) -> None:
         # Imported here: DuckDB is the optional `eval` extra.
@@ -105,7 +106,7 @@ class EvalRun(Run):
         self.matches = tuple(matches)
         self.rollups = rollups
         self.id = secrets.token_hex(6)
-        self.writer = _writer(self.address, self.id)
+        self.writer = _writer(self.address, self.id, assigned=assigned)
         self._failed: set[str] = set()
         self.db: duckdb.DuckDBPyConnection = duckdb.connect()
         try:
@@ -126,6 +127,7 @@ class EvalRun(Run):
             done=sum(match.key in self.done for match in self.matches),
             writer=self.writer,
             run=self,
+            outputs=os.environ.get("ETUDE_OUTPUT_DIR") if assigned else None,
         )
         self._report.write()
 
@@ -379,14 +381,14 @@ _REPORT_SECONDS = 15.0
 _PACE_MATCHES = 50
 
 
-def _writer(address: str, writer: str) -> RunWriter:
+def _writer(address: str, writer: str, *, assigned: bool) -> RunWriter:
     return RunWriter(
         writer=writer,
         run=address,
         started_ms=_now_ms(),
         host=socket.gethostname(),
-        attempt=os.environ.get("ETUDE_ATTEMPT"),
-        commit=os.environ.get("ETUDE_COMMIT"),
+        attempt=os.environ.get("ETUDE_ATTEMPT") if assigned else None,
+        commit=os.environ.get("ETUDE_COMMIT") if assigned else None,
     )
 
 
@@ -400,11 +402,13 @@ def _group_progress(
         root=declaration.root,
         targets=targets,
     )
-    writer = _writer(run.address, secrets.token_hex(6))
+    writer = _writer(run.address, secrets.token_hex(6), assigned=True)
     DirectoryStorage(declaration.root).put(
         f"metrics/{writer.writer}.json", writer.model_dump_json().encode()
     )
-    progress = _Report(total=total, done=0, writer=writer, run=run)
+    progress = _Report(
+        total=total, done=0, writer=writer, run=run, outputs=os.environ.get("ETUDE_OUTPUT_DIR")
+    )
     state: Literal["finished", "failed", "stopped"] = "failed"
     try:
         progress.write()
@@ -425,12 +429,14 @@ class _Report:
     It is progress only: results are the run's blocks.
     """
 
-    def __init__(self, *, total: int, done: int, writer: RunWriter, run: Run) -> None:
+    def __init__(
+        self, *, total: int, done: int, writer: RunWriter, run: Run, outputs: str | None
+    ) -> None:
         self.run = run
         self.writer = writer
         self.total, self.done = total, done
         self.failed = 0
-        self.outputs = os.environ.get("ETUDE_OUTPUT_DIR")
+        self.outputs = outputs
         self.recent: deque[float] = deque(maxlen=_PACE_MATCHES)
         self.written = time.monotonic()
 
@@ -453,7 +459,7 @@ class _Report:
             failed=self.failed,
             per_hour=(len(self.recent) - 1) / elapsed * 3600 if elapsed > 0 else None,
         )
-        report_progress(writer=self.writer, clocks={}, tally=tally)
+        report_progress(outputs=self.outputs, writer=self.writer, clocks={}, tally=tally)
         self.written = time.monotonic()
 
 

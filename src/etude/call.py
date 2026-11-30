@@ -70,9 +70,12 @@ def _locate_function(
         if direct and spec is not None:
             # Running with -m preserves the qualified import name in __spec__.
             return Function(module=spec.name, name=name)
-        where = Path(inspect.getfile(authored)).resolve()
-        if where.stem.isidentifier():
-            if direct and where.is_file():
+        try:
+            where = Path(inspect.getfile(authored)).resolve()
+        except (OSError, TypeError):
+            where = None
+        if where is not None and where.suffix == ".py" and where.stem.isidentifier():
+            if where.is_file() and (direct or (module == "<run_path>" and repo is None)):
                 return Function(module=where.stem, name=name, path=str(where.parent))
             if repo is not None and where.is_relative_to(repo):
                 return Function(
@@ -85,9 +88,14 @@ def _locate_function(
         for part in name.split("."):
             found = inspect.getattr_static(found, part, None)
     if script or "<" in name or (direct and not callable(found)):
+        fix = (
+            "move the function into a .py file beside your notebook or script and import it"
+            if script and "<" not in name
+            else "move the function to the top level of an importable Python module"
+        )
         raise LauncherError(
             f"{name} must be defined at the top of an importable module, so the job can import it",
-            fix="move the function to the top level of an importable Python module",
+            fix=fix,
             at=function,
         )
     file = getattr(imported, "__file__", None)

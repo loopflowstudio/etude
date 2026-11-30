@@ -213,8 +213,9 @@ name. Relative imports are a lint error. Put every import at the top of its
 module: an import inside a function is a lint error except for the documented CLI and
 optional-dependency exceptions above. If that makes two
 modules import each other, move the shared part or pass it in; do not hide the
-cycle inside a function. Keep every `__init__.py` empty, so importing one
-module never loads the rest.
+cycle inside a function. Keep package initializers empty except for the lazy
+author exports in `etude/__init__.py`. Etude's implementation imports names
+from their defining modules.
 
 **Layout.** Lay the package out by the parts of the system: one folder per part the docs name, such as the controller, scheduler, provisioner and worker, called what the docs call it. Each part's import rule is enforced by a test. A grouping that is not a part of the system is not a folder.
 
@@ -226,8 +227,9 @@ model. Do not keep a second kind of record beside them.
 `name=value`. Keep output plain. Text and JSON diagnostics use the same file
 path, relative to the working directory for files beneath it and absolute elsewhere.
 
-**Python is the interface.** Work is described in Python, not in a config
-format. A command-line command is a thin way to call the same functions.
+**Python is the interface.** Describe work in Python. Build automatic entry
+points on the Python operations authors can call from their own training loop
+or scheduler. Keep CLI commands thin wrappers around those functions.
 
 **Timeouts.** Customers own operation allowances. Default to `None` unless a
 documented finite default is justified; every finite default must be overridable.
@@ -259,9 +261,10 @@ queries, and modules imported at start-up. Pin those numbers in tests.
 in bounded directory or mocked-bucket fixtures. A change to a path that reaches
 another machine comes with a counting test.
 
-Experiment declarations import `TrainingJob`, `EvalJob` and `ExperimentState`
-from `etude.jobs`. Both job types may omit `max_hours` for direct local training
-or evaluation. Require it when validating either job for launch, queue, check or smoke.
+Authors use `import etude` for `TrainingJob`, `EvalJob` and `ExperimentState`.
+Implementation imports use their defining module, `etude.jobs`. Both job types
+may omit `max_hours` for direct local training or evaluation. Require it
+when validating either job for launch, queue, check or smoke.
 `etude.experiment` reads state; the worker startup path must not import either
 module. Resolve an authored callable's source through `inspect.unwrap` before
 locating its file: a decorator is
@@ -316,7 +319,8 @@ columns must read sensibly when empty; journal records a previous release's
 worker writes must still decode, so new fields on them take defaults.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
-names. When the public API changes, update its independent inventory in
+names. The author surface in `etude.__all__` lazily re-exports those names.
+When the public API changes, update its independent inventory in
 `tests/test_public.py` and its usage examples, including `release/UNRELEASED.md`.
 Implementation examples in Markdown carry
 `<!-- implementation-reference -->` immediately before their code block.

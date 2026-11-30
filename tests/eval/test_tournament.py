@@ -7,7 +7,7 @@ import shutil
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -66,11 +66,9 @@ def trained(tmp_path: Path, bucket: DirectoryStorage) -> list[CheckpointRef]:
     for ordinal in (1, 2, 3):
         model = tmp_path / "latest.pt"
         model.write_bytes(f"weights {ordinal}".encode())
-        artifact = run.checkpoint(model, updates=100 * ordinal)
-        key = _checkpoint_id(
-            experiment=EXPERIMENT, run="ppo-1", name=PurePosixPath(artifact.uri).name
-        )
-        saved.append(CheckpointRef(address=key, artifact=artifact))
+        checkpoint = run.checkpoint(model, updates=100 * ordinal)
+        assert checkpoint is not None
+        saved.append(checkpoint.ref)
     run.finish(timeout=30)
     return saved
 

@@ -15,7 +15,7 @@ import pytest
 from etude.call import Function
 from etude.carriage import put_back, restore_set
 from etude.controller.advance import advance
-from etude.controller.experiment import Experiment, read_experiment
+from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, RetryRequested
 from etude.eval import block, pool
 from etude.eval.match import environment
@@ -91,7 +91,7 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
         return jobs
 
     decisions = advance(
-        Experiment(name="grouped", eval=declare),
+        ExperimentFile(name="grouped", eval=declare),
         source=DirectoryStorage(tmp_path / "source"),
         target=ConfiguredTarget(pool="waiting"),
         queued=True,
@@ -135,7 +135,7 @@ def test_pending_group_queues_during_training_within_budget(
             ) as active:
                 for match in active.matches:
                     active.store(match, plain(match), seconds=0.01)
-    definition = Experiment(name="grouped", eval=declare)
+    definition = ExperimentFile(name="grouped", eval=declare)
     measured = MeasuredStorage(source)
     counts = Counting(b.store, b.service)
     with open_run(experiment="grouped", run="train@0", directory=source.root):
@@ -190,7 +190,7 @@ def test_pending_group_uses_existing_room_or_one_rental(
         return [job("one"), job("two")]
 
     source = DirectoryStorage(tmp_path / "source")
-    definition = Experiment(name="grouped", eval=declare)
+    definition = ExperimentFile(name="grouped", eval=declare)
     with open_run(experiment="grouped", run="training", directory=source.root):
         decisions = advance(
             definition,
@@ -242,7 +242,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     for selected in jobs:
         # Retain a partial delivery, then resume the remaining match and fail it.
         with evaluating(
-            selected.tournament,
+            selected.recorded().tournament,
             experiment="grouped",
             enter=selected.enter,
             directory=source.root,
@@ -255,7 +255,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
         with (
             pytest.raises(RetryRequested if transient else EtudeError),
             evaluating(
-                selected.tournament,
+                selected.recorded().tournament,
                 experiment="grouped",
                 enter=selected.enter,
                 directory=source.root,
@@ -271,7 +271,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     def declare(state: ExperimentState) -> list[EvalJob]:
         return jobs
 
-    definition = Experiment(name="grouped", eval=declare)
+    definition = ExperimentFile(name="grouped", eval=declare)
     decisions = advance(
         definition, source=source, target=ConfiguredTarget(pool="waiting"), queued=True
     ).tournaments
@@ -484,7 +484,7 @@ def test_unknown_durations_rent_instead_of_stranding_new_tournaments(
 
     with open_run(experiment="grouped", run="training", directory=source.root):
         decisions = advance(
-            Experiment(name="grouped", eval=declare),
+            ExperimentFile(name="grouped", eval=declare),
             source=source,
             target=ConfiguredTarget(pool="waiting"),
             queued=True,
@@ -500,7 +500,9 @@ def test_a_deadline_before_play_stops_the_tournament_with_retryable_matches(
     active = job("deadline")
     with pytest.raises(Terminated, match="execution deadline"):
         hold_group(group(active), directory=tmp_path)
-    result = played(active.tournament, experiment="grouped", enter=active.enter, directory=tmp_path)
+    result = played(
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+    )
     assert len(result.new) == len(result.failed) == len(result.retry) == 1
     db = statsdb("grouped", tmp_path)
     try:

@@ -20,15 +20,23 @@ from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.eval.match import environment
 from etude.eval.query import statsdb
-from etude.eval.records import Benchmark, Code, Match, RoundRobin, checkpoint_player
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Match, RoundRobin, checkpoint_player
 from etude.eval.result import Tables
 from etude.experiment import observe
-from etude.jobs import EvalJob, ExperimentState, JobOptions, TrainingJob, checkpoint_inputs
+from etude.jobs import (
+    EvalJob,
+    ExperimentState,
+    JobOptions,
+    TrainingJob,
+    checkpoint_inputs,
+    evaluation_group,
+)
 from etude.launch.smoke import tiny
 from etude.records import ArtifactRef
-from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, job_id
+from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, Variable, job_id
 from etude.storage import DirectoryStorage
 from etude.train.read import read
+from tests.eval.arithmetic import checkpoint
 from tests.eval.games import play
 from tests.experiments import authored
 from tests.launch.counting import job_text
@@ -36,6 +44,75 @@ from tests.launch.tasks import Command, train_command
 from tests.launch.test_runpod_machines import cloud
 from tests.launch.test_worker_attempts import local
 from tests.train.tracking import open_run
+
+
+def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> None:
+    unnamed = EvalJob(play=play, vs=Code(name="fair"), games=1, repo=None)
+    assert unnamed.tournament is None
+    assert unnamed.recorded("experiment").tournament.name == "experiment"
+    (lowered,) = evaluation_group(unnamed.plain()).evaluations
+    assert isinstance(lowered.definition, Benchmark)
+    assert lowered.definition.name == "games"
+    assert [seating.name for seating in lowered.definition.seatings] == ["fair"]
+    named = EvalJob(play=play, vs=Code(name="fair"), games=1, name="comparison")
+    assert isinstance(named.tournament, Benchmark)
+    assert named.recorded("experiment").tournament.name == "comparison"
+    assert named.tournament.environment == environment(play)
+
+
+def test_short_eval_job_sets_process_variables_and_names_self_play() -> None:
+    state = ExperimentState(experiment="coin")
+    variables = (Variable(name="SEAT_RULES", value="second"),)
+    authored = EvalJob(play=play, vs=CheckpointSlot(), games=2, environment=variables, repo=None)
+    assert authored.environment == variables
+    lowered = authored.lower(state)
+    (spec,) = evaluation_group(lowered).evaluations
+    benchmark = spec.definition
+    assert isinstance(benchmark, Benchmark)
+    assert benchmark.environment == environment("tests.eval.games")
+    (seating,) = benchmark.seatings
+    assert seating.name == "self"
+    model = checkpoint("model")
+    matches = seating.matches(model.checkpoint)
+    assert [tuple(player.key for player in match.players) for match in matches] == [
+        (model.key, model.key),
+        (model.key, model.key),
+    ]
+    assert lowered.environment == variables
+
+
+def test_explicit_eval_job_sets_game_environment_on_the_benchmark() -> None:
+    state = ExperimentState(experiment="coin")
+    short = EvalJob(play=play, vs=CheckpointSlot(), games=1)
+    default = short.recorded("duel").tournament
+    assert isinstance(default, Benchmark)
+    given = environment("duel", files=(Path(__file__),), config={"rules": "second"})
+    benchmark = default.model_copy(update={"environment": given})
+    variables = (Variable(name="SEAT_RULES", value="second"),)
+    for process_variables in (None, variables):
+        job = EvalJob(
+            play=play,
+            tournament=benchmark,
+            environment=process_variables,
+            config=None,
+            base_seed=None,
+            games=None,
+            name=None,
+            vs=None,
+            repo=None,
+        )
+        lowered = job.lower(state)
+        (spec,) = evaluation_group(lowered).evaluations
+        assert spec.definition.environment == given
+        assert lowered.environment == (process_variables or ())
+    with pytest.raises(LauncherError, match="tournament= already sets the name and seatings"):
+        EvalJob(play=play, tournament=benchmark, base_seed=0)
+
+    for form in ({"vs": CheckpointSlot(), "games": 1}, {"tournament": benchmark}):
+        with pytest.raises(LauncherError, match="environment= sets process variables") as refused:
+            EvalJob.model_validate({"play": play, "environment": given, **form})
+        assert refused.value.fix is not None and "Benchmark(environment=...)" in refused.value.fix
+
 
 TRAIN = """
 from pydantic import BaseModel
@@ -442,7 +519,7 @@ def test_an_evaluation_holds_what_its_tournament_takes() -> None:
 
     progress = Benchmark(name="anchors", environment=environment("duel"))
     entrant = Code(name="fixed", source=[Path(__file__)])
-    with pytest.raises(LauncherError, match="give it checkpoints, no entrants"):
+    with pytest.raises(LauncherError, match="a benchmark takes checkpoints"):
         EvalJob(
             tournament=progress,
             play=noop,
@@ -650,9 +727,67 @@ def test_typed_jobs_refuse_command_overrides(command: str) -> None:
             command=command,
         )
     with pytest.raises(LauncherError, match="typed jobs derive command"):
-        EvalJob(
+        EvalJob(  # type: ignore[call-arg]  # Exercise the runtime diagnostic for command=.
             tournament=Benchmark(name="b", environment=environment("duel")),
             play=play,
             max_hours=1,
             command=command,
         )
+
+
+def test_training_job_lowers_named_parents_and_rejects_collisions() -> None:
+    base = checkpoint("base").checkpoint
+    teacher = checkpoint("teacher").checkpoint
+    job = TrainingJob(
+        name="student",
+        train=train_command,
+        config=Command(command="true"),
+        max_hours=1,
+        repo=None,
+        start=base,
+        parents={"teacher": teacher},
+    ).plain()
+    variables = {item.name: item.value for item in job.environment}
+    assert variables["ETUDE_START"] == base.key
+    assert json.loads(variables["ETUDE_PARENTS"]) == {"teacher": teacher.key}
+    assert {item.name for item in job.inputs} == {"start", "teacher"}
+
+    with pytest.raises(LauncherError, match="pass start= or parents"):
+        TrainingJob(
+            name="dup",
+            train=train_command,
+            config=Command(command="true"),
+            max_hours=1,
+            repo=None,
+            start=base,
+            parents={"start": teacher},
+        ).plain()
+
+    with pytest.raises(LauncherError, match="collides with inputs="):
+        TrainingJob(
+            name="clash",
+            train=train_command,
+            config=Command(command="true"),
+            max_hours=1,
+            repo=None,
+            parents={"teacher": teacher},
+            inputs=(
+                Input(
+                    name="teacher",
+                    key="checkpoints/teacher.bin",
+                    uri=teacher.artifact.uri,
+                    sha256="a" * 64,
+                    size_bytes=1,
+                ),
+            ),
+        ).plain()
+
+    with pytest.raises(LauncherError, match="invalid parent role"):
+        TrainingJob(
+            name="bad",
+            train=train_command,
+            config=Command(command="true"),
+            max_hours=1,
+            repo=None,
+            parents={"bad/role": teacher},
+        ).plain()

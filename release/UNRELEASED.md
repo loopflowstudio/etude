@@ -46,33 +46,101 @@ work or rebuild the report after completion.
 - **Launcher database.** Commands that add records can initialize a missing
   `launcher.sqlite`. Existing databases still require `etude database upgrade`
   for schema changes.
-- **Prototype.** The per-job ceiling increases from $0.10 to $0.50 to cover
-  setup on a rented L4. Checkpoint filenames include the update count, so
-  `--resume --until` keeps the earlier checkpoint and evaluates the new one.
+The prototype includes the update count in checkpoint filenames so an extended
+run keeps its earlier checkpoints. The getting-started guide shows the
+declarations and budgets to add before running it on a rental.
 
 The launcher guide covers GPU names, placement, exit codes and recovery.
 [Running an experiment](../docs/launcher.md#running-an-experiment)
 
-## One experiment-file model
+## Short evaluation declarations
 
-An experiment file declares its work in three functions with fixed names, and
-each declaration returns every job that should have been run, or can be run,
-by now:
+`import etude` gives access to the common author API. A benchmark against a
+baseline can now declare its opponent and game count directly.
 
 ```python
-from etude.jobs import ExperimentState
-from etude.jobs import EvalJob, TrainingJob
+import etude
 
 
-def training_jobs() -> list[TrainingJob]:  # may take state: ExperimentState
-    return [
-        TrainingJob(name="base", train=train, config=TrainConfig(), seeds=(0, 1, 2), max_hours=2)
-    ]
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play,
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair"),
+        games=8,
+        max_hours=0.01,
+    )
+```
+
+`vs=etude.CheckpointSlot()` creates a seating named `self`. Keep an explicit
+`tournament=` for custom seating names or a custom game environment.
+Use `etude.environment(play)` to keep the short benchmark's environment when
+expanding it to an explicit `Benchmark`.
+Use `environment=` on the job to set process variables.
+
+## Local training and evaluation from Python
+
+```python
+import etude
 
 
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
-    saved = [checkpoint for run in state.runs for checkpoint in run.checkpoints]
-    return [EvalJob(play=play, tournament=ladder, checkpoints=saved, max_hours=1)]
+if __name__ == "__main__":
+    experiment = etude.Experiment("coin")
+    run = experiment.train(train, Config())
+    assert run.final is not None
+    arena = experiment.arena(
+        play=play,
+        measure=etude.Score(table="scores", value="won"),
+        games=64,
+    )
+    scored = arena.score(run.final, vs=etude.Code(name="fair"))
+    print(scored.value, scored.interval, scored.played, scored.reused)
+```
+
+`Experiment.train` resumes stopped stages on re-run and returns finished
+stages at the same identity. `with experiment.track(config, job=...) as run:`
+exposes the same addressing, parent staging, and stop/resume rules for inline
+loops without a callback function. Supply the original `start=` and any named
+`parents={"teacher": checkpoint}` checkpoints (also supported on `TrainingJob`,
+read with `run.input(role)`) when resuming or reusing a stage. Use `resume=True`
+for failed stages or to extend a finished stage to a later target. Ctrl-C during
+an arena score preserves completed matches and stops the eval run and any
+enclosing training run. Calling `arena.score` inside a launched training job for
+the same experiment nests its eval run under the launched run so the worker
+courier delivers it. `Arena.score` reuses delivered matches in the same
+environment and replays retryable failures. Give `measure=` per call or set a
+default on the arena. Run `etude report --experiment NAME` to render a default
+report without an experiment file.
+`etude.TrainingRunSummary`, `etude.Environment`, `etude.Composition` and
+`etude.Seat` are available from the author import.
+See [the curriculum example](../examples/curriculum.py).
+
+**Checkpoint return type change.** `run.checkpoint(...)` returns a
+`CheckpointRecord` that can be seated in `arena.score` during training or passed
+to `run.tag`. Replace `ref.uri` with `ref.artifact.uri` to read the byte location.
+The returned URI points to the local copy when available. Check for `None` when
+recording can fail in non-strict mode.
+
+Ctrl-C during `etude eval` now exits 75 and keeps completed matches available
+on the next run.
+
+An experiment file declares training with `training_jobs()`, evaluation with
+`eval_jobs(state)` and optional report panels with `report()`. Return every
+job that should have run by now. Local training can call `train(config)`
+directly through `etude train FILE`.
+
+```python
+import etude
+
+
+def training_jobs() -> etude.TrainingJob[TrainConfig]:
+    return etude.TrainingJob(
+        name="base", train=train, config=TrainConfig(), seeds=(0, 1, 2), max_hours=2
+    )
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(play=play, tournament=ladder, checkpoints=state.checkpoints, max_hours=1)
 ```
 
 `etude train FILE` and `etude eval FILE` do the work on this computer.
@@ -188,27 +256,25 @@ identity, and everything already stored.
 ```python
 from collections.abc import Sequence
 
-from etude.eval.records import Match, restore
-from etude.eval.result import Emit, Tables
-from etude.jobs import EvalJob, ExperimentState
+import etude
 
 
-def play_batch(matches: Sequence[Match[Deal]], emit: Emit[Deal]) -> None:
+def play_batch(matches: Sequence[etude.Match[Deal]], emit: etude.Emit[Deal]) -> None:
     # Persistent eval worker: keep models and vectorized engine warm in module state.
     for match, outcome in run_homogeneous(matches):
         emit(match, outcome)
 
 
-def play(match: Match[Rules]) -> Tables:
-    # Simple one-match eval: load checkpoints from match.players, restore wrappers with restore().
+def play(match: etude.Match[Rules]) -> etude.Tables:
+    # Simple one-match eval: load checkpoints from match.players, restore wrappers with etude.restore().
     ...
 
 
-def eval_jobs(state: ExperimentState) -> list[EvalJob]:
+def eval_jobs(state: etude.ExperimentState) -> list[etude.EvalJob]:
     ...
     return [
-        EvalJob(play_batch=play_batch, tournament=ladder, checkpoints=rated, max_hours=1),
-        EvalJob(play_batch=play_batch, tournament=gauntlet, checkpoints=large, max_hours=1),
+        etude.EvalJob(play_batch=play_batch, tournament=ladder, checkpoints=rated, max_hours=1),
+        etude.EvalJob(play_batch=play_batch, tournament=gauntlet, checkpoints=large, max_hours=1),
     ]
 ```
 
@@ -350,15 +416,14 @@ may supply `line=`; policy references derive it. Released records stay readable.
 ## Package levels and supported Python imports
 
 ```python
-from etude.jobs import EvalJob, ExperimentState, TrainingJob
-from etude.eval.result import Emit, Tables
+import etude
 from etude.launch.client import launch, queue
 ```
 
-Experiment declarations keep their defining module, `etude.jobs`. Supported
-modules mark their supported names with `__all__`; names outside those tuples
-are implementation details. The [author guides](../docs/getting-started.md) show defining-module imports. Import `Tables` from
-`etude.eval.result` rather than through `etude.eval.match` or `etude.eval.run`.
+Use `etude.TrainingJob`, `etude.EvalJob` and `etude.Tables` for common
+author code. Defining-module imports such as `etude.jobs` and
+`etude.eval.result` remain supported. Supported modules list their public
+names in `__all__`. See [the author guides](../docs/getting-started.md).
 
 Scripts using moved implementation modules must update their imports directly:
 
@@ -464,7 +529,7 @@ uv run --extra hosted etude view examples/prototype.py --push --host 127.0.0.1 -
 # Submitting terminal or SSH `etude server` environment
 export ETUDE_VIEW_URL=http://127.0.0.1:8765
 export ETUDE_VIEW_SECRET=...
-uv run etude launch examples/prototype.py --pool lab --job coin --seed 0
+uv run etude run examples/prototype.py --pool lab
 ```
 
 `etude view --push` serves a Postgres-backed view that receives live curves,

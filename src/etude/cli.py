@@ -552,14 +552,14 @@ def view_upgrade(
 @kind(Kind.wait)
 def report(
     path: Annotated[
-        Path,
+        Path | None,
         typer.Argument(
             help="an experiment's Python file, named for the experiment, or a folder: every "
-            "experiment file in it, with an index"
+            "experiment file in it, with an index; omit when --experiment names a stored experiment"
         ),
-    ],
+    ] = None,
     experiment: Annotated[
-        str | None, typer.Option(help="override the file’s experiment name")
+        str | None, typer.Option(help="override the file’s experiment name, or report by name")
     ] = None,
     source: SourceOption = None,
     out: Annotated[
@@ -590,15 +590,17 @@ def report(
     from etude.controller.source import open_source
     from etude.page import Page, Pages, index, render, render_index, target, write
 
-    if experiment is not None and path.is_dir():
-        raise ValueError("--experiment needs one Python file")
+    if path is None and experiment is None:
+        raise typer.BadParameter("give PATH or --experiment NAME")
+    if experiment is not None and path is not None and path.is_dir():
+        raise ValueError("--experiment needs one Python file or no path")
     storage = open_source(source)
     shown: object = None
     pages = Pages(storage)
     try:
         while True:
             current: Page | dict[Path, Page | str] | None
-            if path.is_dir():
+            if path is not None and path.is_dir():
                 current = pages.build_each(path)
             else:
                 try:
@@ -657,7 +659,7 @@ def eval_experiment(
         ),
     ] = False,
 ) -> None:
-    """Play here the matches eval_jobs(state) wants that no run delivered."""
+    """Play undelivered matches from eval_jobs(state). A saved stop exits 75."""
     file = _experiment_file(ctx, file)
     # Experiments join tracking, evaluation and the launcher.
     import time
@@ -665,6 +667,7 @@ def eval_experiment(
     from etude.controller.advance import advance
     from etude.controller.experiment import read_experiment, require_eval
     from etude.controller.source import open_source
+    from etude.stopping import Stopped
 
     definition = read_experiment(file, experiment=experiment)
     require_eval(definition)
@@ -680,8 +683,11 @@ def eval_experiment(
             if watch is None:
                 break
             time.sleep(watch)
+    except Stopped as error:
+        typer.echo(f"etude: {error}", err=True)
+        raise typer.Exit(75) from None
     except KeyboardInterrupt:
-        pass
+        raise typer.Exit(130) from None
 
 
 @app.command("convert-eval")

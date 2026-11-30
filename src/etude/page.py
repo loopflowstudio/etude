@@ -88,7 +88,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue, ValidationError
 
-from etude.controller.experiment import Experiment, declared_report, read_experiment
+from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
 from etude.eval.records import Gap, Scheduled, Tournament, find_line_experiments
 from etude.experiment_file import experiment_named
@@ -289,7 +289,7 @@ class Commit(Record):
 
 
 class Coverage(Record):
-    """How far one checkpoint's matches in one tournament have got."""
+    """How far one checkpoint's matches in one tournament, or outside any (''), have got."""
 
     run: str
     ordinal: int
@@ -601,7 +601,7 @@ class Pages:
 
     def build(
         self,
-        file: Path | Experiment | None,
+        file: Path | ExperimentFile | None,
         *,
         experiment: str | None = None,
         retained: tuple[Standing, ...] | None = None,
@@ -609,7 +609,7 @@ class Pages:
     ) -> Page:
         """`build`'s page, kept from the last call while its inputs are the same."""
         runs = self._listings()
-        if isinstance(file, Experiment):
+        if isinstance(file, ExperimentFile):
             # A controller pass has already executed this file.
             sources = _source_versions(file.file, ())
             if retained is not None:
@@ -725,7 +725,10 @@ def _experiment_name(file: Path | None, experiment: str | None) -> str:
 
 
 def build(
-    source: Storage | Path | str, file: Path | Experiment | None, *, experiment: str | None = None
+    source: Storage | Path | str,
+    file: Path | ExperimentFile | None,
+    *,
+    experiment: str | None = None,
 ) -> Page:
     """The page of the experiment `file` names, from the runs under `source`.
 
@@ -738,7 +741,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 7
+_PAGE_CACHE_VERSION = 8
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -1082,7 +1085,7 @@ class _ReportFile:
     """The authored declarations for this build and the sources they used."""
 
     def __init__(
-        self, path: Path | None, before: SourceVersions, definition: Experiment | None = None
+        self, path: Path | None, before: SourceVersions, definition: ExperimentFile | None = None
     ) -> None:
         self.path = path
         self._before = before
@@ -1355,7 +1358,7 @@ def _without_hours(trained: Sequence[RunData]) -> tuple[str, ...]:
     )
 
 
-def _run_file(file: Path) -> Experiment:
+def _run_file(file: Path) -> ExperimentFile:
     """Refresh imported source before reading the experiment for a page."""
     # A neighbour edited since the last build is imported afresh, as the file itself is run.
     for name, source in _neighbours(file).items():
@@ -1493,7 +1496,7 @@ def _read_evals(
             commits=commits,
             cells=tuple(c for c in cells if players[c.subject].placed or c.is_anchor(players)),
             points=points,
-            coverage=_coverage(saved, held),
+            coverage=_coverage(saved, held, _outside_played(db, players)),
             failures=_failures(db, held, players),
             latest_result_ms=None if latest is None else latest[0],
             absent=absent,
@@ -1696,7 +1699,7 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
 
     wanted = []
     for job in asked(want, state, local=True):
-        recorded = job.recorded()
+        recorded = job.recorded(state.experiment)
         wanted.append(
             Tournament(
                 definition=recorded.tournament,
@@ -2586,12 +2589,39 @@ class _CheckpointIn:
     tournament: str
 
 
-def _coverage(saved: dict[str, _Saved], held: Sequence[_HeldTournament]) -> tuple[Coverage, ...]:
-    """Each checkpoint's matches in each tournament: played, failed since, and not yet played."""
+def _outside_played(
+    db: duckdb.DuckDBPyConnection, players: Sequence[Placement]
+) -> Counter[_CheckpointIn]:
+    """Matches each training checkpoint played outside a tournament, under tournament ''."""
+    bound = {
+        each.key: _CheckpointIn(each.run, each.ordinal, "")
+        for each in players
+        if each.run is not None and each.ordinal is not None
+    }
+    played: Counter[_CheckpointIn] = Counter()
+    for player, count in db.sql(
+        """
+        select s.player, count(distinct h.match) from _page_held h
+        join seats s on s.run = h.run and s.match = h.match
+        where h.view = '' and h.tournament = '' group by s.player
+        """
+    ).fetchall():
+        if (checkpoint := bound.get(player)) is not None:
+            played[checkpoint] += count
+    return played
+
+
+def _coverage(
+    saved: dict[str, _Saved],
+    held: Sequence[_HeldTournament],
+    outside: Counter[_CheckpointIn],
+) -> tuple[Coverage, ...]:
+    """Each checkpoint's matches in each tournament, and outside any under tournament '':
+    played, failed since, and not yet played."""
     # Report entry point: evaluation imports stay out of non-evaluation pages.
     from etude.eval.records import player_checkpoints  # noqa: PLC0415
 
-    played: Counter[_CheckpointIn] = Counter()
+    played: Counter[_CheckpointIn] = Counter(outside)
     failed: Counter[_CheckpointIn] = Counter()
     unplayed: Counter[_CheckpointIn] = Counter()
     for each in held:
