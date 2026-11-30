@@ -1,4 +1,10 @@
-"""Publish sealed run evidence from the attempt's host, independently of delivery."""
+"""Publish attempt observations and sealed evidence from the attempt's host.
+
+The session worker sends observations. In bucket sessions the courier sends
+eval blocks after canonical delivery, using the same evidence transport.
+"""
+
+from __future__ import annotations
 
 import os
 import re
@@ -7,7 +13,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -27,6 +33,7 @@ from etude.observations import (
     ConsoleObservation,
     ObjectObservation,
     ViewGrantTarget,
+    evaluation_file,
     evaluation_object,
     evidence_file,
     member_folder,
@@ -90,80 +97,96 @@ class _JobConsole:
         )
 
 
-class AttemptPublisher:
-    def __init__(
-        self, root: Path, journal: Path, target: ViewGrantTarget, halt: threading.Event
-    ) -> None:
+class EvidencePublisher:
+    """Send one attempt's sealed evidence, remembering each acknowledged version."""
+
+    def __init__(self, root: Path, target: ViewGrantTarget) -> None:
         self.root = root
-        self.journal = journal
-        self.console = _JobConsole()
-        self.last: AttemptObservation | None = None
-        self.heartbeat = 0.0
-        self.sequence = 0
         self.target = target
-        self.halt = halt
-        self.finish = threading.Event()
-        self.stop = threading.Event()
-        self._members: tuple[str, ...] = ()
+        self.members: tuple[str, ...] = ()
         self._sent: dict[str, tuple[int, int, int]] = {}
         self._missing_root = False
-        self._clocks: dict[str, float] = {}
-        self._tally: Tally | None = None
-        self._last_progress_at: datetime | None = None
+        self._failed = False
 
-    def _files(self) -> Iterator[str]:
-        yield "run.json"
-        for member in self._members:
-            root = self.root / member
-            if root.resolve() == root.absolute():
-                yield member + "/run.json"
-                yield from (member + "/" + key for key in self._run_files(root))
-        yield from self._run_files(self.root)
+    @classmethod
+    def open(cls, session: Path, attempt: str, run: str) -> EvidencePublisher | None:
+        private = session / ".view" / (attempt + ".json")
+        try:
+            target = ViewGrantTarget.model_validate_json(private.read_bytes())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            print("hosted view: cannot read attempt grant", file=sys.stderr, flush=True)
+            return None
+        return cls(session.parent.parent / "track" / run, target)
 
-    def _run_files(self, root: Path) -> Iterator[str]:
-        yield "environment.json"
-        yield "tournament.json"
-        metrics = root / "metrics"
-        if metrics.is_dir() and not metrics.is_symlink():
-            keys = ["metrics/" + p.name for p in metrics.iterdir() if not p.is_symlink()]
-            yield from sorted(key for key in keys if key.endswith(".json") and evidence_file(key))
-            if root == self.root:
-                for block in select(b for k in keys if evidence_file(k) and (b := parse(k))):
-                    yield block.key
-        if root == self.root:
-            for folder in ("artifacts", "checkpoints"):
-                directory = root / folder
-                if directory.is_dir() and not directory.is_symlink():
-                    yield from sorted(
-                        key
-                        for path in directory.glob("*.json")
-                        if evidence_file(key := folder + "/" + path.name)
-                    )
-        blocks = root / "blocks"
-        if blocks.is_dir() and not blocks.is_symlink():
-            # Prioritize the newest seal in a bounded post-delivery flush.
-            for index in sorted(blocks.glob("*/block.json"), reverse=True):
-                name = index.relative_to(root).as_posix()
-                if evidence_file(name) and not index.parent.is_symlink():
-                    for path in sorted(index.parent.iterdir()):
-                        if evaluation_object(key := path.relative_to(root).as_posix()):
-                            yield key
-                    yield name
-        yield "outcome.json"
+    def publish_evaluation(self, delivered: tuple[str, ...], *, final: bool) -> None:
+        """Commit sealed blocks selected by the courier's successful upload pass."""
+        objects: dict[str, list[str]] = {}
+        indexes: list[str] = []
+        scopes = {""}
+        for key in delivered:
+            member, _, name = key.rpartition("/blocks/")
+            if member and not member_folder(member):
+                continue
+            name = "blocks/" + name if member else key
+            if evaluation_object(name):
+                folder = key.rsplit("/", 1)[0]
+                objects.setdefault(folder, []).append(key)
+            elif name.endswith("/block.json") and evaluation_file(name):
+                indexes.append(key)
+                scopes.add(member)
+        if not indexes:
+            return
+        # A receiver that missed the worker's pushes still needs these records
+        # to discover and interpret the delivered blocks.
+        keys: list[str] = []
+        outcomes: list[str] = []
+        for key in delivered:
+            member, _, name = key.rpartition("/")
+            if member in scopes:
+                if name in ("run.json", "environment.json", "tournament.json"):
+                    keys.append(key)
+                elif name == "outcome.json":
+                    outcomes.append(key)
+        for index in indexes:
+            keys.extend(objects.get(index.rsplit("/", 1)[0], ()))
+            keys.append(index)
+        keys.extend(outcomes)
+        try:
+            with limit_time(5):
+                while True:
+                    pending, failure = self.publish(keys)
+                    self._diagnose(failure)
+                    if not final or not (pending or failure):
+                        return
+                    pause = remaining(0.25)
+                    assert pause is not None
+                    time.sleep(pause)
+        except TimeoutError as error:
+            self._diagnose(explain(error))
+
+    def _diagnose(self, failure: str | None) -> None:
+        if failure and not self._failed:
+            print("hosted view: " + failure, file=sys.stderr, flush=True)
+        self._failed = failure is not None
 
     def _send(self, key: str) -> None:
         remaining()
         is_object = key.endswith((".parquet", "/blobs.zip"))
         is_index = key.endswith("/block.json")
-        if (is_object or is_index) and self.target.storage_root is None:
-            if not self._missing_root:
-                print(
-                    "hosted view: no storage root for evaluation blocks",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                self._missing_root = True
-            return
+        if is_object or is_index:
+            if key in self._sent:
+                return  # An acknowledged eval block file is immutable.
+            if self.target.storage_root is None:
+                if not self._missing_root:
+                    print(
+                        "hosted view: no storage root for evaluation blocks",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self._missing_root = True
+                return
         path = self.root / key
         info = path.stat(follow_symlinks=False)
         version = (info.st_ino, info.st_mtime_ns, info.st_size)
@@ -191,7 +214,7 @@ class AttemptPublisher:
                     size_bytes=info.st_size,
                     modified_at=datetime.fromtimestamp(info.st_mtime, UTC),
                 )
-                self._post(
+                self.post(
                     "/api/observations/object",
                     object_.model_dump_json().encode(),
                     {"Content-Type": "application/json"},
@@ -201,7 +224,7 @@ class AttemptPublisher:
             body = stream.read(MAX_FILE_BYTES + 1)
         if len(body) > MAX_FILE_BYTES:
             raise ValueError("training evidence exceeds hosted view limit")
-        self._post(
+        self.post(
             "/api/observations/file",
             body,
             {
@@ -213,10 +236,14 @@ class AttemptPublisher:
         )
         if key == "run.json":
             record = RunRecord.model_validate_json(body)
-            self._members = tuple(name for name in record.members or () if member_folder(name))
+            self.members = tuple(name for name in record.members or () if member_folder(name))
         self._sent[key] = version
 
-    def _post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
+    def post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
+        # Even a peer that slowly drips bytes cannot hold up final delivery.
+        call(lambda: self._exchange(route, body, headers))
+
+    def _exchange(self, route: str, body: bytes, headers: dict[str, str]) -> None:
         url = urlsplit(self.target.origin)
         assert url.hostname is not None
         connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
@@ -240,20 +267,106 @@ class AttemptPublisher:
         finally:
             client.close()
 
+    def publish(
+        self, keys: Iterable[str], stopping: Callable[[], bool] | None = None
+    ) -> tuple[bool, str | None]:
+        pending = False
+        failure = None
+        for key in keys:
+            if stopping is not None and stopping():
+                break
+            try:
+                self._send(key)
+            except FileNotFoundError:
+                continue  # Not sealed yet, or already folded into a wider block.
+            except _InTransit:
+                pending = True
+            except ValueError as error:
+                # One refused record must not starve later sealed blocks.
+                failure = explain(error)
+            except (OSError, HTTPException) as error:
+                return pending, explain(error)
+        return pending, failure
+
+
+class AttemptPublisher:
+    def __init__(
+        self,
+        evidence: EvidencePublisher,
+        journal: Path,
+        halt: threading.Event,
+        *,
+        courier: bool,
+    ) -> None:
+        self.evidence = evidence
+        self.journal = journal
+        self.console = _JobConsole()
+        self.last: AttemptObservation | None = None
+        self.heartbeat = 0.0
+        self.sequence = 0
+        self.halt = halt
+        self.courier = courier
+        self.finish = threading.Event()
+        self.stop = threading.Event()
+        self._clocks: dict[str, float] = {}
+        self._tally: Tally | None = None
+        self._progress_at: float | None = None
+
+    def _files(self) -> Iterator[str]:
+        yield "run.json"
+        for member in self.evidence.members:
+            root = self.evidence.root / member
+            if root.resolve() == root.absolute():
+                yield member + "/run.json"
+                yield from (member + "/" + key for key in self._run_files(root))
+        yield from self._run_files(self.evidence.root)
+
+    def _run_files(self, root: Path) -> Iterator[str]:
+        yield "environment.json"
+        yield "tournament.json"
+        metrics = root / "metrics"
+        if metrics.is_dir() and not metrics.is_symlink():
+            keys = ["metrics/" + p.name for p in metrics.iterdir() if not p.is_symlink()]
+            yield from sorted(key for key in keys if key.endswith(".json") and evidence_file(key))
+            if root == self.evidence.root:
+                for block in select(b for k in keys if evidence_file(k) and (b := parse(k))):
+                    yield block.key
+        if root == self.evidence.root:
+            for folder in ("artifacts", "checkpoints"):
+                directory = root / folder
+                if directory.is_dir() and not directory.is_symlink():
+                    yield from sorted(
+                        key
+                        for path in directory.glob("*.json")
+                        if evidence_file(key := folder + "/" + path.name)
+                    )
+        blocks = root / "blocks"
+        if not self.courier and blocks.is_dir() and not blocks.is_symlink():
+            # Prioritize the newest local seal in the final flush.
+            for index in sorted(blocks.glob("*/block.json"), reverse=True):
+                name = index.relative_to(root).as_posix()
+                if evidence_file(name) and not index.parent.is_symlink():
+                    for path in sorted(index.parent.iterdir()):
+                        if evaluation_object(key := path.relative_to(root).as_posix()):
+                            yield key
+                    yield name
+        yield "outcome.json"
+
     def _observe(self) -> None:
         progress = read_progress(self.journal)
+        now = time.monotonic()
         # Keep the last known position across unreadable results and HTTP failures.
         if (progress.writers or progress.clocks or progress.tally is not None) and (
-            self._last_progress_at is None
+            self._progress_at is None
             or progress.clocks != self._clocks
             or progress.tally != self._tally
         ):
-            self._last_progress_at = datetime.now(UTC)
+            self._progress_at = now
             self._clocks = progress.clocks
             self._tally = progress.tally
         done = progress.finished_at is not None
         observation = AttemptObservation(
-            producer_seq=self.last.producer_seq if self.last else 1,
+            producer_seq=1,
             phase="done" if done else "running" if progress.started_at else "setting_up",
             started_at=progress.started_at,
             finished_at=progress.finished_at,
@@ -262,17 +375,25 @@ class AttemptPublisher:
             exit_code=progress.exit_code,
             clocks=progress.clocks,
             tally=progress.tally,
-            last_progress_at=self._last_progress_at,
-            context=self.target.context,
+            progress_idle_seconds=0 if self._progress_at is not None else None,
+            context=self.evidence.target.context,
             console=self.console.collect(self.journal / "log", done),
         )
-        if observation == self.last and time.monotonic() < self.heartbeat:
+        # The advancing idle duration alone does not trigger a push.
+        if observation == self.last and now < self.heartbeat:
             return
         self.sequence += 1
-        observation = observation.model_copy(update={"producer_seq": self.sequence})
-        self._post(
+        wire = observation.model_copy(
+            update={
+                "producer_seq": self.sequence,
+                "progress_idle_seconds": None
+                if self._progress_at is None
+                else now - self._progress_at,
+            }
+        )
+        self.evidence.post(
             "/api/observations",
-            observation.model_dump_json().encode(),
+            wire.model_dump_json().encode(),
             {"Content-Type": "application/json"},
         )
         self.last = observation
@@ -286,25 +407,7 @@ class AttemptPublisher:
             and not (self.journal / "finished.json").exists()
         )
 
-    def _publish_files(self) -> tuple[bool, str | None]:
-        pending = False
-        failure = None
-        for key in self._files():
-            if self.stopping():
-                break
-            try:
-                self._send(key)
-            except FileNotFoundError:
-                continue  # Not sealed yet, or already folded into a wider block.
-            except _InTransit:
-                pending = True
-            except ValueError as error:
-                # One refused record must not starve later sealed blocks.
-                failure = explain(error)
-        return pending, failure
-
     def run(self) -> None:
-        failed = False
         delay = 1
         while not self.stopping():
             final = self.finish.is_set()
@@ -315,16 +418,14 @@ class AttemptPublisher:
                     self._observe()
                 except ValueError as error:
                     failure = explain(error)
-                pending, file_failure = self._publish_files()
+                pending, file_failure = self.evidence.publish(self._files(), self.stopping)
                 failure = file_failure or failure
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
-            if failure and not failed:
-                print("hosted view: " + failure, file=sys.stderr, flush=True)
-            failed = failure is not None
-            if final and not failed and not pending:
+            self.evidence._diagnose(failure)
+            if final and not failure and not pending:
                 return
-            delay = min(delay * 2, 30) if failed or pending else 1
+            delay = min(delay * 2, 30) if failure or pending else 1
             # The final flush retries within its allowance: a receiver restart must not
             # leave a finished run reading as running.
             (self.stop if final else self.finish).wait(0.25 if final else delay)
@@ -334,18 +435,12 @@ class AttemptPublisher:
 def publish_attempt(
     session: Path, attempt: str, run: str, halt: threading.Event, deadline: datetime | None
 ) -> Iterator[None]:
-    private = session / ".view" / (attempt + ".json")
-    try:
-        target = ViewGrantTarget.model_validate_json(private.read_bytes())
-    except FileNotFoundError:
-        yield
-        return
-    except (OSError, ValueError):
-        print("hosted view: cannot read attempt grant", file=sys.stderr, flush=True)
+    evidence = EvidencePublisher.open(session, attempt, run)
+    if evidence is None:
         yield
         return
     publisher = AttemptPublisher(
-        session.parent.parent / "track" / run, session / "attempts" / attempt, target, halt
+        evidence, session / "attempts" / attempt, halt, courier=(session / "courier-claim").exists()
     )
     thread = threading.Thread(target=publisher.run, daemon=True, name="etude-view-publish")
     thread.start()
@@ -359,33 +454,3 @@ def publish_attempt(
         while thread.is_alive() and not publisher.stopping() and time.monotonic() < until:
             thread.join(min(0.1, max(0, until - time.monotonic())))
         publisher.stop.set()
-
-
-def publish_delivered_evaluation(session: Path, attempt: str, run: str) -> None:
-    """The courier can commit the last index after its objects reach the bucket."""
-    private = session / ".view" / (attempt + ".json")
-    if not private.is_file():
-        return
-    root = session.parent.parent / "track" / run
-    try:
-        with limit_time(5):
-
-            def flush() -> None:
-                target = ViewGrantTarget.model_validate_json(private.read_bytes())
-                if not target.storage_root:
-                    return
-                with (root / "run.json").open("rb") as stream:
-                    record = RunRecord.model_validate_json(stream.read(MAX_FILE_BYTES + 1))
-                if record.kind == "evaluation":
-                    publisher = AttemptPublisher(
-                        root, session / "attempts" / attempt, target, threading.Event()
-                    )
-                    _, failure = publisher._publish_files()
-                    if failure:
-                        print("hosted view: " + failure, file=sys.stderr, flush=True)
-
-            call(flush)
-    except FileNotFoundError:
-        pass  # No tracked run.
-    except (OSError, ValueError, HTTPException) as error:
-        print("hosted view: " + explain(error), file=sys.stderr, flush=True)

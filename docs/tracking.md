@@ -399,8 +399,10 @@ view: http://127.0.0.1:8765/runs/prototype/coin@0
 This example uses a worker on the view host. For remote workers, set
 `ETUDE_VIEW_URL` to the reachable HTTPS origin. Supply the same
 `ETUDE_VIEW_SECRET` to the launcher and the view from your secret store.
-The launcher requires the URL and secret together. It gives each worker a
-private token scoped to its run and attempt. Workers refuse HTTP redirects.
+The launcher requires the URL and secret together. Set `ETUDE_VIEW_URL` on
+the view host as well to accept grants only for that origin. It must be an
+HTTPS origin or loopback HTTP origin. The launcher gives each worker a private
+token scoped to its run and attempt. Workers refuse HTTP redirects.
 
 Run `etude view-upgrade` before starting a release. The server checks the
 schema revision at startup and serves health checks at `/healthz`. Both
@@ -429,12 +431,12 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 | Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report and show Console and Files. |
 | Experiments | Each card shows its first drawable metric panel and run states (including `stalled` and `no end recorded`). Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
 | Report | The first visit builds from Postgres and registered evaluation tables fetched by exact key. The view checks each table’s byte length and SHA256 before caching it, without listing the bucket. **Refresh report** picks up new results and declaration edits on the view host without re-downloading unchanged tables. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
-| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. |
+| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. Files flags registered objects awaiting verification. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
-The run page waits for the first push. The active attempt’s stored outcome
-can close the run if its final status update is lost. A replacement attempt
-reopens it. Once a training writer registers or evaluation reports its initial
+The run page waits for the first push. A successful run reads **finished**
+when the view receives either its outcome file or its final attempt update.
+A replacement attempt reopens it. Once a training writer registers or evaluation reports its initial
 match tally, a running attempt reads **stalled** after 10 minutes without a change
 in progress while heartbeats keep arriving (with **Last progress** beside
 **Last push**) and keeps its experiment Open; setup, non-tracking scripts and
@@ -446,9 +448,10 @@ Each pushed file can be up to 32 MiB. Model weights and `out/` stay in
 canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
 in the run’s bucket (or local run directory on a loopback view) and are
 registered by exact key, byte length and SHA256 without a 32 MiB cap; the
-view reads one byte of each object from storage before making the block
-visible, and the courier runs a bounded final push after confirming bucket
-delivery so short eval runs keep their scores. A remote machine with no
+view reads one byte of each object directly from storage before making the
+block visible. The courier pushes eval blocks after each successful bucket
+delivery and retries its closing push for up to 5 seconds within the remaining
+delivery allowance. A remote machine with no
 bucket publishes curves, console and state to an HTTPS view and skips
 evaluation tables. During a view outage, training and bucket delivery
 continue. A live or resumed worker catches up from its local files, including

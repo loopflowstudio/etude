@@ -77,7 +77,7 @@ from etude.launch.storage.s3 import (
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
 from etude.launch.worker.attempts import input_path, remove_tree, seed_out
-from etude.launch.worker.publisher import publish_delivered_evaluation
+from etude.launch.worker.publisher import EvidencePublisher
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.storage_timeout import StorageUnavailable
 
@@ -231,6 +231,7 @@ class Courier:
         # membership by content; other files by their size and mtime then.
         self._sent: dict[tuple[str, str], str | tuple[int, float]] = {}
         self._logs: dict[str, _Log] = {}
+        self._views: dict[str, EvidencePublisher | None] = {}
         self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
@@ -577,7 +578,7 @@ class Courier:
                 return
             del self._sent[run, key]
 
-    def _track(self, run: str, done: bool) -> None:
+    def _track(self, run: str, done: bool) -> tuple[str, ...]:
         """The job's tracked folder for this run, as it is, then what it retired.
 
         Which files are ready, their order and purpose follow `etude.carriage`.
@@ -628,6 +629,7 @@ class Courier:
         )
         self._clear(run, removed)
         prune_state(folder, acknowledged)
+        return snapshot.keys
 
     def carry_out(self, final: bool = False) -> None:
         """Send changed files before their attempt's completion record, and the worker's log.
@@ -729,7 +731,7 @@ class Courier:
         if done:
             # Before any file: what fails below must not hide how the job ended.
             self._note(run, attempt, record)
-        self._track(run, done or final)
+        keys = self._track(run, done or final)
         if (home / "log").exists():
             log = self._logs.setdefault(attempt, _Log(time.monotonic()))
             if done or final or log.due(time.monotonic()):
@@ -739,9 +741,13 @@ class Courier:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
         self._note(run, attempt, record)
+        if attempt not in self._views:
+            self._views[attempt] = EvidencePublisher.open(self._home, attempt, run)
+        if view := self._views[attempt]:
+            view.publish_evaluation(keys, final=done or final)
         if done:
             self._delivered.add(attempt)
-            publish_delivered_evaluation(self._home, attempt, run)
+            self._views.pop(attempt)
             remove_tree(outputs)
 
     def clean_session(self) -> None:

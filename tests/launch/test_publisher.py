@@ -1,17 +1,18 @@
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from etude.launch.schemas import Finished
 from etude.launch.storage.files import RESULT
 from etude.launch.worker import publisher
-from etude.launch.worker.publisher import AttemptPublisher, publish_attempt
+from etude.launch.worker.publisher import AttemptPublisher, EvidencePublisher, publish_attempt
 from etude.observations import AttemptObservation, ViewContext, ViewGrantTarget
 from etude.records import RunProgress, RunWriter, Tally
 
@@ -89,14 +90,12 @@ def test_final_observation_survives_a_brief_receiver_outage(tmp_path: Path) -> N
 def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Clock:
-        at = datetime(2026, 11, 30, tzinfo=UTC)
+    tick = 1.0
 
-        @classmethod
-        def now(cls, zone: tzinfo) -> datetime:
-            return cls.at.astimezone(zone)
+    def monotonic() -> float:
+        return tick
 
-    monkeypatch.setattr(publisher, "datetime", Clock)
+    monkeypatch.setattr(publisher, "time", SimpleNamespace(monotonic=monotonic))
     journal = tmp_path / "attempts" / "a"
     outputs = journal / "outputs"
     outputs.mkdir(parents=True)
@@ -108,55 +107,59 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         target = ViewGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
         )
-        attempt = AttemptPublisher(tmp_path / "track", journal, target, threading.Event())
+        attempt = AttemptPublisher(
+            EvidencePublisher(tmp_path / "track", target), journal, threading.Event(), courier=False
+        )
         attempt._observe()
         setup = receiver.observations[-1]
         assert setup.phase == "setting_up"
-        assert setup.last_progress_at is None
-        (journal / "claim").write_text(Clock.at.isoformat())
+        assert setup.progress_idle_seconds is None
+        (journal / "claim").write_text(datetime.now(UTC).isoformat())
         attempt._observe()
         claimed = receiver.observations[-1]
         assert claimed.phase == "running"
-        assert claimed.last_progress_at is None
+        assert claimed.progress_idle_seconds is None
 
         writer = RunWriter(writer="0123456789ab", started_ms=0, host="local")
         result.write_text(RunProgress(writers=(writer,)).model_dump_json())
-        armed_at = Clock.at
         receiver.offline = True
         with pytest.raises(HTTPException):
             attempt._observe()
         receiver.offline = False
-        Clock.at += timedelta(minutes=1)
+        tick += 60
         attempt._observe()
         armed = receiver.observations[-1]
-        assert armed.last_progress_at == armed_at
+        assert armed.progress_idle_seconds == 60
 
+        tick += 1
+        attempt._observe()
+        assert receiver.observations[-1] == armed
         attempt.heartbeat = 0
         attempt._observe()
         heartbeat = receiver.observations[-1]
         assert heartbeat.producer_seq > armed.producer_seq
-        assert heartbeat.last_progress_at == armed_at
+        assert heartbeat.progress_idle_seconds == 61
         (journal / "log").write_text("Still working\n")
         attempt._observe()
         console = receiver.observations[-1]
         assert console.console and console.console.body == "Still working"
-        assert console.last_progress_at == armed_at
+        assert console.progress_idle_seconds == 61
 
         result.write_text(RunProgress(writers=(writer,), clocks={"steps": 1}).model_dump_json())
         attempt._observe()
-        assert receiver.observations[-1].last_progress_at == Clock.at
+        assert receiver.observations[-1].progress_idle_seconds == 0
 
-        Clock.at += timedelta(minutes=1)
+        tick += 60
         tally = Tally(unit="matches", done=0, total=2)
         result.write_text(RunProgress(tally=tally).model_dump_json())
         attempt._observe()
-        assert receiver.observations[-1].last_progress_at == Clock.at
-        Clock.at += timedelta(minutes=1)
+        assert receiver.observations[-1].progress_idle_seconds == 0
+        tick += 60
         result.write_text(
             RunProgress(tally=Tally(unit="matches", done=1, total=2)).model_dump_json()
         )
         attempt._observe()
-        assert receiver.observations[-1].last_progress_at == Clock.at
+        assert receiver.observations[-1].progress_idle_seconds == 0
 
 
 def test_bucketless_publisher_skips_evaluation_blocks(

@@ -65,9 +65,13 @@ failure recovery requires.
   tables and packs stay in the run's bucket (or local run directory on a
   loopback view) and are registered by exact key, byte length and SHA256; a
   block becomes visible only after the view verifies each object is readable in
-  storage (one 1-byte range read), so undelivered blocks stay hidden and a view
-  host serving bucket-backed evals needs `etude-sdk[s3]` and read-only bucket
-  credentials (plus `etude-sdk[eval]` to build evaluation reports). A remote
+  storage (one uncached 1-byte range read). Files flags blocks that are waiting
+  for verification. A view host serving bucket-backed evals needs
+  `etude-sdk[s3]` and read-only bucket credentials (plus `etude-sdk[eval]` to
+  build evaluation reports). The server logs missing SDK support, credentials
+  and storage outages. The courier publishes eval blocks after bucket delivery
+  and retries its closing push for up to 5 seconds within its delivery allowance.
+  A remote
   machine without a bucket pushing to an HTTPS view omits evaluation tables
   while still publishing curves, console and attempt state. View outages never
   block training or bucket delivery, but a lost machine can leave a permanent

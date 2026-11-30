@@ -7,6 +7,7 @@ holding that lock, then publishes only if its revision still names that evidence
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -51,8 +52,14 @@ from etude.page import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import LocatedRun, RunListing
-from etude.storage import DirectoryStorage, ObjectVersion, Storage, read_artifact, storage_from_uri
-from etude.storage_timeout import StorageUnavailable
+from etude.storage import (
+    DirectoryStorage,
+    ObjectVersion,
+    Storage,
+    probe_artifact,
+    read_artifact,
+    storage_from_uri,
+)
 from etude.train.block import decode
 from etude.train.read import read_located
 from etude.train.records import RowTable
@@ -406,13 +413,15 @@ class PostgresView:
                 if replay:
                     return
                 raise EtudeError("view_attempt_conflict", 409)
+            state = "finished" if observation.outcome == "succeeded" else observation.outcome
             db.execute(
-                """UPDATE runs SET last_push_at=now(),last_progress_at=coalesce(%s,last_progress_at),
+                """UPDATE runs SET last_push_at=now(),
+                   last_progress_at=coalesce(now()-make_interval(secs => %s),last_progress_at),
                    attempt_state=%s,machine=%s,attempt_position=%s
                    WHERE address=%s""",
                 (
-                    observation.last_progress_at,
-                    observation.outcome or observation.phase,
+                    observation.progress_idle_seconds,
+                    state or observation.phase,
                     observation.context.machine,
                     attempt_position(observation),
                     grant.run,
@@ -556,14 +565,18 @@ class PostgresView:
                 continue
             try:
                 obj = _RunObject(root, content)
-                if len(obj.storage(key).get_range(key, 0, 1)) != 1:
+                if not probe_artifact(obj.storage(key), key):
                     raise FileNotFoundError(key)
             except FileNotFoundError:
                 raise EtudeError("view_block_objects_undelivered", 409) from None
-            except EtudeError as error:
-                raise EtudeError(error.code, 409) from None
-            except (OSError, StorageUnavailable):
-                raise EtudeError("view_block_storage_unavailable", 409) from None
+            except Exception as error:
+                print(
+                    "hosted view: evaluation storage probe failed: "
+                    + " ".join(explain(error).splitlines()),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise EtudeError("view_block_storage_unavailable", 503) from None
 
     def _panels(self, experiment: str) -> Report:
         file = self.files.get(experiment)
@@ -694,8 +707,7 @@ class PostgresView:
                     line_source=listing,
                 )
                 # Use the snapshot time to fence builds finishing out of order on separate web hosts.
-                started = view.db.execute("SELECT transaction_timestamp()").fetchone()
-                assert started
+                started = view.now
                 report = render_report(pages.build(file, experiment=experiment), file, commit)
             with self.pool.connection() as db:
                 db.execute(
@@ -707,7 +719,7 @@ class PostgresView:
                     (
                         experiment,
                         report.html,
-                        started[0],
+                        started,
                         report.declaration,
                         report.headline,
                         report.runs_label,
@@ -721,12 +733,16 @@ class PostgresView:
 class PostgresSnapshot:
     def __init__(self, db: Connection) -> None:
         self.db = db
+        row = db.execute("SELECT now()").fetchone()
+        assert row is not None
+        self.now: datetime = row[0]
 
     def open_experiments(self) -> tuple[str, ...]:
         rows = self.db.execute(
             """SELECT DISTINCT experiment FROM runs
-               WHERE last_push_at > now()-interval '10 minutes'
-               AND state IN ('running','setting_up') ORDER BY experiment"""
+               WHERE last_push_at > %s-interval '10 minutes'
+               AND state IN ('running','setting_up') ORDER BY experiment""",
+            (self.now,),
         )
         return tuple(row[0] for row in rows)
 
@@ -795,12 +811,18 @@ class PostgresSnapshot:
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
         )
+        unverified = (
+            "EXISTS (SELECT 1 FROM run_objects WHERE address=runs.address AND NOT visible)"
+            if tab == "files" and not observe
+            else "false"
+        )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
                 f"""SELECT published_rev AS revision,last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state AS phase,summary,coalesce(nullif(attempt_position,''),position) AS position,
-                           {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files
+                           {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
+                           {unverified} AS unverified_blocks
                     FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address
                         AND attempts.number=runs.latest_attempt_number WHERE runs.address=%s""",
                 args,

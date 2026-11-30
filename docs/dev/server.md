@@ -137,12 +137,14 @@ training, block canonical bucket delivery, or delay machine cleanup.
   sealed `.blk` files unchanged.
 - **Server (attempt-scoped `ViewGrant`, with optional signed `storage_root`):**
   - `POST /api/observations` — coalesced `AttemptObservation`: `phase`,
-    `started_at`, `last_progress_at`, `clocks`, `tally`, `outcome`, `cause`,
+    `started_at`, `progress_idle_seconds`, `clocks`, `tally`, `outcome`, `cause`,
     `exit_code`, display `ViewContext` and incremental sanitized console tail.
-    `last_progress_at` records the first tracking progress report in
-    `etude-result.json`, then the last clock or tally change. The server uses
-    this timestamp and the last push to distinguish `stalled` from
-    `no end recorded`. A replacement attempt starts with no progress timestamp.
+    The worker measures idle time with its monotonic clock from the first
+    tracking report in `etude-result.json` or the latest clock or tally change.
+    Postgres derives `last_progress_at` on its own clock and uses it with the last
+    push to distinguish `stalled` from `no end recorded`. A replacement attempt
+    starts with no progress timestamp. A successful attempt appears as
+    `finished` as soon as either its attempt observation or its outcome file arrives.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
     `block.json` eval indexes, checkpoint *descriptors* with URI and SHA256;
@@ -164,13 +166,15 @@ training, block canonical bucket delivery, or delay machine cleanup.
   computes `partial_totals`, and seals immutable blocks:
   1. Uploads `blobs.zip`, `*.parquet` (`TABLE.parquet` and `ROLLUP.parquet`)
      and `block.json` to the object store through the courier.
-  2. Registers `*.parquet` and `blobs.zip` locators via
-     `POST /api/observations/object` and pushes `block.json` via
-     `POST /api/observations/file`. The server probes 1 byte of each registered
-     object in storage before committing the block visible (returning 409 while
-     objects are still in transit); after confirming final bucket delivery, the
-     courier runs one bounded best-effort view flush so short eval runs still
-     commit their closing block.
+  2. In a bucket session, the courier registers `*.parquet` and `blobs.zip`
+     locators via `POST /api/observations/object`, then pushes `block.json` via
+     `POST /api/observations/file` after each successful delivery pass. It
+     remembers acknowledgements for the attempt and retries its last push
+     for up to 5 seconds, within the remaining delivery allowance. Directory
+     sessions publish directly from the worker. The server reads 1 byte of
+     each registered object directly from storage before making the block
+     visible. It returns 409 for missing objects and logs storage faults
+     such as missing credentials or SDK support with a 503 response.
   3. (Phase 1) Digests `ROLLUP.parquet` from the object store by exact key into
      Postgres summary tables and evicts local scratch and delivered blocks
      immediately after canonical upload and server acknowledgement so
@@ -211,7 +215,7 @@ without turning the Etude Server into a multi-tenant Python PaaS:
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, worker `AttemptPublisher` and courier final flush across local/SSH/bucket sessions, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` stall liveness (`stalled` vs `no end recorded`), shared `ViewReader` pages. | Target baseline for PR #140; local SQLite `ChartIndex` still coexists. |
+| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, worker `AttemptPublisher` and courier publication after bucket delivery, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` stall liveness (`stalled` vs `no end recorded`), shared `ViewReader` pages. | Target baseline for PR #140; local SQLite `ChartIndex` still coexists. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |

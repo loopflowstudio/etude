@@ -497,7 +497,10 @@ def view(
         # Only the push receiver needs the hosted dependencies.
         from contextlib import closing
 
+        from etude.observations import configured_origin
         from etude.view import PushServer, run_view
+
+        origin = configured_origin()
 
         try:
             from etude.view_postgres import PostgresView
@@ -511,7 +514,7 @@ def view(
                 store,
                 store,
                 secret.encode(),
-                os.environ.get("ETUDE_VIEW_URL") or None,
+                origin,
             ) as server,
         ):
             run_view(server, f"http://{host}:{server.server_port}")
@@ -762,7 +765,7 @@ def continue_run(
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
-    from etude.observations import launcher_origin
+    from etude.observations import configured_origin
     from etude.run import RunListing
     from etude.storage import DirectoryStorage
     from etude.view_link import print_view
@@ -790,7 +793,7 @@ def continue_run(
         )
     (child,) = scheduler.queue(request, parent.launch.pool, rent=parent.launch.rent)
     show_runs(scheduler, [child])
-    print_view(child, origin=launcher_origin())
+    print_view(child, origin=configured_origin())
 
 
 # Each may reach a bucket, so it is a wait rather than a read.

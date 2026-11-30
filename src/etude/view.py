@@ -2507,6 +2507,7 @@ class RunDetail(Record):
     experiment: str
     kind: str | None
     files: tuple[str, ...]
+    unverified_blocks: bool
 
 
 def attempt_position(attempt: AttemptObservation) -> str:
@@ -2519,7 +2520,12 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     attempt = chart.attempt
     if tab == "files":
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
-        return f'<section class="sec"><h2>Files</h2><p>Evidence received by this view. Checkpoint weights and job outputs remain in canonical storage.</p><ul class="file-keys">{files}</ul></section>'
+        notice = (
+            '<p role="status">Some evaluation blocks are waiting for storage verification.</p>'
+            if chart.unverified_blocks
+            else ""
+        )
+        return f'<section class="sec"><h2>Files</h2><p>Evidence received by this view. Checkpoint weights and job outputs remain in canonical storage.</p>{notice}<ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
     checkpoints = f'<section class="sec"><h2>Checkpoints</h2>{marks}</section>'
     if tab == "checkpoints":
@@ -2591,6 +2597,8 @@ class RunRow:
 
 
 class ViewSnapshot(Protocol):
+    @property
+    def now(self) -> datetime: ...
     def open_experiments(self) -> tuple[str, ...]: ...
     def rows(self, experiment: str | None) -> list[RunRow]: ...
     def detail(
@@ -2642,7 +2650,7 @@ class _HostedPages:
         chart = self.view.detail(address, tab=tab, observe=observe)
         if chart is None:
             return _waiting_for_push() if observe else None
-        now = datetime.now(UTC)
+        now = self.view.now
         message = _hosted_freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
@@ -2683,7 +2691,7 @@ class _HostedPages:
 
     def experiments(self) -> str:
         rows = self.view.rows(None)
-        now = datetime.now(UTC)
+        now = self.view.now
         if not rows:
             return _live_status("<p>Waiting for runs in the hosted push feed.</p>")
         opened: list[str] = []
@@ -2737,7 +2745,7 @@ class _HostedPages:
         rows = self.view.rows(experiment)
         if not rows and file is None:
             return None
-        now = datetime.now(UTC)
+        now = self.view.now
         addresses = {r.address for r in rows}
         selected = rows[0].address if rows else None
         if run:

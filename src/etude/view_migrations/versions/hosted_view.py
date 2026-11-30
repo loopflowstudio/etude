@@ -69,6 +69,7 @@ def upgrade() -> None:
             PRIMARY KEY (address, key)
         )
     """)
+    op.execute("CREATE INDEX unverified_run_objects ON run_objects(address) WHERE NOT visible")
     op.execute("""
         CREATE TABLE run_charts (
             address text PRIMARY KEY REFERENCES runs(address) ON DELETE CASCADE,

@@ -113,6 +113,11 @@ def play_with_evidence(match: Match) -> Result:
     return Result(tables={"plays": tables["plays"], "games": games}, blobs=evidence)
 
 
+def play_with_large_pack(match: Match) -> Result:
+    result = play_with_evidence(match)
+    return Result(tables=result.tables, blobs=(*result.blobs, bytes(2 * 1024**2)))
+
+
 def play_cards(match: Match[Config]) -> Tables:
     """manabot's card tables: one `card_plays` row per game and seat, `card_counts` per card.
 

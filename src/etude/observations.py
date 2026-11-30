@@ -155,7 +155,7 @@ class ViewGrant(Record):
         return grant
 
 
-def launcher_origin() -> str | None:
+def configured_origin() -> str | None:
     origin = os.environ.get("ETUDE_VIEW_URL")
     try:
         return _origin(origin) if origin else None
@@ -171,7 +171,7 @@ class ViewSigner(Record):
 
     @classmethod
     def configured(cls) -> Self | None:
-        origin = launcher_origin()
+        origin = configured_origin()
         secret = os.environ.get("ETUDE_VIEW_SECRET")
         if origin and secret:
             return cls(origin=origin, secret=secret.encode())
@@ -214,7 +214,7 @@ class AttemptObservation(Record):
     tally: Tally | None
     context: ViewContext
     console: ConsoleObservation | None
-    last_progress_at: AwareDatetime | None = None
+    progress_idle_seconds: float | None = Field(default=None, ge=0, le=2**31 - 1)
 
     @model_validator(mode="after")
     def _check_phase(self) -> Self:

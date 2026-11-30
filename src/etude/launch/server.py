@@ -56,7 +56,7 @@ from etude.launch.ssh import (
 )
 from etude.launch.storage.files import write
 from etude.launch.usage import Usage
-from etude.observations import ViewOrigin, launcher_origin
+from etude.observations import ViewOrigin, configured_origin
 from etude.records import RunRecord
 from etude.spec import Job, Record, RunRequest, expand_runs
 from etude.view_link import local_origin
@@ -416,7 +416,7 @@ def view_url() -> str | None:
     if address := selected():
         reply = PythonClient(address)._request(ViewURLRequest())
         return TypeAdapter(ViewOrigin | None).validate_json(reply)
-    return launcher_origin()
+    return configured_origin()
 
 
 def forward(address: str, argv: Sequence[str]) -> int:
@@ -615,7 +615,7 @@ def receive(open_scheduler: Callable[[], Scheduler]) -> int:
     if isinstance(request, ObservationRequest):
         response = LauncherObservation.read(request.consoles)
     elif isinstance(request, ViewURLRequest):
-        response = launcher_origin()
+        response = configured_origin()
     elif isinstance(request, (LimitsRequest, StorageRequest)):
         response = request.read_local()
     else:
