@@ -1,16 +1,19 @@
-import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, tzinfo
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from etude.launch.schemas import Finished
-from etude.launch.worker.publisher import publish_attempt
-from etude.observations import ViewContext, ViewGrantTarget
+from etude.launch.storage.files import RESULT
+from etude.launch.worker import publisher
+from etude.launch.worker.publisher import AttemptPublisher, publish_attempt
+from etude.observations import AttemptObservation, ViewContext, ViewGrantTarget
+from etude.records import RunProgress, RunWriter, Tally
 
 
 class _Receiver(ThreadingHTTPServer):
@@ -19,7 +22,8 @@ class _Receiver(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.refused = 0
-        self.phases: list[str] = []
+        self.offline = False
+        self.observations: list[AttemptObservation] = []
         self.evidence: list[str] = []
 
 
@@ -29,13 +33,13 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/api/observations":
-            phase = json.loads(body)["phase"]
-            if phase == "done" and self.server.refused < 2:
+            observation = AttemptObservation.model_validate_json(body)
+            if self.server.offline or observation.phase == "done" and self.server.refused < 2:
                 self.server.refused += 1
                 self.send_response(503)
                 self.end_headers()
                 return
-            self.server.phases.append(phase)
+            self.server.observations.append(observation)
         else:
             self.server.evidence.append(self.path)
         self.send_response(200)
@@ -79,7 +83,80 @@ def test_final_observation_survives_a_brief_receiver_outage(tmp_path: Path) -> N
                 exit_code=0,
             )
             (journal / "finished.json").write_text(finished.model_dump_json())
-        assert receiver.phases[-1:] == ["done"]
+        assert receiver.observations[-1].phase == "done"
+
+
+def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Clock:
+        at = datetime(2026, 11, 30, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, zone: tzinfo) -> datetime:
+            return cls.at.astimezone(zone)
+
+    monkeypatch.setattr(publisher, "datetime", Clock)
+    journal = tmp_path / "attempts" / "a"
+    outputs = journal / "outputs"
+    outputs.mkdir(parents=True)
+    result = outputs / RESULT
+    context = ViewContext(
+        machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
+    )
+    with _receiver() as receiver:
+        target = ViewGrantTarget(
+            origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
+        )
+        attempt = AttemptPublisher(tmp_path / "track", journal, target, threading.Event())
+        attempt._observe()
+        setup = receiver.observations[-1]
+        assert setup.phase == "setting_up"
+        assert setup.last_progress_at is None
+        (journal / "claim").write_text(Clock.at.isoformat())
+        attempt._observe()
+        claimed = receiver.observations[-1]
+        assert claimed.phase == "running"
+        assert claimed.last_progress_at is None
+
+        writer = RunWriter(writer="0123456789ab", started_ms=0, host="local")
+        result.write_text(RunProgress(writers=(writer,)).model_dump_json())
+        armed_at = Clock.at
+        receiver.offline = True
+        with pytest.raises(HTTPException):
+            attempt._observe()
+        receiver.offline = False
+        Clock.at += timedelta(minutes=1)
+        attempt._observe()
+        armed = receiver.observations[-1]
+        assert armed.last_progress_at == armed_at
+
+        attempt.heartbeat = 0
+        attempt._observe()
+        heartbeat = receiver.observations[-1]
+        assert heartbeat.producer_seq > armed.producer_seq
+        assert heartbeat.last_progress_at == armed_at
+        (journal / "log").write_text("Still working\n")
+        attempt._observe()
+        console = receiver.observations[-1]
+        assert console.console and console.console.body == "Still working"
+        assert console.last_progress_at == armed_at
+
+        result.write_text(RunProgress(writers=(writer,), clocks={"steps": 1}).model_dump_json())
+        attempt._observe()
+        assert receiver.observations[-1].last_progress_at == Clock.at
+
+        Clock.at += timedelta(minutes=1)
+        tally = Tally(unit="matches", done=0, total=2)
+        result.write_text(RunProgress(tally=tally).model_dump_json())
+        attempt._observe()
+        assert receiver.observations[-1].last_progress_at == Clock.at
+        Clock.at += timedelta(minutes=1)
+        result.write_text(
+            RunProgress(tally=Tally(unit="matches", done=1, total=2)).model_dump_json()
+        )
+        attempt._observe()
+        assert receiver.observations[-1].last_progress_at == Clock.at
 
 
 def test_bucketless_publisher_skips_evaluation_blocks(
@@ -105,5 +182,5 @@ def test_bucketless_publisher_skips_evaluation_blocks(
         ).place(session, "a")
         with publish_attempt(session, "a", run, threading.Event(), None):
             pass
-        assert receiver.phases == ["running"] and not receiver.evidence
+        assert [o.phase for o in receiver.observations] == ["running"] and not receiver.evidence
     assert capsys.readouterr().err.count("no storage root for evaluation blocks") == 1

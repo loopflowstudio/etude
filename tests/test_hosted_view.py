@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from importlib.metadata import distribution
@@ -412,7 +412,8 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         )
         sql_log = tmp_path / "sql.log"
         mark = sql_log.stat().st_size
-        assert _post(origin, token, None, observation.model_dump_json().encode()) == 200
+        setup_body = observation.model_dump_json(exclude={"last_progress_at"}).encode()
+        assert _post(origin, token, None, setup_body) == 200
         # The ordinary push locks the run, writes its observation and updates its summary.
         statements = sql_log.read_bytes()[mark:].decode()
         assert statements.count(": INSERT INTO") == 2
@@ -423,12 +424,52 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         header = _get(charts).split('<nav class="tabs" aria-label="Run tabs"')[0]
         assert '<span class="pill">setting up</span>' in header
         assert "Attempt 1 of 3 · bench · L4 · steps 3" in header
+        assert "Last progress" not in _get(charts)
 
         now = datetime.now(UTC)
+        advanced = now - timedelta(minutes=11)
         running = observation.model_copy(
-            update={"phase": "running", "producer_seq": 2, "started_at": now}
+            update={
+                "phase": "running",
+                "producer_seq": 2,
+                "started_at": advanced,
+                "last_progress_at": advanced,
+            }
         )
         assert _post(origin, token, None, running.model_dump_json().encode()) == 200
+        freshness = "SELECT last_push_at,last_progress_at FROM runs WHERE address=%s"
+        with psycopg.connect(postgres, autocommit=True) as db:
+            received = db.execute(freshness, (grant.run,)).fetchone()
+            assert received and received[1] == advanced
+            heartbeat = running.model_copy(update={"producer_seq": 3})
+            assert _post(origin, token, None, heartbeat.model_dump_json().encode()) == 200
+            pushed = db.execute(freshness, (grant.run,)).fetchone()
+            assert pushed and pushed[0] > received[0] and pushed[1] == advanced
+            cards = _get(origin + "/status")
+            assert 'data-state="stalled"' in cards and "1 stalled" in cards
+            assert "Last progress" in cards
+            assert "No open experiments" not in cards
+            for url in (charts, table):
+                page = _get(url)
+                assert '<span class="pill">stalled</span>' in page
+                assert "Last push" in page and "Last progress" in page
+            assert '-stalled"' in _get(charts + "&observe=1")
+            db.execute("UPDATE runs SET last_push_at=%s WHERE address=%s", (advanced, grant.run))
+            assert '-no end recorded"' in _get(charts + "&observe=1")
+            cards = _get(origin + "/status")
+            assert "1 no end recorded" in cards and "No open experiments" in cards
+
+            resumed = running.model_copy(
+                update={"producer_seq": 4, "clocks": {"steps": 4}, "last_progress_at": now}
+            )
+            assert _post(origin, token, None, resumed.model_dump_json().encode()) == 200
+            assert '<span class="pill">running</span>' in _get(charts)
+            without_progress = resumed.model_copy(
+                update={"producer_seq": 5, "last_progress_at": None}
+            )
+            assert _post(origin, token, None, without_progress.model_dump_json().encode()) == 200
+            saved = db.execute(freshness, (grant.run,)).fetchone()
+            assert saved and saved[1] == now
         assert _post(origin, token, "outcome.json", b'{"state":"finished","counters":{}}') == 200
         assert '<span class="pill">finished</span>' in _get(charts)
         assert '<span class="pill">finished</span>' in _get(table)
@@ -438,14 +479,20 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         replacement = grant.model_copy(update={"attempt": "second", "attempt_number": 2})
         token = replacement.sign(secret.encode())
         assert _post(origin, token, "run.json", record) == 200
-        assert '<span class="pill">running</span> · Attempt 2' in _get(charts)
+        page = _get(charts)
+        assert '<span class="pill">running</span> · Attempt 2' in page
+        assert "Last progress" not in page
+        with psycopg.connect(postgres) as db:
+            replaced = db.execute(freshness, (grant.run,)).fetchone()
+            assert replaced and replaced[1] is None
         cards = _get(origin + "/status")
         assert "1 running" in cards and "No open experiments" not in cards
         assert _post(origin, token, "outcome.json", b'{"state":"stopped","counters":{}}') == 200
-        terminal = running.model_copy(
+        terminal = observation.model_copy(
             update={
                 "producer_seq": 3,
                 "phase": "done",
+                "started_at": now,
                 "finished_at": now,
                 "outcome": "lost",
                 "cause": "machine_lost",
@@ -454,7 +501,6 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         final_body = terminal.model_dump_json().encode()
         assert _post(origin, token, None, final_body) == 200
         with psycopg.connect(postgres) as db:
-            freshness = "SELECT last_push_at FROM runs WHERE address=%s"
             received = db.execute(freshness, (grant.run,)).fetchone()
             assert _post(origin, token, None, final_body) == 200
             reopened = running.model_copy(update={"producer_seq": 4})

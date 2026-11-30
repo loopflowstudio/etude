@@ -481,9 +481,9 @@ passed.
   verification and local caching (zero bucket `LIST` calls). Install
   `etude-sdk[s3,eval]` and supply read-only S3/R2 credentials on the view host
   to serve bucket-backed evaluation reports.
-- **Stall liveness.** Once tracking or evaluation reports clocks or a match
-  tally, a running attempt that keeps heartbeating with no progress for 10
-  minutes reads `stalled` (showing **Last progress** beside **Last push**)
+- **Stall liveness.** Once a training writer registers or evaluation reports its
+  initial match tally, a running attempt that keeps heartbeating with no progress
+  for 10 minutes reads `stalled` (showing **Last progress** beside **Last push**)
   while keeping its experiment Open; 10 minutes with no push at all reads
   `no end recorded`.
 

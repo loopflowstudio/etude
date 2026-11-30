@@ -137,11 +137,12 @@ training, block canonical bucket delivery, or delay machine cleanup.
   sealed `.blk` files unchanged.
 - **Server (attempt-scoped `ViewGrant`, with optional signed `storage_root`):**
   - `POST /api/observations` — coalesced `AttemptObservation`: `phase`,
-    `started_at`, `last_progress_at` (last clock or tally advance once
-    `etude-result.json` reports progress, distinct from HTTP heartbeat so the
-    server separates `stalled` from `no end recorded` without flagging setup),
-    `clocks`, `tally`, `outcome`, `cause`, `exit_code`, display `ViewContext`
-    and incremental sanitized console tail.
+    `started_at`, `last_progress_at`, `clocks`, `tally`, `outcome`, `cause`,
+    `exit_code`, display `ViewContext` and incremental sanitized console tail.
+    `last_progress_at` records the first tracking progress report in
+    `etude-result.json`, then the last clock or tally change. The server uses
+    this timestamp and the last push to distinguish `stalled` from
+    `no end recorded`. A replacement attempt starts with no progress timestamp.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
     `block.json` eval indexes, checkpoint *descriptors* with URI and SHA256;

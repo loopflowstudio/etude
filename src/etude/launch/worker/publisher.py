@@ -31,7 +31,7 @@ from etude.observations import (
     evidence_file,
     member_folder,
 )
-from etude.records import RunRecord
+from etude.records import RunRecord, Tally
 
 
 class _InTransit(ValueError):
@@ -107,6 +107,9 @@ class AttemptPublisher:
         self._members: tuple[str, ...] = ()
         self._sent: dict[str, tuple[int, int, int]] = {}
         self._missing_root = False
+        self._clocks: dict[str, float] = {}
+        self._tally: Tally | None = None
+        self._last_progress_at: datetime | None = None
 
     def _files(self) -> Iterator[str]:
         yield "run.json"
@@ -239,6 +242,15 @@ class AttemptPublisher:
 
     def _observe(self) -> None:
         progress = read_progress(self.journal)
+        # Keep the last known position across unreadable results and HTTP failures.
+        if (progress.writers or progress.clocks or progress.tally is not None) and (
+            self._last_progress_at is None
+            or progress.clocks != self._clocks
+            or progress.tally != self._tally
+        ):
+            self._last_progress_at = datetime.now(UTC)
+            self._clocks = progress.clocks
+            self._tally = progress.tally
         done = progress.finished_at is not None
         observation = AttemptObservation(
             producer_seq=self.last.producer_seq if self.last else 1,
@@ -250,6 +262,7 @@ class AttemptPublisher:
             exit_code=progress.exit_code,
             clocks=progress.clocks,
             tally=progress.tally,
+            last_progress_at=self._last_progress_at,
             context=self.target.context,
             console=self.console.collect(self.journal / "log", done),
         )

@@ -17,6 +17,7 @@ def upgrade() -> None:
             accepted_rev bigint NOT NULL DEFAULT 0,
             published_rev bigint NOT NULL DEFAULT 0,
             last_push_at timestamptz NOT NULL DEFAULT now(),
+            last_progress_at timestamptz,
             projection_error text,
             outcome_attempt integer,
             file_state text,

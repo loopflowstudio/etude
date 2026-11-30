@@ -427,16 +427,16 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 | Surface | Evidence at the shared URL |
 | --- | --- |
 | Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report and show Console and Files. |
-| Experiments | Each card shows its first drawable metric panel and run states (including `stalled` and `no end recorded`). The table shows the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
+| Experiments | Each card shows its first drawable metric panel and run states (including `stalled` and `no end recorded`). Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
 | Report | The first visit builds from Postgres and registered evaluation tables fetched by exact key. The view checks each table’s byte length and SHA256 before caching it, without listing the bucket. **Refresh report** picks up new results and declaration edits on the view host without re-downloading unchanged tables. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
 | Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
 The run page waits for the first push. The active attempt’s stored outcome
 can close the run if its final status update is lost. A replacement attempt
-reopens it. Once tracking or evaluation starts reporting clocks or a match
-tally, a running attempt whose progress stays unchanged for 10 minutes while
-heartbeats keep arriving reads **stalled** (with **Last progress** beside
+reopens it. Once a training writer registers or evaluation reports its initial
+match tally, a running attempt reads **stalled** after 10 minutes without a change
+in progress while heartbeats keep arriving (with **Last progress** beside
 **Last push**) and keeps its experiment Open; setup, non-tracking scripts and
 console output alone do not trigger or clear `stalled`. An unfinished attempt
 with no push at all for 10 minutes reads **no end recorded** and stops holding

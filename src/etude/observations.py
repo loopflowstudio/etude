@@ -214,6 +214,7 @@ class AttemptObservation(Record):
     tally: Tally | None
     context: ViewContext
     console: ConsoleObservation | None
+    last_progress_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def _check_phase(self) -> Self:

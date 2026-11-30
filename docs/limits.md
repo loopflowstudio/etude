@@ -73,8 +73,8 @@ failure recovery requires.
   block training or bucket delivery, but a lost machine can leave a permanent
   gap on the hosted view while the bucket remains the portable scientific
   record. Because push mode never reads `launcher.sqlite`, machine inventory
-  and dollar totals are unavailable. Once tracking or evaluation reports clocks
-  or a match tally, 10 minutes without progress while heartbeats continue reads
+  and dollar totals are unavailable. After the first tracking progress report,
+  10 minutes with unchanged clocks or match tally while heartbeats continue reads
   **stalled** (console output does not count as progress, and a job that seals
   less often than every 10 minutes reads **stalled** between seals); 10 minutes
   with no push at all reads **no end recorded**.

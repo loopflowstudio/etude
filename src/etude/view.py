@@ -1827,8 +1827,10 @@ def _table(columns: tuple[str, ...], rows: list[str]) -> str:
     )
 
 
-def _run_dot(address: str, state: str, position: str | None, machine: str | None) -> str:
-    facts = (address, state, position, machine)
+def _run_dot(
+    address: str, state: str, position: str | None, machine: str | None, *, freshness: str = ""
+) -> str:
+    facts = (address, state, position, machine, freshness)
     label = escape(" · ".join(fact for fact in facts if fact))
     return (
         f'<a class="run-dot" href="{run_path(address)}" aria-label="{label}" title="{label}">'
@@ -2492,6 +2494,7 @@ def run_view(server: ThreadingHTTPServer, origin: str) -> None:
 class RunDetail(Record):
     revision: int
     received: datetime
+    last_progress_at: datetime | None
     error: str | None
     payload: str | None
     attempt_number: int
@@ -2549,10 +2552,23 @@ def _attempt_console(console: ConsoleObservation | None) -> str:
     return f'<section class="sec" id="console"><h2>Console</h2><p>{label}</p>{output}</section>'
 
 
-def _hosted_state(phase: str, received: datetime, now: datetime) -> str:
+def _hosted_state(
+    phase: str, received: datetime, last_progress_at: datetime | None, now: datetime
+) -> str:
     if phase in ("running", "setting_up") and now - received >= _SILENT:
         return "no end recorded"
+    if phase == "running" and last_progress_at is not None and now - last_progress_at >= _SILENT:
+        return "stalled"
     return phase.replace("_", " ")
+
+
+def _hosted_freshness(received: datetime, last_progress_at: datetime | None, now: datetime) -> str:
+    push = "Last push " + _age(received, now)
+    return (
+        push
+        if last_progress_at is None
+        else push + " · Last progress " + _age(last_progress_at, now)
+    )
 
 
 @dataclass(frozen=True)
@@ -2562,6 +2578,7 @@ class RunRow:
     job: str | None
     phase: str
     received: datetime
+    last_progress_at: datetime | None
     position: str | None
     machine: str | None
     order: int | None
@@ -2570,7 +2587,7 @@ class RunRow:
     latest: str | None
 
     def state(self, now: datetime) -> str:
-        return _hosted_state(self.phase, self.received, now)
+        return _hosted_state(self.phase, self.received, self.last_progress_at, now)
 
 
 class ViewSnapshot(Protocol):
@@ -2626,14 +2643,17 @@ class _HostedPages:
         if chart is None:
             return _waiting_for_push() if observe else None
         now = datetime.now(UTC)
-        message = (
-            "Last push " + _age(chart.received, now) + (f" · {chart.error}" if chart.error else "")
-        )
+        message = _hosted_freshness(chart.received, chart.last_progress_at, now)
+        if chart.error:
+            message += f" · {chart.error}"
         token = f"{chart.revision}-{sha256((chart.error or '').encode()).hexdigest()[:12]}"
-        state = _hosted_state(chart.phase, chart.received, now)
-        stale = state == "no end recorded"
+        state = _hosted_state(chart.phase, chart.received, chart.last_progress_at, now)
         token += f"-{chart.attempt_number}-{chart.sequence}-{state}"
-        notice = _observation("run", token, message + (" · no end recorded" if stale else ""))
+        notice = _observation(
+            "run",
+            token,
+            message + (f" · {state}" if state in ("stalled", "no end recorded") else ""),
+        )
         if observe:
             return notice
         evaluation = chart.kind == "evaluation"
@@ -2672,7 +2692,16 @@ class _HostedPages:
             runs = list(members)
             panel = _hosted_panel(runs)
             totals = Counter(r.state(now) for r in runs)
-            dots = [_run_dot(r.address, r.state(now), r.position, r.machine) for r in runs]
+            dots = [
+                _run_dot(
+                    r.address,
+                    r.state(now),
+                    r.position,
+                    r.machine,
+                    freshness=_hosted_freshness(r.received, r.last_progress_at, now),
+                )
+                for r in runs
+            ]
             panels = [r.headline for r in runs if r.headline and (r.definition, r.order) == panel]
             age = _age(max(r.received for r in runs), now)
             cards = opened if name in self.open_experiments else completed
@@ -2724,10 +2753,11 @@ class _HostedPages:
             state = escape(row.state(now))
             current = ' aria-current="true"' if row.address == selected else ""
             metric = row.latest if (row.definition, row.order) == panel else None
+            freshness = _hosted_freshness(row.received, row.last_progress_at, now)
             body.append(
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
                 f'<small>{escape(row.job or "")}</small></td><td><span class="pill">{state}</span></td>'
-                f"<td>{escape(row.position or '—')}<small>Last push {_age(row.received, now)}</small></td>"
+                f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
                 f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td><td>—</td></tr>"
             )
             if row.address == selected:

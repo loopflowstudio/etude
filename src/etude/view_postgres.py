@@ -240,7 +240,7 @@ def _lock_run(db: Connection, grant: ViewGrant) -> int:
     assert row is not None
     if grant.attempt_number > row[0]:
         db.execute(
-            """UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),
+            """UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),last_progress_at=NULL,
                attempt_state=NULL,machine=NULL,attempt_position=NULL WHERE address=%s""",
             (grant.attempt_number, grant.run),
         )
@@ -407,9 +407,11 @@ class PostgresView:
                     return
                 raise EtudeError("view_attempt_conflict", 409)
             db.execute(
-                """UPDATE runs SET last_push_at=now(),attempt_state=%s,machine=%s,attempt_position=%s
+                """UPDATE runs SET last_push_at=now(),last_progress_at=coalesce(%s,last_progress_at),
+                   attempt_state=%s,machine=%s,attempt_position=%s
                    WHERE address=%s""",
                 (
+                    observation.last_progress_at,
                     observation.outcome or observation.phase,
                     observation.context.machine,
                     attempt_position(observation),
@@ -733,8 +735,8 @@ class PostgresSnapshot:
         panel = "headline,NULL" if experiment is None else "NULL,latest"
         where = "" if experiment is None else "WHERE experiment=%s"
         rows = self.db.execute(
-            f"""SELECT experiment,address,job,state,
-                   last_push_at,coalesce(nullif(attempt_position,''),position),machine,panel_order,panel_definition,{panel}
+            f"""SELECT experiment,address,job,state,last_push_at,last_progress_at,
+                   coalesce(nullif(attempt_position,''),position),machine,panel_order,panel_definition,{panel}
                 FROM runs {where} ORDER BY experiment,address""",
             () if experiment is None else (experiment,),
         )
@@ -795,7 +797,7 @@ class PostgresSnapshot:
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
-                f"""SELECT published_rev AS revision,last_push_at AS received,projection_error AS error,
+                f"""SELECT published_rev AS revision,last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state AS phase,summary,coalesce(nullif(attempt_position,''),position) AS position,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files
