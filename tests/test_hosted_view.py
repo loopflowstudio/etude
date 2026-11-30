@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -24,33 +25,51 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+import boto3  # type: ignore[import-untyped]
 import psycopg
 import pytest
+from moto import mock_aws
 
+from etude import view_postgres
+from etude.cache import Cache, Content
 from etude.cli import main
 from etude.errors import LauncherError
+from etude.eval.block import Block
+from etude.eval.query import read_blobs, statsdb
 from etude.launch.executor import Executor
 from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.records import GPU
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import Packet
+from etude.launch.schemas import Finished, Packet
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
+from etude.launch.storage.s3 import Grant, PostForm
+from etude.launch.storage.transport import HTTPReply
+from etude.launch.worker.courier import Courier
 from etude.observations import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
+    ObjectObservation,
     ViewContext,
     ViewGrant,
     ViewGrantTarget,
 )
 from etude.page import DEFAULT_REPORT, Page, run_chart_data
 from etude.spec import Job, RunRequest, Until
-from etude.storage import DirectoryStorage
+from etude.storage import DirectoryStorage, S3Storage
 from etude.train.read import read
+from etude.view import PushServer
+from etude.view_postgres import PostgresStorage, PostgresView
+from tests.eval.games import play_with_evidence
+from tests.eval.playing import play_tournament
+from tests.eval.test_blocks import pair
 from tests.launch.fake import open_database
+from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud
 from tests.launch.test_ssh import RELAY
 from tests.launch.test_worker_attempts import local
+from tests.run.storage import CountedClient
+from tests.test_eval_groups import tournament
 
 
 @pytest.fixture
@@ -164,6 +183,182 @@ def _post(
     except HTTPError as error:
         error.close()
         return error.code
+
+
+def _register(origin: str, token: str, key: str, body: bytes) -> tuple[int, str]:
+    observation = ObjectObservation(
+        key=key,
+        sha256=sha256(body).hexdigest(),
+        size_bytes=len(body),
+        modified_at=datetime.now(UTC),
+    )
+    request = Request(
+        origin + "/api/observations/object",
+        data=observation.model_dump_json().encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            return int(response.status), response.read().decode()
+    except HTTPError as error:
+        with error:
+            return error.code, error.read().decode()
+
+
+@contextmanager
+def _bucket_view(postgres: str, file: Path, secret: bytes) -> Iterator[str]:
+    view = PostgresView(postgres, file)
+    try:
+        with PushServer(("127.0.0.1", 0), view, view, secret, None) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                yield f"http://127.0.0.1:{server.server_port}"
+            finally:
+                server.shutdown()
+                worker.join()
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("extra_bytes", [False, True], ids=["verified", "trailing-bytes"])
+def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool
+) -> None:
+    session = tmp_path / "pod/sessions/s"
+    attempt = session / "attempts/a"
+    (attempt / "outputs").mkdir(parents=True)
+    (attempt / "finished.json").write_text(
+        Finished(
+            finished_at=datetime.now(UTC),
+            outcome="succeeded",
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=0,
+        ).model_dump_json()
+    )
+    tracking = session.parent.parent / "track"
+    players = pair(tmp_path)
+    play_tournament(
+        tournament("duel"),
+        experiment="grouped",
+        play=play_with_evidence,
+        enter=players,
+        directory=tracking,
+    )
+    (index,) = tracking.rglob("block.json")
+    root = index.parent.parent.parent
+    address = root.relative_to(tracking).as_posix()
+    (attempt / "run").write_text(address)
+    index_key = index.relative_to(root).as_posix()
+    block = Block.model_validate_json(index.read_bytes(), context={"experiment": "grouped"})
+    objects = {
+        (index.parent / name).relative_to(root).as_posix(): (index.parent / name).read_bytes()
+        for name in block.files
+    }
+    pack = index_key.replace("block.json", "blobs.zip")
+    tables = {key: body for key, body in objects.items() if key.endswith(".parquet")}
+    bad_key = next(iter(tables))
+    file = tmp_path / "grouped.py"
+    file.write_text("""from etude.report import Report, Score
+
+def report() -> Report:
+    return Report(score=Score(table="plays", value="hits"))
+""")
+    with mock_aws():
+        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
+        client.create_bucket(Bucket="journals")
+        cache = Cache(tmp_path / "receiver-cache")
+        prefix = f"runs/{address}/"
+        storage = S3Storage("journals", prefix, client=client, cache=cache)
+        monkeypatch.setattr(view_postgres, "_open_storage", lambda root: storage)
+        transport = BucketTransport()
+
+        def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+            response = transport(method, url, body, headers)
+            if method == "POST":
+                # The form transport put a complete object in the bucket. Its policy URL has no key.
+                for key, value in transport.objects.items():
+                    if key not in delivered:
+                        delivered.add(key)
+                        wire = (
+                            value + b"extra" if extra_bytes and key == prefix + bad_key else value
+                        )
+                        client.put_object(Bucket="journals", Key=key, Body=wire)
+            return response
+
+        delivered: set[str] = set()
+        form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
+        courier = Courier(
+            session,
+            Grant(prefix="sessions/s/out/", form=form),
+            "unused",
+            send,
+            {address: Grant(prefix=prefix, form=form)},
+        )
+        secret = secrets.token_bytes()
+        with _bucket_view(postgres, file, secret) as origin:
+            grant = ViewGrant(
+                origin=origin,
+                run=address,
+                attempt="a",
+                attempt_number=1,
+                exp=int(time.time()) + 60,
+                storage_root=f"s3://journals/{prefix.rstrip('/')}",
+            )
+            token = grant.sign(secret)
+            ViewGrantTarget(
+                origin=origin,
+                token=token,
+                storage_root=grant.storage_root,
+                context=ViewContext(
+                    machine="pod",
+                    hardware=None,
+                    max_attempts=1,
+                    until=None,
+                    source=None,
+                    config=None,
+                ),
+            ).place(session, "a")
+            assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
+            for key, body in objects.items():
+                assert _register(origin, token, key, body) == (200, "")
+            assert _post(origin, token, index_key, index.read_bytes()) == 409
+            files_url = f"{origin}/runs/{address}?tab=files"
+            assert index_key not in _get(files_url)
+            baseline = client.requests
+            courier.carry_out(final=True)
+            assert index_key in _get(files_url)
+            assert all(client.read[prefix + key] == 1 for key in objects)
+            assert client.requests == baseline + len(objects) and client.list_pages == 0
+            report = f"{origin}/experiments/grouped/report"
+            if extra_bytes:
+                with pytest.raises(HTTPError) as failure:
+                    _get(report)
+                with failure.value as response:
+                    error = response.read().decode()
+                    assert response.code == 500 and bad_key in error and "SHA256 mismatch" in error
+                assert cache.held(Content.of(tables[bad_key])) is None
+                return
+
+            assert any(cell.value == 3 for cell in _training(_get(report)).cells)
+            assert client.requests == baseline + len(objects) + len(tables)
+            assert all(client.read[prefix + key] == 1 + len(body) for key, body in tables.items())
+            with urlopen(Request(report, data=b""), timeout=5) as refreshed:
+                assert any(cell.value == 3 for cell in _training(refreshed.read().decode()).cells)
+            assert client.requests == baseline + len(objects) + len(tables)
+            with psycopg.connect(postgres) as db:
+                files = PostgresStorage(db, experiment="grouped")
+                with statsdb("grouped", files) as stats:
+                    digest = next(iter(block.blobs))
+                    assert (
+                        sha256(dict(read_blobs(stats, files, [digest]))[digest]).hexdigest()
+                        == digest
+                    )
+            assert client.requests == baseline + len(objects) + len(tables) + 1
+            assert client.read[prefix + pack] == 1 + block.blobs[digest].size_bytes
+            assert client.list_pages == 0
 
 
 def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
@@ -663,7 +858,8 @@ if __name__ == "__main__":
         assert status.outcome == "succeeded"
         (attempt,) = scheduler.attempts(address)
         private = host / "sessions" / attempt.session / ".view" / (attempt.id + ".json")
-        token = ViewGrantTarget.model_validate_json(private.read_bytes()).token
+        target = ViewGrantTarget.model_validate_json(private.read_bytes())
+        token = target.token
         assert address in _get(origin + "/experiments/grouped")
         for suffix in ("", "?tab=charts"):
             evaluation = _get(origin + "/runs/" + address + suffix)
@@ -691,6 +887,8 @@ if __name__ == "__main__":
         assert page.report.baseline == "first" and any(cell.value == 7 for cell in page.cells)
         assert "Eval only" in _get(origin + "/reports")
         root = host / "track" / address
+        grant = ViewGrant.verify(token, secret.encode(), origin)
+        assert target.storage_root == grant.storage_root == root.as_uri()
         index = next(root.rglob("block.json"))
         table = next(index.parent.glob("*.parquet"))
         key = table.relative_to(root).as_posix()
@@ -703,24 +901,40 @@ if __name__ == "__main__":
         index_data = {**json.loads(index.read_bytes()), "written_ns": int(written) + 1}
         body = json.dumps(index_data).encode()
         assert _post(origin, token, index_key, body) == 409
-        assert _post(origin, token, later_key, b"invalid parquet") == 422
-        for path in index.parent.glob("*.parquet"):
-            assert (
-                _post(
-                    origin,
-                    token,
-                    path.relative_to(root).as_posix().replace(name, later),
-                    path.read_bytes(),
-                )
-                == 200
-            )
+        assert _post(origin, token, later_key, table.read_bytes()) == 422
+        no_root = grant.model_copy(update={"storage_root": None}).sign(secret.encode())
+        assert _register(origin, no_root, key, table.read_bytes()) == (
+            422,
+            "view_objects_need_storage",
+        )
+        remote = grant.model_copy(update={"origin": "https://example.invalid"}).sign(
+            secret.encode()
+        )
+        assert _register(origin, remote, key, table.read_bytes()) == (403, "view_file_root_refused")
+        assert _register(origin, token, key, table.read_bytes()) == (200, "")
+        assert _register(origin, token, key, b"changed") == (409, "view_object_conflict")
+        objects = [path for path in index.parent.iterdir() if path != index]
+        for path in objects:
+            object_key = path.relative_to(root).as_posix().replace(name, later)
+            assert _register(origin, token, object_key, path.read_bytes()) == (200, "")
         # A rejected index may already have some tables. All stay hidden until it commits.
         incomplete = {**index_data, "tables": [*index_data["tables"], "missing"]}
         assert _post(origin, token, index_key, json.dumps(incomplete).encode()) == 409
         files_url = origin + "/runs/" + address + "?tab=files"
         assert later_key not in _get(files_url)
+        assert _post(origin, token, index_key, body) == 409
+        assert later_key not in _get(files_url)
+        for path in objects:
+            destination = root / path.relative_to(root).as_posix().replace(name, later)
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(path.read_bytes())
         assert _post(origin, token, index_key, body) == 200
         assert later_key in _get(files_url)
+        with psycopg.connect(postgres) as db:
+            assert (
+                db.execute("SELECT key FROM run_files WHERE key ~ '\\.(parquet|zip)$'").fetchall()
+                == []
+            )
         train = tmp_path / "training.py"
         train.write_text("""from etude.train.tracking import track
 

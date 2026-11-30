@@ -36,6 +36,10 @@ class DirectoryJournal:
     def __init__(self, root: Path) -> None:
         self._root = root
 
+    @property
+    def track_directory(self) -> Path:
+        return self._root.parent / "track"
+
     def prepare(
         self,
         packet: Packet,
@@ -96,7 +100,7 @@ class DirectoryJournal:
 
     def _folder(self, run: str) -> Path:
         """The run's tracked folder on this host, shared by its sessions (`ETUDE_TRACK_DIR`)."""
-        return self._root.parent / "track" / run
+        return self.track_directory / run
 
     def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
         folder = self._folder(run)

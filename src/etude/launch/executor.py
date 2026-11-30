@@ -179,6 +179,12 @@ class Executor:
         self.machines, self.starter, self.journal = machines, starter, journal
         self.control = control or journal
 
+    @property
+    def track_directory(self) -> Path | None:
+        if isinstance(self.journal, DirectoryJournal):
+            return self.journal.track_directory
+        return None
+
     def offer(self) -> Offer:
         return self.machines.offer()
 

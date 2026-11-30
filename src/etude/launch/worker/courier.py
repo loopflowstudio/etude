@@ -77,6 +77,7 @@ from etude.launch.storage.s3 import (
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
 from etude.launch.worker.attempts import input_path, remove_tree, seed_out
+from etude.launch.worker.publisher import publish_delivered_evaluation
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.storage_timeout import StorageUnavailable
 
@@ -740,6 +741,7 @@ class Courier:
         self._note(run, attempt, record)
         if done:
             self._delivered.add(attempt)
+            publish_delivered_evaluation(self._home, attempt, run)
             remove_tree(outputs)
 
     def clean_session(self) -> None:

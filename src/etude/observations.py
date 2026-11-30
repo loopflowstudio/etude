@@ -8,11 +8,13 @@ import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, Self
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 
 from etude.block_file import NAME
+from etude.cache import Content
+from etude.carriage import within
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
 from etude.launch.records import Cause, Hardware, Outcome
@@ -22,7 +24,9 @@ from etude.spec import Record, Until
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
-_EVAL_BLOCK = re.compile(r"blocks/[0-9]{20}\.[0-9a-f]+/(?:block\.json|[A-Za-z0-9_]+\.parquet)")
+_BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
+_EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
+_EVAL_OBJECT = re.compile(_BLOCK + r"(?:[A-Za-z0-9_]+\.parquet|blobs\.zip)")
 _ARTIFACT = re.compile(r"artifacts/[0-9a-f]{64}\.json")
 
 
@@ -35,8 +39,12 @@ def member_folder(name: str) -> bool:
 
 def evaluation_file(key: str) -> bool:
     return key in ("run.json", "outcome.json", "tournament.json", "environment.json") or bool(
-        _WRITER_RECORD.fullmatch(key) or _EVAL_BLOCK.fullmatch(key)
+        _WRITER_RECORD.fullmatch(key) or _EVAL_INDEX.fullmatch(key)
     )
+
+
+def evaluation_object(key: str) -> bool:
+    return bool(_EVAL_OBJECT.fullmatch(key))
 
 
 def evidence_file(key: str) -> bool:
@@ -48,21 +56,26 @@ def evidence_file(key: str) -> bool:
     )
 
 
-def evidence_member(key: str) -> tuple[str, str]:
+def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
     """Split a group-relative key. The receiver checks membership against the root declaration."""
-    if evidence_file(key):
+    root_file = evaluation_object if object_key else evidence_file
+    member_file = evaluation_object if object_key else evaluation_file
+    if root_file(key):
         return "", key
     parts = key.split("/")
     for count in (1, 2):
         folder, name = "/".join(parts[:count]), "/".join(parts[count:])
-        if member_folder(folder) and evaluation_file(name):
+        if member_folder(folder) and member_file(name):
             return folder, name
     raise ValueError("invalid view evidence key")
 
 
+def loopback(origin: str) -> bool:
+    return urlsplit(origin).hostname in ("localhost", "127.0.0.1", "::1")
+
+
 def _origin(value: str) -> str:
     url = urlsplit(value)
-    local = url.hostname in ("localhost", "127.0.0.1", "::1")
     if (
         any(c.isspace() for c in value)
         or url.port == 0
@@ -72,13 +85,35 @@ def _origin(value: str) -> str:
         or url.query
         or url.fragment
         or url.path not in ("", "/")
-        or not (url.scheme == "https" or local and url.scheme == "http")
+        or not (url.scheme == "https" or loopback(value) and url.scheme == "http")
     ):
         raise ValueError("view URL must be an HTTPS origin or loopback HTTP origin")
     return value.rstrip("/")
 
 
 ViewOrigin = Annotated[str, AfterValidator(_origin)]
+
+
+def validate_storage_root(value: str) -> str:
+    scheme, _, location = value.partition("://")
+    if scheme in ("s3", "r2"):
+        # Bucket locators carry literal object keys, including URL punctuation.
+        bucket, _, key = location.partition("/")
+        if re.fullmatch(r"[a-z0-9][a-z0-9.\-]*", bucket) and within(key):
+            return value
+    if scheme == "file":
+        url = urlsplit(value)
+        path = unquote(url.path)
+        if (
+            not (url.netloc or url.query or url.fragment)
+            and path.startswith("/")
+            and within(path[1:])
+        ):
+            return value
+    raise ValueError("invalid view storage root")
+
+
+StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 
 
 class ViewGrant(Record):
@@ -88,6 +123,7 @@ class ViewGrant(Record):
     attempt: str
     attempt_number: int = Field(ge=1)
     exp: int
+    storage_root: StorageRoot | None = None
 
     @property
     def experiment(self) -> str:
@@ -110,6 +146,12 @@ class ViewGrant(Record):
             raise EtudeError("invalid_view_grant", 401) from None
         if grant.exp <= time.time() or origin is not None and grant.origin != origin.rstrip("/"):
             raise EtudeError("view_grant_refused", 403)
+        if (
+            grant.storage_root
+            and grant.storage_root.startswith("file://")
+            and not loopback(grant.origin)
+        ):
+            raise EtudeError("view_file_root_refused", 403)
         return grant
 
 
@@ -154,6 +196,12 @@ class ConsoleObservation(Record):
     complete: bool
 
 
+class ObjectObservation(Content):
+    key: str
+    size_bytes: int = Field(ge=1, le=2**63 - 1)
+    modified_at: AwareDatetime
+
+
 class AttemptObservation(Record):
     producer_seq: int = Field(ge=1, le=2**63 - 1)
     phase: Literal["setting_up", "running", "done"]
@@ -183,6 +231,7 @@ class ViewGrantTarget(Record):
     origin: ViewOrigin
     token: str = Field(repr=False)
     context: ViewContext
+    storage_root: StorageRoot | None = None
 
     def place(self, session: Path, attempt: str) -> None:
         folder = session / ".view"

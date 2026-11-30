@@ -56,6 +56,7 @@ from etude.observations import (
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
     ConsoleObservation,
+    ObjectObservation,
     ViewGrant,
     evidence_member,
 )
@@ -2749,6 +2750,8 @@ class ObservationWriter(Protocol):
         self, grant: ViewGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None: ...
 
+    def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None: ...
+
 
 class PushServer(ThreadingHTTPServer):
     def __init__(
@@ -2831,7 +2834,8 @@ class _PushHandler(_ViewHandler):
         if _REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
             return self._respond(refresh=True)
         is_file = self.path == "/api/observations/file"
-        if not is_file and self.path != "/api/observations":
+        is_object = self.path == "/api/observations/object"
+        if not (is_file or is_object) and self.path != "/api/observations":
             return self._reply(404)
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
@@ -2856,8 +2860,14 @@ class _PushHandler(_ViewHandler):
                 data = self.rfile.read(size)
                 if len(data) != size:
                     raise EtudeError("incomplete_observation", 422)
-                observation = AttemptObservation.model_validate_json(data)
-                self.server.writer.accept_observation(grant, observation)
+                if is_object:
+                    self.server.writer.accept_object(
+                        grant, ObjectObservation.model_validate_json(data)
+                    )
+                else:
+                    self.server.writer.accept_observation(
+                        grant, AttemptObservation.model_validate_json(data)
+                    )
                 return self._reply(200)
             if self.headers.get_content_type() != "application/octet-stream":
                 raise EtudeError("expected_binary_file", 415)

@@ -6,13 +6,14 @@ holding that lock, then publishes only if its revision still names that evidence
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property, lru_cache
 from hashlib import sha256
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from alembic import command
@@ -25,13 +26,20 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
 from etude.block_file import BlockFile, parse
-from etude.carriage import immutable
+from etude.cache import Content, ContentMismatch
+from etude.carriage import EVAL_BLOCK_PACK, immutable
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError, explain
 from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun
 from etude.identity import run_address
-from etude.observations import AttemptObservation, ViewGrant, evidence_member, member_folder
+from etude.observations import (
+    AttemptObservation,
+    ObjectObservation,
+    ViewGrant,
+    evidence_member,
+    member_folder,
+)
 from etude.page import (
     DEFAULT_REPORT,
     Pages,
@@ -43,7 +51,8 @@ from etude.page import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import LocatedRun, RunListing
-from etude.storage import ObjectVersion
+from etude.storage import DirectoryStorage, ObjectVersion, Storage, read_artifact, storage_from_uri
+from etude.storage_timeout import StorageUnavailable
 from etude.train.block import decode
 from etude.train.read import read_located
 from etude.train.records import RowTable
@@ -77,6 +86,29 @@ def upgrade(url: str) -> None:
         engine.dispose()
 
 
+_storage_lock = Lock()
+
+
+@lru_cache(maxsize=32)
+def _open_storage(root: str) -> Storage:
+    return storage_from_uri(root, region=os.environ.get("AWS_REGION"))
+
+
+@dataclass(frozen=True)
+class _RunObject:
+    root: str
+    content: Content
+
+    def storage(self, key: str) -> Storage:
+        with _storage_lock:
+            storage = _open_storage(self.root)
+        if isinstance(storage, DirectoryStorage):
+            local = storage.root / key
+            if local.resolve() != local or not local.is_file():
+                raise FileNotFoundError(key)
+        return storage
+
+
 class PostgresStorage:
     """Visible evidence in one snapshot, relative to a run or grouped by physical run for a report."""
 
@@ -86,11 +118,34 @@ class PostgresStorage:
         self, db: Connection, *, address: str | None = None, experiment: str | None = None
     ) -> None:
         self.db, self.address, self.experiment = db, address, experiment
+        info = db.info
+        location = sha256(f"{info.host}/{info.port}/{info.dbname}".encode()).hexdigest()[:20]
+        self._uri = f"etude-view://{location}/{address or experiment}/"
+
+    @cached_property
+    def _objects(self) -> dict[str, tuple[_RunObject, datetime]]:
+        if self.address is not None:
+            rows = self.db.execute(
+                """SELECT key,storage_root,sha256,size_bytes,modified_at FROM run_objects
+                   WHERE address=%s AND visible""",
+                (self.address,),
+            )
+        else:
+            rows = self.db.execute(
+                """SELECT replace(address,'/','!') || '/' || address || '/' || key,
+                          storage_root,sha256,size_bytes,modified_at
+                   FROM runs JOIN run_objects USING(address) WHERE experiment=%s AND visible""",
+                (self.experiment,),
+            )
+        return {
+            key: (_RunObject(root, Content(sha256=digest, size_bytes=size)), at)
+            for key, root, digest, size, at in rows
+        }
 
     def versions(self, prefix: str) -> dict[str, str]:
         if self.address is not None:
             rows = self.db.execute(
-                "SELECT key,sha256,modified_at FROM run_files WHERE address=%s AND visible AND starts_with(key,%s)",
+                "SELECT key,sha256,modified_at FROM run_files WHERE address=%s AND starts_with(key,%s)",
                 (self.address, prefix),
             )
         else:
@@ -98,12 +153,21 @@ class PostgresStorage:
             # and a tournament inside a different group may have the same name.
             rows = self.db.execute(
                 """SELECT replace(address,'/','!') || '/' || address || '/' || key,sha256,modified_at
-                   FROM runs JOIN run_files USING(address) WHERE experiment=%s AND visible""",
+                   FROM runs JOIN run_files USING(address) WHERE experiment=%s""",
                 (self.experiment,),
             )
-        return {
+        versions: dict[str, str] = {
             key: ObjectVersion(digest, at) for key, digest, at in rows if key.startswith(prefix)
         }
+        if self.address is None or not prefix or prefix.split("/", 1)[0] != "metrics":
+            # Eval readers enumerate before fetching tables concurrently. The fetch threads
+            # only use this immutable snapshot of locators and never query Postgres for a table.
+            versions.update(
+                (key, ObjectVersion(obj.content.sha256, at, size=obj.content.size_bytes))
+                for key, (obj, at) in self._objects.items()
+                if key.startswith(prefix)
+            )
+        return versions
 
     def keys(self, prefix: str) -> list[str]:
         return sorted(self.versions(prefix))
@@ -118,27 +182,40 @@ class PostgresStorage:
         return address, rest[len(address) + 1 :]
 
     def get(self, key: str) -> bytes:
+        location = self._location(key)
+        if key.endswith((".parquet", "/blobs.zip")):
+            if (entry := self._objects.get(key)) is None:
+                raise FileNotFoundError(key)
+            obj, _ = entry
+            try:
+                return read_artifact(obj.storage(location[1]), location[1], obj.content)
+            except ContentMismatch as error:
+                raise ContentMismatch(f"{key}: {error}") from None
         row = self.db.execute(
-            "SELECT body FROM run_files WHERE address=%s AND key=%s AND visible",
-            self._location(key),
+            "SELECT body FROM run_files WHERE address=%s AND key=%s",
+            location,
         ).fetchone()
         if row is None:
             raise FileNotFoundError(key)
         return bytes(row[0])
 
     def get_range(self, key: str, start: int, length: int) -> bytes:
+        location = self._location(key)
+        if key.endswith((".parquet", "/blobs.zip")):
+            if (entry := self._objects.get(key)) is None:
+                raise FileNotFoundError(key)
+            obj, _ = entry
+            return obj.storage(location[1]).get_range(location[1], start, length)
         row = self.db.execute(
-            "SELECT substring(body FROM %s::int FOR %s::int) FROM run_files WHERE address=%s AND key=%s AND visible",
-            (start + 1, length, *self._location(key)),
+            "SELECT substring(body FROM %s::int FOR %s::int) FROM run_files WHERE address=%s AND key=%s",
+            (start + 1, length, *location),
         ).fetchone()
         if row is None:
             raise FileNotFoundError(key)
         return bytes(row[0])
 
     def uri(self, key: str) -> str:
-        info = self.db.info
-        location = sha256(f"{info.host}/{info.port}/{info.dbname}".encode()).hexdigest()[:20]
-        return f"etude-view://{location}/{self.address or self.experiment}/{key}"
+        return self._uri + key
 
     def put(self, key: str, data: bytes) -> None:
         raise TypeError("view evidence is read-only")
@@ -170,6 +247,22 @@ def _lock_run(db: Connection, grant: ViewGrant) -> int:
     return max(int(row[0]), grant.attempt_number)
 
 
+def _check_member(
+    db: Connection, address: str, member: str, record: RunRecord | None = None
+) -> None:
+    if not member:
+        return
+    root = db.execute(
+        """SELECT convert_from(body,'UTF8')::jsonb FROM run_files
+           WHERE address=%s AND key='run.json'""",
+        (address,),
+    ).fetchone()
+    if not root or member not in (root[0].get("members") or ()):
+        raise EtudeError("undeclared_view_member", 409)
+    if record and record.experiment != root[0]["experiment"]:
+        raise EtudeError("view_member_experiment_mismatch", 422)
+
+
 @dataclass(frozen=True)
 class _RunFile:
     """Facts established by the portable parser before taking the run's write lock."""
@@ -177,15 +270,13 @@ class _RunFile:
     member: str
     record: RunRecord | None
     block: BlockFile | None
-    tables: list[str]
-    staged: bool
+    objects: dict[str, Content | None]
 
     @classmethod
     def read(cls, grant: ViewGrant, key: str, digest: str, body: bytes) -> _RunFile:
         member, name = evidence_member(key)
         block = parse(name)
-        tables: list[str] = []
-        staged = name.endswith(".parquet")
+        objects: dict[str, Content | None] = {}
         record = None
         if block:
             try:
@@ -219,26 +310,28 @@ class _RunFile:
             Environment.model_validate_json(body)
         elif name == "tournament.json":
             TournamentRun.model_validate_json(body, context={"experiment": grant.experiment})
-        elif staged:
-            _validate_parquet(body)
         elif name.endswith("/block.json"):
             index = Block.model_validate_json(body, context={"experiment": grant.experiment})
             if name != f"blocks/{index.name}/block.json":
                 raise EtudeError("view_block_name_mismatch", 422)
             folder = key.rsplit("/", 1)[0]
-            tables = [folder + "/" + f for f in index.files if f.endswith(".parquet")]
-            if any(evidence_member(t)[0] != member for t in tables):
-                raise EtudeError("invalid_view_table", 422)
+            for file in index.files:
+                object_key = f"{folder}/{file}"
+                if evidence_member(object_key, object_key=True)[0] != member:
+                    raise EtudeError("invalid_view_object", 422)
+                objects[object_key] = index.pack if file == EVAL_BLOCK_PACK else None
         else:
             writer = RunWriter.model_validate_json(body)
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
-        return cls(member, record, block, tables, staged)
+        return cls(member, record, block, objects)
 
 
 class PostgresView:
     def __init__(self, url: str, path: Path | None) -> None:
-        self.pool: ConnectionPool[Connection] = ConnectionPool(url, min_size=0, max_size=8)
+        self.pool: ConnectionPool[Connection] = ConnectionPool(
+            url, min_size=0, max_size=8, open=True
+        )
         try:
             with self.pool.connection() as db:
                 revision = db.execute("SELECT to_regclass('alembic_version')").fetchone()
@@ -330,20 +423,13 @@ class PostgresView:
         file = _RunFile.read(grant, key, digest, body)
         block = file.block
         address = grant.run
+        if file.objects:
+            self._probe_objects(address, file.objects)
         with self.pool.connection() as db:
             latest = _lock_run(db, grant)
             if not immutable(key) and grant.attempt_number < latest:
                 raise EtudeError("superseded_attempt", 409)
-            if file.member:
-                root = db.execute(
-                    """SELECT convert_from(body,'UTF8')::jsonb FROM run_files
-                       WHERE address=%s AND key='run.json'""",
-                    (address,),
-                ).fetchone()
-                if not root or file.member not in (root[0].get("members") or ()):
-                    raise EtudeError("undeclared_view_member", 409)
-                if file.record and file.record.experiment != root[0]["experiment"]:
-                    raise EtudeError("view_member_experiment_mismatch", 422)
+            _check_member(db, address, file.member, file.record)
             old = db.execute(
                 "SELECT sha256 FROM run_files WHERE address=%s AND key=%s",
                 (address, key),
@@ -353,14 +439,11 @@ class PostgresView:
                     return
                 if immutable(key):
                     raise EtudeError("view_evidence_conflict", 409)
-            if file.tables:
-                visible = db.execute(
-                    "UPDATE run_files SET visible=true WHERE address=%s AND key=ANY(%s)",
-                    (address, file.tables),
+            if file.objects:
+                db.execute(
+                    "UPDATE run_objects SET visible=true WHERE address=%s AND key=ANY(%s) AND NOT visible",
+                    (address, list(file.objects)),
                 )
-                # A missing table rolls this transaction back, keeping the entire block staged.
-                if visible.rowcount != len(set(file.tables)):
-                    raise EtudeError("view_block_tables_missing", 409)
             if block:
                 cover = (
                     address,
@@ -387,8 +470,8 @@ class PostgresView:
             db.execute(
                 """
                 INSERT INTO run_files(address,key,sha256,body,attempt_number,modified_at,
-                                      writer,seq_first,seq_last,level,visible)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                      writer,seq_first,seq_last,level)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(address,key) DO UPDATE SET sha256=excluded.sha256,body=excluded.body,
                     attempt_number=excluded.attempt_number,modified_at=excluded.modified_at
                 """,
@@ -403,7 +486,6 @@ class PostgresView:
                     block.first if block else None,
                     block.last if block else None,
                     block.level if block else None,
-                    not file.staged,
                 ),
             )
             if (record := file.record) and not file.member:
@@ -416,8 +498,6 @@ class PostgresView:
                         address,
                     ),
                 )
-            if file.staged:
-                return
             db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
                        last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END
@@ -425,6 +505,63 @@ class PostgresView:
                 (grant.attempt_number, address),
             )
         self._project(address)
+
+    def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None:
+        if grant.storage_root is None:
+            raise EtudeError("view_objects_need_storage", 422)
+        member, _ = evidence_member(observation.key, object_key=True)
+        with self.pool.connection() as db:
+            _lock_run(db, grant)
+            _check_member(db, grant.run, member)
+            staged = db.execute(
+                """INSERT INTO run_objects(address,key,storage_root,sha256,size_bytes,attempt_number,modified_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (
+                    grant.run,
+                    observation.key,
+                    grant.storage_root,
+                    observation.sha256,
+                    observation.size_bytes,
+                    grant.attempt_number,
+                    observation.modified_at,
+                ),
+            )
+            if staged.rowcount:
+                return
+            row = db.execute(
+                "SELECT sha256,size_bytes FROM run_objects WHERE address=%s AND key=%s",
+                (grant.run, observation.key),
+            ).fetchone()
+            if row != (observation.sha256, observation.size_bytes):
+                raise EtudeError("view_object_conflict", 409)
+
+    def _probe_objects(self, address: str, expected: dict[str, Content | None]) -> None:
+        # Registrations are immutable. Release the connection before probing storage;
+        # visibility changes only in the transaction that commits the sealed index.
+        with self.pool.connection() as db:
+            rows = db.execute(
+                """SELECT key,storage_root,sha256,size_bytes,visible FROM run_objects
+                   WHERE address=%s AND key=ANY(%s)""",
+                (address, list(expected)),
+            ).fetchall()
+        if len(rows) != len(expected):
+            raise EtudeError("view_block_objects_missing", 409)
+        for key, root, digest, size, visible in rows:
+            content = Content(sha256=digest, size_bytes=size)
+            if expected[key] is not None and expected[key] != content:
+                raise EtudeError("view_block_pack_mismatch", 409)
+            if visible:
+                continue
+            try:
+                obj = _RunObject(root, content)
+                if len(obj.storage(key).get_range(key, 0, 1)) != 1:
+                    raise FileNotFoundError(key)
+            except FileNotFoundError:
+                raise EtudeError("view_block_objects_undelivered", 409) from None
+            except EtudeError as error:
+                raise EtudeError(error.code, 409) from None
+            except (OSError, StorageUnavailable):
+                raise EtudeError("view_block_storage_unavailable", 409) from None
 
     def _panels(self, experiment: str) -> Report:
         file = self.files.get(experiment)
@@ -579,20 +716,6 @@ class PostgresView:
             return report.html
 
 
-def _validate_parquet(body: bytes) -> None:
-    # DuckDB is the optional evaluation dependency. Check the footer before retaining an immutable key.
-    import duckdb  # noqa: PLC0415
-
-    with NamedTemporaryFile(suffix=".parquet") as file:
-        file.write(body)
-        file.flush()
-        try:
-            with duckdb.connect(":memory:") as reader:
-                reader.execute("SELECT * FROM parquet_schema(?) LIMIT 1", [file.name]).fetchone()
-        except duckdb.Error as error:
-            raise EtudeError("invalid_view_parquet", 422) from error
-
-
 class PostgresSnapshot:
     def __init__(self, db: Connection) -> None:
         self.db = db
@@ -665,7 +788,8 @@ class PostgresSnapshot:
                 else "CASE WHEN kind='evaluation' THEN observation END"
             )
         files = (
-            "ARRAY(SELECT key FROM run_files WHERE address=runs.address AND visible ORDER BY key)"
+            """ARRAY(SELECT key FROM run_files WHERE address=runs.address
+                 UNION ALL SELECT key FROM run_objects WHERE address=runs.address AND visible ORDER BY key)"""
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
         )

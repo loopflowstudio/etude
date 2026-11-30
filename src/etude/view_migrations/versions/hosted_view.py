@@ -52,13 +52,21 @@ def upgrade() -> None:
             key text NOT NULL, sha256 text NOT NULL, body bytea NOT NULL,
             attempt_number integer NOT NULL, modified_at timestamptz NOT NULL,
             writer text, seq_first bigint, seq_last bigint, level bigint,
-            visible boolean NOT NULL,
             PRIMARY KEY (address, key)
         )
     """)
     op.execute("""
         CREATE INDEX run_writer_blocks ON run_files(address, writer, seq_first, seq_last)
         WHERE writer IS NOT NULL
+    """)
+    op.execute("""
+        CREATE TABLE run_objects (
+            address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
+            key text NOT NULL, storage_root text NOT NULL, sha256 text NOT NULL,
+            size_bytes bigint NOT NULL, attempt_number integer NOT NULL,
+            modified_at timestamptz NOT NULL, visible boolean NOT NULL DEFAULT false,
+            PRIMARY KEY (address, key)
+        )
     """)
     op.execute("""
         CREATE TABLE run_charts (

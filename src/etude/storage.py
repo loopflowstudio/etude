@@ -33,7 +33,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import ValidationError
 
-from etude.cache import Artifact, Cache, Fetched, Source
+from etude.cache import Artifact, Cache, Content, Fetched, Source
 from etude.carriage import immutable
 from etude.deadline import call, remaining
 from etude.errors import EtudeError
@@ -352,7 +352,9 @@ class S3Storage:
     def get_range(self, key: str, start: int, length: int) -> bytes:
         return self.cache.read(*self._object(key), start=start, length=length)
 
-    def _object(self, key: str, version: str | None = None) -> tuple[Artifact, _Object]:
+    def _object(
+        self, key: str, version: str | None = None, *, content: Content | None = None
+    ) -> tuple[Artifact, _Object]:
         location = self._where + quote(self.prefix + key, safe="-_.~/")
         if version is None and self._listed_versions is not None:
             version = self._listed_versions.get(key)
@@ -360,6 +362,8 @@ class S3Storage:
             location=location,
             immutable=immutable(key),
             listed_etag=version.etag if isinstance(version, ObjectVersion) else None,
+            sha256=content.sha256 if content else None,
+            size_bytes=content.size_bytes if content else None,
         )
         return artifact, _Object(self, key)
 
@@ -790,19 +794,27 @@ class _StoredFile:
         pass
 
 
+def read_artifact(storage: Storage, key: str, content: Content) -> bytes:
+    """Read a known object through the cache, verifying both digest and length."""
+    if isinstance(storage, S3Storage):
+        return storage.cache.read(*storage._object(key, content=content))
+    return Cache().read(
+        Artifact(location=storage.uri(key), sha256=content.sha256, size_bytes=content.size_bytes),
+        _StoredFile(storage, key),
+    )
+
+
 def place_artifact(artifact: Artifact, destination: Path) -> Path:
     """Fetch a file or bucket artifact through the shared cache, verifying its content."""
-    if artifact.content is None:
+    content = artifact.content
+    if content is None:
         raise ValueError("placing an artifact requires its digest and byte length")
     uri = artifact.location
     if uri.startswith(("s3://", "r2://")):
         provider, _, address = uri.partition("://")
         bucket, _, key = address.partition("/")
         storage = S3Storage(bucket, provider="r2" if provider == "r2" else "s3")
-        located, source = storage._object(key)
-        named = located.model_copy(
-            update={"sha256": artifact.sha256, "size_bytes": artifact.size_bytes}
-        )
+        named, source = storage._object(key, content=content)
         return storage.cache.place(named, destination, source)
     parsed = urlsplit(uri)
     if parsed.scheme not in ("", "file") or parsed.netloc:
@@ -811,5 +823,5 @@ def place_artifact(artifact: Artifact, destination: Path) -> Path:
     return Cache().place(
         artifact,
         destination,
-        _StoredFile(DirectoryStorage(path.parent), path.name, artifact.content.size_bytes),
+        _StoredFile(DirectoryStorage(path.parent), path.name, content.size_bytes),
     )
