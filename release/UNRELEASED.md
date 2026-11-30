@@ -2,6 +2,57 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## One streaming command: `etude run`
+
+```sh
+uv run etude run examples/prototype.py --open
+
+export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+uv run etude run experiment.py --gpu L4 --quote
+uv run etude limit set experiment --max-usd 2
+uv run etude run experiment.py --gpu L4
+```
+
+`etude run FILE.py` trains every available stage, evaluates saved checkpoints
+and writes the report. Local training needs only a records directory. On a
+rental, Etude streams job output, queues evals as checkpoints arrive and
+waits for confirmed machine deletion. Repeat the command to follow active
+work or rebuild the report after completion.
+
+- **Renting.** Set the experiment ceiling with `etude limit set`. With
+  `--gpu NAME`, Etude checks providers with credentials in the environment,
+  chooses the cheapest available offer and saves its configuration.
+  `ETUDE_STORAGE` supplies the delivery bucket for automatic rentals.
+  Existing targets work with `--rent NAME` and `--pool NAME`.
+- **Records.** Bucket-backed commands accept stored storage names and use the
+  region configured on the selected launcher. Local training and `check`
+  interpret `--source` as a directory. Launched targets reject unknown bare
+  names before admitting work.
+- **Recovery.** Repeat `run` after a saved local stop. Use the printed
+  `run --resume` command to retry failed or interrupted training and finish
+  the experiment. With `--resume`, select a run with `--job` and `--seed`
+  and extend its absolute target with `--until`. An attached `run --resume`
+  streams the new attempts. `--detach` and `--timeout` print a reattachment
+  command when work remains. On a launched target, Ctrl-C cancels runs
+  submitted by the current invocation and waits for cleanup.
+- **Training options.** `etude run FILE --help` shows the file's own flags,
+  including authored `config`, `seconds` or `json` options.
+- **Watching an experiment.** Use `etude run` to stream progress and submit
+  eval passes as checkpoints land. With a selected SSH server, each poll
+  carries statuses and new job output together. The `--watch` flag was removed
+  from `etude launch` and `etude queue`.
+- **Spend.** Positive sub-cent costs stay visible in run, machine and limit
+  output when a late finish revises the running estimate.
+- **Launcher database.** Commands that add records can initialize a missing
+  `launcher.sqlite`. Existing databases still require `etude database upgrade`
+  for schema changes.
+- **Prototype.** The per-job ceiling increases from $0.10 to $0.50 to cover
+  setup on a rented L4. Checkpoint filenames include the update count, so
+  `--resume --until` keeps the earlier checkpoint and evaluates the new one.
+
+The launcher guide covers GPU names, placement, exit codes and recovery.
+[Running an experiment](../docs/launcher.md#running-an-experiment)
+
 ## One experiment-file model
 
 An experiment file declares its work in three functions with fixed names, and
@@ -67,6 +118,7 @@ cohorts, which sat between, are removed.
 | `etude status COHORT`, `wait`, `cancel`, `logs --cohort` | `--experiment E`, `--job J`, or run addresses |
 | `etude continue --run COHORT --cohort NEXT` | `etude continue --run RUN`, one run at a time |
 | `ETUDE_COHORT`, `track(cohort=...)` | removed |
+| `etude launch/queue FILE --max-usd D` | `etude limit set EXPERIMENT --max-usd D` (stored in the launcher database) |
 | `etude controller`, `controller set`, `unset`, `run` | `etude server`, `server set`, `unset`, `run` |
 
 - **Old names are refused, not aliased.** Every command that reads the file
@@ -89,7 +141,7 @@ cohorts, which sat between, are removed.
   again. A plain `train(config)` file trained with `etude train` is still
   addressed `EXPERIMENT`.
 - **`etude eval` only plays here.** Renting and queueing evals moved to
-  `etude launch` and `etude queue`, which take `--source`, `--watch` and
+  `etude launch` and `etude queue`, which take `--source` and
   `--retry-failed`. Without `--source` they read state where the target's
   machines deliver.
 - **`training_jobs` may take `state`**, and `ExperimentState.eval_runs` lists
@@ -99,18 +151,29 @@ cohorts, which sat between, are removed.
   room for and queues the rest, which start by themselves as room appears;
   one launch may rent up to the on-demand's `--max` machines. Select several
   runs with `--experiment` and `--job`.
-- **`--max-usd D` bounds the experiment**, on `etude launch FILE` and
-  `etude queue FILE`: the cost of its ended runs plus the `max_usd` of those
-  queued and running, plus a new run's, must fit, or the run is not queued
-  and its line says so. The limit is not stored; each pass applies the one it
-  is given.
+- **Experiment spending limits are stored in the launcher database.** Set a
+  label's ceiling once with `etude limit set EXPERIMENT --max-usd D`, list
+  limits with `etude limits`, and remove one with `etude limit unset
+  EXPERIMENT`. The limit holds across every launch under that label in the
+  same database (`launch`, `queue`, `continue`, `--resume`, `--quote`, and
+  Python `launch`/`queue`/`quote`), including runs recorded before the limit
+  was set. Unfinished runs with a rental target commit `max(spent, max_usd)`.
+  Finished runs and runs on owned pools count any attributed rental spend.
+  Owned-pool launches ask for `$0`, and `--max-usd 0` freezes new paid
+  commitments. The experiment's Status tab in `etude view` shows its ceiling,
+  total commitments and in-flight holds. `--max-usd` is removed from
+  `etude launch FILE` and `etude queue FILE` and is refused with a hint to run
+  `etude limit set`.
 - **The SSH controller is the server.** `etude server set HOST`; the setting
   file is `~/.etude/server`, and a selection is set again after upgrading.
   "Controller" now means the pass over an experiment file.
 - **Launcher upgrades are explicit.** Install the SDK, inspect with `etude database
   status`, then run `etude database upgrade`. Ordinary reads do not migrate or
-  select copied queues. All compatible clients share `launcher.sqlite`. Workers
-  and guardians keep running during upgrades. Cohort evidence remains stored.
+  select copied queues. Stored experiment limits add a breaking migration
+  (`experiment_limits.sql`) raising the reader floor so older clients of a
+  shared `launcher.sqlite` cannot spend past a stored limit; upgrade every
+  client sharing that database. Workers and guardians keep running during
+  upgrades. Cohort evidence remains stored.
   Unmerged SQL requires an empty
   development fixture. See [Upgrading Etude](../docs/launcher.md#upgrading-etude).
 - **`~/.etude/experiments/launched.json` is gone.** In-flight eval matches
@@ -120,29 +183,32 @@ Unchanged: `Job.runs(...)`, `ExperimentState.runs`, the `etude runs` command,
 `report()`, typed flags on `training_jobs`, a job's command and
 identity, and everything already stored.
 
-## Eval jobs share one run, and Etude runs their agents
+## Eval as two synchronous functions on a routed worker pool
 
 ```python
-# game.py: imports no model library
-def play(match: Match[Deal], agents: Sequence[Forward]) -> Tables:
+from collections.abc import Sequence
+
+from etude.eval.records import Match, restore
+from etude.eval.result import Emit, Tables
+from etude.jobs import EvalJob, ExperimentState
+
+
+def play_batch(matches: Sequence[Match[Deal]], emit: Emit[Deal]) -> None:
+    # Persistent eval worker: keep models and vectorized engine warm in module state.
+    for match, outcome in run_homogeneous(matches):
+        emit(match, outcome)
+
+
+def play(match: Match[Rules]) -> Tables:
+    # Simple one-match eval: load checkpoints from match.players, restore wrappers with restore().
     ...
-    [logits] = agents[seat]([observation])
-    action = choose(logits, random)  # game-side randomness seeded from match.seed
 
 
-# models.py: may import Torch
-def load(
-    checkpoint: CheckpointRef,
-) -> Forward: ...  # deterministic list of inputs -> list of outputs
-
-
-# capacity.py
 def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     ...
-    net = Agents(load=load)
     return [
-        EvalJob(play=play, tournament=ladder, checkpoints=rated, agents=net, max_hours=1),
-        EvalJob(play=play, tournament=gauntlet, checkpoints=large, agents=net, max_hours=1),
+        EvalJob(play_batch=play_batch, tournament=ladder, checkpoints=rated, max_hours=1),
+        EvalJob(play_batch=play_batch, tournament=gauntlet, checkpoints=large, max_hours=1),
     ]
 ```
 
@@ -153,109 +219,73 @@ eval ladder: 48 new, 0 running, 0 failed, running capacity/evals-1a2b3c4d5e6f
 eval gauntlet: 24 new, 0 running, 0 failed, running capacity/evals-1a2b3c4d5e6f
 ```
 
-A pass hands down the eval jobs that can run together as one run on one
-machine, instead of one run per tournament, and their tournaments play at
-once.
+A pass hands down compatible eval jobs as one run on one machine. Etude spawns a
+persistent pool of `K` eval workers (`2` on Metal, `max(1, min(4, cpus // 3))`
+on CUDA, `available_cpus()` on CPU and for code-only groups, capped by pending
+matches and host memory; override with `workers=N` or `ETUDE_EVAL_WORKERS`) and
+routes homogeneous buckets of matches sharing the same function, environment and
+checkpoint set to workers with the fewest cold checkpoint loads. Your code owns
+model loading, device placement, batching and sampling inside each worker.
+Etude stages outcomes as they arrive and delivers packed blocks after five
+minutes or 256 MiB of blobs, and on failure, finish or `SIGTERM`.
 
-An eval job may declare `agents=Agents(load=..., build=...)`. You write the
-game, `play(match, agents)`, and how a checkpoint is loaded, `load(checkpoint)`, which returns a deterministic callable forward. Etude runs the rest: light
-game processes and shared checkpoint batching on visible NVIDIA hardware;
-on CPUs each game process caches and calls the same checkpoint forwards directly.
-The forward returns one output per input, in order, independently of batch
-composition. Your game owns sampling, seeded from `match.seed`; player-record
-fields describe greedy/sample choice and temperature. The build hook returns
-any author object; Etude never calls it. Every game uses `play(match, agents)`.
-Code and API players can declare `Agents(build=build)` without a loader; a
-code-only group starts no agent process
-([Agents](../docs/evaluation.md#agents)).
+Cross-process inference serving (`Agents`, `Forward`, `ModelForward`,
+`ForwardError`, `MatchStream`, `async def play`, `play_many`, the shared agent
+process, forward transports, import probes and `artifacts/agents/` reports) is
+removed. See [Evaluation](../docs/evaluation.md).
 
-`etude launch` and `etude queue` submit compatible pending eval matches as one
-run within `--max-usd`. Existing capacity is reused; a rental target permits
-renting when no machine has room, regardless of training activity or historical
-match duration. Without a rental target, the run waits in the pool's queue
-([Experiments](../docs/evaluation.md)).
+### Upgrade from 0.5.0
 
-### Upgrade
+| Before (0.5.0) | Now |
+| --- | --- |
+| `async def play(match, agents)` | `def play(match: Match[Rules]) -> Tables` |
+| `async def play_many(matches: MatchStream[Deal])` | `def play_batch(matches: Sequence[Match[Deal]], emit: Emit[Deal]) -> None` |
+| `EvalJob(..., play_many=..., agents=Agents(load=..., build=...))` | `EvalJob(..., play_batch=play_batch)` (or `play=play`, optional `workers=N`) |
+| `EvalRun.play_many(...)` | `EvalRun.play_batch(play_batch, workers=None)` |
+| `Agents(build=build)` reconstructing wrappers | `restore(player)` from `etude.eval.records` inside `play`/`play_batch` |
+| `ForwardError`, `ModelForward`, `Forward` from `etude.eval.agents` | removed; own model loading and inference errors in your eval module |
+| `MatchStream` from `etude.eval.game` | `Emit` from `etude.eval.result` |
 
-- **Update every game to `play(match, agents)`.** The one-argument game signature
-  is removed. `build(player, leaves)` returns whatever your game uses;
-  `load(checkpoint)` returns a callable forward, never an action sampler.
-- **Remove `workers=`** from `EvalJob(...)` and `evaluating(...)`; it is
-  refused. Etude owns game concurrency: CPU and memory allowances bound CPU
-  games; on a visible NVIDIA GPU, games fill the declared batch, bounded by
-  pending work and memory. The one-call `evaluate(workers=)` adapter is removed. Eval jobs already queued with `workers` still run.
-- **Guard Python scripts that play.** `evaluating(...)` without `workers=`
-  played in its own process; its games now play in fresh processes, which
-  import the script again. Put `run.play` under `if __name__ == "__main__":`.
-- **Existing results remain readable and are not replayed.** Results stay keyed
-  by tournament and match; eval runs already stored, queued or running are
-  read as before. Declaring, changing or removing `agents` replays nothing.
-- **A launched eval run is `EXPERIMENT/evals-DIGEST`**, not
-  `EXPERIMENT/TOURNAMENT-DIGEST`, and every tournament it plays prints that
-  one name. Each tournament's tables are in its own eval run below that
-  folder; `statsdb` and reports find them without change.
-- **Small eval backlogs can rent immediately.** `--min-eval-hours` is
-  removed from `launch` and `queue`. Pending matches no longer wait for an
-  estimated amount of work or for training to finish. Existing capacity,
-  `--max-usd`, rental limits and retry rules still apply; `queue` continues
-  to record the request and return without renting itself.
-- **A run's limits are its jobs' summed.** The eval run's `max_hours` and
-  `max_usd` are the totals of the eval jobs it plays, and `--max-usd` admits
-  it as one run.
-- **A failed match stops its tournament.** Matches already in flight retain
-  their outcomes, so successful matches are not replayed and failed ones keep
-  their retry flags. The other tournaments keep playing, and the run ends
-  failed. A loader failure instead fails every
-  undelivered scheduled match containing that checkpoint across the group's
-  tournaments, including matches never dispatched, with the load error.
-  Matches without that checkpoint continue; delivered results stay unchanged.
-  A load raising `RetryRequested` applies the same scope with `retry=True`.
-- **Some failed matches are replayed without `--retry-failed`.** A match the
-  machine failed rather than the game (unfinished at the run's time limit or
-  SIGTERM, a failed delivery, an agent process that exited, or code that
-  raised `etude.errors.RetryRequested`) is failed with `retry=True`, and the
-  next pass plays it again. An ordinary error from `play`, `load` or the forward
-  is `retry=False` and waits for `--retry-failed`, as before.
-- **`etude.jobs.with_matches` is removed.** The pass builds the run itself.
+- **Synchronous functions only.** `async def play`, `play_many=`, and `agents=`
+  are refused by `etude check` and at declaration time with a fix line showing
+  the new signature.
+- **Load checkpoints from `match.players` and cache in module state.** Every
+  checkpoint leaf arrives with its verified local `checkpoint.path`. Call
+  `restore(player)` to reconstruct composed frozen Pydantic records. Etude sets
+  `ETUDE_EVAL_WORKERS`, `ETUDE_EVAL_WORKER_INDEX`, `ETUDE_EVAL_DEVICE`,
+  `ETUDE_EVAL_CPUS`, `ETUDE_EVAL_HOST_MEMORY_MB`, `ETUDE_SCRATCH_DIR`, `TMPDIR`
+  and BLAS thread limits (`1` on Metal/CUDA, `cpus // K` on CPU) before
+  importing your module.
+- **Optional `workers=N` override.** Omit `workers` to share one machine-wide
+  pool across compatible eval jobs; setting `workers=N` groups only with jobs
+  that set the same value.
+- **Stored 0.5.0 results stay readable and are not replayed.** Historical
+  queued launcher records strip retired `agents` and `streaming` fields on
+  decode; queued 0.5.0 jobs naming `async def play` or `play_many` fail at
+  worker startup (`eval_startup_failed`) with the new signature.
+- **Failure and retry semantics.** `emit(match, exc)` or an ordinary exception
+  from `play` fails one match (`retry=False`). An uncaught exception escaping
+  `play_batch` or returning with un-emitted matches fails those un-emitted
+  matches and recycles the worker while later waves continue. A crashed worker
+  preserves every already-emitted match and marks only its un-emitted matches
+  `retry=True`. Raising or emitting `RetryRequested` interrupts the group and
+  marks unfinished matches `retry=True`.
+- **Guard Python scripts that play.** Keep `run.play(...)` and
+  `run.play_batch(...)` under `if __name__ == "__main__":`; eval workers run
+  in fresh spawned processes.
+- **A launched eval run is `EXPERIMENT/evals-DIGEST`** with summed `max_hours`
+  and `max_usd` across grouped jobs, and each tournament's tables live beneath
+  that folder. `--min-eval-hours` and `etude.jobs.with_matches` are removed.
 
-Match records retain execution seconds for reports.
-Completed matches are sealed and offered to storage individually. Container
-CPU quotas set CPU game capacity and model thread budgets; a visible NVIDIA
-GPU selects batch-sized game capacity instead. The loader selects its device, and
-`ETUDE_SCRATCH_DIR` supplies temporary fast scratch. A run with agents keeps
-which inputs shared each batch in `artifacts/agents/batches.json`.
-Per-match protocol reports retain play intervals on the host's monotonic
-clock, including games without agents, so concurrent games and the final
-tail can be reconstructed. Killed games may leave no interval.
-The CPU placement choice follows a frozen 64-game Small-checkpoint comparison
-on one 32-vCPU host. Direct Etude loading took 46.36 s (4,970 games/hour),
-shared loading with 2/4/7 agent processes took 89.00/72.70/66.67 s, and the raw
-pool took 57.07 s. All five arms matched all 10,044 decisions and trajectories.
-Mean inference costs were 66.59 ms/decision direct versus 79.30 for the best
-shared arm. This is one shuffled panel on one host; it does not establish a
-universal CPU model-size crossover. GPU placement retains the earlier fair
-Large-checkpoint results below.
-
-`matches.retry` distinguishes retryable infrastructure failures from ordinary
-game errors without adding another status. Older match records default it to
-false. The derived statsdb cache rebuilds from schema 14 or 15 to 16 automatically.
-Game processes load play's defining module; for a job using shared inference, heavy
-imports there produce one warning per run naming their importer.
-
-Checkpoint seats now play directly: `CheckpointSlot()` replaces a bare inference seat;
-relative seats take no `inference=`. Author records wrap seats to describe
+Checkpoint seats play directly: `CheckpointSlot()` replaces a bare inference
+seat; relative seats take no `inference=`. Author records wrap seats to describe
 search or other composition. `compose(record)` preserves the wrapper type and
 fields in identity, replacing every leaf with its resolved checkpoint key, and
 names the player by them, such as `game:Sampled(over=small, temperature=0.5)`.
-The record declares the player and its identity; the built object is what `play` calls.
-Qualified type names distinguish wrappers from different modules. Resuming a
-run accepts relocated checkpoints throughout player trees and relative
-pairings, while still checking their fingerprints and authored settings.
-`Agents(load=load, build=build)` calls `load(checkpoint)` where Etude places inference
-and `build(player, leaves)` in each game. The hook receives the author's tree
-and checkpoint forwards; nested and bare players reuse those
-networks and their batches where shared. `Agents.config` and `Inference` are removed.
-Released inference-configured results retain their keys and stay delivered.
+Qualified type names distinguish wrappers from different modules. Resuming a run
+accepts relocated checkpoints throughout player trees and relative pairings,
+while still checking their fingerprints and authored settings. Released
+inference-configured results retain their keys and stay delivered.
 ## Policies by name
 
 A policy, what one run of a job trained, has a name, and a seat can name one
@@ -320,8 +350,8 @@ may supply `line=`; policy references derive it. Released records stay readable.
 ## Package levels and supported Python imports
 
 ```python
-from etude.jobs import Agents, EvalJob, ExperimentState, TrainingJob
-from etude.eval.result import Tables
+from etude.jobs import EvalJob, ExperimentState, TrainingJob
+from etude.eval.result import Emit, Tables
 from etude.launch.client import launch, queue
 ```
 
@@ -420,6 +450,31 @@ their windows and costs, and which runs occupy their slots.
 `etude view --source SOURCE` to select a run directory or bucket. Existing launchers
 need `etude database upgrade` for the new machine inventory indexes.
 See the [live view guide](../docs/tracking.md#live-view).
+
+## Offline validation and guide
+
+```sh
+uv run etude check experiment.py
+uv run etude guide
+```
+
+`etude check FILE` validates an experiment file offline before launching or
+spending money, running the runtime's own checks across `training_jobs()`,
+`eval_jobs(state)`, `report()`, and `train(config)`. It reports errors as
+`FILE:LINE: error: ...` with inline `fix:` lines (exit `1`), or prints the
+planned runs, budgets and tournaments as a first launch sees them (exit `0`). Pass `--source DIR` to count remaining
+runs and matches against local results, or `--format json` for machine-readable
+output. JSON issue paths are relative inside the working directory, as in text
+output. Exit `2` means nothing was checked.
+
+`etude launch`, `queue`, `eval` and `smoke` print the same `FILE:LINE` and
+`fix:` lines on declaration refusals. Job-intrinsic limits (`max_hours > 0`,
+`max_usd > 0`, `max_attempts >= 1`) are now enforced on `Job` at declaration
+time when supplied. Both `TrainingJob` and `EvalJob` can omit `max_hours` for
+direct local execution. Set it for `check`, `launch`, `queue` and `smoke`.
+`etude guide` prints Etude's conventions, workflow, a minimal experiment file
+and the generated command list without touching a database or network. See
+[Checking an experiment](../docs/launcher.md#checking-an-experiment).
 
 ## Removed commands, options and helpers
 

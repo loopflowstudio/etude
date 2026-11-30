@@ -130,7 +130,7 @@ def test_a_passing_smoke_queues_and_its_runs_record_it(
     [
         ("train", {}, "smoke train ppo: failed after"),
         # A game that breaks under its second deal only is still caught, and named.
-        ("eval", {"play": "play_failing_deal_one"}, "(RuntimeError: deal 1 crashed)"),
+        ("eval", {"play": "play_failing_deal_one"}, "RuntimeError: deal 1 crashed"),
         (
             "report",
             {"report": "raise RuntimeError('report broke')"},
@@ -149,7 +149,9 @@ def test_a_failing_step_submits_nothing_and_is_named(
     flags = ["--tiny", "1 diverge"] if step == "train" else []
     assert main(["launch", str(file), *flags, "--smoke"]) == 1
     err = capsys.readouterr().err
-    assert said in err and "nothing was submitted" in err
+    summary = err.rsplit("\netude:", 1)[-1]
+    assert f"smoke {step}" in summary and said in summary
+    assert summary.rstrip().endswith("nothing was submitted")
     assert default().runs(done=True) == ()
 
 
@@ -228,12 +230,18 @@ def test_eval_and_report_alone_read_a_source_and_deliver_nothing_to_it(
     _trained(source, tmp_path)
     before = sorted(source.rglob("*"))
     file = experiment(tmp_path / "lab")
+    reads = tmp_path / "declaration-loads"
+    file.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(reads)!r}).open('a') as log: log.write('loaded\\n')\n" + file.read_text()
+    )
     steps = ["--step", "eval", "--step", "report"]
     assert main(["smoke", str(file), *steps, "--source", str(source)]) == 0
     err = capsys.readouterr().err
     assert "smoke eval ladder: passed" in err and "smoke report: passed" in err
     assert "smoke train" not in err
     assert sorted(source.rglob("*")) == before
+    assert reads.read_text() == "loaded\n"
     assert main(["smoke", str(file), "--step", "eval"]) == 1
     assert "needs --source" in capsys.readouterr().err
 
@@ -301,22 +309,27 @@ def test_eval_only_smoke_uses_outside_checkpoints_and_this_computers_environment
     monkeypatch.setenv("EVAL_TEST_KEY", "local fixture credential")
     file.write_text(f"""
 import os
+from collections.abc import Sequence
+
 from etude.experiment import observe
 from etude.jobs import EvalJob
-from etude.eval.records import CheckpointSlot, RoundRobin, Code, checkpoint_player
+from etude.eval.records import CheckpointPlayer, Config, Match, RoundRobin, Code, checkpoint_player
 from etude.eval.match import environment
+from etude.eval.result import Emit
 
-def play(match, agents):
+def play_batch(matches: Sequence[Match[Config]], emit: Emit[Config]) -> None:
     assert os.environ["EVAL_TEST_KEY"] == "local fixture credential"
-    model = next(p for p in match.players if hasattr(p, "checkpoint"))
-    assert model.checkpoint.path.read_bytes() == b"outside weights"
-    return {{"games": [{{"seat": 0, "won": 1}}]}}
+    assert os.environ["ETUDE_EVAL_WORKERS"] == "1"
+    for match in matches:
+        model = next(p for p in match.players if isinstance(p, CheckpointPlayer))
+        assert model.checkpoint.path.read_bytes() == b"outside weights"
+        emit(match, {{"games": [{{"seat": 0, "won": 1}}]}})
 
 def eval_jobs(state):
     checkpoint = observe({str(source)!r}, "producer").runs[0].final
     return EvalJob(tournament=RoundRobin(name="outside", environment=environment("game"),
         configs=({{}},), games=3), enter=(checkpoint_player(checkpoint.ref), Code(name="fixed")),
-        play=play, max_hours=0.1)
+        play_batch=play_batch, workers=1, max_hours=0.1)
 """)
     before = sorted(source.rglob("*"))
     assert (

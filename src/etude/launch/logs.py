@@ -1,5 +1,6 @@
 """Log snapshots and plain-text views, independent of execution decisions."""
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import ClassVar, Self, cast
 
@@ -120,7 +121,7 @@ def render(snapshot: LogSnapshot, *, job_only: bool = False) -> str:
     lines: list[str] = []
     if not job_only:
         for launch in snapshot.launches:
-            lines.append(f"launch {launch.id}: {launch.state}\n")
+            lines.append(f"launch {launch.id}: {snapshot.launch_state(launch)}\n")
         lines.extend(_render_diagnostic(diagnostic) for diagnostic in snapshot.diagnostics)
     for stream in snapshot.streams:
         if job_only and stream.producer != "job":
@@ -139,38 +140,42 @@ class LogCursor:
     """Positions in sanitized producer text; no cross-producer clock ordering."""
 
     def __init__(self) -> None:
-        self._positions: dict[str, int] = {}
+        self.positions: dict[str, int] = {}
         self._diagnostics: set[str] = set()
         self._launches: dict[str, str] = {}
         self._states: dict[str, tuple[bool, bool, bool, str | None]] = {}
+
+    def changes(self, stream: LogStream) -> Iterator[str]:
+        """New retained text, with a marker for skipped output."""
+        cursor = self.positions.get(stream.id, 0)
+        for chunk in stream.chunks_since(cursor):
+            if stream.truncated and chunk.offset > cursor:
+                yield "\n[retention truncated; some output not received]\n"
+            yield chunk.text
+            cursor = chunk.offset + len(chunk.text)
+        self.positions[stream.id] = max(cursor, stream.position)
 
     def render(self, snapshot: LogSnapshot, *, job_only: bool = False) -> str:
         output: list[str] = []
         if not job_only:
             for launch in snapshot.launches:
-                if self._launches.get(launch.id) != launch.state:
-                    output.append(f"launch {launch.id}: {launch.state}\n")
-                    self._launches[launch.id] = launch.state
+                launch_state = snapshot.launch_state(launch)
+                if self._launches.get(launch.id) != launch_state:
+                    output.append(f"launch {launch.id}: {launch_state}\n")
+                    self._launches[launch.id] = launch_state
             fresh = tuple(d for d in snapshot.diagnostics if d.id not in self._diagnostics)
             output.extend(_render_diagnostic(diagnostic) for diagnostic in fresh)
             self._diagnostics.update(d.id for d in fresh)
         for stream in snapshot.streams:
             if job_only and stream.producer != "job":
                 continue
-            cursor = self._positions.get(stream.id, 0)
+            cursor = self.positions.get(stream.id, 0)
             end = stream.position
             state = (stream.received, stream.complete, stream.truncated, stream.retrieval_error)
             if end > cursor or self._states.get(stream.id) != state:
                 output.append(_render_stream_header(stream))
-                for chunk in stream.chunks:
-                    if chunk.offset + len(chunk.text) <= cursor:
-                        continue
-                    if stream.truncated and chunk.offset > cursor:
-                        output.append("\n[retention truncated; some output not received]\n")
-                    output.append(chunk.text[max(0, cursor - chunk.offset) :])
-                    cursor = chunk.offset + len(chunk.text)
+                output.extend(self.changes(stream))
                 if stream.retrieval_error:
                     output.append(f"retrieval failed: {stream.retrieval_error}\n")
-            self._positions[stream.id] = max(cursor, end)
             self._states[stream.id] = state
         return "".join(output)

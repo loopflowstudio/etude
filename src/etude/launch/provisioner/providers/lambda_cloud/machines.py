@@ -6,17 +6,17 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from etude.errors import sanitize
-from etude.launch.errors import ProviderUnavailable
+from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
     MachineRequest,
-    Refused,
     Safeguards,
     check_creation,
 )
 from etude.launch.provisioner.providers.host import container_boot, user_data
 from etude.launch.provisioner.providers.lambda_cloud.api import (
+    BASE,
     Instance,
     LambdaAPI,
     LambdaOffer,
@@ -57,7 +57,7 @@ set -eu -o pipefail
 id=$(cloud-init query instance_id | tr -d '-')
 [[ $id =~ ^[a-fA-F0-9]{{32}}$ ]]
 curl -fsS --max-time 20 -H @/run/etude-lambda-auth -H 'Content-Type: application/json' \\
-    -d "{{\\"instance_ids\\":[\\"$id\\"]}}" https://cloud.lambda.com/api/v1/instance-operations/terminate >/dev/null
+    -d "{{\\"instance_ids\\":[\\"$id\\"]}}" {BASE}instance-operations/terminate >/dev/null
 END"""
 
 

@@ -12,13 +12,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
+from etude.launch.errors import Refused
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
     MachineRequest,
     Machines,
     OwnedMachine,
-    Refused,
     Safeguards,
     check_creation,
 )
@@ -59,7 +59,14 @@ class Execution(Protocol):
         """
         ...
 
-    def add(self, session_id: str, work: Work, view_grant: ViewGrantTarget | None = None) -> None:
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        view_grant: ViewGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         """Hand one more piece of work to a kept session. Safe to repeat."""
         ...
 
@@ -117,7 +124,12 @@ class Execution(Protocol):
 
 class Journal(Protocol):
     def add(
-        self, session_id: str, work: Work, view_grant: ViewGrantTarget | None = None
+        self,
+        session_id: str,
+        work: Work,
+        view_grant: ViewGrantTarget | None = None,
+        *,
+        finish: bool = False,
     ) -> None: ...
     def stage(self, repo: str, commit: str) -> None: ...
     def observe(self, session_id: str) -> Observation: ...
@@ -129,6 +141,10 @@ class Journal(Protocol):
     ) -> LogStream: ...
     def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path: ...
     def started(self, session_id: str) -> bool: ...
+    def claimed(self, session_id: str) -> bool:
+        """Whether a start reached the machine, even if its worker is not running yet."""
+        ...
+
     def ended(self, session_id: str) -> datetime | None: ...
     def prepare(
         self,
@@ -204,12 +220,17 @@ class Executor:
 
     def find(self, session_id: str) -> str | None:
         if self.machines.owned:
-            return session_id if self.journal.started(session_id) else None
+            # The host itself answers, even where storage is the journal.
+            return session_id if self.control.claimed(session_id) else None
         return self.machines.find(session_id)
 
     def observe(self, session_id: str) -> Observation:
         seen = self.journal.observe(session_id)
-        return seen.model_copy(update={"alive": seen.alive and self.machines.alive(session_id)})
+        alive = seen.alive and self.machines.alive(session_id)
+        if alive and self.control is not self.journal:
+            # Until storage confirms final delivery, check the process on the host.
+            alive = self.control.observe(session_id).alive
+        return seen.model_copy(update={"alive": alive})
 
     def started(self, session_id: str) -> bool:
         return self.journal.started(session_id)
@@ -222,7 +243,16 @@ class Executor:
 
     def end(self, session_id: str) -> datetime | None:
         if self.machines.owned:
-            return self.control.end(session_id)
+            ended = self.control.end(session_id)
+            # The worker can acknowledge shutdown while its courier is still uploading.
+            if (
+                ended is not None
+                and self.control is not self.journal
+                and self.journal.ended(session_id) is None
+                and self.control.observe(session_id).alive
+            ):
+                return None
+            return ended
         note = self.journal.ended(session_id)
         gone = self.machines.end(session_id)
         return (note or gone) if gone is not None else None
@@ -230,8 +260,15 @@ class Executor:
     def finish(self, session_id: str) -> datetime | None:
         return self.journal.finish(session_id)
 
-    def add(self, session_id: str, work: Work, view_grant: ViewGrantTarget | None = None) -> None:
-        self.journal.add(session_id, work, view_grant)
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        view_grant: ViewGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
+        self.journal.add(session_id, work, view_grant, finish=finish)
 
     def stage(self, repo: str, commit: str) -> None:
         self.journal.stage(repo, commit)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -25,6 +25,12 @@ def default() -> Scheduler:
     return open_scheduler()
 
 
+def _writable() -> Scheduler:
+    from etude.launch.client import writable
+
+    return writable()
+
+
 def _app(*, help: str | None = None, invoke_without_command: bool = False) -> typer.Typer:
     return typer.Typer(
         rich_markup_mode=None,
@@ -38,6 +44,7 @@ def _app(*, help: str | None = None, invoke_without_command: bool = False) -> ty
 app = _app(help="Launch runs on your own or rented machines, and track what they record.")
 pool_app = _app(help="Add a pool of machines you own, or change whether it takes runs.")
 ondemand_app = _app(help="Add an on-demand to rent from: a machine template and a budget.")
+limit_app = _app(help="Set or remove a stored spending limit for an experiment label.")
 machine_app = _app(help="Add a machine you own.")
 server_app = _app(
     help="Show or choose the machine that holds the database, or run its loop.",
@@ -49,6 +56,7 @@ database_app = _app(help="Inspect local schema or explicitly upgrade the launche
 for name, sub in (
     ("pool", pool_app),
     ("ondemand", ondemand_app),
+    ("limit", limit_app),
     ("machine", machine_app),
     ("server", server_app),
     ("provider", provider_app),
@@ -310,6 +318,43 @@ def ondemands() -> None:
 
 
 @app.command()
+@kind(Kind.read)
+def limits() -> None:
+    """List experiment spending limits and committed totals from the database."""
+    from etude.launch import server
+
+    scheduler = default()
+    for limit in scheduler.limits():
+        print(f"{limit.experiment}  {limit.format_committed(show_limit=True)}")
+    server.show_freshness(scheduler)
+
+
+@limit_app.command("set")
+@kind(Kind.ask)
+def limit_set(
+    experiment: Annotated[str, typer.Argument(help="the experiment label")],
+    max_usd: Annotated[str, typer.Option(help="the total dollar ceiling; zero freezes paid spend")],
+) -> None:
+    """Store or change the ceiling for future launches under an experiment label."""
+    from etude.errors import LauncherError
+
+    try:
+        amount = Decimal(max_usd)
+    except InvalidOperation:
+        raise LauncherError("--max-usd must be a dollar amount") from None
+    limit = _writable().set_limit(experiment, amount)
+    print(f"{experiment}  limited to {limit.format_usd(limit.max_usd)}; {limit.format_committed()}")
+
+
+@limit_app.command("unset")
+@kind(Kind.ask)
+def limit_unset(experiment: Annotated[str, typer.Argument(help="the experiment label")]) -> None:
+    """Remove the stored spending limit for an experiment label."""
+    default().unset_limit(experiment)
+    print(f"{experiment}  no spending limit")
+
+
+@app.command()
 @kind(Kind.wait)
 def availability(
     ondemand: Annotated[str, typer.Argument(help="the on-demand to ask about")],
@@ -396,7 +441,7 @@ def provider_set(
         )
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    default().set_provider(account)
+    _writable().set_provider(account)
     providers()
 
 
@@ -429,7 +474,7 @@ def storage_add(
         place = Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    default().add_storage(place)
+    _writable().add_storage(place)
     storages()
 
 
@@ -455,7 +500,7 @@ def pool_add(
     """Add a pool: a named set of machines you own that runs are sent to."""
     from etude.launch.records import Pool
 
-    default().add_pool(
+    _writable().add_pool(
         Pool(
             name=name,
             startup_seconds=startup_seconds or None,
@@ -512,7 +557,7 @@ def ondemand_add(
     """Add an on-demand: a machine template to rent and a budget for renting it."""
     from etude.launch.records import Image, MachineTemplate, OnDemand
 
-    default().add_ondemand(
+    _writable().add_ondemand(
         OnDemand(
             name=name,
             template=MachineTemplate(
@@ -611,7 +656,7 @@ def machine_add(
     ] = None,
 ) -> None:
     """Add a machine you own, reached by SSH."""
-    default().add_machine(
+    _writable().add_machine(
         name,
         address,
         pool=pool,
@@ -663,7 +708,7 @@ def server_run() -> None:
     """Keep matching waiting runs to machines until stopped. Run this on the server."""
     from etude.launch.server import loop
 
-    loop(default())
+    loop(_writable())
 
 
 @app.command()

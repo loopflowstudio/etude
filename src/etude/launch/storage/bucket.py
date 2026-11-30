@@ -38,7 +38,6 @@ from etude.launch.schemas import (
     Observation,
     Packet,
     Progress,
-    ReadLink,
     Work,
     WorkerLog,
 )
@@ -164,10 +163,15 @@ class BucketJournal:
     def started(self, session_id: str) -> bool:
         return self._once(self._session_prefix(session_id) + "out/receipt") is not None
 
+    def claimed(self, session_id: str) -> bool:
+        # A bucket learns of a session only from its worker's receipt.
+        return self.started(session_id)
+
     @_attribute_session
     def ended(self, session_id: str) -> datetime | None:
         raw = self._current(session_id, self._session_prefix(session_id) + "out/ended")
-        return None if raw is None else datetime.fromisoformat(raw.decode().strip())
+        text = None if raw is None else raw.decode().strip()
+        return None if not text else datetime.fromisoformat(text)
 
     @_attribute_session
     def end(self, session_id: str) -> datetime | None:
@@ -236,16 +240,15 @@ class BucketJournal:
                 )
         return Fetch(sources=sources, inputs=tuple(inputs.values()))
 
-    def _restore(self, works: Sequence[Work]) -> dict[str, ReadLink]:
-        """One listing per resumed run: records, checkpoints and all out files."""
-        links: dict[str, ReadLink] = {}
+    def _restore(self, works: Sequence[Work]) -> dict[str, str]:
+        """One listing per resumed run: read links to records, checkpoints and all out files."""
+        links: dict[str, str] = {}
         for work in works:
             if not work.resumes:
                 continue
             folder = self._run_prefix(work.run)
             with attribute(run=work.run, attempt=work.attempt, purpose="control"):
-                kept = self._bucket.objects(folder)
-                listed = [key[len(folder) :] for key in kept]
+                listed = [key[len(folder) :] for key in self._bucket.list(folder)]
                 # A group can stop before opening its first tournament. Only
                 # training writes checkpoint records at the allocation root.
                 evaluation: set[str] = set()
@@ -258,15 +261,14 @@ class BucketJournal:
                             "listed run declaration disappeared during restore"
                         )
                     evaluation = evaluation_files(listed, declaration)
-            for key, size in kept.items():
-                relative = key[len(folder) :]
+            for relative in listed:
                 if (
                     relative in evaluation
                     or relative in ("run.json", MEMBERSHIP)
                     or relative.startswith(("checkpoints/", "out/"))
                 ):
-                    links[f"{work.run}/{relative}"] = ReadLink(
-                        url=self._bucket.get_url(key, _GRANT_SECONDS), size_bytes=size
+                    links[f"{work.run}/{relative}"] = self._bucket.get_url(
+                        folder + relative, _GRANT_SECONDS
                     )
         return links
 
@@ -285,8 +287,7 @@ class BucketJournal:
         with TemporaryDirectory() as staging, attribute(run=run, purpose="control"):
             root = Path(staging)
             (root / CHECKPOINTS).mkdir()
-            objects = self._bucket.objects(folder)
-            listed = {name[len(folder) :]: size for name, size in objects.items()}
+            listed = [name[len(folder) :] for name in self._bucket.list(folder)]
             note_stored(
                 root, [checkpoint_file_name(name) for name in listed if checkpoint_file(name)]
             )
@@ -319,10 +320,8 @@ class BucketJournal:
                     continue
                 with attribute(purpose=purpose(name, recorded)):
                     raw = pointers[name] if name in pointers else self._bucket.get(folder + name)
-                if raw is None or len(raw) != listed.get(name):
-                    raise StorageUnavailable(
-                        f"restored file {name} is missing or has changed length"
-                    )
+                if raw is None:
+                    raise StorageUnavailable(f"restored file {name} is missing")
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw)
@@ -500,8 +499,16 @@ class BucketJournal:
             )
 
     @_attribute_session
-    def add(self, session_id: str, work: Work, view_grant: ViewGrantTarget | None = None) -> None:
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        view_grant: ViewGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         inbox = self._inbox(session_id)
+        updates: dict[str, object] = {}
         if all(entry.work.attempt != work.attempt for entry in inbox.work):
             raw = self._once(self._session_prefix(session_id) + "packet.json")
             packet = Packet.model_validate_json(raw) if raw else None
@@ -516,7 +523,11 @@ class BucketJournal:
                 fetch=self._fetch([work]),
                 restore=self._restore([work]),
             )
-            inbox = inbox.model_copy(update={"work": (*inbox.work, entry)})
+            updates["work"] = (*inbox.work, entry)
+        if finish and not inbox.finish:
+            updates["finish"] = True
+        if updates:
+            inbox = inbox.model_copy(update=updates)
             self._bucket.put(
                 self._session_prefix(session_id) + "inbox.json",
                 inbox.model_dump_json(round_trip=True).encode(),

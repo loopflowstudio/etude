@@ -10,12 +10,13 @@ provenance and tables remain readable without reinterpreting stored results.
 ## Eval runs
 
 `evaluating` opens one `EvalRun`. Pass a tournament, or an environment with
-an explicit match list; `run.play(play)` plays its unstored matches.
-Outside a launch, give `experiment=`. `run.should_stop` checks
-stop requests between matches; a planned stop seals completed tables and
-raises `Stopped`. Use the evaluating context and its play method; one-call adapters have been removed.
-Games play in fresh `multiprocessing` spawn processes, which import the calling
-script again: a script keeps `run.play` under `if __name__ == "__main__":`.
+an explicit match list. `run.play(play)` calls a synchronous function for
+each unstored match. `run.play_batch(play_batch)` calls a synchronous function
+that emits outcomes as matches finish. Outside a launch, give `experiment=`.
+The pool stops dispatching when `run.should_stop` is true. On a stop request
+or SIGTERM it collects buffered outcomes and seals staged results. Unfinished
+tournaments raise `Terminated`. Eval workers start fresh interpreters and
+import the assigned play function's module.
 
 <!-- implementation-reference -->
 ```python
@@ -68,21 +69,21 @@ with evaluating(
   code loads the ones it needs:
 
   <!-- implementation-reference -->
-```python
+  ```python
   folder = player.checkpoint.path
   files = json.loads((folder / "checkpoint.json").read_text())["files"]
   policy.load_state_dict(torch.load(folder / files["policy"]))
   ```
 
-  One checkpoint holding several models is still one checkpoint. An author's
-  wrappers select how to use its loaded agent. A checkpoint recorded as a
-  single file is that file.
+  A checkpoint holds one or more model files. Game code can call
+  `restore(player)` to reconstruct a wrapper and decide how to use its
+  checkpoint leaves. A checkpoint recorded as a single file is that file.
 - **Setup.** How a game is run, such as the device or dtype, is provenance,
   like the seed, and is said in two places. What `play` is asked to run with
   goes under a `setup` key of the environment's or a player's config:
   `environment("duel", config={"world": "w6", "setup": {"device": "cuda"}})`.
   What `play` actually used it returns: `Result(tables=tables,
-  execution={"device": "cuda:0", "compute": "shared-eval-v2"})`, kept with
+  execution={"device": "cuda:0", "dtype": "float32"})`, kept with
   each result (`MatchRecord.execution`, `matches.execution`) alongside its
   seed (`matches.seed`) and each player's code version (`seats.commit`,
   `seats.source`). Neither is part of any identity: a CUDA benchmark is the
@@ -121,38 +122,28 @@ with evaluating(
   0.2 were identified by a digest; they load as `etude-sdk-0.2:DIGEST`, which
   no key since equals, so their results stay readable and nothing new counts
   them as played.
-- **Match config.** Your Pydantic model, such as `Deal`, describes one
-  match's settings. `Seating(configs=(Deal(deal=7), ...))` makes a match for
-  each config. Annotate `play(match: Match[Deal], agents: list[object])` to receive that type,
-  including in worker processes. Etude defines no match config base class.
-  The JSON values identify the match; the Python class name does not. Stored
-  Stored `conditions` fields still decode; the old Python property is removed.
-- **Matches.** Players in their seats under fixed `config`, played for
-  `games`: the unit Etude schedules, resumes and resamples. A tournament's
-  `Seating` makes one match per config. Seat swaps belong
-  inside `play`. Group `all` holds every seat; a player may sit in two seats.
-- **Game processes.** Matches are played in fresh processes, as many at once
-  as the run has CPUs, by affinity and container quota, and never more than
-  there are matches. `evaluating` has no setting for the number; a job that
-  declares [agents](../evaluation.md#agents) has it sized for them too.
-- **Order.** Matches start in the order `etude.eval.schedule.ordered` gives,
-  so consecutive matches reuse the checkpoints kept loaded: first those
-  loading the fewest checkpoints not yet used, then those reusing the most
-  recently used. Ties, and queues of code players only, keep your order.
-  Order changes no result.
+- **Match config.** A Pydantic model such as `Deal` describes a match's
+  settings. Annotate `def play(match: Match[Deal]) -> Tables` or
+  `def play_batch(matches: Sequence[Match[Deal]], emit: Emit[Deal]) -> None`.
+  The eval worker uses that model to decode its inputs. The config's JSON
+  values identify the match. Stored `conditions` fields still decode.
+- **Matches.** A match fixes the players, config and seed index. It is the
+  unit Etude schedules, resumes and resamples. Released multi-game records
+  also specify `games`. Seat swaps belong inside `play`. Group `all` holds
+  every seat and the same player can occupy multiple seats.
 - **Rows are yours.** `play` returns any tables. Each row names a `seat`
   (its position in `match.players`) or a `group` of its match; Etude adds `run` and `match`. Values are
   numbers, text, booleans or nulls. A game's own seat numbering, when it
   differs from the match's, goes in `game_seat`.
 - **Blobs.** Bytes a match keeps beside its rows, such as a game's replay
-  evidence: return `Result(tables=..., blobs=[...])` (`etude.eval.match`)
+  evidence: return `Result(tables=..., blobs=[...])` (`etude.eval.result`)
   and name each blob in a row by `hashlib.sha256(blob).hexdigest()`.
   `read_blobs(db, store, digests)` gives them back, verified.
 - **Rollups.** A summary you will query often is declared once and summed
   as each match is stored, never from raw rows again:
 
   <!-- implementation-reference -->
-```python
+  ```python
   from etude.eval.records import Rollup
 
   cards = Rollup(
@@ -195,21 +186,31 @@ with evaluating(
   `seat` and `group`, a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused
   or raising match is recorded as failed with its error, nothing else of it
-  is stored. The run stops starting matches, retains in-flight outcomes and
-  ends failed. When a match cannot be played, let `play` raise: an error
-  caught and returned as empty tables is
-  still refused (`match_has_no_rows`), never stored as a result.
+  is stored. An ordinary `play` exception or `emit(match, error)` fails one
+  match. An invalid outcome type, empty result or column type conflict stops
+  dispatch for that tournament. An import or signature error fails pending
+  matches for that function with `eval_startup_failed`. See
+  [results and retry](../evaluation.md#results-and-retry) for batch failures,
+  worker exits and stop requests.
 - **Environments are never pooled.** An eval run has one environment;
-  resuming with another is refused, and a report shows each value from one environment.
+  resuming with another is refused, and a report shows each drawn value from the
+  environment whose latest match is newest, noting only overlaps on values
+  reachable panels draw.
 - **Resume.** Outside a launch, reopen the same eval run with
-  `evaluating(..., resume=True)` and call `run.play(play)` to carry on.
+  `evaluating(..., resume=True)` and call `run.play(play)` or
+  `run.play_batch(play_batch)` to carry on.
   A launched retry resumes automatically. Matches already delivered to any
   of `storages` are skipped, even on a machine with an empty disk.
+  A retryable error is returned for each tournament with queued or in-flight
+  matches interrupted by a stop. Matches dropped from the queue after a
+  permanent failure remain unplayed. Finished and failed tournaments keep
+  their original outcomes.
 - **Progress.** Each stored match prints one line to stderr:
   `etude: RUN: 12/36 matches played, 220s elapsed`.
-- **Storage.** Stored matches are sealed into blocks every five minutes (or
-  256 MiB of blobs), on a failure and on finish, and each block is delivered
-  once sealed; `etude sync` finishes delivery later. A block is a folder
+- **Storage.** Successful matches and ordinary match errors share staged
+  blocks. Etude seals them every five minutes (or 256 MiB of blobs), at a batch
+  or worker failure, on refusal, and at close. Delivery follows local sealing.
+  `etude sync` can finish delivery later. A block is a folder
   written once, `RUN/blocks/WRITTEN.WRITER/`: `blobs.zip` (uncompressed
   members named by SHA256), `TABLE.parquet` per table, `ROLLUP.parquet` per
   rollup, then `block.json` with each match's record. A table's rows are
@@ -228,6 +229,38 @@ with evaluating(
   deletes exactly the files delivered blocks replace, and deletes nothing
   while any old file there is unconverted. Convert where the run is written,
   deliver, then delete in each store.
+
+## Eval pool
+
+`Evaluation` records the play function, batch mode, worker override and matches.
+`Playing` associates the declaration with its `EvalRun` and tracks per-tournament
+failures. The pool builds its queue from unfinished matches in those runs.
+`Router` in `etude.eval.schedule` owns pending matches and routes homogeneous
+buckets. Its fixed ownership plan and checkpoint affinity are described in
+[worker sizing and routing](../evaluation.md#workers-and-routing).
+Tournament ordering also uses the checkpoint recency cost in `ordered`.
+
+Each worker receives one assignment at a time over its private connection.
+It decodes the configs, calls the author function and sends each outcome with
+the match's position in the assignment. The parent uses that position to
+write to the originating tournament's `EvalRun`. When tournaments share a
+match key, the router puts those matches in separate batches.
+Batch timing records the interval from the call's start or its previous emit
+to the current emit, in seconds.
+
+A `BatchEnd` message closes the assignment. If `play_batch` raises or leaves
+matches un-emitted, the parent fails those matches and recycles the eval
+worker. On unexpected exit it drains complete messages before marking the
+remaining matches retryable and releasing that worker's owned buckets. The
+pool continues with survivors. With none left, it marks undispatched matches
+retryable and raises `RetryRequested`.
+
+During shutdown the pool drains replies into local storage before delivery.
+While the pool is running, a delivery failure belongs to the tournament that
+sealed the block. When one failure affects several tournaments, the parent
+seals all affected blocks before shipping once per delivery run. At close a
+launched group delivers its members together. A delivery failure leaves a
+stopped run's outcome intact.
 
 ## Tournaments
 
@@ -424,7 +457,12 @@ The database is kept in a file under `ETUDE_HOME/statsdb`, one per
 experiment and store. Opening it lists the store once and reads only what
 arrived since it was last opened, so a query never waits on every result
 being read again: a new block costs its index and one file per table and
-rollup, and never its blobs. A rollup's totals are added to, never summed
+rollup, and never its blobs. Catch-up fetches each chunk of new blocks
+concurrently and commits and checkpoints as it goes, publishing an empty schema
+first on a cold start so an interrupted first open resumes from the last
+committed chunk. Private generations (`rebuild=True` or catch-up while a reader
+holds the current snapshot) update summary tables once at completion and publish
+atomically. A rollup's totals are added to, never summed
 again from earlier blocks. `read_blobs` reads each pack's adjacent blobs in one range,
 kept on this computer, so asking again reads nothing. The store stays the authority: `statsdb(..., rebuild=True)`
 reads everything again, and a database from another Etude schema is rebuilt

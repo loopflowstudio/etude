@@ -1,22 +1,18 @@
-"""Process environment for game and agent processes.
-
-`divide_cpus` returns game and inference-thread budgets for startup and dispatch.
-`resources` owns temporary fast scratch; `Resources.configure` sets child-only
-environment before author imports, leaving the calling process untouched.
-Observations are kept in the run's durable artifact folder by the group owner.
-"""
+"""Hardware and deadline queries for the eval pool, without model-library imports."""
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
+
+from etude.deadline import remaining
+from etude.errors import RetryRequested
 
 THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
@@ -68,9 +64,6 @@ def available_cpus() -> int:
     return max(1, count)
 
 
-GAME_BYTES = 256 * 1024**2
-
-
 def memory_bytes() -> int:
     """Host memory capped by the container's inherited memory limits."""
     physical = (
@@ -89,93 +82,43 @@ def memory_bytes() -> int:
     return physical
 
 
-def agent_bytes(memory_gb: float | None) -> int:
-    """Loaded-checkpoint bytes the agent process may hold: declared, or half of memory."""
-    return int(memory_gb * 1024**3) if memory_gb is not None else memory_bytes() // 2
-
-
 def seconds_left() -> float | None:
-    """Seconds before the run's `ETUDE_DEADLINE`, never negative; None without one."""
+    """Seconds before the run or caller's deadline, never negative."""
     deadline = os.environ.get("ETUDE_DEADLINE")
-    if not deadline:
-        return None
-    return max(0.0, datetime.fromisoformat(deadline).timestamp() - time.time())
+    left = (
+        max(0.0, datetime.fromisoformat(deadline).timestamp() - time.time()) if deadline else None
+    )
+    try:
+        return remaining(left)
+    except TimeoutError:
+        return 0.0
 
 
-def _has_gpu() -> bool:
-    """Read visible NVIDIA hardware without importing the author's model library."""
-    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
-        return False
+type Accelerator = Literal["cuda", "metal"]
+type Device = Literal["cuda", "metal", "cpu"]
+type _Unavailable = Literal[
+    "no accelerator detected", "CUDA_VISIBLE_DEVICES hides GPUs", "nvidia-smi failed"
+]
+
+
+def detect_accelerator() -> Accelerator | _Unavailable:
+    """Find visible hardware or explain its absence without importing a model library."""
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        return "metal"
     command = shutil.which("nvidia-smi")
     if command is None:
-        return False
-    return bool(
-        subprocess.check_output(
+        return "no accelerator detected"
+    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
+        return "CUDA_VISIBLE_DEVICES hides GPUs"
+    try:
+        listed = subprocess.check_output(
             [command, "--query-gpu=index", "--format=csv,noheader"],
             text=True,
             timeout=seconds_left(),
-        ).strip()
-    )
-
-
-@dataclass(frozen=True)
-class Cpus:
-    """Active games and shared inference threads; zero threads means direct calls."""
-
-    games: int
-    threads: int
-
-
-def divide_cpus(
-    pending: int, *, agents: bool, memory_gb: float | None = None, batch_inputs: int = 32
-) -> Cpus:
-    """GPU games fill one shared batch; CPU games own their checkpoint forwards.
-
-    A single CPU is shared by one game and inference. Memory and pending work
-    may reduce games further, but never leave queued work with zero capacity.
-    """
-    cpus = available_cpus()
-    shared = agents and pending > 0 and _has_gpu()
-    held = agent_bytes(memory_gb) if agents else 0
-    capacity = cpus
-    if shared:
-        capacity = batch_inputs
-    games = min(
-        pending,
-        capacity,
-        max(1, (memory_bytes() - held) // GAME_BYTES),
-    )
-    return Cpus(games=games, threads=max(1, cpus - games) if shared else 0)
-
-
-@dataclass(frozen=True)
-class Resources:
-    """One eval's scratch lifetime and durable observation destination."""
-
-    scratch: Path
-    artifacts: Path
-
-    def configure(self, threads: int) -> None:
-        """Configure a dedicated child before loading author code."""
-        os.environ.update({name: str(threads) for name in THREAD_VARIABLES})
-        os.environ.update(
-            TMPDIR=str(self.scratch),
-            ETUDE_SCRATCH_DIR=str(self.scratch),
-            ETUDE_AGENTS_DIR=str(self.artifacts),
         )
-        # Libraries using tempfile must share this child's scratch lifetime.
-        tempfile.tempdir = str(self.scratch)
-
-
-@contextmanager
-def resources(artifacts: Path) -> Iterator[Resources]:
-    """Own scratch until all game and agent children have exited.
-
-    Parent environment and tempfile defaults are process-wide, so overlapping
-    evals must pass their paths to child initialization instead of changing them.
-    """
-    artifacts.mkdir(parents=True, exist_ok=True)
-    fast = Path("/dev/shm")
-    directory = fast if fast.is_dir() and os.access(fast, os.W_OK) else None
-    with tempfile.TemporaryDirectory(prefix="etude-eval-", dir=directory) as scratch:
-        yield Resources(scratch=Path(scratch), artifacts=artifacts.resolve())
+    except subprocess.CalledProcessError:
+        # A missing or mismatched driver leaves the CPU available.
+        return "nvidia-smi failed"
+    except subprocess.TimeoutExpired as error:
+        raise RetryRequested("nvidia-smi did not answer before the deadline") from error
+    return "cuda" if listed.strip() else "no accelerator detected"

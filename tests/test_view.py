@@ -12,6 +12,7 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, closing, contextmanager
 from datetime import UTC, datetime, timedelta, tzinfo
+from decimal import Decimal
 from html import unescape
 from http.client import HTTPConnection
 from pathlib import Path
@@ -27,7 +28,8 @@ from etude.block_file import block_key, tail_key
 from etude.cache import Content
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
-from etude.errors import LauncherError
+from etude.controller.experiment import Experiment
+from etude.errors import LauncherError, SourceLocation
 from etude.eval.records import Code, Match
 from etude.eval.result import Tables
 from etude.home import home
@@ -43,8 +45,8 @@ from etude.spec import RunRequest, Until
 from etude.storage import DirectoryStorage, ListedStorage, S3Storage, storage_from_uri
 from etude.train.block import Builder
 from etude.train.tracking import write_block
-from etude.view import Server, _machines_table
-from etude.view_link import print_view
+from etude.view import Server, _Handler, _machines_table
+from etude.view_link import advertise, print_view
 from tests.eval.games import play
 from tests.eval.playing import play_matches
 from tests.experiments import experiment_file
@@ -130,8 +132,9 @@ def test_refresh_reads_an_edited_neighbour_the_file_imports(tmp_path: Path) -> N
         os.utime(helper, ns=(1_700_000_000_000_000_001, 1_700_000_000_000_000_001))
         assert '"Other"' in (server.page("/experiments/lab/report", refresh=True) or "")
         helper.write_text("NAME = (\n")
-        with pytest.raises(SyntaxError):
+        with pytest.raises(LauncherError, match="SyntaxError") as failure:
             server.page("/experiments/lab/report", refresh=True)
+        assert failure.value.location == SourceLocation(helper, 1)
         helper.write_text('NAME = "Repaired name"\n')
         assert '"Repaired name"' in (server.page("/experiments/lab/report", refresh=True) or "")
 
@@ -222,6 +225,39 @@ def test_http_refresh_reports_failures_without_replacing_the_cached_page(tmp_pat
             server.shutdown()
             worker.join(timeout=5)
             assert not worker.is_alive()
+
+
+def test_a_dropped_browser_connection_is_not_reported_and_the_view_keeps_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = tmp_path / "runs"
+    trained(runs, "lab", "a")
+    send_response = _Handler.send_response
+    dropped = [ConnectionResetError, BrokenPipeError]
+
+    def drop(self: _Handler, code: int, message: str | None = None) -> None:
+        if dropped:
+            raise dropped.pop()  # the browser went away before the reply
+        send_response(self, code, message)
+
+    monkeypatch.setattr(_Handler, "send_response", drop)
+    with Server(runs, None, ("127.0.0.1", 0)) as server:
+        _ingest(server)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            for _ in range(2):
+                with (
+                    closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as client,
+                    pytest.raises((ConnectionError, OSError)),
+                ):
+                    client.request("GET", "/")
+                    client.getresponse()
+            assert "<html" in _request(server, "/").lower()
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def test_a_shared_report_module_of_the_repository_is_reread_on_refresh(
@@ -380,7 +416,7 @@ def test_report_edits_and_a_restart_leave_both_experiments_publishing(
     file.write_text("def report(\n")
     started, release, ended = threading.Event(), threading.Event(), threading.Event()
 
-    def held(path: Path) -> dict[str, object]:
+    def held(path: Path) -> Experiment:
         # read_report holds the actual author-import lock while executing the file.
         started.set()
         try:
@@ -821,6 +857,21 @@ def test_bucket_discovery_remembers_foreign_declarations_until_their_version_cha
             assert client.read[key] - before == 4096
 
 
+def test_a_declaration_without_an_address_leaves_the_other_runs_publishing(
+    tmp_path: Path,
+) -> None:
+    source = DirectoryStorage(tmp_path / "runs")
+    _start_run(source, "lab/base@0", 7)
+    # A folder copied under another experiment keeps the id it had before.
+    copied = RunRecord(id="lab/base@0", experiment="moved")
+    source.put("moved/base@0/run.json", copied.model_dump_json().encode())
+    with Server(source, None, ("127.0.0.1", 0)) as server:
+        _ingest(server)
+        home = _get(server, "/")
+        assert "Run files:" not in home and "/experiments/lab" in home
+        assert "/experiments/moved" not in home
+
+
 def test_bucket_discovery_publishes_before_charting_and_opens_only_the_requested_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1198,6 +1249,56 @@ def test_first_evaluation_files_enable_the_report_without_training_curves(tmp_pa
         assert _version(_get(server, route + "?observe=1")) == "ready"
         report = _get(server, route)
         assert "Refresh report" in report and "Partial results" in report
+
+
+def test_experiment_spending_refreshes_with_the_selected_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = bench(home())
+    backend.clock.now = datetime.now(UTC) - timedelta(minutes=12)
+    spec = job(name="learn", experiment="lab")
+    (finished,) = backend.scheduler.launch(RunRequest(id="learn@0", seed=0, job=spec), rent="l4")
+    backend.run(601)
+    assert backend.scheduler.read(finished).done
+    backend.clock.now = datetime.now(UTC)
+    backend.scheduler.set_limit("lab", Decimal(50))
+    backend.scheduler.set_limit("other.v1", Decimal(70))
+    pending = RunRequest(id="learn@1", seed=1, job=spec)
+    preparing = backend.scheduler.prepare_launch((pending,), rent="l4")
+    observed = LauncherObservation.read(())
+    assert tuple(limit.experiment for limit in observed.limits) == ("lab", "other.v1")
+    assert observed.runs[0].record.id == finished
+    cached = LauncherObservation.model_validate_json(observed.model_dump_json(exclude={"limits"}))
+    assert cached.limits == () and cached.runs == observed.runs
+
+    source = DirectoryStorage(tmp_path / "runs")
+    _start_run(source, finished, 7, job="learn")
+    with Server(source, None, ("127.0.0.1", 0)) as server:
+        _ingest(server)
+        route = "/experiments/lab"
+        full = _get(server, route)
+        assert "~$5.10 of $50.00 committed ($5.00 in flight)" in full
+        assert "$70.00" not in full
+        # A file discovered between launcher polls picks up its label's observed ceiling.
+        _start_run(source, "other.v1/base", 3)
+        server.refresh_files()
+        assert "$0.00 of $70.00 committed" in _get(server, "/experiments/other.v1/status")
+
+        backend.scheduler.submit_launch(preparing.id, preparing.addressed((pending,)), queued=True)
+        server.refresh_launcher()
+        # Admission transfers the preparation's hold to the queued run.
+        updated = _get(server, route + "/status")
+        assert "~$5.10 of $50.00 committed" in updated and "in flight" not in updated
+        backend.scheduler.unset_limit("lab")
+        server.refresh_launcher()
+        assert "~$5.10 committed" in _get(server, route + "/status")
+
+        # A different endpoint has supplied no launcher facts for this view yet.
+        (home() / "server").write_text("team@fixture")
+        monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+        file_only = _get(server, route + "/status")
+        assert ">$0.00 committed</p>" in file_only and "$5.10" not in file_only
+    backend.store.close()
 
 
 def test_experiment_status_tracks_jobs_placement_and_sealed_clocks(tmp_path: Path) -> None:
@@ -1816,8 +1917,9 @@ def test_reports_index_and_poll_show_the_last_served_build_without_source_reads(
         opened = built.replace("<td>Completed</td>", "<td>Open</td>")
         assert rows()["lab"] == opened
         file.write_text("raise ValueError('broken report')\n")
-        with pytest.raises(ValueError, match="broken report"):
+        with pytest.raises(LauncherError, match="ValueError: broken report") as failure:
             view.page(route, refresh=True)
+        assert failure.value.location == SourceLocation(file, 1)
         assert rows()["lab"] == opened
         file.write_text(COUNTED.replace("return Report()", "return Report(other_metrics=True)"))
         view.page(route, refresh=True)
@@ -1825,8 +1927,8 @@ def test_reports_index_and_poll_show_the_last_served_build_without_source_reads(
         assert "<td>Working tree</td>" in refreshed and refreshed.endswith("<td>3</td>")
 
 
-def _score_duel(match: Match, agents: list[object]) -> Tables:
-    return {"scores": play(match, agents)["plays"]}
+def _score_duel(match: Match) -> Tables:
+    return {"scores": play(match)["plays"]}
 
 
 def test_reports_headline_follows_the_eval_curve_with_or_without_training(tmp_path: Path) -> None:
@@ -2773,7 +2875,7 @@ def test_run_page_serves_the_selected_launchers_retained_console_and_stored_deta
 def test_evaluation_link_survives_partial_delivery_failed_read_and_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    jobs = [eval_job(name, None) for name in ("ladder", "gauntlet")]
+    jobs = [eval_job(name) for name in ("ladder", "gauntlet")]
     group = eval_group(*jobs)
     request = group_evaluations(
         [job.lower(ExperimentState(experiment="grouped")) for job in jobs], group.evaluations

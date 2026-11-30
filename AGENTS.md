@@ -130,12 +130,12 @@ while runtime validation expects JSON text. Keep `provisioner/providers/runpod/h
 `provisioner/providers/vast/instance.py`,
 `provisioner/providers/watchdog.py`,
 `provisioner/providers/http.py`, `provisioner/providers/bootstrap.py`,
-`provisioner/providers/package.py` and `environment.py`
+`provisioner/providers/package.py`, `environment.py` and `ssh_boot.py`
 standard-library-only: each rental guardian must start before
 client dependency installation. The client and each job use separate environments.
 `logging.py` and top-level `storage_timeout.py` are also in the standard-library
 bootstrap subset. New bootstrap imports must be present in both the guardian
-archive (`provisioner/providers/package.py`) and SSH's pre-install loader (`ssh.py`).
+archive (`provisioner/providers/package.py`) and SSH's pre-install loader (`ssh_boot.py`).
 Vast validates the total size of the create request's `env` field. Keep the
 guardian and signed URLs in one compressed environment. Exercise this path
 with session-token URLs, which can each approach 2 KB.
@@ -199,8 +199,9 @@ denied (`scripts/test_network.py`).
 Readability matters more now that code is cheap to write: optimise for the
 person reading it.
 
-**Names.** Prefer clarity over cleverness. Use one word per concept and use it
-everywhere. Every word in a path or name should be different from its
+**Names.** Use one name per concept. Before exporting a type, check
+`tests/test_public.py` for the same name used for a different concept.
+Every word in a path or name should be different from its
 neighbours and tell the reader something: `etude.launch.scheduler`, not
 `etude.launch.launcher`. Avoid words that say nothing, such as engine, service,
 contract, api, util or manager. Before choosing a name, an interface or a
@@ -221,9 +222,9 @@ module never loads the rest.
 model. Do not keep a second kind of record beside them.
 
 **Command line.** Use Typer. A command's one required input may be positional
-(`etude storage add NAME`); the rest are `--flag`s. Do not add conventions a
-person has to remember, such as a bare `--` or `name=value`. Keep output plain,
-because agents and logs read it.
+(`etude storage add NAME`). Use `--flag`s for the rest. Avoid a bare `--` or
+`name=value`. Keep output plain. Text and JSON diagnostics use the same file
+path, relative to the working directory for files beneath it and absolute elsewhere.
 
 **Python is the interface.** Work is described in Python, not in a config
 format. A command-line command is a thin way to call the same functions.
@@ -259,33 +260,36 @@ in bounded directory or mocked-bucket fixtures. A change to a path that reaches
 another machine comes with a counting test.
 
 Experiment declarations import `TrainingJob`, `EvalJob` and `ExperimentState`
-from `etude.jobs`, where they are defined. `etude.experiment` reads state; the
-worker startup path must not import either module. Resolve an authored callable's
-source through `inspect.unwrap` before locating its file: a decorator is
+from `etude.jobs`. Both job types may omit `max_hours` for direct local training
+or evaluation. Require it when validating either job for launch, queue, check or smoke.
+`etude.experiment` reads state; the worker startup path must not import either
+module. Resolve an authored callable's source through `inspect.unwrap` before
+locating its file: a decorator is
 implemented in its own library, while the wrapped function belongs to the
 author's module.
 
 Experiment files import sibling game and loading modules by their top-level
 names; the declaration reader adds the file's directory to the import path.
-Game functions are importable top-level functions, including fixtures: the game
-pool imports their defining module and cannot inherit a parent closure.
+Play functions are importable top-level functions, including fixtures. Eval
+workers import their defining module in a fresh interpreter.
 
-Eval vocabulary: `load(checkpoint)` returns a deterministic callable from a list
-of inputs to a list of outputs. `Agents` declares it and an optional game-side
-`build(player, leaves)`, whose return value belongs to the author and is never
-called by Etude. Sampling belongs in game code, seeded from `match.seed`. Player
-wrappers are frozen author records; checkpoint leaves share loading and batches.
-The shared agent process or each CPU game process holds checkpoint forwards;
-game processes build wrappers and play; say neither "server", "worker" nor "policy"
-for any of these ("policy" is reserved for policy keys).
-Etude sets the model-library thread environment before importing the checkpoint
-loading module. CPU game processes load through the same cache/eviction owner
-as shared GPU inference and report failures to the parent even when play catches them. Loaders must honor that inference budget when configuring
-their library; each game process keeps one thread.
-On visible NVIDIA hardware, active games fill the declared batch, bounded by
-pending matches and host memory. Probe hardware without importing the loader;
-code-only games keep CPU capacity and perform no GPU probe. Hardware capacity
-does not select the author's model device or promise GPU memory residency.
+In evaluation, `play(match)` returns one outcome. `play_batch(matches, emit)`
+emits each outcome with its match. Both are synchronous and run in persistent
+eval workers. Game code owns checkpoint loading, model caches, inference and
+sampling seeded from `match.seed`. Player wrappers are frozen author records
+decoded with `restore(player)`. Etude stages verified checkpoint paths and
+sets `ETUDE_EVAL_*`, private scratch and thread limits before any author
+imports. The `ETUDE_WORKER_*` prefix belongs to the launcher.
+
+The pool sizes lanes from pending matches and detected hardware, with host
+memory capping the hardware default. Probe without importing model libraries
+and skip probing for code-only work. Log the device, sizing reason, buckets
+and matches once per lane. A bucket shares its function, play mode, environment
+and checkpoint set. Each assignment has distinct match keys. The router plans
+which buckets to share once per lane and prefers warm checkpoints on eligible
+eval workers. The parent alone stores outcomes as they arrive. On a crash,
+keep emitted outcomes, make unfinished assignments retryable and release the
+crashed worker's buckets. See [Evaluation](docs/evaluation.md#workers-and-routing).
 
 Launcher vocabulary: Machine owns acquisition and provider facts; Rental owns
 only a paid window, keyed by its machine; RunAttempt is the allocation on any
@@ -298,8 +302,9 @@ The launcher database changes only through a new SQL file in
 `src/etude/launch/migrations/`, named for what it does and never numbered;
 `docs/dev/launcher.md` ("Writing a migration") shows one. It may change until it merges to main; afterwards it never changes
 (`scripts/check_migrations.py`). Explicit `database upgrade` advances the one
-operational `launcher.sqlite`; ordinary opens never migrate or select copies.
-Recovery snapshots are never scheduling inputs.
+operational `launcher.sqlite`. A write command may initialize an absent
+database. Reads never create one, and ordinary opens never migrate or select
+copies. Recovery snapshots are never scheduling inputs.
 Unmerged SQL runs only in explicit empty development fixtures. Expand before
 contracting; destructive changes export facts before commit and name their
 preceding expansion. Release metadata records reader floors, and packaged
@@ -311,6 +316,7 @@ columns must read sensibly when empty; journal records a previous release's
 worker writes must still decode, so new fields on them take defaults.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
-names. Keep the independent inventory in `tests/test_public.py` and authored
-examples consistent; implementation examples in Markdown carry
+names. When the public API changes, update its independent inventory in
+`tests/test_public.py` and its usage examples, including `release/UNRELEASED.md`.
+Implementation examples in Markdown carry
 `<!-- implementation-reference -->` immediately before their code block.

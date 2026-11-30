@@ -39,6 +39,7 @@ from etude.records import Record
 
 __all__ = (
     "Report",
+    "Include",
     "Score",
     "Matches",
     "Curve",
@@ -54,6 +55,14 @@ __all__ = (
     "Elapsed",
     "Attempts",
 )
+
+
+class Include(Record):
+    """Training runs and eval tournaments from another experiment to draw alongside this one."""
+
+    experiment: str
+    jobs: tuple[str, ...] = ()
+    tournaments: tuple[str, ...] = ()
 
 
 class Score(Record):
@@ -162,12 +171,11 @@ class Crosstable(Record):
 
 
 class Anchors(Record):
-    """Fixed players (code, or checkpoints with no `at`) against each other.
+    """Unplaced players (code, or checkpoints with no position) against each other.
 
-    Drawn once, not per job: each anchor's score against the others, and its
-    strength, the score over its matches that seat no placed checkpoint. A
-    curve against one anchor draws the others' scores against it as reference
-    lines.
+    The panel shows each anchor's score against the others and its strength
+    over matches that seat no placed checkpoint. A curve against one unplaced
+    opponent draws other unplaced players' scores against it as reference lines.
     """
 
     kind: Literal["anchors"] = "anchors"
@@ -268,6 +276,8 @@ class Report(Record):
     clock: str | None = None
     baseline: str | None = None
     labels: dict[str, str] = {}
+    include: tuple[Include, ...] = ()
+    displace_starts: bool = False
     other_metrics: bool = False
     perf: tuple[MetricPanel, ...] = PERF
     ml: tuple[MetricPanel, ...] = ML

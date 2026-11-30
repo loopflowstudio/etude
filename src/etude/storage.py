@@ -159,8 +159,15 @@ class DirectoryStorage:
         return sorted(self.versions(prefix))
 
     def versions(self, prefix: str) -> dict[str, str]:
-        """List file times and sizes. An unreadable subtree invalidates the listing."""
-        pending = [self._path(prefix) if prefix else self.root]
+        """List file times and sizes. An unreadable subtree invalidates the listing.
+
+        Like a bucket's, a prefix may end within a name (`exp@` lists `exp@0/`).
+        """
+        if prefix:
+            self._path(prefix)  # refuses keys outside the root
+        parent, _, start = prefix.rpartition("/")
+        top = self._path(parent) if parent else self.root
+        pending = [top]
         found: dict[str, str] = {}
         while pending:
             folder = pending.pop()
@@ -170,6 +177,8 @@ class DirectoryStorage:
                 continue  # Missing prefix or a directory removed during traversal.
             with entries:
                 for entry in entries:
+                    if folder == top and not entry.name.startswith(start):
+                        continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(folder / entry.name)
@@ -189,16 +198,50 @@ class DirectoryStorage:
         return found
 
 
+# Bucket answers that mean the caller's credentials, not the request, are wrong.
+_REFUSED_CREDENTIALS = frozenset(
+    ("AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "SignatureDoesNotMatch")
+)
+
+
+def _refused(reason: str) -> EtudeError:
+    return EtudeError(
+        "storage_credentials_refused",
+        401,
+        detail=reason,
+        fix="refresh the bucket credentials in this environment (AWS SSO: aws sso login)",
+    )
+
+
 def _storage_request[T](operation: Callable[[], T]) -> T:
     # Optional cloud dependency: local storage never loads botocore.
     from botocore.exceptions import (  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
+        ClientError,
         ConnectionError,
+        CredentialRetrievalError,
         HTTPClientError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        SSOError,
+        TokenRetrievalError,
     )
 
     try:
         return call(operation)
     except FileNotFoundError:
+        raise
+    except (
+        CredentialRetrievalError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        SSOError,
+        TokenRetrievalError,
+    ) as error:
+        raise _refused(type(error).__name__) from None
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code in _REFUSED_CREDENTIALS:
+            raise _refused(code) from None
         raise
     except (ConnectionError, HTTPClientError, OSError) as error:
         logging.getLogger(__name__).warning("storage request failed (%s)", type(error).__name__)
@@ -262,8 +305,9 @@ class S3Storage:
         client: Any = None,
         cache: Cache | None = None,
         provider: Literal["s3", "r2"] = "s3",
+        region: str | None = None,
     ) -> None:
-        self.client = client or _client(provider)
+        self.client = client or _client(provider, region=region)
         self.bucket, self.provider = bucket, provider
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
         self.name = f"{provider}-{bucket}-{self.prefix.strip('/').replace('/', '-')}".rstrip("-")
@@ -603,7 +647,7 @@ class _Object:
             raise
 
 
-def _client(provider: Literal["s3", "r2"]) -> Any:
+def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
     try:
         # This cloud entry point loads its SDK; local tracking does not need it.
         import boto3  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
@@ -611,11 +655,13 @@ def _client(provider: Literal["s3", "r2"]) -> Any:
         from botocore.session import get_session  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
         from botocore.utils import parse_timestamp  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
     except ImportError:
-        raise EtudeError(f"{provider}_requires_boto3", 422) from None
+        raise EtudeError(
+            f"{provider}_requires_boto3", 422, fix="uv add 'etude-sdk[eval,s3]'"
+        ) from None
     timeout = socket_timeout()
     config = Config(connect_timeout=timeout, read_timeout=timeout, max_pool_connections=64)
     if provider == "s3":
-        return boto3.client("s3", config=config)
+        return _storage_request(lambda: boto3.client("s3", config=config, region_name=region))
     try:
         account, access, secret = (
             os.environ[name]
@@ -699,7 +745,7 @@ def run_directory(directory: Path | str | None, experiment: str, run: str) -> tu
     return base, root
 
 
-def storage_from_uri(uri: str | Path) -> Storage:
+def storage_from_uri(uri: str | Path, *, region: str | None = None) -> Storage:
     """`s3://bucket/prefix` or `r2://bucket/prefix` is a bucket; anything else is a directory.
 
     A directory may be a path or the `file://` URI that `DirectoryStorage.uri` prints.
@@ -709,7 +755,7 @@ def storage_from_uri(uri: str | Path) -> Storage:
     for provider in providers:
         if text.startswith(f"{provider}://"):
             bucket, _, prefix = text.removeprefix(f"{provider}://").partition("/")
-            return S3Storage(bucket, prefix, provider=provider)
+            return S3Storage(bucket, prefix, provider=provider, region=region)
     if text.startswith("file://"):
         parsed = urlsplit(text)
         if parsed.netloc not in ("", "localhost"):

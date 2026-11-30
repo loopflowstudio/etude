@@ -37,6 +37,7 @@ def observe(
     *,
     keys: Sequence[str] | None = None,
     declarations: Sequence[LocatedRun] | None = None,
+    retained: tuple[Standing, ...] | None = None,
 ) -> jobs.ExperimentState:
     """The experiment's training runs under a directory or bucket and their stored checkpoints.
 
@@ -47,8 +48,13 @@ def observe(
     return state_of(
         read_all(source, experiment, metrics=frozenset(), keys=keys, declarations=declarations),
         experiment,
-        retained=client.standing(experiment),
+        retained=client.standing(experiment) if retained is None else retained,
     )
+
+
+def stored_state(listing: RunListing, experiment: str) -> jobs.ExperimentState:
+    """Read training records for an offline check, excluding launcher standings."""
+    return state_of(read_all(listing, experiment, metrics=frozenset()), experiment, retained=())
 
 
 def read_tournament_lines(
@@ -57,16 +63,17 @@ def read_tournament_lines(
     tournaments: Iterable[Tournament | TournamentRun],
     *,
     stored: Callable[[str], RunListing] | None = None,
+    include_standing: bool = True,
 ) -> tuple[Line, ...]:
     """Read the lines reachable by these tournaments, sharing one source discovery."""
     found = list(state.lines)
     for name in sorted(find_line_experiments(tournaments) - {state.experiment}):
-        external = (
+        outside = (
             state_of(read_all(stored(name), name, metrics=frozenset()), name, retained=())
             if stored
-            else observe(listing, name)
+            else (observe(listing, name) if include_standing else stored_state(listing, name))
         )
-        found.extend(line.seen_from(state.experiment) for line in external.lines)
+        found.extend(line.seen_from(state.experiment) for line in outside.lines)
     return tuple(found)
 
 

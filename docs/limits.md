@@ -12,8 +12,10 @@ failure recovery requires.
   delivered save. Etude cannot recover files that never left a destroyed disk.
 - A spot machine can be taken back at any moment and gives no time to save.
   Each loss is retried without counting toward `max_attempts`; only the run's
-  hours and dollars end a spot run that never reaches a save. Etude does not
-  fall back from spot to the standard price or to another provider.
+  hours and dollars end a spot run that never reaches a save. `etude run --gpu`
+  picks the cheapest rentable provider once before renting; Etude does not fall
+  back from spot to the standard price or fail over to another provider after a
+  create refusal or spot loss.
 - Successful matches are reused by identity within one experiment and
   environment. A game/API call can execute again after process loss before
   its result was retained. External side effects need your own idempotency;
@@ -21,14 +23,28 @@ failure recovery requires.
 - Code and environment source versions are provenance. Change identifying
   config or names when new behavior should be a new scientific condition.
   Keep published checkpoint contents fixed under their keys.
-- Game functions and wrapper records must be importable top-level definitions.
-  Games run in spawned processes. CPU games use one model-library thread;
-  GPU inference batches through a shared process. Your loader must honor
-  the thread environment and choose its device. A batch allowance does not
-  guarantee GPU memory residency.
-- A match must return rows to count as done. Caught forward failures still
-  propagate to retention. Ordinary game failures need `--retry-failed`;
-  transient infrastructure failures can retry automatically.
+- Eval functions (`play`, `play_batch`) and player wrapper records must be
+  importable top-level definitions. Matches run in persistent spawned eval
+  workers; module state persists across batches and tournaments within a lane
+  until the worker exits or is recycled after a batch failure. Your code owns
+  model loading, device placement, accelerator memory residency and batching.
+  Etude sizes default worker counts from hardware, CPUs and host RAM (80%
+  budget, 2 GiB plus checkpoint bytes per checkpoint worker), not GPU memory;
+  override with `workers=N` or `ETUDE_EVAL_WORKERS` when a model needs fewer or
+  more workers. Setting `workers=N` on one `EvalJob` keeps it out of the
+  machine-wide group of jobs that leave `workers=None`.
+- A match must return rows to count as done. In `play`, an ordinary exception
+  fails that match; in `play_batch`, call `emit(match, error)` to fail one
+  match while finishing the batch. An uncaught exception escaping `play_batch`,
+  returning with un-emitted matches, or passing an unknown or duplicate match
+  to `emit` fails the un-emitted matches in that batch and recycles the worker;
+  later waves of the bucket still run. If a worker crashes (OOM kill,
+  segfault, unexpected exit), already-emitted matches stay stored and only
+  un-emitted matches in its batch are recorded as retryable (`retry=True`).
+  Ordinary game failures need `--retry-failed`. Raising or emitting
+  `RetryRequested` interrupts the group and leaves unfinished matches eligible
+  for automatic retry. Tournaments that already finished or failed keep their
+  status.
 - Logs, status and `etude view` show retained evidence, not live remote probes.
   Reads show freshness. Only explicit waits collect remote facts; expiry of a
   wait does not prove remote work was cancelled.
@@ -55,8 +71,19 @@ failure recovery requires.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2
   bucket) pays AWS for that transfer, outside the quote.
+  An experiment spending limit (`etude limit set`) bounds paid runs under that
+  label within one launcher database (this computer, or clients sharing one
+  `etude server`). Owned-pool launches add no commitment. Unlabelled runs,
+  idle time on hand-rented machines (`etude rent`), and runs in other databases
+  fall outside the limit. A limit spanning separate launcher databases, or one
+  an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). Queues require a scheduling loop to keep advancing.
+  on S3). Queues and detached or interrupted `etude run` invocations require a
+  scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
+  advancing; otherwise a rented machine runs to its deadline guardian.
+- `etude launch` targeting an on-demand renews its five-minute reservation
+  before each source archive upload. If one upload outlasts the lease, the
+  launch fails before renting, even for a label with no spending limit.
 - `availability` and `--quote` report a provider's stock signal, not a
   reservation. A provider can call hardware `rentable now` and refuse the
   create seconds later; the launch then fails with the provider's reason and

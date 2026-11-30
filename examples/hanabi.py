@@ -7,19 +7,19 @@ See docs/hanabi.md. The SDK and its offline tests never import OpenSpiel.
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 import pyspiel
 import torch
 from pydantic import BaseModel, Field
 
-from etude.checkpoints import CheckpointRef
-from etude.eval.agents import Forward
 from etude.eval.match import environment
 from etude.eval.records import Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
 from etude.eval.result import Tables
-from etude.jobs import Agents, EvalJob, ExperimentState
+from etude.jobs import EvalJob, ExperimentState
 from etude.train.tracking import track
 
 
@@ -66,7 +66,7 @@ def _policy(game: pyspiel.Game) -> torch.nn.Linear:
 
 def _episode(
     game: pyspiel.Game,
-    policies: Sequence[Callable[[torch.Tensor], torch.Tensor] | None],
+    policies: Sequence[torch.nn.Linear | None],
     *,
     seed: int,
     learn: bool = False,
@@ -167,41 +167,24 @@ def arena(config: ArenaConfig) -> Benchmark:
     )
 
 
-def load(checkpoint: CheckpointRef) -> Forward:
-    torch.set_num_threads(1)
+@lru_cache(maxsize=4)
+def _load(path: Path) -> torch.nn.Linear:
     policy = _policy(_game())
-    policy.load_state_dict(
-        torch.load(checkpoint.path / "policy.pt", map_location="cpu", weights_only=True)
-    )
+    policy.load_state_dict(torch.load(path / "policy.pt", map_location="cpu", weights_only=True))
     policy.eval()
-
-    def forward(inputs: list[object]) -> list[object]:
-        with torch.no_grad():
-            return list(policy(torch.tensor(inputs, dtype=torch.float32)).tolist())
-
-    return forward
+    return policy
 
 
-def build(player: object, leaves: Mapping[str, Forward]) -> Forward | None:
-    if isinstance(player, Code):
-        return None  # The game owns its random teammate.
-    if isinstance(player, CheckpointPlayer):
-        return leaves[player.checkpoint.key]
-    raise TypeError(f"unknown player {type(player).__name__}")
-
-
-class Policy:
-    def __init__(self, forward: Forward) -> None:
-        self.forward = forward
-
-    def __call__(self, observation: torch.Tensor) -> torch.Tensor:
-        return torch.tensor(self.forward([observation.tolist()])[0])
-
-
-def play(match: Match, agents: Sequence[Forward | None]) -> Tables:
-    torch.set_num_threads(1)
+def play(match: Match) -> Tables:
     game = _game()
-    policies = [Policy(agent) if agent is not None else None for agent in agents]
+    policies: list[torch.nn.Linear | None] = []
+    for player in match.players:
+        if isinstance(player, CheckpointPlayer):
+            policies.append(_load(player.checkpoint.path))
+        elif isinstance(player, Code) and player.name == "random":
+            policies.append(None)
+        else:
+            raise ValueError(f"unsupported player {player.name}")
     with torch.no_grad():
         episode = _episode(game, policies, seed=match.seed)
     return {"teams": [{"group": "all", "score": episode.score, "transitions": episode.transitions}]}
@@ -214,7 +197,6 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
     return EvalJob(
         tournament=arena(ArenaConfig()),
         play=play,
-        agents=Agents(load=load, build=build),
         checkpoints=checkpoints,
         max_hours=0.01,
     )

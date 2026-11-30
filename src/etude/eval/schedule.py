@@ -1,23 +1,17 @@
-"""The order an eval run plays its matches in, so consecutive matches reuse checkpoints.
+"""Checkpoint locality for tournament ordering and parallel lanes.
 
-A match seats checkpoints, by their `CheckpointId` (`checkpoints`); code
-players need none. An author's inference runtime, such as Manabot's
-`PolicyStore`, keeps the checkpoints used most recently loaded and evicts the
-least recently used. `ordered` yields matches in the order `evaluate` plays
-them: next, the match that loads the fewest checkpoints not yet used, then the
-one reusing the most, then the one whose checkpoints were used most recently.
-That ranking by recency (stack distance) suits a runtime of any size, so Etude
-models no byte allowance and counts no loads: the runtime owns those.
-
-Ties keep the caller's order, so a queue of code players plays as given. The
-order changes no result: a match's games come from its key and seed.
+`ordered` finds a sequential order for a tournament. `Router` uses the same
+stack-distance cost and tracks which batches peers hold. Match keys and seeds
+stand on their own schedule, regardless of where or when the matches play.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 
+from etude.call import Function
 from etude.checkpoints import CheckpointId
 from etude.eval.records import Match, player_checkpoints
 
@@ -33,7 +27,7 @@ def _find_checkpoints(match: Match) -> list[CheckpointId]:
 
 
 def ordered(matches: Sequence[Match]) -> Iterator[Match]:
-    """The matches in the order `evaluate` plays them, one as each worker frees up.
+    """Order matches so consecutive matches are likely to reuse checkpoints.
 
     Each match counts as using its checkpoints once it is yielded. A caller
     cutting its own batches should cut contiguous runs of this order.
@@ -46,21 +40,217 @@ def ordered(matches: Sequence[Match]) -> Iterator[Match]:
     used: dict[CheckpointId, None] = {}
     while groups:
         # How many checkpoints were used since each one: its stack distance.
-        since = {key: len(used) - 1 - at for at, key in enumerate(used)}
+        since = _distances(used)
 
         def cost(group: frozenset[CheckpointId]) -> tuple[int, ...]:
-            warm = [since[key] for key in group if key in since]
-            first = groups[group][0][0]
-            return (len(group) - len(warm), -len(warm), max(warm, default=0), first)
+            cold, warm, distance = _affinity(group, since)
+            return (len(cold), warm, distance, groups[group][0][0])
 
         group = min(groups, key=cost)
         waiting = groups[group]
         _, match = waiting.popleft()
         if not waiting:
             del groups[group]
-        # Seat order, not the `checkpoints` set, whose iteration follows string
-        # hashing: every process, and so every share of a hold, sees one order.
-        for key in _find_checkpoints(match):
-            used.pop(key, None)
-            used[key] = None
+        # Seat order gives checkpoint recency the same tie break in every process.
+        _remember(used, _find_checkpoints(match))
         yield match
+
+
+def _distances(used: dict[CheckpointId, None]) -> dict[CheckpointId, int]:
+    return {key: len(used) - 1 - at for at, key in enumerate(used)}
+
+
+def _affinity(
+    keys: frozenset[CheckpointId], since: dict[CheckpointId, int]
+) -> tuple[frozenset[CheckpointId], int, int]:
+    warm = [since[key] for key in keys if key in since]
+    return keys.difference(since), -len(warm), max(warm, default=0)
+
+
+def _remember(used: dict[CheckpointId, None], keys: Iterable[CheckpointId]) -> None:
+    for key in keys:
+        used.pop(key, None)
+        used[key] = None
+
+
+@dataclass(frozen=True)
+class Scheduled:
+    """One scheduled match. Tournament indices are local to the group."""
+
+    tournament: int
+    match: Match
+
+
+@dataclass(frozen=True)
+class BucketKey:
+    play: Function
+    batch: bool
+    environment: str
+    checkpoints: frozenset[CheckpointId]
+
+    def __str__(self) -> str:
+        seats = ", ".join(sorted(self.checkpoints)) if self.checkpoints else "code only"
+        return f"{self.play} ({seats})"
+
+
+@dataclass
+class Bucket:
+    key: BucketKey
+    matches: deque[Scheduled]
+    checkpoint_bytes: int = 0
+    shared: bool = False
+    wave: int = 1
+    owner: int | None = None
+
+
+def bucket_matches(
+    matches: Iterable[tuple[Function, bool, str, Scheduled]],
+) -> tuple[Bucket, ...]:
+    """Group homogeneous matches in first-seen order and measure their checkpoint footprint."""
+    buckets: dict[BucketKey, Bucket] = {}
+    for play, batch, environment, scheduled in matches:
+        sizes: dict[CheckpointId, int] = {}
+        for player in scheduled.match.players:
+            for ref in player_checkpoints(player):
+                sizes[ref.key] = max(sizes.get(ref.key, 0), ref.artifact.size_bytes or 0)
+        key = BucketKey(play, batch, environment, frozenset(sizes))
+        if key not in buckets:
+            buckets[key] = Bucket(key, deque())
+        bucket = buckets[key]
+        bucket.matches.append(scheduled)
+        bucket.checkpoint_bytes = max(bucket.checkpoint_bytes, sum(sizes.values()))
+    return tuple(buckets.values())
+
+
+@dataclass(frozen=True)
+class Batch:
+    key: BucketKey
+    matches: tuple[Scheduled, ...]
+
+
+@dataclass
+class _Seat:
+    used: dict[CheckpointId, None] = field(default_factory=dict)
+    last: BucketKey | None = None
+    active: Batch | None = None
+
+
+_WAVE = 64
+
+
+class Router:
+    """Plan a lane once, then route eligible buckets by checkpoint locality.
+
+    Owned buckets stay with their first taker until it exits. The router keeps
+    each active batch until completion. The pool tracks its outstanding replies.
+    """
+
+    def __init__(self, buckets: Sequence[Bucket], workers: int) -> None:
+        self._buckets = {bucket.key: bucket for bucket in buckets}
+        self._seats = [_Seat() for _ in range(workers)]
+        fair = self._share(self.pending, workers)
+        for bucket in buckets:
+            count = len(bucket.matches)
+            bucket.shared = (
+                not bucket.key.checkpoints or len(buckets) < workers or count > fair + _WAVE
+            )
+            if bucket.key.batch:
+                share = count
+                if bucket.shared:
+                    share = self._share(count, workers) if len(buckets) < workers else fair
+                bucket.wave = min(share, _WAVE)
+
+    @staticmethod
+    def _share(total: int, workers: int) -> int:
+        return (total + workers - 1) // workers
+
+    @property
+    def pending(self) -> int:
+        return sum(len(bucket.matches) for bucket in self._buckets.values())
+
+    @property
+    def buckets(self) -> int:
+        return len(self._buckets)
+
+    @property
+    def tournaments(self) -> list[int]:
+        return sorted(
+            {item.tournament for bucket in self._buckets.values() for item in bucket.matches}
+        )
+
+    def active(self, worker: int) -> Batch | None:
+        return self._seats[worker].active
+
+    def take(self, worker: int) -> Batch | None:
+        seat = self._seats[worker]
+        if seat.active is not None:
+            return None
+        since = _distances(seat.used)
+        peers = [peer for index, peer in enumerate(self._seats) if index != worker]
+        peer_active = {peer.active.key for peer in peers if peer.active is not None}
+        peer_last = {peer.last for peer in peers if peer.last is not None}
+        peer_held = {
+            checkpoint for key in peer_active | peer_last for checkpoint in key.checkpoints
+        }
+
+        def cost(bucket: Bucket) -> tuple[int, bool, int, int, int]:
+            cold, warm, distance = _affinity(bucket.key.checkpoints, since)
+            return (len(cold), bucket.key in peer_active, len(cold & peer_held), warm, distance)
+
+        # Dict order breaks ties by the first match that formed the bucket.
+        eligible = (
+            bucket
+            for bucket in self._buckets.values()
+            if bucket.shared or bucket.owner in (None, worker)
+        )
+        bucket = min(eligible, key=cost, default=None)
+        if bucket is None:
+            return None
+        if not bucket.shared:
+            bucket.owner = worker
+        assigned: list[Scheduled] = []
+        deferred: deque[Scheduled] = deque()
+        seen: set[str] = set()
+        while bucket.matches and len(assigned) < bucket.wave:
+            item = bucket.matches.popleft()
+            key = item.match.key
+            if key in seen:
+                deferred.append(item)
+            else:
+                seen.add(key)
+                assigned.append(item)
+        bucket.matches.extendleft(reversed(deferred))
+        if not bucket.matches:
+            del self._buckets[bucket.key]
+        seat.active = Batch(bucket.key, tuple(assigned))
+        return seat.active
+
+    def finish(self, worker: int, *, startup_failed: bool = False) -> None:
+        seat = self._seats[worker]
+        batch, seat.active = seat.active, None
+        assert batch is not None
+        if not startup_failed:
+            # The last match touches every checkpoint in the homogeneous batch.
+            _remember(seat.used, _find_checkpoints(batch.matches[-1].match))
+            seat.last = batch.key
+
+    def release(self, worker: int) -> None:
+        self._seats[worker] = _Seat()
+        for bucket in self._buckets.values():
+            if bucket.owner == worker:
+                bucket.owner = None
+
+    def abort(self, tournament: int) -> None:
+        for key, bucket in list(self._buckets.items()):
+            bucket.matches = deque(item for item in bucket.matches if item.tournament != tournament)
+            if not bucket.matches:
+                del self._buckets[key]
+
+    def drop(self, play: Function) -> Iterator[Scheduled]:
+        for key in tuple(self._buckets):
+            if key.play == play:
+                yield from self._buckets.pop(key).matches
+
+    def drain(self) -> Iterator[Scheduled]:
+        for key in tuple(self._buckets):
+            yield from self._buckets.pop(key).matches

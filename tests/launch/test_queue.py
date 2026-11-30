@@ -13,14 +13,14 @@ from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.launch.client import launch, queue, wait
 from etude.launch.database import launcher_file, upgrade
-from etude.launch.errors import LaunchError
-from etude.launch.provisioner.machines import Refused
+from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet, Work
 from etude.observations import ViewGrantTarget
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
+from etude.storage import DirectoryStorage
 from etude.train.records import ParentRun
 from etude.view_link import advertise
 from tests.experiments import authored
@@ -110,10 +110,6 @@ def test_cli_queue_records_the_choice(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
@@ -132,6 +128,8 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
                 str(path),
                 "--rent",
                 "l4",
+                "--source",
+                str(tmp_path / "track"),
             ]
         )
         == 0
@@ -224,40 +222,61 @@ def test_launch_cannot_count_one_machine_twice(tmp_path: Path) -> None:
     assert b.service.creates == 1
 
 
+@pytest.mark.parametrize("named_source", [False, True], ids=["path", "named-bucket"])
 def test_cli_continue_waits_without_capacity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    named_source: bool,
 ) -> None:
     b = bench(tmp_path)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
     (parent,) = b.scheduler.launch(
-        Job(command="train", max_hours=1, max_usd=Decimal(1), until=Until.parse("steps=3")),
+        Job(
+            command="train",
+            experiment="capacity",
+            max_hours=1,
+            max_usd=Decimal(1),
+            until=Until.parse("steps=3"),
+        ),
         rent="l4",
     )
     b.run(601)
     # What the parent's job recorded, as tracking keeps it in its runs directory.
     weights = tmp_path / "weights.pt"
     weights.write_bytes(b"weights")
+    parent_name = parent.rsplit("/", 1)[-1]
     tracked = open_run(
         experiment="capacity",
         clocks=[Clock(name="steps", kind="step", meaning="steps")],
-        run=parent,
+        run=parent_name,
         directory=tmp_path,
     )
     tracked.checkpoint(weights, steps=3)
     tracked.finish()
     b.scheduler.set_ondemand_max("l4", 0)
-    argv = ["continue", "--run", parent, "--until", "steps=7", "--source", str(tmp_path)]
+    source = str(tmp_path)
+    if named_source:
+        monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        stores = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path)}
+        monkeypatch.setattr(
+            "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
+        )
+        source = "test"
+    argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
     with advertise("http://127.0.0.1:8765"):
         monkeypatch.setenv("ETUDE_SERVER_LOCAL", "1")  # The receiving end of a forwarded command.
+        b.scheduler.set_limit("capacity", Decimal(1))
+        assert main(argv) == 1
+        assert "limited to $1.00" in capsys.readouterr().err
+        assert [run.id for run in b.store.runs()] == [parent]
+        b.scheduler.set_limit("capacity", Decimal(2))
         assert main(argv) == 0
     output = capsys.readouterr().out
     assert "view:" not in output
@@ -266,7 +285,7 @@ def test_cli_continue_waits_without_capacity(
     (given,) = record.launch.spec.environment
     handed = ParentRun.model_validate_json(given.value)
     assert handed.checkpoint is not None
-    assert (handed.parent.source_id, authored(handed.checkpoint.at)) == (parent, {"steps": 3})
+    assert (handed.parent.source_id, authored(handed.checkpoint.at)) == (parent_name, {"steps": 3})
     assert str(record.launch.spec.until) == "steps=7" and record.launch.autorun
     assert b.scheduler.read(child).phase == "queued"
 
@@ -295,7 +314,7 @@ def test_queue_never_calls_provider(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("lost_reply", [False, True])
-def test_partial_launch_cleans_up_without_executable_work(
+def test_partial_launch_distinguishes_refusal_from_unknown_create(
     tmp_path: Path,
     lost_reply: bool,
 ) -> None:
@@ -316,12 +335,22 @@ def test_partial_launch_cleans_up_without_executable_work(
         return create(packet, view_grants)
 
     b.service.create = second_fails  # type: ignore[method-assign]
-    ids = b.scheduler.launch(job().runs(1, 2), rent="l4")
-    assert b.scheduler.read(ids[0]).machine is not None
-    assert b.scheduler.read(ids[1]).phase == "queued"
-    assert b.store.sessions()[0].ended_at is None
+    runs = job().runs(1, 2)
+    if lost_reply:
+        with pytest.raises(LaunchError, match="create reply unknown"):
+            b.scheduler.launch(runs, rent="l4")
+        assert not b.store.runs()
+        confirmed, unknown = b.store.sessions()
+        assert confirmed.ended_at is not None
+        assert unknown.ended_at is None and unknown.refused_at is None
+        assert all(not session.work() for session in b.service.sessions.values())
+    else:
+        first, second = b.scheduler.launch(runs, rent="l4")
+        assert b.scheduler.read(first).machine is not None
+        assert b.scheduler.read(first).phase in {"setting_up", "running"}
+        assert b.scheduler.read(second).phase == "queued"
+        assert b.store.sessions()[0].ended_at is None
     assert calls == 2
-    assert b.scheduler.read(ids[0]).phase in {"setting_up", "running"}
 
 
 def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path) -> None:
@@ -393,12 +422,18 @@ def test_launch_confirms_first_wave_before_delivering_any_work(tmp_path: Path) -
     b = bench(tmp_path, max_machines=2)
     add = b.service.add
 
-    def delivered(session_id: str, work: Work, view_grant: ViewGrantTarget | None = None) -> None:
+    def delivered(
+        session_id: str,
+        work: Work,
+        view_grant: ViewGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         assert len(b.store.runs()) == 3
         assert b.service.creates == 2
         assert all(session.provider_id is not None for session in b.store.sessions())
         assert all(not held.packet.work for held in b.service.sessions.values())
-        add(session_id, work, view_grant)
+        add(session_id, work, view_grant, finish=finish)
 
     b.service.add = delivered  # type: ignore[method-assign]
     first, second, later = b.scheduler.launch(
@@ -416,10 +451,6 @@ def test_machines_lists_rented_windows_and_terminate_takes_the_machine_name(
     b = bench(tmp_path)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )

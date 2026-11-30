@@ -11,8 +11,10 @@ import io
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -20,6 +22,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import FrameType
 from typing import IO
 
 from etude.cache import Cache
@@ -54,7 +57,6 @@ from etude.launch.schemas import (
     Fetch,
     Finished,
     Inbox,
-    ReadLink,
     Work,
     WorkerLog,
     attempt_log,
@@ -74,7 +76,7 @@ from etude.launch.storage.s3 import (
     read_version,
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
-from etude.launch.worker.attempts import input_path, seed_out
+from etude.launch.worker.attempts import input_path, remove_tree, seed_out
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.storage_timeout import StorageUnavailable
 
@@ -309,10 +311,12 @@ class Courier:
             finally:
                 self._carry_usage()
 
-    def restore(self, links: dict[str, ReadLink], works: Sequence[Work]) -> None:
+    def restore(self, links: dict[str, str], works: Sequence[Work]) -> None:
         """Put back what storage holds of a resumed run's folder, before its job starts.
 
-        `links` name objects and lengths by RUN/KEY. Keep existing immutable
+        `links` are read links by RUN/KEY. A mutable out file may be newer
+        than its listing, as when a replaced machine flushed it on its way
+        out; its current bytes are restored. Keep existing immutable
         records, replace out files, and verify the latest copied checkpoint.
         A run whose latest attempt ran here keeps its folder, which is newer
         than storage, unless the folder is gone. What is restored counts as
@@ -320,7 +324,7 @@ class Courier:
         taken (`etude.carriage.taken`).
         """
         held = {w.run for w in works if w.here and (self._track_root / w.run).is_dir()}
-        by_run: dict[str, dict[str, ReadLink]] = {}
+        by_run: dict[str, dict[str, str]] = {}
         # Run addresses may themselves contain slashes; the assigned work owns
         # the boundary, including when compact and nested runs share a prefix.
         runs = sorted({work.run for work in works}, key=len, reverse=True)
@@ -339,17 +343,16 @@ class Courier:
             finally:
                 self._carry_usage()
 
-    def _restore(self, run: str, listed: dict[str, ReadLink]) -> None:
+    def _restore(self, run: str, listed: dict[str, str]) -> None:
         folder = self._track_root / run
         # Every checkpoint name storage holds stays taken, restored or not.
         note_stored(folder, [checkpoint_file_name(key) for key in listed if checkpoint_file(key)])
-        found = recovery(listed, lambda key: read(listed[key].url, self._send))
+        found = recovery(listed, lambda key: read(listed[key], self._send))
         membership, pointers = found.membership, found.pointers
         keys = {key: listed[key] for key in found.keys}
         reconcile_out(folder, keys)
         recorded: dict[str, RecordedFile] | None = None
         for key in sorted(keys, key=lambda key: (key == "outcome.json", key)):
-            link = keys[key]
             if not within(key):
                 raise StorageUnavailable("restore path is outside the run")
             target = folder / key
@@ -364,9 +367,9 @@ class Courier:
                 recorded = recorded_files(folder)
             named = None if recorded is None else recorded.get(key)
             with attribute(run=run, purpose="checkpoint" if named is not None else "report"):
-                body = pointers[key] if key in pointers else read(link.url, self._send)
-            if body is None or len(body) != link.size_bytes:
-                raise StorageUnavailable(f"restored file {key} is missing or has changed length")
+                body = pointers[key] if key in pointers else read(keys[key], self._send)
+            if body is None:
+                raise StorageUnavailable(f"restored file {key} is missing")
             # Reuse the received bytes for verification and the sent marker;
             # restoring a large out file needs no second read from disk.
             digest = (
@@ -393,9 +396,7 @@ class Courier:
             return
         with attribute(run=run, purpose="checkpoint"):
             download(
-                Download(
-                    url=keys[wanted.key].url, sha256=wanted.sha256, size_bytes=wanted.size_bytes
-                ),
+                Download(url=keys[wanted.key], sha256=wanted.sha256, size_bytes=wanted.size_bytes),
                 folder / wanted.key,
                 send=self._send,
             )
@@ -512,6 +513,8 @@ class Courier:
         return OutFile(key=key, sha256=digest, size_bytes=size)
 
     def _put_outputs(self, outputs: Path, run: str, attempt: str) -> None:
+        if not outputs.is_dir():
+            return
         paths = iter(
             sorted(
                 p
@@ -708,7 +711,10 @@ class Courier:
 
     def _carry_attempt(self, home: Path, final: bool) -> None:
         """Publish how an attempt ended, then its files, then its completion record."""
-        run, attempt = (home / "run").read_text(), home.name
+        attempt = home.name
+        if attempt in self._delivered:
+            return
+        run = (home / "run").read_text()
         done = (home / "finished.json").exists()
         claim, outputs = home / "claim", home / "outputs"
         entry = Finished.model_validate_json((home / "finished.json").read_text()) if done else None
@@ -719,9 +725,9 @@ class Courier:
             exited=entry,
             log_ends=None if carried is None else carried.ends,
         )
-        if done and attempt not in self._delivered:
+        if done:
             # Before any file: what fails below must not hide how the job ended.
-            self._note(home, run, attempt, record)
+            self._note(run, attempt, record)
         self._track(run, done or final)
         if (home / "log").exists():
             log = self._logs.setdefault(attempt, _Log(time.monotonic()))
@@ -731,18 +737,26 @@ class Courier:
         if done:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
-        self._note(home, run, attempt, record)
+        self._note(run, attempt, record)
         if done:
             self._delivered.add(attempt)
+            remove_tree(outputs)
 
-    def _note(self, home: Path, run: str, attempt: str, record: AttemptRecord) -> None:
-        """Store the attempt's record, when it changed."""
-        note = home / "record.json"
-        content = record.model_dump_json()
-        if not note.exists() or note.read_text() != content:
-            write(note, content)
+    def clean_session(self) -> None:
+        """Remove session payloads after confirmed final delivery, keeping small control files."""
+        for name in ("sources", "inputs", "attempts"):
+            remove_tree(self._home / name)
+
+    def _note(self, run: str, attempt: str, record: AttemptRecord) -> None:
+        """Publish changes even when the exit and delivery records have the same size."""
+        key = f"attempts/{attempt}.json"
+        body = record.model_dump_json().encode()
+        digest = hashlib.sha256(body).hexdigest()
+        if self._sent.get((run, key)) == digest:
+            return
         with attribute(purpose="control"):
-            self._put(note, run, f"attempts/{attempt}.json")
+            self._runs[run].write_bytes(key, body)
+        self._sent[run, key] = digest
 
     def _seal_pieces(self, path: Path, folder: _Folder, name: str, log: _Log) -> None:
         """Store what was written to `path` since the last piece, as new pieces of `name`.
@@ -777,7 +791,15 @@ def _serve(
     deadline: float | None = None
     delivery_seconds: float | None = None
     rental_deadline: datetime | None = None
+    # Until start intent is published nothing has run, so an owned host's `end`
+    # may stop setup at once; its log is still published below. Only the main
+    # thread can install process signal handlers.
+    owned_setup = bool(os.environ.get("ETUDE_STARTUP_CANCEL")) and (
+        threading.current_thread() is threading.main_thread()
+    )
     try:
+        if owned_setup:
+            signal.signal(signal.SIGTERM, _abort_setup)
         if until := os.environ.get("ETUDE_DEADLINE"):
             rental_deadline = datetime.fromisoformat(until)
             deadline = time.monotonic() + (rental_deadline - _now()).total_seconds()
@@ -831,6 +853,10 @@ def _serve(
         # Persist start intent before user code can run. A lost write reply must not
         # leave running code with no durable evidence that it might have started.
         startup_timeout()
+        # From start intent until `pid` names the worker, a stop must wait for
+        # that pid: ending here could leave a worker no journal can see.
+        if owned_setup:
+            signal.signal(signal.SIGTERM, _hold_setup)
         write_log("receipt upload", "publishing start intent")
         with limit_time(startup_timeout()):
             courier._out.write_bytes("receipt", str(os.getpid()).encode())
@@ -847,6 +873,8 @@ def _serve(
                 stderr=subprocess.STDOUT,
             )
         write(home / "pid", str(process.pid))
+        if owned_setup:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
         while process.poll() is None:
             for step in (courier.bring_in, courier.carry_out):
                 try:
@@ -862,6 +890,8 @@ def _serve(
         _diagnose("worker", error)
         raise
     finally:
+        if owned_setup and process is None:
+            signal.signal(signal.SIGTERM, _hold_setup)
         original_error = sys.exception()
         left = _allowance(deadline, delivery_seconds)
         collected, failure = False, None
@@ -886,26 +916,48 @@ def _serve(
         try:
             if courier is not None:
                 ended = collected and process is not None  # a session ran, and its output is in
-                _deliver(courier, sleep, every, left, closed=collected, ended=ended)
+                if (
+                    _deliver(courier, sleep, every, left, closed=collected, ended=ended)
+                    and collected
+                ):
+                    courier.clean_session()
             elif log_url:
                 publish(worker_log, log_url)  # no grant was read: the log goes whole, by its link
         except Exception as error:
             _diagnose("final delivery", error)
             failure = failure or error
+        finally:
+            if owned_setup:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if failure is not None and original_error is None:
             raise failure
 
 
+def _abort_setup(signum: int, frame: FrameType | None) -> None:
+    signal.signal(signal.SIGTERM, _hold_setup)  # end may signal again during final delivery
+    raise SystemExit(128 + signum)
+
+
+def _hold_setup(signum: int, frame: FrameType | None) -> None:
+    """Defer stops while assigning a worker PID or delivering setup diagnostics.
+
+    A handler rather than `SIG_IGN`, which the worker would inherit across exec.
+    """
+
+
 def _cache() -> Cache:
-    """This machine's cache: what it holds plus half the disk free when the session began.
+    """This machine's cache: half of what it holds plus the disk free when the session began.
 
     A rental's disk, not a fixed size, decides what fits, so its weights are
-    held once rather than staged beside every session.
+    held once rather than staged beside every session. Halving the sum, not
+    only the free space, keeps the bound fixed across an owned host's sessions
+    instead of ratcheting toward the whole disk; `prepared.py` bounds its
+    directories the same way.
     """
     root = Cache().root
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     held = sum(p.stat().st_size for p in root.iterdir() if p.is_file())
-    return Cache(root, max_bytes=held + shutil.disk_usage(root).free // 2)
+    return Cache(root, max_bytes=(held + shutil.disk_usage(root).free) // 2)
 
 
 def _allowance(deadline: float | None, seconds: float | None) -> Callable[[], float | None]:
@@ -945,7 +997,7 @@ def _deliver(
     *,
     closed: bool,
     ended: bool,
-) -> None:
+) -> bool:
     """Deliver the session's last files and the tail of its log, then its end receipt.
 
     A machine may be deleted as soon as its end receipt is seen, so the
@@ -953,6 +1005,8 @@ def _deliver(
     diagnosed in the log, which is closed again after it when its producer
     had closed it, and tried again within the allowance; an end receipt
     never sent leaves the end to the machine's cleanup or its deadline.
+    Returns True only when final delivery (and the end receipt when `ended`)
+    is confirmed.
     """
     note = courier._home / "ended"
     for _ in range(40):
@@ -964,9 +1018,9 @@ def _deliver(
             with limit_time(allowance):
                 courier.carry_out(final=True)
                 if ended:
-                    at = note.read_text() if note.exists() else _now().isoformat()
+                    at = (note.read_text().strip() if note.exists() else "") or _now().isoformat()
                     courier._out.write_bytes("ended", at.encode())
-            return
+            return True
         except (StorageUnavailable, OSError, ValueError) as error:
             _diagnose("final delivery", error)
             if closed:
@@ -974,6 +1028,7 @@ def _deliver(
             pause = left()
             sleep(every if pause is None else min(every, pause))
     write_log("final delivery", "incomplete; final files or end receipt not confirmed")
+    return False
 
 
 def run(

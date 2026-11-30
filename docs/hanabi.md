@@ -31,8 +31,9 @@ A second Ctrl-C interrupts immediately. Resume with no `--config` uses the
 stored config, including any overrides from the first command.
 
 `arena(config: ArenaConfig) -> Benchmark` is pure. It seats the checkpoint as
-both teammates, then with a random teammate. `play(match, agents)` uses the shared indexed `match.seed` and checkpoint
-forwards loaded by `load`. Its build hook supplies the random teammate.
+both teammates, then with a random teammate. `play(match)` uses the shared
+indexed `match.seed`, loads checkpoints from `player.checkpoint.path` (cached
+in module state), and plays the `Code(name="random")` teammate directly.
 Its rows name group `all`, the cooperative team, rather than claiming that one
 seat won. Evaluation chooses the first and final checkpoint of each run and
 plays only matches not yet stored. A repeated eval pass prints zero new matches.

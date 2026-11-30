@@ -14,19 +14,23 @@ import os
 import shlex
 import subprocess
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal, cast, get_args
 
 from pydantic import Field
 
 from etude.deadline import remaining
-from etude.errors import LauncherError
+from etude.errors import LauncherError, sanitize
+from etude.launch.errors import Refused
 from etude.launch.logs import snapshot_stream
+from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.machines import Allocation
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.records import BootstrapLinks, LogProducer, LogStream
-from etude.launch.schemas import Observation, Packet, Work
+from etude.launch.schemas import Finished, Observation, Packet, Progress, Work
 from etude.launch.source import source_archive
+from etude.launch.storage.files import parse_result, parse_transfers
 from etude.observations import ViewGrantTarget
 from etude.spec import Record
 from etude.storage_timeout import storage_environment
@@ -51,10 +55,11 @@ class AddRequest(Record):
     session: str
     work: Work
     files: dict[str, str] = Field(default_factory=dict)  # base64 by path in the session's folder
+    finish: bool = False
 
 
 class SessionRequest(Record):
-    action: Literal["started", "ended", "end", "finish", "observe"]
+    action: Literal["started", "claimed", "ended", "end", "finish", "observe"]
     session: str
 
 
@@ -119,18 +124,45 @@ class EncodedOutput(Record):
     sha256: str
 
 
+class RawAttempt(Record):
+    """Unvalidated attempt files read read-only by `ssh_boot.py` and validated on the client."""
+
+    attempt: str
+    claim: str | None = None
+    finished: str | None = None
+    result: str | None = None
+    log_bytes: int = 0
+
+
+class RawObservation(Record):
+    """Host-side session state returned by stdlib `ssh_boot.py` before client validation."""
+
+    alive: bool
+    attempts: tuple[RawAttempt, ...] = ()
+    usage: str | None = None
+    start_unknown: bool = False
+
+
+class RawLog(Record):
+    """Bounded log bytes read read-only by `ssh_boot.py`."""
+
+    body: str | None = None  # base64-encoded bytes; None when the log file does not exist
+    closed: bool = False
+
+
 class RemoteReply(Record):
     """What the host answered; each request fills the fields it has an answer for."""
 
     pid: int | None = None  # start: its worker process; None while another start holds it
     ended_at: datetime | None = None  # ended, end, finish: when the session ended, if it has
-    log: str | None = None  # logs of the bootstrap producer: its text, None while it has none
-    stream: LogStream | None = None
+    log: RawLog | None = None
     started: bool = False
-    observation: Observation | None = None
+    claimed: bool = False  # claimed: a start reached the host (`boot-claim`) or is running
+    observation: RawObservation | None = None
     output: EncodedOutput | None = None
     folder: dict[str, str] | None = None
     missing: str | None = None  # why "held" found no such record or file on the host
+    refused: str | None = None  # start/add/stop: host refused request without mutating state
 
 
 class Unreachable(LauncherError):
@@ -140,117 +172,15 @@ class Unreachable(LauncherError):
 # Every invocation selects an immutable program version, so an upgrade cannot
 # change the modules of an already running session.
 # Bootstrap imports only the standard library before the environment is ready.
-_INSTALL_CODE = """import base64,io,json,os,pathlib,sys,zipfile
-with zipfile.ZipFile(io.BytesIO(code)) as archive:
-    import types
-    for name in ("etude", "etude.launch"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    for name in ("etude.errors", "etude.deadline", "etude.storage_timeout", "etude.launch.logging"):
-        module=types.ModuleType(name)
-        exec(compile(archive.read(name.replace('.', '/')+'.py'),name,'exec'),module.__dict__)
-        sys.modules[name]=module
-    logging=sys.modules["etude.launch.logging"]
-    source=archive.read("etude/launch/environment.py")
-namespace={"__name__":"etude_install"}
-exec(compile(source,"environment.py","exec"),namespace)
-import contextlib
-with contextlib.redirect_stdout(sys.stderr):
-    links=globals().get("request",{}).get("bootstrap")
-    publication=logging.start_publication(pathlib.Path(os.environ["ETUDE_LOG_PATH"]), links["log_url"]) if links else None
-    failed=False
-    try:
-        root=namespace["install"](code)
-    except Exception as error:
-        failed=True
-        logging.write_log("client install", sys.modules["etude.errors"].explain(error))
-        if globals().get('request',{}).get('action')=='start':
-            from datetime import datetime,UTC
-            (home/'ended').write_text(datetime.now(UTC).isoformat())
-        raise
-    finally:
-        if os.environ.get("ETUDE_LOG_PATH") and (failed or globals().get("request",{}).get("action") != "start"):
-            logging.write_log("bootstrap", logging.CLOSED)
-        if links:
-            publication.set()
-            logging.publish(pathlib.Path(os.environ["ETUDE_LOG_PATH"]), links["log_url"])
-"""
-# It reads the RemoteCall as JSON: `request` is its request, and replies are RemoteReply.
-_BOOT = (
-    """import base64,json,os,sys
-call=json.load(sys.stdin)
-os.environ.update(call.get('storage_environment', {}))
-code=base64.b64decode(call.pop("program"))
-request=call['request']
-import pathlib
-home=pathlib.Path(call['root']).expanduser()/request.get('session','')
-if request['action']=='logs' and request['producer']=='bootstrap':
-    path=home/'bootstrap.log'
-    print(json.dumps({'log':path.read_text() if path.exists() else None})); sys.exit(0)
-if request['action']=='started' and not (home/'pid').exists():
-    print(json.dumps({'started':False})); sys.exit(0)
-if request['action']=='observe' and (home/'boot-claim').exists() and not (home/'pid').exists():
-    print(json.dumps({'observation':{'alive':not (home/'ended').exists(),'progress':[],'start_unknown':True}})); sys.exit(0)
-if request['action']=='ended':
-    path=home/'ended'
-    print(json.dumps({'ended_at':path.read_text() if path.exists() else None})); sys.exit(0)
-if request['action']=='end':
-    home.mkdir(parents=True,exist_ok=True)
-    (home/'cancel-start').touch()
-    if not (home/'pid').exists():
-        path=home/'ended'
-        print(json.dumps({'ended_at':path.read_text() if path.exists() else None})); sys.exit(0)
-if request['action']=='start':
-    home.mkdir(parents=True,exist_ok=True,mode=0o700)
-    try:
-        (home/'boot-claim').open('x').close()
-    except FileExistsError:
-        print(json.dumps({})); sys.exit(0)
-    pid=os.fork()
-    if pid:
-        print(json.dumps({}),flush=True); os._exit(0)
-    os.setsid()
-    with open(os.devnull,'r+b') as sink:
-        for fd in (0,1,2): os.dup2(sink.fileno(),fd)
-    os.environ['ETUDE_STARTUP_DEADLINE']=call.get('startup_deadline') or ''
-    os.environ['ETUDE_STARTUP_CANCEL']=str(home/'cancel-start')
-    os.environ['ETUDE_LOG_PATH']=str(home/'bootstrap.log')
-else:
-    os.environ.pop('ETUDE_LOG_PATH',None)
-    os.environ['ETUDE_STARTUP_DEADLINE']=call.get('startup_deadline') or ''
-"""
-    + _INSTALL_CODE
-    + """
-if request['action']=='start':
-    import subprocess
-    from datetime import datetime,UTC
-    invoked=False
-    try:
-        if (home/'cancel-start').exists():
-            raise RuntimeError('startup cancelled before worker entry')
-        invoked=True
-        done=subprocess.run([str(root/'.venv/bin/python'),'-m','etude.launch.worker.remote'],
-            input=json.dumps(call).encode(),capture_output=True,timeout=namespace['startup_timeout']())
-        console=logging.Console('worker entry')
-        console.write(done.stderr,final=True)
-        if done.returncode:
-            raise RuntimeError(f'worker entry exited with status {done.returncode}')
-    except Exception as error:
-        logging.write_log('worker entry',sys.modules["etude.errors"].explain(error))
-        if not invoked:
-            (home/'ended').write_text(datetime.now(UTC).isoformat())
-        else:
-            logging.write_log('worker entry','reply uncertain; retaining start claim')
-    finally:
-        logging.write_log('bootstrap',logging.CLOSED)
-        if links: logging.publish(home/'bootstrap.log',links['log_url'])
-    sys.exit(0)
-import tempfile
-with tempfile.TemporaryFile() as payload:
-    payload.write(json.dumps(call).encode()); payload.seek(0)
-    os.dup2(payload.fileno(),0)
-    os.execv(str(root/".venv/bin/python"),[str(root/".venv/bin/python"),"-m","etude.launch.worker.remote"])
-"""
-)
+_MISSING = 97  # the remote exit status meaning "that program is not here yet"
+# Only these requests run in the remote `.venv` and need the program archive or digest.
+_PROGRAM_REQUESTS = (StartRequest, OutputRequest, HeldRequest, HoldRequest)
+
+
+@cache
+def boot_script() -> str:
+    """Standard-library SSH bootstrap and session control source (`ssh_boot.py`)."""
+    return Path(__file__).with_name("ssh_boot.py").read_text()
 
 
 def remote_python() -> str:
@@ -276,7 +206,16 @@ class SSH:
         if not address or address.startswith("-") or any(c.isspace() for c in address):
             raise LauncherError("use one SSH address, with options in ~/.ssh/config")
         self.address, self.root = address, root
-        self._program = base64.b64encode(program_archive()).decode()
+        self._archive: tuple[str, str] | None = None
+
+    def _program(self) -> tuple[str, str]:
+        if self._archive is None:
+            code = program_archive()
+            self._archive = (
+                hashlib.sha256(code).hexdigest(),
+                base64.b64encode(code).decode(),
+            )
+        return self._archive
 
     def call(self, request: RemoteRequest) -> RemoteReply:
         start = isinstance(request, StartRequest)
@@ -295,22 +234,62 @@ class SSH:
             startup_deadline=startup_deadline,
             request=request,
         )
-        sent = {**call.model_dump(mode="json"), "program": self._program}
+        sent: dict[str, object] = call.model_dump(mode="json")
+        program: str | None = None
+        if isinstance(request, _PROGRAM_REQUESTS):
+            digest, program = self._program()
+            sent["digest"] = digest
+            if start:
+                sent["program"] = program
         allowance = remaining()
         if start and startup_deadline is not None:
             startup_left = (startup_deadline - datetime.now(UTC)).total_seconds()
             if startup_left <= 0:
                 raise Unreachable("startup deadline reached before SSH request")
             allowance = startup_left if allowance is None else min(startup_left, allowance)
+        argv = ssh_command(
+            self.address,
+            login_shell(shlex.join([remote_python(), "-c", boot_script()])),
+            batch=True,
+        )
+        result = self._run(argv, sent, allowance)
+        if result.returncode == _MISSING and not start:
+            retry_allowance = remaining()
+            if retry_allowance is not None and retry_allowance <= 0:
+                raise Unreachable(
+                    f"SSH wait exceeded {allowance} seconds; remote outcome unconfirmed"
+                )
+            if program is None:
+                digest, program = self._program()
+                sent["digest"] = digest
+            sent["program"] = program
+            result = self._run(argv, sent, retry_allowance)
+        if result.returncode:
+            if b"uv is required" in result.stderr:
+                raise Unreachable("uv is required on the machine")
+            lines = [
+                line.strip()
+                for line in result.stderr.decode(errors="replace").splitlines()
+                if line.strip()
+            ]
+            detail = sanitize(lines[-1]) if lines else ""
+            raise Unreachable(
+                f"SSH or the remote session command failed: {detail}"
+                if detail
+                else "SSH or the remote session command failed"
+            )
         try:
-            result = subprocess.run(
-                [
-                    "ssh",
-                    "-o",
-                    "BatchMode=yes",
-                    self.address,
-                    login_shell(shlex.join([remote_python(), "-c", _BOOT])),
-                ],
+            return RemoteReply.model_validate_json(result.stdout)
+        except ValueError:
+            raise Unreachable("SSH returned an unreadable reply") from None
+
+    @staticmethod
+    def _run(
+        argv: list[str], sent: dict[str, object], allowance: float | None
+    ) -> subprocess.CompletedProcess[bytes]:
+        try:
+            return subprocess.run(
+                argv,
                 input=json.dumps(sent).encode(),
                 capture_output=True,
                 timeout=allowance,
@@ -321,16 +300,6 @@ class SSH:
             ) from None
         except OSError:
             raise Unreachable("SSH transport failed; remote outcome unconfirmed") from None
-        if result.returncode:
-            raise Unreachable(
-                "uv is required on the machine"
-                if b"uv is required" in result.stderr
-                else "SSH or the remote session command failed"
-            )
-        try:
-            return RemoteReply.model_validate_json(result.stdout)
-        except ValueError:
-            raise Unreachable("SSH returned an unreadable reply") from None
 
     def files(self, work: Work) -> dict[str, str]:
         if work.repo is None or work.commit is None:
@@ -355,7 +324,7 @@ class SSHStart:
     ) -> None:
         ssh = self.ssh
         files = {path: body for work in packet.work for path, body in ssh.files(work).items()}
-        ssh.call(
+        reply = ssh.call(
             StartRequest(
                 session=packet.session,
                 packet=packet,
@@ -365,6 +334,8 @@ class SSHStart:
                 cleanup=machine.cleanup,
             )
         )
+        if reply.refused is not None:
+            raise Refused(sanitize(reply.refused) or "host refused start")
 
 
 class SSHJournal:
@@ -386,6 +357,9 @@ class SSHJournal:
     def started(self, session_id: str) -> bool:
         return self.ssh.call(SessionRequest(action="started", session=session_id)).started
 
+    def claimed(self, session_id: str) -> bool:
+        return self.ssh.call(SessionRequest(action="claimed", session=session_id)).claimed
+
     def ended(self, session_id: str) -> datetime | None:
         return self.ssh.call(SessionRequest(action="ended", session=session_id)).ended_at
 
@@ -395,12 +369,25 @@ class SSHJournal:
     def finish(self, session_id: str) -> datetime | None:
         return self.ssh.call(SessionRequest(action="finish", session=session_id)).ended_at
 
-    def add(self, session_id: str, work: Work, view_grant: ViewGrantTarget | None = None) -> None:
-        self.ssh.call(
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        view_grant: ViewGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
+        reply = self.ssh.call(
             AddRequest(
-                session=session_id, work=work, view_grant=view_grant, files=self.ssh.files(work)
+                session=session_id,
+                work=work,
+                view_grant=view_grant,
+                files=self.ssh.files(work),
+                finish=finish,
             )
         )
+        if reply.refused is not None:
+            raise Refused(sanitize(reply.refused) or "host refused work delivery")
 
     def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
         reply = self.ssh.call(HeldRequest(run=run, key=key))
@@ -416,33 +403,25 @@ class SSHJournal:
         self.ssh.call(HoldRequest(run=run, folder=encoded))
 
     def observe(self, session_id: str) -> Observation:
-        observation = self.ssh.call(
-            SessionRequest(action="observe", session=session_id)
-        ).observation
-        if observation is None:
+        raw = self.ssh.call(SessionRequest(action="observe", session=session_id)).observation
+        if raw is None:
             raise Unreachable("SSH returned no observation")
-        return observation
+        return _decode_observation(raw)
 
     def stop(self, session_id: str, attempt: str) -> None:
-        self.ssh.call(StopRequest(session=session_id, attempt=attempt))
+        reply = self.ssh.call(StopRequest(session=session_id, attempt=attempt))
+        if reply.refused is not None:
+            raise Refused(sanitize(reply.refused) or "host refused stop")
 
     def logs(
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream:
         named = _producer(producer)
         reply = self.ssh.call(LogsRequest(session=session_id, producer=named, attempt=attempt))
-        if named == "bootstrap":
-            return snapshot_stream(
-                session_id,
-                None,
-                named,
-                reply.log.encode() if reply.log is not None else None,
-                False,
-            )
-        stream = reply.stream
-        if stream is None:
+        if reply.log is None:
             raise Unreachable("SSH returned no log snapshot")
-        return stream
+        raw = base64.b64decode(reply.log.body) if reply.log.body is not None else None
+        return snapshot_stream(session_id, attempt, named, raw, reply.log.closed)
 
     def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
         raw = self.ssh.call(OutputRequest(session=session_id, attempt=attempt, output=name)).output
@@ -454,6 +433,32 @@ class SSHJournal:
         path = destination / Path(name).name
         path.write_bytes(body)
         return path
+
+
+def _decode_observation(raw: RawObservation) -> Observation:
+    progress: list[Progress] = []
+    for entry in raw.attempts:
+        started = (
+            datetime.fromisoformat(entry.claim.strip())
+            if entry.claim and entry.claim.strip()
+            else None
+        )
+        if entry.finished is None:
+            progress.append(
+                Progress.running(
+                    entry.attempt, started, parse_result(entry.result), log_bytes=entry.log_bytes
+                )
+            )
+        else:
+            progress.append(
+                Finished.model_validate_json(entry.finished).progress(entry.attempt, started)
+            )
+    return Observation(
+        alive=raw.alive,
+        progress=tuple(progress),
+        transfers=parse_transfers(raw.usage),
+        start_unknown=raw.start_unknown,
+    )
 
 
 def _producer(name: str) -> LogProducer:

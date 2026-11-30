@@ -48,6 +48,7 @@ from etude.checkpoints import CheckpointRef, seen_from
 from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
 from etude.eval.match import KIND
+from etude.eval.pool import Terminated
 from etude.eval.query import estimate
 from etude.eval.records import (
     IDENTIFIER,
@@ -244,12 +245,12 @@ def _open_evaluation(
         tuple(rollups),
         experiment=experiment,
         environment=environment,
-        matches=list(ordered(matches)),
+        matches=matches,
         progress=progress,
     )
     try:
         yield writer
-    except Stopped:
+    except (Stopped, Terminated):
         writer.finish("stopped")
         raise
     except BaseException:

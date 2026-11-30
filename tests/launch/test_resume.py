@@ -270,16 +270,24 @@ def test_cli_selects_the_stored_job_and_seed_from_hand_built_requests(
     monkeypatch.setattr("etude.launch.cli.default", lambda: b.scheduler)
     monkeypatch.setattr("etude.launch.client.default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
     assert (
         main(
-            ["launch", str(file), "--seed", "7", "--resume", "--rent", "l4", "--until", "steps=20"]
+            [
+                "launch",
+                str(file),
+                "--seed",
+                "7",
+                "--resume",
+                "--rent",
+                "l4",
+                "--until",
+                "steps=20",
+                "--source",
+                str(tmp_path / "track"),
+            ]
         )
         == 0
     )

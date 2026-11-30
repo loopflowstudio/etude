@@ -125,9 +125,7 @@ def test_a_job_file_launches_runs_and_each_verb_reads_it_back(
     (tmp_path / "job.py").write_text(JOB_FILE)
     (tmp_path / "train.py").write_text(TRAIN)
 
-    launched = run(
-        capsys, "launch", str(tmp_path / "job.py"), "--experiment", "capacity", "--max-usd", "20"
-    )
+    launched = run(capsys, "launch", str(tmp_path / "job.py"), "--experiment", "capacity")
     ids = [line.split()[0] for line in launched]
     assert len(ids) == 4 and "new, queued" in launched[1]
 
@@ -294,8 +292,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         "new, running" in run(capsys, "launch", str(path), "--experiment", "free")[0]
     )  # no dollars needed here
     for old in ("--on", "--reserve"):
-        with pytest.raises(SystemExit):
-            main(["launch", str(path), old])
+        assert main(["launch", str(path), old]) == 2
         capsys.readouterr()
 
 
@@ -374,10 +371,6 @@ def test_launch_makes_machines_that_start_themselves(
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
-    monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
@@ -395,6 +388,8 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         str(path),
         "--rent",
         "l4",
+        "--source",
+        str(tmp_path / "track"),
     )
     ids = [line.split()[0] for line in lines]
     assert len(ids) == (2 if cohort else 1)
@@ -410,10 +405,6 @@ def test_explicit_rent_uses_the_same_startup_rule(
     b = bench(tmp_path)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.controller.advance.source_for",
-        lambda pool, rent, source=None: source or str(tmp_path / "track"),
-    )
     monkeypatch.setattr(
         "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
     )

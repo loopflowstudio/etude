@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude.jobs": tuple(
-        "TrainingJob EvalJob Agents ExperimentState continue_from TrainingRunSummary "
+        "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()
     ),
     "etude.experiment": ("observe",),
@@ -24,30 +24,29 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "default_root storage_from_uri Storage DirectoryStorage S3Storage ObjectVersion".split()
     ),
     "etude.stopping": ("Stopped",),
-    "etude.errors": tuple("EtudeError LauncherError".split()),
+    "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
-    "etude.eval.agents": ("Forward",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose Benchmark RoundRobin Seating Seat Earlier "
+        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
         "Fraction At Final Aligned Match Environment Player Rollup".split()
     ),
     "etude.eval.match": ("environment",),
-    "etude.eval.result": tuple("Tables Row Value".split()),
+    "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
     "etude.eval.tournament": tuple("evaluating scores ScorePoint Scores".split()),
     "etude.eval.query": tuple("statsdb read_blobs estimate compare Estimate Comparison".split()),
     "etude.report": tuple(
-        "Report Score Matches Curve Matrix Ranking Anchors ML Crosstable "
+        "Report Include Score Matches Curve Matrix Ranking Anchors ML Crosstable "
         "Series Counters Flame Pace Elapsed Attempts".split()
     ),
     "etude.spec": tuple(
         "Job RunRequest Until Input Variable Runtime Preparation SmokeForm".split()
     ),
     "etude.launch.client": tuple(
-        "queue launch quote status wait cancel logs fetch default usage standing".split()
+        "queue launch quote status wait cancel logs fetch default usage standing limit limits".split()
     ),
     "etude.launch.records": tuple(
         "MachineTemplate OnDemand Provider Pool Storage Image GPU CPU Availability Offer Status "
-        "Quote Diagnostic Machine MachineStatus RentalCost LogStream Standing".split()
+        "Quote Diagnostic Machine MachineStatus RentalCost LogStream Standing ExperimentLimit".split()
     ),
     "etude.launch.database": tuple("Database inspect upgrade Schema Upgrade".split()),
     "etude.launch.provisioner.images": ("resolve_image",),
@@ -125,7 +124,12 @@ def _authored_imports(source: str) -> list[ast.ImportFrom]:
 
 def test_authored_examples_use_supported_imports() -> None:
     sources = [(path, path.read_text()) for path in (ROOT / "examples").glob("*.py")]
-    for path in [ROOT / "README.md", *(ROOT / "docs").glob("*.md"), ROOT / "release/UNRELEASED.md"]:
+    for path in [
+        ROOT / "README.md",
+        *(ROOT / "docs").glob("*.md"),
+        ROOT / "release/UNRELEASED.md",
+        ROOT / "src/etude/guide.md",
+    ]:
         text = path.read_text()
         for block in re.finditer(r"```python\n(.*?)```", text, re.DOTALL):
             if text[: block.start()].rstrip().endswith("<!-- implementation-reference -->"):

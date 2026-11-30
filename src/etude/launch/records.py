@@ -17,8 +17,11 @@ Every time is timezone-aware UTC.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
@@ -65,6 +68,7 @@ __all__ = (
     "RentalCost",
     "LogStream",
     "Standing",
+    "ExperimentLimit",
 )
 
 
@@ -158,6 +162,15 @@ class Storage(Record):
     def uri(self) -> str:
         """Where it is, as tracking names a bucket folder: `s3://BUCKET/PREFIX` or `r2://...`."""
         return f"{self.provider}://{self.bucket}/{self.prefix}"
+
+    def require_unambiguous_source(self) -> None:
+        """A CLI source name must identify either this bucket or a path."""
+        path = Path(self.name)
+        if path.exists():
+            raise LauncherError(
+                f"--source {self.name!r} names both the stored storage {self.uri} and "
+                f"the local path {str(path.absolute())}; use the URI or an explicit path"
+            )
 
 
 class Image(Record):
@@ -330,9 +343,17 @@ class OnDemand(Record):
 Supply = Pool | OnDemand
 
 
+@dataclass(frozen=True)
+class PlacementWait:
+    """Why placement did not proceed and whether it needs a change to proceed."""
+
+    message: str
+    blocked: bool = False
+
+
 def refusal(
     ondemand: OnDemand, in_use: int, offer: Offer | None, *, manual: bool = False
-) -> str | None:
+) -> PlacementWait | None:
     """Why the on-demand may not rent one more machine now; None when it may.
 
     `in_use` counts its machines renting or rented. Without an offer only its
@@ -340,16 +361,16 @@ def refusal(
     A machine rented by hand (`manual`) is allowed under a zero machine limit.
     """
     if in_use >= ondemand.max_machines and not (manual and ondemand.max_machines == 0):
-        return "at its machine limit"
+        return PlacementWait("at its machine limit", blocked=ondemand.max_machines == 0)
     if ondemand.storage is None:
-        return "a rented machine needs a storage"
+        return PlacementWait("a rented machine needs a storage", blocked=True)
     if offer is None:
         return None
     if not offer.available:
-        return offer.reason or "provider reports no available machines"
+        return PlacementWait(offer.reason or "provider reports no available machines")
     ceiling = ondemand.max_usd_per_hour
     if ceiling is not None and offer.usd_per_hour is not None and offer.usd_per_hour > ceiling:
-        return "price is above its ceiling"
+        return PlacementWait("price is above its ceiling", blocked=True)
     return None
 
 
@@ -358,6 +379,10 @@ class Target(Record):
 
     pool: str | None = None
     rent: str | None = None
+
+    def ask_usd(self, job: Job) -> Decimal:
+        """Dollars a new run reserves against the experiment's spending limit."""
+        return (job.max_usd or Decimal(0)) if self.rent is not None else Decimal(0)
 
 
 MachineState = Literal["starting", "available", "unavailable", "deleted"]
@@ -557,6 +582,15 @@ class RunAttempt(Record):
     writers: tuple[RunWriter, ...] = ()
 
 
+def _format_usd(amount: Decimal, *, estimated: bool = False) -> str:
+    """Show cents, with three significant digits for positive sub-cent amounts."""
+    if 0 < amount < Decimal("0.01"):
+        dollars = f"{amount:.{2 - amount.adjusted()}f}".rstrip("0")
+    else:
+        dollars = f"{amount:.2f}"
+    return f"{'~' if estimated else ''}${dollars}"
+
+
 class Spend(Record):
     """Attributed dollars, with native consumption when the rentals share a billing unit."""
 
@@ -566,11 +600,11 @@ class Spend(Record):
 
     def format_cost(self, *, estimated: bool) -> str:
         if self.unit != "usd" and self.units is not None:
-            dollars = f"{'~' if estimated and self.usd > 0 else ''}${self.usd:.2f}"
+            dollars = _format_usd(self.usd, estimated=estimated and self.usd > 0)
             return f"~{self.units:.2f} {self.unit.upper()} ({dollars})"
         if self.unit != "usd" and estimated:
             return f"{self.unit.upper()} rate unobserved"
-        return f"{'~' if estimated else ''}${self.usd:.2f}"
+        return _format_usd(self.usd, estimated=estimated)
 
 
 class Status(Spend):
@@ -586,6 +620,7 @@ class Status(Spend):
     attempts: int
     rental_ended: bool | None  # True only on a dated confirmation
 
+    blocked: bool = False  # placement is blocked on every target for this queued run
     attempt: str | None = None  # latest allocation after the explicit resume boundary
     machine: str | None = None
     hardware: Hardware | None = None
@@ -673,12 +708,59 @@ class Quote(Record):
         return total
 
 
+class ExperimentCeiling(Record):
+    """The stored spending ceiling for one experiment label."""
+
+    experiment: str
+    max_usd: Decimal = Field(ge=0, allow_inf_nan=False)
+    set_at: datetime
+
+    def allows(self, committed: Decimal, ask: Decimal) -> bool:
+        """A lowered ceiling still admits work that asks for no additional dollars."""
+        return ask == 0 or committed + ask <= self.max_usd
+
+
+def require_spending_limit(experiment: str, limit: ExperimentCeiling | None) -> None:
+    if limit is None:
+        raise LauncherError(
+            f"{experiment}: renting with --gpu requires a spending limit",
+            fix=f"run etude limit set {experiment} --max-usd D",
+        )
+
+
+class ExperimentLimit(ExperimentCeiling):
+    """A spending ceiling with the commitments measured at read time."""
+
+    # The total compared against `max_usd`: recorded runs plus `reserved_usd`,
+    # unlike `ExperimentState.committed_usd`, which counts recorded runs only.
+    committed_usd: Decimal
+    # Held by launches still preparing, admitting or settling a rental.
+    reserved_usd: Decimal
+    estimated: bool
+
+    format_usd = staticmethod(_format_usd)
+
+    def format_committed(
+        self, committed: Decimal | None = None, *, show_limit: bool = False
+    ) -> str:
+        amount = self.committed_usd if committed is None else committed
+        total = self.format_usd(amount, estimated=self.estimated)
+        if show_limit:
+            total += f" of {self.format_usd(self.max_usd)}"
+        total += " committed"
+        if self.reserved_usd:
+            total += f" ({self.format_usd(self.reserved_usd)} in flight)"
+        return total
+
+
 class LaunchRequest(Record):
     run: str
     fingerprint: str
     requested_revision: str | None
     resolved_revision: str | None = None
     resume_version: int | None = None  # compare-and-set the existing run at admission
+    experiment: str | None = None
+    ask_usd: Decimal = Decimal(0)
 
 
 class Launch(Record):
@@ -687,7 +769,23 @@ class Launch(Record):
     id: str
     requests: tuple[LaunchRequest, ...]
     created_at: datetime
+    target: Target | None = None  # absent from evidence written before experiment limits
     state: Literal["preparing", "admitting", "admitted", "failed"] = "preparing"
+    expires_at: datetime | None = None
+
+    @property
+    def pending(self) -> bool:
+        return self.state in {"preparing", "admitting"}
+
+    def lease_live(self, at: datetime) -> bool:
+        return self.pending and self.expires_at is not None and self.expires_at > at
+
+    def addressed(self, runs: Sequence[RunRequest]) -> tuple[RunRequest, ...]:
+        """Give the original requests their retained run addresses."""
+        return tuple(
+            run.model_copy(update={"id": request.run})
+            for run, request in zip(runs, self.requests, strict=True)
+        )
 
 
 class Diagnostic(Record):
@@ -735,20 +833,39 @@ class LogStream(Record):
     def text(self) -> str:
         return "".join(chunk.text for chunk in self.chunks)
 
+    def chunks_since(self, position: int) -> tuple[LogChunk, ...]:
+        """Return only retained text beyond a reader's position."""
+        return tuple(
+            chunk
+            if position <= chunk.offset
+            else LogChunk(offset=position, text=chunk.text[position - chunk.offset :])
+            for chunk in self.chunks
+            if position < chunk.offset + len(chunk.text)
+        )
 
-class LogSnapshot(Record):
+
+class RunConsole(Record):
+    """Incremental text and collection state for a run's producers."""
+
     settled: bool = False
+    streams: tuple[LogStream, ...] = ()
+
+
+class LogSnapshot(RunConsole):
+    """Launch, run and session settlement at observation time, with available log streams."""
+
     observed_at: datetime
     launches: tuple[Launch, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
-    streams: tuple[LogStream, ...] = ()
+    expired_launches: frozenset[str] = frozenset()
+
+    def launch_state(self, launch: Launch) -> str:
+        return "expired" if launch.id in self.expired_launches else launch.state
 
     @property
     def complete(self) -> bool:
-        return (
-            self.settled
-            and all(launch.state not in {"preparing", "admitting"} for launch in self.launches)
-            and all(stream.complete and not stream.retrieval_error for stream in self.streams)
+        return self.settled and all(
+            stream.complete and not stream.retrieval_error for stream in self.streams
         )
 
 
@@ -768,12 +885,41 @@ class Standing(Record):
 
     @property
     def committed_usd(self) -> Decimal:
-        """What the run holds of an experiment's dollars: its cost once done, its limit until then."""
-        return (
-            self.status.usd if self.status.done else self.record.launch.spec.max_usd or Decimal(0)
-        )
+        """Actual spend plus any unspent dollars an unfinished run may still use."""
+        if self.status.done:
+            return self.status.usd
+        launch = self.record.launch
+        return max(self.status.usd, Target(pool=launch.pool, rent=launch.rent).ask_usd(launch.spec))
+
+    @property
+    def commitment_estimated(self) -> bool:
+        """Whether an estimated bill determines the committed amount."""
+        return self.status.estimated and self.committed_usd == self.status.usd
 
     @property
     def placement(self) -> Literal["queued", "running"]:
         """Whether a run that has not ended still waits for a machine."""
         return "queued" if self.status.phase in {"queued", "renting"} else "running"
+
+
+class RunObservation(Record):
+    """Standings and requested console updates from one database snapshot."""
+
+    runs: tuple[Standing, ...] = ()
+    consoles: dict[str, RunConsole] = Field(default_factory=dict)
+
+    @property
+    def active(self) -> tuple[Standing, ...]:
+        return tuple(run for run in self.runs if not run.status.done)
+
+    @property
+    def finishing(self) -> bool:
+        return any(run.status.rental_ended is False for run in self.runs)
+
+
+def group_standing(runs: Sequence[Standing]) -> dict[str, list[Standing]]:
+    """Group a launcher snapshot by experiment label, preserving run order."""
+    groups: dict[str, list[Standing]] = {}
+    for run in runs:
+        groups.setdefault(run.record.experiment, []).append(run)
+    return groups

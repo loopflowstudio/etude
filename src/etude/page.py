@@ -24,9 +24,9 @@ seat's (`players.lines`), else its training run's line: the first run of the
 chain of continuations that led to it (`etude.experiment.Checkpoint.line`).
 A bound model is drawn in its run's job; every other placed model is drawn in
 its line's curve, or in the one curve of checkpoints with no line. Two keys
-holding the same bytes are two models. Every unplaced player (code, a
-checkpoint seated with no `at` from outside the experiment, an etude-sdk
-0.2 digest) is fixed, and drawn once as an anchor.
+holding the same bytes are two models. An unplaced player can be a checkpoint's
+opponent. Its scores against other unplaced players and its strength in
+matches without placed checkpoints are drawn as anchors.
 
 What each tournament has played is `etude.eval.tournament.played`: for a
 tournament `eval_jobs(state)` returns, what it wants now; for any other the
@@ -42,7 +42,7 @@ over every tournament unless it names one, and panels' unions; and
 the columns panels name. So any panel, under any filter the page offers,
 shows a value `compare` computed, never one pooled in the browser. A value
 played in several environments shows the environment whose latest match is
-newest, and the page notes the rest.
+newest. Overlap notes count the values reachable eval panels can show.
 
 A curve of seatings draws points (`Point`): each checkpoint a seating was
 held for, where it stood, with the first seat's score against the second
@@ -71,7 +71,6 @@ import hashlib
 import itertools
 import json
 import re
-import runpy
 import sys
 import tempfile
 import threading
@@ -79,7 +78,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, cached_property
 from html import escape
 from importlib.util import cache_from_source
@@ -89,9 +88,10 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue, ValidationError
 
+from etude.controller.experiment import Experiment, declared_report, read_experiment
 from etude.errors import EtudeError, explain
 from etude.eval.records import Gap, Scheduled, Tournament, find_line_experiments
-from etude.experiment_file import experiment_named, refuse_renamed
+from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
 from etude.records import BUILT_IN_NAMES, Record
@@ -100,6 +100,7 @@ from etude.report import (
     Curve,
     Elapsed,
     Flame,
+    Include,
     Matches,
     MetricPanel,
     Pace,
@@ -107,7 +108,7 @@ from etude.report import (
     Score,
     Series,
 )
-from etude.run import DeclarationCache, RunListing, as_storage
+from etude.run import DeclarationCache, RunListing, as_storage, under
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -123,6 +124,7 @@ if TYPE_CHECKING:
 
     from etude.eval.tournament import Played
     from etude.jobs import ExperimentState
+    from etude.launch.records import Standing
 
 
 # An authored file and its sibling imports share sys.modules across request threads.
@@ -132,16 +134,15 @@ type SourceVersions = tuple[tuple[str, int, int], ...]
 
 
 class Placement(Record):
-    """A player the eval runs seated, and where the page draws it: a placed checkpoint, or
-    else a fixed one.
+    """A seated player and its position, if any.
 
     `run` and `ordinal` name the training run's checkpoint its key binds it
     to, None for any other. `at` is where it is drawn, by clock: its seats'
-    `at`, else its training record's; empty for a fixed player. `line` is
+    `at`, else its training record's; empty for an unplaced player. `line` is
     the learner it belongs to: its latest seat's, else its training run's
-    line; None for a fixed player or a checkpoint of no line. `placed`: it is
+    line; None for an unplaced player or a checkpoint of no line. `placed`: it is
     drawn on a curve, a job's or one of checkpoints no run saved, so bound
-    to a run or given an `at`; else it is an anchor.
+    to a run or given an `at`. Unplaced players can be opponents or anchors.
     """
 
     key: str  # its key (`etude.eval.records.CheckpointPlayer.key` or `Code.key`), as the database holds it
@@ -208,8 +209,9 @@ class Cell(Record):
 
     `subject` and `opponent` index `Page.players`, and `environment`
     `Page.environments`; an opponent of None is every opponent, kept only
-    where a subject met several. `fixed` cells count only matches that seat
-    no placed checkpoint: an anchor's strength. `split` holds exactly the columns it is split by.
+    where it does not repeat a single opponent or describes an anchor strength.
+    Page cells have a placed subject or describe an anchor strength or pair.
+    `fixed` counts matches without a placed checkpoint. `split` holds exactly the columns it is split by.
     `commit` is None for each match's latest result, whichever version
     played it; a commit, for the matches as played at it (`Commit`).
     """
@@ -227,6 +229,15 @@ class Cell(Record):
     rows: int
     matches: int
 
+    def is_anchor(self, players: Sequence[Placement]) -> bool:
+        if self.subject == self.opponent:
+            return False
+        return self.fixed or (
+            not players[self.subject].placed
+            and self.opponent is not None
+            and not players[self.opponent].placed
+        )
+
 
 class Point(Record):
     """A point of a curve of seatings: a checkpoint a seating was held for, where it
@@ -237,10 +248,12 @@ class Point(Record):
     `at` in `line`. A scored point is the first seat's score against the
     second, in one view (`commit`), `score` and `split` as a `Cell` is: the
     mean over `opponents`, the players it met in the second seat, indexing
-    `Page.players`, with `interval` where it met one. A point with no
-    `value` has `gap`, what its relative seat looked for, in every view. `whole` marks a `seeds="one"`
-    seating's point, which stands for its job though one seed's checkpoint
-    was held for it.
+    `Page.players`, with `interval` where it met one, and any `failed` or
+    `unplayed` matches still held for that checkpoint. A point with no `value`
+    has `gap` (what its relative seat looked for), `failed` or `unplayed`
+    match counts, in every view. `whole` marks a `seeds="one"` seating's
+    point, which stands for its job though one seed's checkpoint was held for
+    it.
     """
 
     selection: int
@@ -258,6 +271,8 @@ class Point(Record):
     matches: int = 0
     opponents: tuple[int, ...] = ()
     gap: Gap | None = None
+    failed: int = 0
+    unplayed: int = 0
 
 
 class Commit(Record):
@@ -345,16 +360,7 @@ class Page(Record):
             resolved = self.panel_selections[curve]
             selection = resolved.selection
             if resolved.control:
-                selection = next(
-                    (
-                        i
-                        for i, s in enumerate(self.selections)
-                        if isinstance(s, OutsideTournaments)
-                        or isinstance(s, Matches)
-                        and s.seating is None
-                    ),
-                    None,
-                )
+                selection = next(_selection_choices(self.selections), None)
             if selection is not None and (values := _latest_evaluated(self, score, selection)):
                 measure = self.scores[score]
                 return f"{measure.table}.{measure.value} {_value_range(values)}"
@@ -463,13 +469,13 @@ def _scored_marks(
         and not c.fixed
         and page.players[c.subject].placed
     ]
-    anchors = {
+    opponents = {
         c.opponent for c in cells if c.opponent is not None and not page.players[c.opponent].placed
     }
     # JavaScript compares strings as UTF-16 code units. Both indexes pick the
-    # same first anchor regardless of the host's or browser's locale.
+    # same first opponent regardless of the host's or browser's locale.
     opponent = min(
-        anchors,
+        opponents,
         key=lambda i: (page.players[i].name.lower().encode("utf-16-be"), i),
         default=None,
     )
@@ -553,6 +559,7 @@ class _ReportRuns:
     local_declarations: DeclarationCache
     local_evidence: bool
     line_source: Callable[[str], RunListing] | None
+    include_standing: bool = True
 
     @cached_property
     def local(self) -> RunListing | None:
@@ -595,9 +602,29 @@ class Pages:
         self._built: dict[tuple[Path | None, str], _BuiltPage] = {}
         self._known: set[Path] = set()
 
-    def build(self, file: Path | None, *, experiment: str | None = None) -> Page:
+    def build(
+        self,
+        file: Path | Experiment | None,
+        *,
+        experiment: str | None = None,
+        retained: tuple[Standing, ...] | None = None,
+        allow_empty: bool = False,
+    ) -> Page:
         """`build`'s page, kept from the last call while its inputs are the same."""
-        return self._build(file, self._listings(), experiment)
+        runs = self._listings()
+        if isinstance(file, Experiment):
+            # A controller pass has already executed this file.
+            sources = _source_versions(file.file, ())
+            if retained is not None:
+                runs = replace(runs, include_standing=False)
+            return _build_page(
+                file.name,
+                _ReportFile(file.file, sources, file),
+                runs,
+                retained=retained,
+                allow_empty=allow_empty,
+            ).page
+        return self._build(file, runs, experiment)
 
     def build_each(self, directory: Path) -> dict[Path, Page | str]:
         """Each experiment file's page, or why it could not be built, so one never hides the rest."""
@@ -702,11 +729,11 @@ def _experiment_name(file: Path | None, experiment: str | None) -> str:
 
 
 def build(
-    source: Storage | Path | str, file: Path | None, *, experiment: str | None = None
+    source: Storage | Path | str, file: Path | Experiment | None, *, experiment: str | None = None
 ) -> Page:
     """The page of the experiment `file` names, from the runs under `source`.
 
-    The file is run each time, so an edited `report()` shows on the next
+    A path is run each time, so an edited `report()` shows on the next
     build. Raises `ValueError` naming the experiments `source` holds when it
     holds no run of this one, and `EtudeError` for a file that is not an
     experiment's.
@@ -715,7 +742,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 5
+_PAGE_CACHE_VERSION = 7
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -780,6 +807,96 @@ def _page_cache_key(
     ).hexdigest()
 
 
+def _shift_at(at: Mapping[str, float], offset: Mapping[str, float] | None) -> dict[str, float]:
+    if not offset:
+        return dict(at)
+    return {clock: value + offset.get(clock, 0.0) for clock, value in at.items()}
+
+
+def _included_training(
+    source: RunListing,
+    includes: Sequence[Include],
+    *,
+    metrics: frozenset[str] | None,
+    prefixes: tuple[str, ...],
+) -> list[RunData]:
+    """Read training runs named by `Report.include`."""
+    extra: list[RunData] = []
+    seen: set[str] = set()
+    for inc in includes:
+        for d in source.declarations:
+            if (
+                d.file.experiment != inc.experiment
+                or d.file.kind == "evaluation"
+                or (inc.jobs and d.file.job_name not in inc.jobs)
+                or d.name in seen
+            ):
+                continue
+            seen.add(d.name)
+            extra.append(
+                read_located(
+                    source.storage,
+                    d,
+                    source.keys,
+                    metrics=metrics,
+                    prefixes=prefixes,
+                )
+            )
+    return extra
+
+
+def _start_offsets(
+    source: RunListing, trained: Sequence[RunData], experiment: str
+) -> dict[str, dict[str, float]]:
+    """Resolve each warm-started run's clock offsets from its `start` checkpoint."""
+    checkpoints: dict[tuple[str, str, str], dict[str, float]] = {}
+    for run in trained:
+        exp = run.file.experiment if run.file is not None else experiment
+        for cp in run.checkpoints:
+            if cp.file is not None:
+                checkpoints[(exp, run.name, cp.file)] = dict(cp.at)
+    offsets: dict[str, dict[str, float]] = {}
+    for run in trained:
+        if run.file is None or not run.file.start:
+            continue
+        parts = run.file.start.split("/", 2)
+        if len(parts) != 3:
+            continue
+        parent_exp, parent_run, cp_file = parts
+        parent_at = checkpoints.get((parent_exp, parent_run, cp_file))
+        if parent_at is None:
+            for d in source.declarations:
+                if (
+                    d.file.experiment == parent_exp
+                    and d.name == parent_run
+                    and d.file.kind != "evaluation"
+                ):
+                    loaded = read_located(
+                        source.storage,
+                        d,
+                        source.keys,
+                        metrics=frozenset(),
+                    )
+                    for cp in loaded.checkpoints:
+                        if cp.file is not None:
+                            checkpoints[(parent_exp, loaded.name, cp.file)] = dict(cp.at)
+            parent_at = checkpoints.get((parent_exp, parent_run, cp_file))
+        if not parent_at:
+            continue
+        clocks = {c.name for c in run.clocks} | {"running_hours"}
+        shift = {clock: float(value) for clock, value in parent_at.items() if clock in clocks}
+        if shift:
+            offsets[run.name] = shift
+    return offsets
+
+
+def _eval_run_matches_tournaments(run_name: str, tournaments: Sequence[str]) -> bool:
+    return any(
+        run_name == t or (run_name.startswith(f"{t}-") and len(run_name) == len(t) + 13)
+        for t in tournaments
+    )
+
+
 def _load_cached_page(path: Path, expected_key: str) -> Page | None:
     try:
         with path.open("rb") as stream:
@@ -808,34 +925,53 @@ def _build_page(
     experiment: str,
     loaded: _ReportFile,
     runs: _ReportRuns,
+    *,
+    retained: tuple[Standing, ...] | None = None,
+    allow_empty: bool = False,
 ) -> _BuiltPage:
     source = runs.source
     storage = source.storage
     report = loaded.report
     cache_path = _page_cache_path(experiment, storage) if runs.local_evidence else None
+    metrics_filter = None if report.other_metrics else frozenset(report.keys())
+    flames = _flames(report)
     data = read_all(
         source,
         experiment,
-        metrics=None if report.other_metrics else frozenset(report.keys()),
-        prefixes=_flames(report),
+        metrics=metrics_filter,
+        prefixes=flames,
     )
-    if not data:
+    if not data and not allow_empty:
         held = sorted({run.file.experiment for run in source.declarations})
         raise ValueError(
             f"no runs of {experiment!r} in {_source_name(storage)}"
             + (f"; it holds {', '.join(held)}" if held else "; it holds no runs")
         )
     trained = [run for run in data if run.file is None or run.file.kind != "evaluation"]
+    included_trained = _included_training(
+        source, report.include, metrics=metrics_filter, prefixes=flames
+    )
+    if included_trained:
+        existing_names = {run.name for run in trained}
+        trained = [*trained, *(run for run in included_trained if run.name not in existing_names)]
+    offsets = _start_offsets(source, trained, experiment) if report.displace_starts else {}
     state = None
     wanted: list[Tournament] = []
-    if loaded.eval_jobs is not None or len(trained) < len(data):
+    has_included_evals = any(inc.tournaments for inc in report.include)
+    if (
+        loaded.eval_jobs is not None
+        or len(trained) < len(data) + len(included_trained)
+        or has_included_evals
+    ):
         # Only reports with evaluations need the optional eval dependency.
         from etude.experiment import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment, retained=None if runs.local_evidence else ())
+        state = state_of(data, experiment, retained=retained if runs.local_evidence else ())
         wanted = loaded.tournaments(state)
     local_versions = runs.local_versions(experiment) if state is not None else None
-    referenced = {experiment} | find_line_experiments(wanted)
+    referenced = {experiment, *(inc.experiment for inc in report.include)} | find_line_experiments(
+        wanted
+    )
     versions = source.versions_for(referenced)
     if cache_path is not None:
         cache_key = _page_cache_key(
@@ -852,7 +988,9 @@ def _build_page(
         )
         if (cached := _load_cached_page(cache_path, cache_key)) is not None:
             return _BuiltPage(cached, loaded.sources, referenced, versions, local_versions)
-    evals = _read_evals(runs, state, report, wanted) if state is not None else _Evals()
+    evals = (
+        _read_evals(runs, state, report, wanted, offsets=offsets) if state is not None else _Evals()
+    )
     # Blocks arrive as they are sealed, so a run with no recorded end shows what it played so far.
     unended = [
         run.name
@@ -871,6 +1009,7 @@ def _build_page(
         (*loaded.notes, *partial),
         trained,
         evals,
+        offsets=offsets,
     )
     if not report.other_metrics and any(run.rows for run in trained) and page.headline() is None:
         # Named reports discard ungrouped columns. Inspect the same listing on a
@@ -944,14 +1083,24 @@ class ReportDeclaration(Record):
 class _ReportFile:
     """The authored declarations for this build and the sources they used."""
 
-    def __init__(self, path: Path | None, before: SourceVersions) -> None:
+    def __init__(
+        self, path: Path | None, before: SourceVersions, definition: Experiment | None = None
+    ) -> None:
         self.path = path
         self._before = before
         self.sources: SourceVersions = ()
         with self._imports():
-            names = _run_file(path) if path else {}
-            self.report, self.origin, self.notes = _report(names.get("report"), path)
-            self.eval_jobs = names.get("eval_jobs")
+            if definition is None and path is not None:
+                definition = _run_file(path)
+            report = declared_report(definition) if definition else None
+            self.report = DEFAULT_REPORT if report is None else report
+            self.origin = f"{path.name}:report" if path and report is not None else None
+            self.notes = (
+                (f"{path.name} defines no report(), so this is the default report.",)
+                if path and report is None
+                else ()
+            )
+            self.eval_jobs = definition.eval if definition else None
 
     @contextmanager
     def _imports(self) -> Iterator[None]:
@@ -967,8 +1116,6 @@ class _ReportFile:
     def tournaments(self, state: ExperimentState) -> list[Tournament]:
         if self.eval_jobs is None:
             return []
-        if not callable(self.eval_jobs):
-            raise EtudeError("experiment_eval_is_not_a_function", 422) from ValueError(self.path)
         with self._imports():
             return _wanted(self.eval_jobs, state)
 
@@ -1139,8 +1286,10 @@ def _assemble(
     notes: tuple[str, ...],
     trained: Sequence[RunData],
     evals: _Evals,
+    *,
+    offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> Page:
-    measured = training(trained, prefixes=_flames(report))
+    measured = training(trained, prefixes=_flames(report), offsets=offsets)
     if "ml" not in report.model_fields_set:
         # Defaults offer the RL metrics that exist; explicit panels still
         # diagnose missing keys, including a misspelt metric name.
@@ -1208,16 +1357,8 @@ def _without_hours(trained: Sequence[RunData]) -> tuple[str, ...]:
     )
 
 
-def _run_file(file: Path) -> dict[str, object]:
-    """The file's top-level names, run as `etude eval` runs it: it may import its neighbours."""
-    if file.suffix != ".py":
-        raise EtudeError("experiment_file_must_be_python", 422) from ValueError(file)
-    if not file.is_file():
-        raise EtudeError("experiment_file_not_found", 404) from FileNotFoundError(file)
-    refuse_renamed(file)
-    folder = str(file.resolve().parent)
-    if folder not in sys.path:
-        sys.path.insert(0, folder)
+def _run_file(file: Path) -> Experiment:
+    """Refresh imported source before reading the experiment for a page."""
     # A neighbour edited since the last build is imported afresh, as the file itself is run.
     for name, source in _neighbours(file).items():
         # Bytecode timestamps have only second precision; same-size edits within
@@ -1225,7 +1366,7 @@ def _run_file(file: Path) -> dict[str, object]:
         if source.suffix == ".py":
             Path(cache_from_source(str(source))).unlink(missing_ok=True)
         sys.modules.pop(name, None)
-    return runpy.run_path(str(file.resolve()))
+    return read_experiment(file)
 
 
 def _neighbours(file: Path) -> dict[str, Path]:
@@ -1286,24 +1427,6 @@ def _versions(paths: set[Path], *, observed: SourceVersions = ()) -> SourceVersi
     return tuple(found)
 
 
-def _report(made: object, file: Path | None) -> tuple[Report, str | None, tuple[str, ...]]:
-    if made is None:
-        # Nothing is declared, so the page draws everything logged rather than nothing.
-        notes = (
-            (f"{file.name} defines no report(), so this is the default report.",) if file else ()
-        )
-        return DEFAULT_REPORT, None, notes
-    assert file is not None
-    if not callable(made):
-        raise EtudeError("experiment_report_is_not_a_function", 422) from ValueError(file)
-    report = made()
-    if not isinstance(report, Report):
-        raise EtudeError("experiment_report_returns_a_report", 422) from TypeError(
-            f"{file.name}: report() returned a {type(report).__name__}"
-        )
-    return report, f"{file.name}:report", ()
-
-
 @dataclass(frozen=True)
 class _Evals:
     """The evals half of a page, empty for an experiment with no eval run and no eval()."""
@@ -1328,41 +1451,98 @@ def _read_evals(
     state: ExperimentState,
     report: Report,
     wanted: Sequence[Tournament],
+    *,
+    offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> _Evals:
     # The optional `eval` extra (DuckDB, and the etude.eval modules over it), imported where
     # it is used: only an experiment with evaluations reads it, so a report without loads none.
     from etude.eval.query import _open_statsdb  # noqa: PLC0415
 
-    held, refused = _held_tournaments(wanted, state, runs)
-    db = _open_statsdb(state.experiment, runs.source)
+    held, refused = _held_tournaments(wanted, state, runs, includes=report.include)
+    if any(inc.tournaments or inc.jobs for inc in report.include):
+        scoped_listing, extra_exps, cache_suffix = _included_statsdb_listing(
+            runs.source, state.experiment, report.include
+        )
+        db = _open_statsdb(
+            state.experiment,
+            scoped_listing,
+            extra_experiments=extra_exps,
+            cache_suffix=cache_suffix,
+        )
+    else:
+        db = _open_statsdb(state.experiment, runs.source)
     try:
-        saved = _saved_checkpoints(db)
-        players, placement = _players(db, saved, {run.name: run.line for run in state.runs})
+        saved = _saved_checkpoints(db, offsets=offsets)
+        players, placement, unplaced_checkpoints = _players(
+            db, saved, {run.name: run.line for run in state.runs}, offsets=offsets
+        )
         outside = _load(db, held, players)
         commits = _commits(db)
         selections, notes = _selections(held, report, outside=outside)
         environments = _environments(db)
-        scores, cells, absent, mixed = _cells(
+        scores, comparisons, absent, team_notes = _cells(
             db, selections, players, environments, commits, report
         )
+        cells, hidden = _newest_environment(comparisons)
+        points, seated_pairs = _points(held, selections, players, saved, cells, offsets=offsets)
         latest = db.sql("select max(wall_ms) from matches").fetchone()
-        return _Evals(
+        evals = _Evals(
             scores=scores,
             selections=tuple(selections),
             drawn=tuple(_drawn(selection, held) for selection in selections),
             players=tuple(players),
             environments=tuple(environments.values()),
             commits=commits,
-            cells=tuple(cells),
-            points=_points(held, selections, players, saved, cells),
+            cells=tuple(c for c in cells if players[c.subject].placed or c.is_anchor(players)),
+            points=points,
             coverage=_coverage(saved, held),
             failures=_failures(db, held, players),
             latest_result_ms=None if latest is None else latest[0],
             absent=absent,
-            notes=(*refused, *placement, *notes, *mixed),
         )
+        cell_notes = _cell_notes(evals, report, unplaced_checkpoints, hidden, seated_pairs)
+        return replace(evals, notes=(*refused, *placement, *notes, *cell_notes, *team_notes))
     finally:
         db.close()
+
+
+def _included_statsdb_listing(
+    source: RunListing,
+    experiment: str,
+    includes: Sequence[Include],
+) -> tuple[RunListing, tuple[str, ...], str]:
+    """Select only `experiment`'s keys plus the included runs/tournaments for a scoped statsdb."""
+    selected: dict[str, str | None] = {}
+    for d in source.declarations:
+        if d.file.experiment == experiment:
+            for folder in d.folders:
+                for key in under(source.keys, folder):
+                    selected[key] = source.objects.get(key)
+    extra_exps: list[str] = []
+    for inc in includes:
+        if inc.experiment != experiment and inc.experiment not in extra_exps:
+            extra_exps.append(inc.experiment)
+        for d in source.declarations:
+            if d.file.experiment != inc.experiment:
+                continue
+            if d.file.kind != "evaluation":
+                if not inc.jobs or d.file.job_name in inc.jobs:
+                    for folder in d.folders:
+                        for key in under(source.keys, folder):
+                            rel = key[len(folder) :]
+                            if rel == "run.json" or (
+                                rel.startswith("checkpoints/") and rel.endswith(".json")
+                            ):
+                                selected[key] = source.objects.get(key)
+            elif inc.tournaments and _eval_run_matches_tournaments(d.name, inc.tournaments):
+                for folder in d.folders:
+                    for key in under(source.keys, folder):
+                        selected[key] = source.objects.get(key)
+    digest = hashlib.sha256(
+        json.dumps([inc.model_dump(mode="json") for inc in includes], sort_keys=True).encode()
+    ).hexdigest()[:12]
+    scoped = RunListing(source.storage, selected, known=dict(source._known))
+    return scoped, tuple(extra_exps), f"inc-{digest}"
 
 
 @dataclass(frozen=True)
@@ -1381,6 +1561,8 @@ def _held_tournaments(
     asked: Sequence[Tournament],
     state: ExperimentState,
     listings: _ReportRuns,
+    *,
+    includes: Sequence[Include] = (),
 ) -> tuple[list[_HeldTournament], tuple[str, ...]]:
     """Each tournament as held so far, and a note for each one drawn otherwise than asked.
 
@@ -1431,6 +1613,7 @@ def _held_tournaments(
         stored=None
         if listings.local_evidence
         else (listings.line_source or (lambda _: listings.source)),
+        include_standing=listings.include_standing,
     )
     held_tournaments = []
     for name, given in sorted(wanted.items()):
@@ -1450,18 +1633,74 @@ def _held_tournaments(
         held_tournaments.append(
             _HeldTournament(name, tournament, tuple(tournament.schedule()), gaps, found)
         )
+    source = listings.source
+    for inc in includes:
+        if not inc.tournaments:
+            continue
+        inc_objects: dict[str, str | None] = {}
+        for d in source.declarations:
+            if (
+                d.file.experiment == inc.experiment
+                and d.file.kind == "evaluation"
+                and _eval_run_matches_tournaments(d.name, inc.tournaments)
+            ):
+                for folder in d.folders:
+                    for key in under(source.keys, folder):
+                        inc_objects[key] = source.objects.get(key)
+        if not inc_objects:
+            continue
+        inc_listing = RunListing(source.storage, inc_objects, known=dict(source._known))
+        inc_runs = StoredRuns.read(inc.experiment, inc_listing)
+        inc_wanted: dict[str, Tournament] = {}
+        for t_name in inc.tournaments:
+            held_runs = inc_runs.tournaments.get(t_name)
+            if not held_runs:
+                continue
+            try:
+                inc_wanted[t_name] = assemble(held_runs)
+            except EtudeError as error:
+                refused.append(
+                    f"Included tournament {t_name} ({inc.experiment}) is not shown:"
+                    f" its eval runs disagree ({error.code})."
+                )
+        inc_lines = read_tournament_lines(
+            source,
+            state,
+            inc_wanted.values(),
+            include_standing=listings.include_standing,
+        )
+        for t_name, given in sorted(inc_wanted.items()):
+            if any(h.name == t_name for h in held_tournaments):
+                continue
+            try:
+                found = played(
+                    given.definition,
+                    experiment=inc.experiment,
+                    checkpoints=given.checkpoints,
+                    enter=given.entrants,
+                    lines=inc_lines,
+                    runs=inc_runs,
+                )
+            except EtudeError as error:
+                refused.append(
+                    f"Included tournament {t_name} ({inc.experiment}) is not shown:"
+                    f" it is refused ({error.code})."
+                )
+                continue
+            tournament, gaps = given.resolve(inc_lines, experiment=inc.experiment)
+            held_tournaments.append(
+                _HeldTournament(t_name, tournament, tuple(tournament.schedule()), gaps, found)
+            )
     return held_tournaments, tuple(refused)
 
 
 def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournament]:
     """The tournaments `eval_jobs(state)` returns, each with the checkpoints or entrants it holds."""
-    # The optional `eval` extra, imported where it is used (`_read_evals`): eval_jobs(state)
-    # and its evaluation jobs are built on etude.eval.
+    # Only reports with authored evaluations need the optional evaluation stack.
     from etude.controller.declarations import asked  # noqa: PLC0415
-    from etude.eval.records import Tournament  # noqa: PLC0415
 
     wanted = []
-    for job in asked(want, state):
+    for job in asked(want, state, local=True):
         recorded = job.recorded()
         wanted.append(
             Tournament(
@@ -1474,10 +1713,14 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
 
 
 def _players(
-    db: duckdb.DuckDBPyConnection, saved: dict[str, _Saved], lines: dict[str, str]
-) -> tuple[list[Placement], tuple[str, ...]]:
+    db: duckdb.DuckDBPyConnection,
+    saved: dict[str, _Saved],
+    lines: dict[str, str],
+    *,
+    offsets: Mapping[str, Mapping[str, float]] = {},
+) -> tuple[list[Placement], tuple[str, ...], list[int]]:
     """Every player seated, placed by its seat, else by the training run that saved it;
-    and notes on what could not be placed as recorded.
+    with placement notes and the indices of checkpoints lacking a position.
 
     `lines` gives each training run's line. Where seat and training record
     differ on a clock, the seat's value is drawn: it is what the evaluation
@@ -1490,13 +1733,14 @@ def _players(
     ).fetchall()
     players: list[Placement] = []
     notes: list[str] = []
-    unplaced: list[str] = []
+    unplaced_checkpoints: list[int] = []
     for key, names, kind, config, checkpoint, given, named in found:
         name = "/".join(json.loads(names))
         bound = saved.get(checkpoint)
+        offset = offsets.get(bound.run) if bound is not None else None
         recorded = {} if bound is None else bound.at
         seated_at: list[dict[str, float]] = json.loads(given)
-        seated = _merged(seated_at)
+        seated = _shift_at(_merged(seated_at), offset)
         if _disagree(seated_at):
             earlier = "; ".join(_described(each) for each in seated_at if each != seated)
             notes.append(
@@ -1522,7 +1766,7 @@ def _players(
             and bound is None
             and not seated
         ):
-            unplaced.append(name)
+            unplaced_checkpoints.append(len(players))
         at = recorded | seated
         players.append(
             Placement(
@@ -1537,12 +1781,7 @@ def _players(
                 placed=bound is not None or bool(at),
             )
         )
-    if unplaced:
-        notes.append(
-            f"Drawn as anchors, seated without an `at` and saved by no training run of the"
-            f" experiment: {', '.join(unplaced)}."
-        )
-    return players, tuple(notes)
+    return players, tuple(notes), unplaced_checkpoints
 
 
 def _merged(seated_at: list[dict[str, float]]) -> dict[str, float]:
@@ -1578,7 +1817,11 @@ class _Saved:
     at: dict[str, float]
 
 
-def _saved_checkpoints(db: duckdb.DuckDBPyConnection) -> dict[str, _Saved]:
+def _saved_checkpoints(
+    db: duckdb.DuckDBPyConnection,
+    *,
+    offsets: Mapping[str, Mapping[str, float]] = {},
+) -> dict[str, _Saved]:
     """Each checkpoint key, encoded, to the training run's checkpoint that saved it.
 
     A run that saved two ordinals under one file name holds one key; it is
@@ -1588,7 +1831,10 @@ def _saved_checkpoints(db: duckdb.DuckDBPyConnection) -> dict[str, _Saved]:
         'select checkpoint, run, max(ordinal), arg_max("at", ordinal) from training_checkpoints'
         " group by checkpoint, run"
     ).fetchall()
-    return {key: _Saved(run, ordinal, json.loads(at)) for key, run, ordinal, at in found}
+    return {
+        key: _Saved(run, ordinal, _shift_at(json.loads(at), offsets.get(run)))
+        for key, run, ordinal, at in found
+    }
 
 
 @dataclass(frozen=True, order=True)
@@ -1606,7 +1852,9 @@ def _points(
     players: Sequence[Placement],
     saved: dict[str, _Saved],
     cells: Sequence[Cell],
-) -> tuple[Point, ...]:
+    *,
+    offsets: Mapping[str, Mapping[str, float]] = {},
+) -> tuple[tuple[Point, ...], set[tuple[int, int, int]]]:
     """Each selection of seatings' points: per checkpoint a seating was held for, its first
     seat's score over the matches held for it, or why its relative seat found no checkpoint.
     A fixed seating is held for its first seat's checkpoint, so a fixed pair is drawn once,
@@ -1623,7 +1871,11 @@ def _points(
     index = {each.key: i for i, each in enumerate(players)}
     refs = {str(ref.key): ref for each in held for ref in each.tournament.checkpoints}
     pairs: dict[_HeldFor, set[tuple[int, int]]] = {}
+    failed_matches: dict[_HeldFor, set[str]] = {}
+    unplayed_matches: dict[_HeldFor, set[str]] = {}
     for each in held:
+        failed_keys = {match.key for match in each.played.failed}
+        new_keys = {match.key for match in each.played.new}
         for called in each.schedule:
             if called.seating is None:
                 continue
@@ -1634,7 +1886,12 @@ def _points(
                     continue
                 held_for = leaf.key
                 refs.setdefault(str(held_for), leaf)
-            seated = pairs.setdefault(_HeldFor(each.name, called.seating, str(held_for)), set())
+            key = _HeldFor(each.name, called.seating, str(held_for))
+            seated = pairs.setdefault(key, set())
+            if called.match.key in failed_keys:
+                failed_matches.setdefault(key, set()).add(called.match.key)
+            if called.match.key in new_keys:
+                unplayed_matches.setdefault(key, set()).add(called.match.key)
             # A player no eval run seated yet has played nothing to draw.
             first, second = (index.get(p.key) for p in called.match.players[:2])
             if first is not None and second is not None:
@@ -1661,6 +1918,7 @@ def _points(
     for key in pairs.keys() | gaps.keys():
         by_seating.setdefault(key.seating, []).append(key)
     points: list[Point] = []
+    seated_pairs: set[tuple[int, int, int]] = set()
     for number, selection in enumerate(selections):
         if not _seated(selection):
             continue
@@ -1677,19 +1935,26 @@ def _points(
             chosen.setdefault(key.checkpoint, []).append(key)
         for checkpoint, here in chosen.items():
             ref, place = refs[checkpoint], saved.get(checkpoint)
+            offset = offsets.get(place.run) if place is not None else None
+            at = _shift_at(ref.at, offset) if ref.at else ({} if place is None else place.at)
             stood = Point(
                 selection=number,
                 run=None if place is None else place.run,
                 ordinal=None if place is None else place.ordinal,
                 line=ref.line,
-                at=ref.at or ({} if place is None else place.at),
+                at=at,
                 whole=any((key.tournament, key.seating) in one_seed for key in here),
             )
             # By view, score and split: the cells of this checkpoint's pairs.
             met: dict[tuple[str | None, int, str], list[Cell]] = {}
             for subject, opponent in sorted({pair for key in here for pair in pairs.get(key, ())}):
-                for cell, split_key in scored.get((number, subject, opponent), ()):
+                pair = (number, subject, opponent)
+                if stood.at or stood.run is not None:
+                    seated_pairs.add(pair)
+                for cell, split_key in scored.get(pair, ()):
                     met.setdefault((cell.commit, cell.score, split_key), []).append(cell)
+            failed_count = len({match for key in here for match in failed_matches.get(key, ())})
+            unplayed_count = len({match for key in here for match in unplayed_matches.get(key, ())})
             for counted in met.values():
                 points.append(
                     stood.model_copy(
@@ -1702,13 +1967,23 @@ def _points(
                             "rows": sum(cell.rows for cell in counted),
                             "matches": sum(cell.matches for cell in counted),
                             "opponents": tuple(cell.opponent for cell in counted),
+                            "failed": failed_count,
+                            "unplayed": unplayed_count,
                         }
                     )
                 )
             gap = next((gaps[key] for key in here if key in gaps), None)
-            if gap is not None:
-                points.append(stood.model_copy(update={"gap": gap}))
-    return tuple(points)
+            if gap is not None or failed_count or unplayed_count:
+                points.append(
+                    stood.model_copy(
+                        update={
+                            "gap": gap,
+                            "failed": failed_count,
+                            "unplayed": unplayed_count,
+                        }
+                    )
+                )
+    return tuple(points), seated_pairs
 
 
 def _parts(selection: Selection) -> tuple[Matches, ...]:
@@ -1743,6 +2018,15 @@ def _drawn(selection: Selection, held: Sequence[_HeldTournament]) -> Drawn:
         )
     ]
     return Drawn(seated=_seated(selection), tournaments=tuple(tournaments))
+
+
+def _selection_choices(selections: Sequence[Selection]) -> Iterator[int]:
+    """The tournament, tag and outside choices offered by the Matches control."""
+    return (
+        i
+        for i, s in enumerate(selections)
+        if isinstance(s, OutsideTournaments) or isinstance(s, Matches) and s.seating is None
+    )
 
 
 def _panel_selection(
@@ -2029,8 +2313,7 @@ def _cells(
     commits: Sequence[Commit],
     report: Report,
 ) -> tuple[tuple[Score, ...], list[Cell], tuple[Absent, ...], tuple[str, ...]]:
-    """Every value the eval panels may show, the scores offered, absent columns, and a note
-    for each environment whose values another, newer one hides.
+    """Compute comparisons for the page's cells and first-seat points.
 
     `environments` are by identity, the newest latest match first.
     """
@@ -2058,7 +2341,7 @@ def _cells(
         )
     )
     index = {each.key: number for number, each in enumerate(players)}
-    anchors = sum(not each.placed for each in players)
+    unplaced_count = sum(not each.placed for each in players)
     place = {identity: number for number, identity in enumerate(environments)}
     held_idx = _held_index(db)
     has_groups = db.sql('select 1 from "groups" limit 1').fetchone() is not None
@@ -2114,8 +2397,8 @@ def _cells(
                     active_matches = selection_sets[(view, chosen)]
                 if not active_matches:
                     continue
-                # An anchor's strength needs two anchors to have met.
-                for fixed in (False, True) if anchors > 1 else (False,):
+                # Only matches without a placed checkpoint contribute to anchor strength.
+                for fixed in (False, True) if unplaced_count > 1 else (False,):
                     pairs = (
                         {
                             pair
@@ -2151,7 +2434,6 @@ def _cells(
                                     matches=found.matches,
                                 )
                             )
-    cells, mixed = _newest_environment(cells, list(environments.values()))
     # "Against all" repeats the only opponent a subject met.
     met: dict[tuple[int, str | None, int, int], set[int]] = {}
     for cell in cells:
@@ -2167,26 +2449,118 @@ def _cells(
         if teams
         else ()
     )
-    return scores, kept, tuple(dict.fromkeys(absent)), (*mixed, *notes)
+    return scores, kept, tuple(dict.fromkeys(absent)), notes
 
 
-def _newest_environment(
-    cells: Sequence[Cell], environments: Sequence[EnvironmentLabel]
-) -> tuple[list[Cell], tuple[str, ...]]:
-    """Of a value's cells in several environments, the newest environment's; and a
-    note per environment that loses any. Environments are never pooled."""
+def _newest_environment(cells: Sequence[Cell]) -> tuple[list[Cell], list[Cell]]:
+    """Separate each value's newest environment from the others, without pooling."""
     # A lower index is a newer environment.
     keyed = [(_without_environment(cell), cell) for cell in cells]
     newest: dict[tuple[object, ...], int] = {}
     for key, cell in keyed:
         newest[key] = min(cell.environment, newest.get(key, cell.environment))
     kept = [cell for key, cell in keyed if cell.environment == newest[key]]
-    hidden = Counter(cell.environment for key, cell in keyed if cell.environment != newest[key])
-    return kept, tuple(
-        f"{count} values were also played in {_environment_name(environments[number])};"
-        " the page shows each from the environment whose latest match is newest."
-        for number, count in sorted(hidden.items())
-    )
+    hidden = [cell for key, cell in keyed if cell.environment != newest[key]]
+    return kept, hidden
+
+
+def _panel_kinds(evals: _Evals, report: Report) -> dict[tuple[int, int], set[str]]:
+    """Which panels can display each (selection, score) through their pins or controls."""
+    kinds: dict[tuple[int, int], set[str]] = defaultdict(set)
+    choices = tuple(_selection_choices(evals.selections))
+    for panel in report.evals:
+        resolved = _panel_selection(panel.matches, evals.selections)
+        selected = choices if resolved.control else (resolved.selection,)
+        measure = panel.score if isinstance(panel, Curve) and panel.score else report.score
+        for i in selected:
+            if i is None:
+                continue
+            for number, score in enumerate(evals.scores):
+                if measure is None or measure == score:
+                    kinds[i, number].add(panel.kind)
+    return kinds
+
+
+def _cell_notes(
+    evals: _Evals,
+    report: Report,
+    unplaced_checkpoints: Sequence[int],
+    hidden: Sequence[Cell],
+    seated_pairs: set[tuple[int, int, int]],
+) -> tuple[str, ...]:
+    """Explain missing anchor positions and environment choices for reachable panels."""
+    if not unplaced_checkpoints and not hidden:
+        return ()
+    players = evals.players
+    panels = _panel_kinds(evals, report)
+    # The Opponent control offers named opponents and explicit aggregates. If it
+    # has neither, it defaults to "all opponents", backed by sole-opponent cells.
+    opponents: dict[tuple[int, str | None, int], set[int | None]] = defaultdict(set)
+    has_aggregate: set[tuple[int, str | None, int, int]] = set()
+    for c in evals.cells:
+        if c.fixed or not players[c.subject].placed:
+            continue
+        if c.opponent is None or not players[c.opponent].placed:
+            opponents[c.selection, c.commit, c.score].add(c.opponent)
+        if c.opponent is None:
+            has_aggregate.add(_met(c))
+
+    def drawn_anchors(c: Cell) -> tuple[int, ...]:
+        if not c.is_anchor(players):
+            return ()
+        kinds = panels.get((c.selection, c.score), ())
+        if "anchors" in kinds:
+            return (c.subject,) if c.opponent is None else (c.subject, c.opponent)
+        if (
+            "curve" in kinds
+            and not evals.drawn[c.selection].seated
+            and not c.fixed
+            and c.opponent in opponents.get((c.selection, c.commit, c.score), ())
+        ):
+            return (c.subject,)
+        return ()
+
+    notes: list[str] = []
+    if unplaced_checkpoints:
+        anchors = {i for c in evals.cells for i in drawn_anchors(c)}
+        if names := [players[i].name for i in unplaced_checkpoints if i in anchors]:
+            notes.append(
+                "Drawn as anchors, seated without an `at` and saved by no training run of the"
+                f" experiment: {', '.join(names)}."
+            )
+
+    def visible(c: Cell) -> bool:
+        kinds = panels.get((c.selection, c.score))
+        if not kinds:
+            return False
+        if drawn_anchors(c):
+            return True
+        if c.fixed:
+            return False
+        if "crosstable" in kinds and c.opponent is not None and c.subject != c.opponent:
+            a, b = players[c.subject], players[c.opponent]
+            if a.placed and b.placed and (a.line or "") == (b.line or ""):
+                return True
+        if kinds.isdisjoint(("curve", "matrix", "ranking")):
+            return False
+        if evals.drawn[c.selection].seated:
+            return c.opponent is not None and (c.selection, c.subject, c.opponent) in seated_pairs
+        if not players[c.subject].placed:
+            return False
+        if c.opponent is None or not players[c.opponent].placed:
+            return True
+        choices = opponents.get((c.selection, c.commit, c.score), ())
+        return _met(c) not in has_aggregate and (not choices or None in choices)
+
+    if hidden:
+        counts = Counter(c.environment for c in hidden if visible(c))
+        for number, count in sorted(counts.items()):
+            noun = "value was" if count == 1 else "values were"
+            notes.append(
+                f"{count} {noun} also played in {_environment_name(evals.environments[number])};"
+                " the page shows each from the environment whose latest match is newest."
+            )
+    return tuple(notes)
 
 
 def _without_environment(cell: Cell) -> tuple[object, ...]:
@@ -2347,11 +2721,11 @@ def _inline(
 
 
 def target(storage: Storage, experiment: str, out: Path | None = None) -> Path:
-    """Where the page is written: `out`, else `reports/` beside a directory's runs or here."""
+    """The absolute report path, keeping the directory spelling the caller used."""
     directory = out or (
         storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
     )
-    return directory / f"{experiment}.html"
+    return directory.absolute() / f"{experiment}.html"
 
 
 def write(html: str, path: Path) -> Path:

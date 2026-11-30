@@ -5,22 +5,26 @@ new runs. The scheduler's public records are the only memory of a hand-down.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
 from etude.controller.declarations import (
-    Experiment,
     asked,
     format_known_run,
     read_training_jobs,
+    require_checkout,
     select_runs,
+    with_queued_runs,
 )
+from etude.controller.diagnostics import declaration
+from etude.controller.experiment import Experiment
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
-from etude.eval.records import digest
+from etude.eval.records import digest, find_line_experiments
 from etude.eval.result import EvalResult
 from etude.eval.tournament import StoredRuns, played
 from etude.experiment import TrainingRuns, observe, read_tournament_lines
@@ -38,10 +42,12 @@ from etude.jobs import (
 )
 from etude.launch import client
 from etude.launch.listing import show_quote
-from etude.launch.server import selected, view_url
+from etude.launch.records import Standing
+from etude.launch.server import view_url
+from etude.launch.target import LaunchTarget
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, Smoke, Until
-from etude.storage import Storage, default_root
+from etude.storage import Storage
 from etude.view_link import print_view
 
 
@@ -61,81 +67,94 @@ class TournamentDecision:
 
 
 @dataclass(frozen=True)
+class FailedTraining:
+    """The declaration selects a retry. The observed run identifies its original target."""
+
+    job: str
+    seed: int | None
+    prior: TrainingRunSummary
+
+
+@dataclass(frozen=True)
+class Pass:
+    """The outcome of one reconciliation, including work owned by its caller."""
+
+    tournaments: tuple[TournamentDecision, ...]
+    submitted: tuple[str, ...]
+    refused: tuple[str, ...]
+    failed_training: tuple[FailedTraining, ...]
+    has_results: bool
+
+    def require_eval_delivery(self) -> None:
+        stopped = {run for each in self.tournaments for run in each.stopped}
+        if stopped:
+            raise EtudeError("launched_pass_failed", 409, detail=", ".join(sorted(stopped)))
+
+
+@dataclass(frozen=True)
 class _PendingEvaluation:
     job: Job
     spec: Evaluation
     decision: TournamentDecision
 
 
-def source_for(pool: str | None, rent: str | None, source: str | None = None) -> str:
-    """The target's delivery storage; ambiguous targets need an explicit source."""
-    if source is not None:
-        return source
-    if selected():
-        raise LauncherError("a server launch needs --source")
-    scheduler = client.default()
-    target = scheduler.default_target() if pool is None and rent is None else None
-    pool = pool if target is None else target.pool
-    rent = rent if target is None else target.rent
-    names: set[str | None] = set()
-    if pool is not None:
-        names.update(m.storage for m in scheduler.machines(pool))
-    if rent is not None:
-        ondemand = next((r for r in scheduler.ondemands() if r.name == rent), None)
-        if ondemand is None:
-            raise LauncherError(f"no on-demand {rent!r}")
-        names.add(ondemand.storage)
-    uris = {
-        default_root()
-        if name is None
-        else next(r for r in scheduler.storages() if r.name == name).uri
-        for name in names
-    }
-    if len(uris) > 1:
-        raise LauncherError("target has several storages; give --source")
-    return str(next(iter(uris), default_root()))
-
-
-def _fits(job: Job, committed: Decimal, max_usd: Decimal | None) -> bool:
-    return max_usd is None or committed + (job.max_usd or Decimal(0)) <= max_usd
-
-
 def advance(
     experiment: Experiment,
     *,
     source: Storage,
-    pool: str | None = None,
-    rent: str | None = None,
+    target: LaunchTarget | None = None,
     directory: Path | str | None = None,
     retry_failed: bool = False,
-    mode: Literal["local", "launch", "queue"] = "local",
-    max_usd: Decimal | None = None,
+    queued: bool = False,
     quote: bool = False,
     smoke_file_first: bool = False,
     given: Sequence[str] = (),
     job: str | None = None,
     seed: int | None = None,
-    resume: bool = False,
+    resume: bool | Literal["unfinished"] = False,
     until: Until | None = None,
-) -> list[TournamentDecision]:
-    """One pass. Existing addresses stay put; explicit retries preserve delivered matches."""
-    if max_usd is not None and (not max_usd.is_finite() or max_usd < 0):
-        raise LauncherError("--max-usd must be a finite, nonnegative dollar limit")
-    listing = RunListing.read(source)
-    state = observe(listing, experiment.name)
-    committed = state.committed_usd
+    scoped: bool = False,
+    retained: tuple[Standing, ...] | None = None,
+) -> Pass:
+    """One pass. Existing addresses stay put; explicit retries preserve delivered matches.
+
+    `scoped` lists only this experiment, and any other its tournament lines
+    name: only for a source in Etude's own layout, such as derived delivery storage.
+    """
+    listing = RunListing.read(source, experiments=(experiment.name,) if scoped else None)
+    state = observe(listing, experiment.name, retained=retained)
+    limit = target.limit(experiment.name) if target is not None else None
+    committed = limit.committed_usd if limit is not None else Decimal(0)
+
+    def plan_spend(job: Job) -> str | None:
+        nonlocal committed
+        # The scheduler checks a resume against the run's existing commitment.
+        if limit is None or resume:
+            return None
+        ask = job.max_usd or Decimal(0)
+        if limit.allows(committed, ask):
+            committed += ask
+            return None
+        return (
+            f"limit {limit.format_usd(limit.max_usd)}: {limit.format_committed(committed)}; "
+            f"asks {limit.format_usd(ask)}"
+        )
+
     print(
         f"{experiment.name}: state from {source.uri('run.json').removesuffix('/run.json')}: "
         f"{_count(len(state.runs), 'training run')}, {_count(len(state.eval_runs), 'eval run')}"
-        + (f"; ${committed:.2f} of ${max_usd:.2f} committed" if max_usd is not None else "")
+        + (f"; {limit.format_committed(show_limit=True)}" if limit is not None else ""),
+        flush=True,
     )
     # A training selection or resume is a pass over those runs alone.
     evaluate = job is None and seed is None and not resume and until is None
     new: list[RunRequest] = []
     requests: list[RunRequest] = []
+    refused: list[str] = []
+    failed_training: list[FailedTraining] = []
     # One line per declared run, keyed by address; a new run's line waits for its placement.
     lines: dict[str | None, tuple[str, str | None]] = {}
-    if mode != "local" and callable(experiment.training):
+    if target is not None and callable(experiment.training):
         assert experiment.file is not None
         requests = read_training_jobs(
             experiment.file,
@@ -147,64 +166,64 @@ def advance(
         known = TrainingRuns(state.runs, requested=(r.id for r in requests))
         if job is not None or seed is not None:
             requests = select_runs(requests, job=job, seed=seed)
-        if resume and len(requests) != 1:
-            raise LauncherError("--resume needs one run; select --job and --seed")
+        if resume is True and len(requests) != 1:
+            raise LauncherError("select one run with --job and --seed")
         for request in requests:
             prior = known.find(request.id, request.job, request.seed)
             if resume:
                 standing = prior.standing if prior else None
-                if standing:
-                    committed -= standing.committed_usd
+                if resume == "unfinished" and (
+                    standing is None
+                    or not standing.status.done
+                    or standing.status.outcome == "succeeded"
+                ):
+                    continue
+                identity = standing.record.id if standing else request.id
                 request = request.model_copy(
                     update={
-                        "id": standing.record.id if standing else request.id,
+                        "id": identity,
                         "resume": True,
                         "job": request.job.model_copy(update={"until": until or request.job.until}),
                     }
                 )
             elif prior is not None:
                 lines[request.id] = format_known_run(request, prior), prior.address
+                if prior.state in {"failed", "stopped"} or (
+                    prior.state == "running" and prior.standing is None
+                ):
+                    failed_training.append(FailedTraining(request.job.name, request.seed, prior))
                 continue
-            if not _fits(request.job, committed, max_usd):
-                lines[request.id] = (
-                    f"{request.id}  new, not queued: --max-usd {max_usd} (${committed:.2f} committed)",
-                    None,
-                )
+            if reason := plan_spend(request.job):
+                lines[request.id] = f"{request.id}  new, not queued: {reason}", None
+                assert request.id is not None
+                refused.append(request.id)
                 continue
             new.append(request)
             lines[request.id] = f"{request.id}  new", None
-            committed += request.job.max_usd or Decimal(0)
     jobs: list[EvalJob] = []
     if experiment.eval is not None and evaluate:
-        # This pass's new runs have no checkpoints yet, but their policies already exist
-        # for eval_jobs. Selection/resume passes skip evaluation, so every run here is new.
-        queued = []
-        for request in new:
-            assert request.id is not None  # Declarations have assigned addresses.
-            name = request.id.removeprefix(experiment.name + "/")
-            queued.append(
-                TrainingRunSummary.queued(name, experiment.name, request.job.name, request.seed)
-            )
-        asking = replace(state, runs=(*state.runs, *queued))
         try:
-            jobs = asked(experiment.eval, asking)
+            jobs = asked(experiment.eval, with_queued_runs(state, new), local=target is None)
         except EtudeError:
-            # A policy of a run this pass left out (`--max-usd`) is missing; say which and why.
+            # A policy of a run left out by the spending limit may be missing.
             for line, _ in lines.values():
                 print(line)
             raise
+    tournaments = [job.recorded() for job in jobs]
+    others = find_line_experiments(tournaments) - {experiment.name}
     policy_lines = read_tournament_lines(
-        listing,
+        RunListing.read(source, experiments=others) if scoped and others else listing,
         state,
-        [job.recorded() for job in jobs],
+        tournaments,
+        include_standing=target is not None or retained is None,
     )
     smoke = Smoke()
     if smoke_file_first and not quote:
         assert experiment.file is not None
         before = (
-            smoke_file(experiment.file, requests)
+            smoke_file(experiment, requests)
             if callable(experiment.training)
-            else smoke_file(experiment.file, steps=("eval", "report"), source=source)
+            else smoke_file(experiment, steps=("eval", "report"), source=source)
         )
         new = before.stamp(new)
         smoke = Smoke(steps=before.rest)
@@ -217,13 +236,11 @@ def advance(
     }
     taken = {run.address for run in state.eval_runs}
     decisions: list[TournamentDecision] = []
-    stopped_runs: set[str] = set()
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
     groups: dict[str, list[_PendingEvaluation]] = {}
-    for declaration in jobs:
-        recorded = declaration.recorded()
+    for evaluation, recorded in zip(jobs, tournaments, strict=True):
         found = played(
-            declaration.tournament,
+            evaluation.tournament,
             experiment=experiment.name,
             checkpoints=recorded.checkpoints,
             enter=recorded.entrants,
@@ -235,7 +252,7 @@ def advance(
         )
         pending = [match for match in new_matches if match.key not in running]
         done = TournamentDecision(
-            tournament=declaration.tournament.name,
+            tournament=evaluation.tournament.name,
             new=len(pending),
             running=len(new_matches) - len(pending),
             # Retryable failures are replayed with the new matches, not counted twice.
@@ -244,13 +261,21 @@ def advance(
         retryable = {m.key for m in found.retry}
         stopped = {failed[m.key] for m in pending if m.key in failed and m.key not in retryable}
         if stopped and not retry_failed:
-            stopped_runs.update(stopped)
             done.stopped = tuple(sorted(stopped))
             pending = [
                 match for match in pending if match.key not in failed or match.key in retryable
             ]
         if pending:
-            executable = declaration.lower(state, pending, policy_lines)
+            function = experiment.eval
+            assert function is not None
+            with (
+                declaration(experiment.file, function)
+                if experiment.file is not None
+                else nullcontext()
+            ):
+                executable = evaluation.lower(state, pending, policy_lines)
+                if target is not None:
+                    require_checkout(executable, function)
             spec = evaluation_group(executable).evaluations[0]
             groups.setdefault(_group_key(executable, spec), []).append(
                 _PendingEvaluation(
@@ -264,7 +289,7 @@ def advance(
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]
-        if mode == "local":
+        if target is None:
             held = _play_here(members, executables[0], state, source, directory)
             for each, result in zip(group, held, strict=True):
                 each.decision.played = result.played
@@ -278,23 +303,23 @@ def advance(
             identity = f"{stem}-{number}"
             number += 1
         request = RunRequest(id=identity, job=executable, smoke=smoke)
-        held_back: Literal["not queued"] | None = None
-        reason: str | None = None
-        if not _fits(executable, committed, max_usd):
-            held_back = "not queued"
-            reason = f"--max-usd {max_usd} (${committed:.2f} committed)"
-        else:
+        reason = plan_spend(executable)
+        if reason is None:
             planned.append(request)
             taken.add(identity)
-            committed += executable.max_usd or Decimal(0)
+        else:
+            refused.append(identity)
         for each in group:
-            each.decision.state, each.decision.reason = held_back, reason
-            each.decision.launched = identity if held_back is None else None
-    origin = view_url() if mode != "local" and not quote else None
+            each.decision.state = "not queued" if reason else None
+            each.decision.reason = reason
+            each.decision.launched = identity if reason is None else None
+    origin = view_url() if target is not None and not quote else None
     quoted = None
+    submitted: tuple[str, ...] = ()
     if planned:
+        assert target is not None
         if quote:
-            quoted = client.quote(planned, pool, rent=rent)
+            quoted = target.preview(planned)
             # A run outside the first wave would wait in the queue, as launch places it.
             wave = {machine.run for machine in quoted.machines}
             for request in new:
@@ -304,8 +329,7 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            submit = client.queue if mode == "queue" else client.launch
-            submit(planned, pool, rent=rent)
+            submitted = target.submit(planned, experiment.name, queued=queued)
             placed: dict[str | None, Literal["queued", "running"]] = {
                 item.record.id: item.placement for item in client.standing(experiment.name)
             }
@@ -325,9 +349,13 @@ def advance(
     if not quote:
         for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
             print_view(address, origin=origin)
-    if stopped_runs and not quote:
-        raise EtudeError("launched_pass_failed", 409, detail=", ".join(sorted(stopped_runs)))
-    return decisions
+    return Pass(
+        tuple(decisions),
+        submitted,
+        tuple(refused),
+        tuple(failed_training),
+        any(run.file.experiment == experiment.name for run in listing.declarations),
+    )
 
 
 def _play_here(

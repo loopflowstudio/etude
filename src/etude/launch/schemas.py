@@ -7,11 +7,12 @@ arguments identify one working session, on added and rented machines alike.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from etude.launch.records import Cause, Limit, Outcome, Output, Prepared
 from etude.launch.storage.download import Download
@@ -60,6 +61,15 @@ class Work(Record):
             grant.place(session, self.attempt)
         write(session / "work" / f"{self.attempt}.json", self.model_dump_json())
 
+    @field_validator("commit")
+    @classmethod
+    def _valid_commit(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not re.fullmatch(r"[A-Za-z0-9._-]+", value) or value in (".", "..")
+        ):
+            raise ValueError(f"invalid commit {value!r}")
+        return value
+
 
 class Packet(Record):
     delivery_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -101,6 +111,30 @@ class Progress(Record):
     delivered: bool = True
     # Bytes of the job's log stored so far, so a reader fetches only when it grew.
     log_bytes: int = 0
+
+    @classmethod
+    def running(
+        cls,
+        attempt: str,
+        started_at: datetime | None,
+        result: RunProgress,
+        *,
+        log_bytes: int = 0,
+    ) -> Progress:
+        """An unfinished attempt's progress from its claim, job-owned result and log size."""
+        return cls(
+            attempt=attempt,
+            started_at=started_at,
+            finished_at=None,
+            outcome=None,
+            cause=None,
+            clocks=result.clocks,
+            outputs=(),
+            exit_code=None,
+            tally=result.tally,
+            writers=result.writers,
+            log_bytes=log_bytes,
+        )
 
 
 class Observation(Record):
@@ -181,6 +215,7 @@ class ReadLink(Record):
     size_bytes: int = Field(ge=0)
 
 
+
 class Fetch(Record):
     """Read links to the files a session's work needs before it runs, each verified by digest."""
 
@@ -199,7 +234,7 @@ class Bootstrap(Record):
     runs: dict[str, Grant] = Field(default_factory=dict)  # each run's folder, for the packet's work
     inbox_url: str
     fetch: Fetch = Field(default_factory=Fetch)
-    restore: dict[str, ReadLink] = Field(default_factory=dict)  # see Delivery
+    restore: dict[str, str] = Field(default_factory=dict, repr=False)  # see Delivery
 
 
 class Delivery(Record):
@@ -208,7 +243,9 @@ class Delivery(Record):
     access: Grant  # the run's folder
     fetch: Fetch = Field(default_factory=Fetch)
     # Read links to what storage holds of a resumed run's folder, by RUN/KEY.
-    restore: dict[str, ReadLink] = Field(default_factory=dict)
+    # Objects are written whole, so a mutable file longer than when it was
+    # listed is a newer version; HTTP lengths and checkpoint records verify reads.
+    restore: dict[str, str] = Field(default_factory=dict, repr=False)
 
 
 class AttemptRecord(Record):

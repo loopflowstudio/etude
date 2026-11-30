@@ -8,8 +8,7 @@ Pydantic config. The job's config text, at `ETUDE_CONFIG`, is validated back
 into that parameter's type before the call, and the function runs in the source
 checkout (`ETUDE_SOURCE_DIR`), which is the working directory. `Function` names
 it by import path; `changed_config` validates CLI overrides for local runs and
-continuations. It imports only the standard library, Pydantic and Typer, so a job
-starts by loading only its own code.
+continuations. Typer is loaded only when the command runs.
 """
 
 from __future__ import annotations
@@ -21,12 +20,10 @@ import sys
 import typing
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
 
-import typer
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
-from etude.stopping import Stopped
+from etude.errors import LauncherError
 
 
 class Function(BaseModel):
@@ -38,6 +35,7 @@ class Function(BaseModel):
     name: str  # its qualified name in the module
     # The folder below the checkout its module is imported from: "" for the
     # checkout itself, "src" for a src layout, an experiment file's folder for its neighbours.
+    # A direct eval script uses its absolute directory because it has no job checkout.
     path: str = ""
 
     def __str__(self) -> str:
@@ -59,21 +57,87 @@ class Function(BaseModel):
         return found
 
 
+def _locate_function(
+    function: Callable[..., object], repo: Path | None, *, direct: bool = False
+) -> Function:
+    """Name an author's function by the import path a fresh interpreter can load."""
+    authored = inspect.unwrap(function)
+    module, name = authored.__module__, authored.__qualname__
+    imported = sys.modules.get(module)
+    spec = None if imported is None else imported.__spec__
+    script = module in ("__main__", "<run_path>")
+    if "<" not in name and (module == "<run_path>" or (direct and script)):
+        if direct and spec is not None:
+            # Running with -m preserves the qualified import name in __spec__.
+            return Function(module=spec.name, name=name)
+        where = Path(inspect.getfile(authored)).resolve()
+        if where.stem.isidentifier():
+            if direct and where.is_file():
+                return Function(module=where.stem, name=name, path=str(where.parent))
+            if repo is not None and where.is_relative_to(repo):
+                return Function(
+                    module=where.stem,
+                    name=name,
+                    path=where.parent.relative_to(repo).as_posix().removesuffix("."),
+                )
+    found: object = imported if spec is not None else None
+    if direct:
+        for part in name.split("."):
+            found = inspect.getattr_static(found, part, None)
+    if script or "<" in name or (direct and not callable(found)):
+        raise LauncherError(
+            f"{name} must be defined at the top of an importable module, so the job can import it",
+            fix="move the function to the top level of an importable Python module",
+            at=function,
+        )
+    file = getattr(imported, "__file__", None)
+    if repo is None or file is None:
+        return Function(module=module, name=name)
+    where = Path(file).resolve()
+    if where.is_relative_to(Path(sys.prefix).resolve()) or not where.is_relative_to(repo):
+        return Function(module=module, name=name)
+    relative = where.relative_to(repo).parts
+    named = (*module.split("."), "__init__.py") if where.name == "__init__.py" else None
+    expected = named or (*module.split(".")[:-1], module.split(".")[-1] + ".py")
+    if relative[-len(expected) :] != expected:
+        raise LauncherError(
+            f"{module} is at {'/'.join(relative)} in {repo}, where the job cannot import it"
+            f" as {module}",
+            fix=f"make the module importable as {module} from the job's checkout",
+            at=function,
+        )
+    return Function(module=module, name=name, path="/".join(relative[: -len(expected)]))
+
+
 def config_type(function: Callable[..., object]) -> type[BaseModel]:
     """The Pydantic type of the function's one parameter, which its config is validated into."""
     parameters = list(inspect.signature(function).parameters.values())
-    if len(parameters) != 1:
-        raise TypeError(
+    if len(parameters) != 1 or parameters[0].kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        raise LauncherError(
             f"{function.__qualname__} must take exactly one parameter, its config; "
-            f"it takes {len(parameters)}"
+            f"it takes {len(parameters)}",
+            fix=f"def {function.__name__}(config: Config) -> None:",
+            at=function,
         )
     kind = typing.get_type_hints(function).get(parameters[0].name)
     if not (isinstance(kind, type) and issubclass(kind, BaseModel)):
-        raise TypeError(
+        raise LauncherError(
             f"{function.__qualname__}'s parameter {parameters[0].name!r} must be annotated "
-            "with a Pydantic model, the type of its config"
+            "with a Pydantic model, the type of its config",
+            fix=f"def {function.__name__}({parameters[0].name}: Config) -> None:",
+            at=function,
         )
     return kind
+
+
+def validation_message(error: ValidationError) -> str:
+    """Name the first invalid field without echoing the supplied value."""
+    problem = error.errors(include_input=False, include_context=False, include_url=False)[0]
+    field = ".".join(map(str, (error.title, *problem["loc"])))
+    return f"{field}: {problem['msg']}"
 
 
 def changed_config(kind: type[BaseModel], changes: str, *, stored: str | None = None) -> BaseModel:
@@ -96,27 +160,34 @@ def changed_config(kind: type[BaseModel], changes: str, *, stored: str | None = 
         raise ValueError(f"invalid config:\n{problems}") from None
 
 
-app = typer.Typer(add_completion=False, pretty_exceptions_enable=False, rich_markup_mode=None)
+def main() -> None:
+    # The call command owns its parser. Game processes only import Function.
+    import typer  # noqa: PLC0415
 
+    from etude.stopping import Stopped  # noqa: PLC0415
 
-@app.command()
-def main(
-    function: Annotated[str, typer.Option(help="MODULE:NAME, imported from the source checkout")],
-    path: Annotated[str, typer.Option(help="the folder below the checkout to import from")] = "",
-) -> None:
-    """Call FUNCTION with the job's config, validated into its parameter's type."""
-    module, colon, name = function.partition(":")
-    if not colon:
-        raise typer.BadParameter(f"{function!r} is not MODULE:NAME", param_hint="--function")
-    called = Function(module=module, name=name, path=path).load()
-    given = os.environ.get("ETUDE_CONFIG")
-    if not given:
-        raise SystemExit("etude.call: ETUDE_CONFIG is not set; the job has no config")
-    try:
-        called(config_type(called).model_validate_json(Path(given).read_text()))
-    except Stopped:
-        raise typer.Exit(75) from None
+    app = typer.Typer(add_completion=False, pretty_exceptions_enable=False, rich_markup_mode=None)
+
+    @app.command()
+    def call(
+        function: str = typer.Option(..., help="MODULE:NAME, imported from the source checkout"),
+        path: str = typer.Option("", help="the folder below the checkout to import from"),
+    ) -> None:
+        """Call FUNCTION with the job's config, validated into its parameter's type."""
+        module, colon, name = function.partition(":")
+        if not colon:
+            raise typer.BadParameter(f"{function!r} is not MODULE:NAME", param_hint="--function")
+        called = Function(module=module, name=name, path=path).load()
+        given = os.environ.get("ETUDE_CONFIG")
+        if not given:
+            raise SystemExit("etude.call: ETUDE_CONFIG is not set; the job has no config")
+        try:
+            called(config_type(called).model_validate_json(Path(given).read_text()))
+        except Stopped:
+            raise typer.Exit(75) from None
+
+    app()
 
 
 if __name__ == "__main__":
-    app()
+    main()

@@ -92,6 +92,12 @@ uv run etude report experiment.py
 uv run etude smoke experiment.py
 ```
 
+Run `uv run etude check experiment.py` before training and
+`uv run etude check experiment.py --source "$ETUDE_HOME/track"` after each
+step. For broken variants, commit them into the lab and run `check` directly
+so `$?` captures its exit status. The prototype uses the default accelerator
+declaration, so `check` probes its game imports even on a CPU-only host.
+
 Require one finished training run (`experiment/coin@0`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
@@ -129,7 +135,7 @@ Python driver and send SIGINT, which is what Ctrl-C does. A launched run's conso
 its page only when the loop collects it, about every 30 s, so a page shows a stale tail
 between collections; check its "Last collected" age rather than expecting each refresh to move.
 `etude launch` refuses a plain `train(config)` file; declare `training_jobs()` for a
-launched run. `etude continue --run RUN --until updates=N` writes a child run named by
+launched run. Its `max_usd` must be above zero even on the free local pool. `etude continue --run RUN --until updates=N` writes a child run named by
 a digest (`continues.parent` in its `run.json`); require each row to carry its own
 launcher facts. A launched evaluation groups every tournament with new matches into one
 `EXPERIMENT/evals-DIGEST`: add a second `Benchmark` to `eval_jobs` and raise `games` on
@@ -184,8 +190,11 @@ To count what the view reads from that bucket, have the forwarder log each reque
 For the real Manabot history, run the branch from `~/src/manabot` with `uv run --no-sync
 --with-editable 'REPO[s3]' etude view experiments/ --source r2://manabot/jobs`. That
 overlay leaves manabot's environment untouched. Use a private `ETUDE_HOME` and the
-Doppler R2 keys from `manabot/prd`. Watch `du -sm` of that home, cap it, and delete it
-afterwards. Its many legacy `run.json` files make a cold first pass large.
+Doppler R2 keys from `manabot/prd`. Cap `du -sm HOME/cache`, not the whole home: the
+view's index (`views/*.sqlite`) reaches ~80 MB and a temporary file briefly doubles the
+home. A cold first pass should publish ~58 experiments in about a minute on ~50 MB of
+cache (legacy `run.json` files get one 4 KiB ranged read), and a restart should publish
+within seconds with no new cache bytes. Delete the home afterwards.
 
 A directory source with an incomplete listing needs no bucket: under the view's
 `home/track`, `mkdir -p locked/inner && chmod 000 locked` beside the runs (never the
@@ -195,55 +204,122 @@ driver its own background run. Start long drivers with the shell tool's backgrou
 option, not `nohup … &`: a shell `&` job ignores SIGINT and every child it spawns
 inherits that, so `etude view` then looks hung on SIGINT. SIGTERM stops it either way.
 
-For interruption, make a separate lab copy with an author-controlled pause
-(`time.sleep(0.1)` per update) and more updates. Drive `uv run etude train
-experiment.py` with a Python subprocess driver: `etude train` prints no progress
-lines, so sleep a few seconds, then send SIGINT to that process (a driver that
-blocks on `readline` never sends it). Require exit 75. The next plain
-`etude train experiment.py` prints `stopped; --job coin --seed 0 --resume`;
-follow it, then read `etude.train.read.read(etude.storage.default_root(), "experiment",
-"coin@0").points("heads", "updates")` and require each update once, in order,
-across two metric writers. Use `uv run python` for the driver. To check block selection, copy the run folder on every poll while it writes: the copies hold level-1 recent blocks and tails that the final fold later replaces with a level-2 block. Put those back beside the finished files in a copy and read it with `--source`; each update must still read once. A long run's `Latest metric` is the latest bucket mean, not its last row. A background
-shell job may ignore SIGINT; do not signal processes by a broad name pattern.
+For interruption, make a separate lab copy with more updates and a four-second
+pause per update so the driver can stop training between saves. Use
+`uv run python` to start `uv run etude train experiment.py` as a subprocess.
+Send SIGINT to that process four seconds after launch. Training prints no
+progress lines, so waiting on `readline` can block the driver. A background
+shell job may ignore SIGINT. Require exit 75, then follow the resume command
+printed by the next plain `etude train experiment.py`. Read
+`etude.train.read.read(etude.storage.default_root(), "experiment",
+"coin@0").points("heads", "updates")`. Check the update numbers in `.x` and
+the metric values in `.y`. Each update must appear once, in order, across
+both metric writers.
+
+Capture `etude run` with stdout and stderr on one pipe. Check that the state
+line arrives before job output or a later error. Open the printed report path
+and compare its spelling with `etude report` from the same directory.
+SIGINT prints `continue with etude run …`
+(with the file's own flags) and exits 75; the plain command resumes a stopped
+run. A failure (raise on an `os.environ` switch at update N) prints
+`resume with: etude run … --resume --job coin --seed 0`; a plain re-run then
+exits 1 without retrying. `--until updates=N` needs `--resume`. Give
+`training_jobs` parameters named `seconds`, `json` and `config` to check that
+file flags are not reserved. `etude run FILE --pool local` after no setup
+initializes the home's database and drives the launched path on this Mac.
+
+To check block selection, copy the run folder on every poll while it writes.
+The copies hold level-1 blocks and tails that the final fold replaces with a
+level-2 block. Put the older files beside the finished files in a copy and
+read it with `--source`. Each update must still appear once. On a long run,
+`Latest metric` shows the latest bucket mean.
 
 Training code calls `track(config=config)` only inside Etude's assigned run.
 Saves (`run.resume` / `run.save`) restore learning; `run.checkpoint(path)`
 publishes evaluation inputs. Do not simulate worker identity in a standalone
 tracking script or tune internal queue/block settings.
 
-## Etude: evaluation recovery and placement
+## Etude: report notes and anchors
 
-Copy `examples/{agents.py,agent_game.py,agent_models.py,agent.txt}` into another
-committed lab to exercise wrappers and shared checkpoint leaves. Keep one
-`config={"lane": name}` per seating and indexed matches. Increasing `games`
-keeps the completed prefix; changing config or base seed changes match keys.
+To seat an outside checkpoint, commit a small file in the lab and declare
+`CheckpointPlayer(name=..., checkpoint=CheckpointRef(address=URI,
+artifact=ArtifactRef(uri=URI, sha256=..., size_bytes=...)))` with
+`URI = path.resolve().as_uri()` and no `at`. To compare against main, run
+`git archive main src | tar -x -C DIR` and draw the same home with
+`PYTHONPATH=DIR/src uv run python -c 'from etude.cli import main; ...'
+report FILE --out OTHER`. The page's notes sit in its embedded JSON
+(`"notes": [...]`). Serve both pages with `uv run python -m http.server --bind
+127.0.0.1` to drive the toolbar, and stop that server afterwards. Separate
+tournaments are separate selections, so a benchmark cannot reach the
+cross-environment overlap note. Explicit matches can: a committed `manual.py`
+with module-level `load`/`build`/`play`, imported back by module name under
+`if __name__ == "__main__"`, plays `evaluating(environment(ENV),
+experiment="overlap", matches=..., run=f"{ENV}-N", resume=True)` once per
+environment, with outside checkpoints given `at` and `line`. A report-only
+`overlap.py` then draws them with `etude report overlap.py --out DIR`. Drawing a
+Manabot report from `r2://manabot/jobs` with a cold `ETUDE_HOME` took over 30
+minutes, so prefer a lab.
 
-- Run `uv run etude eval agents.py` twice; the second pass plays nothing.
-  Query `statsdb` from `etude.eval.query` for matches, players, seats and scores.
-- In separate fresh labs, raise `RuntimeError` or `RetryRequested` (from
-  `etude.errors`) in the checkpoint loader. Ordinary failures require
-  `--retry-failed`; transient failures retry on the next pass. Fail every
-  undelivered match using that leaf across tournaments, even when play catches
-  the error. Preserve successes delivered before the failure and unrelated
-  results. Use controlled ordering, not a timing race, to check both cases.
-- Interrupt eval after a progress line, then rerun with the same home and
-  source. Only unfinished matches should play. Relocate retained checkpoint
-  bytes and update their locators while preserving keys, digests and lengths;
-  bare and composed players retain their keys and delivered results.
-- For explicit manual match lists, use `evaluating` from
-  `etude.eval.tournament`: `with evaluating(environment, experiment=...,
-  matches=matches) as run: run.play(play, agents=Agents(...))`. Put execution
-  under `if __name__ == "__main__":`; play, load and build are importable
-  module-level functions. There is one signature, `play(match, agents)`.
+## Etude: seated curves and long captions
 
-CPU games load forwards directly and keep one model-library thread per game.
-On visible NVIDIA hardware, a shared agent process batches checkpoint forwards;
-only that path keeps model loading out of game imports. Code-only builds start
-no loading process and perform no hardware probe. Check controlled CPU/memory
-capacity, cross-tournament batching, multiple leaves, eviction and partial-batch
-drain with bounded fixtures; never create resource pressure. Keep complete
-results and protocol counts separate from timing observations. Hardware capacity
-does not select the author's model device. Do not rent just to refresh QA notes.
+For a seated report, save a checkpoint every 2 updates (inside `run.steps`,
+`run.checkpoint` records the pre-increment step: save at `update % 2 == 0`) and
+seat `(CheckpointSlot(), Fraction(clock="updates", value=0.5))` on checkpoints
+at multiples of 4, so 2, 6 and 10 sit only in the second seat. Add a 170-seating
+tournament drawn as `Curve(matches=tuple(Matches(seating=...) ...))` for the
+caption. Put `time.sleep(float(os.environ.get("QA_PAUSE", "0")))` in `play`, and
+interrupt `etude eval` from a Python driver that reads output on a thread. Serve
+`home/track/reports` with `uv run python -m http.server PORT`, since the browse
+extension does not open `file://`. When the extension is not connected, headless Chrome
+(`--headless=new --user-data-dir=TMP --virtual-time-budget=4000 --screenshot=FILE URL`)
+runs the charts. Hover the columns between points: a stub
+toward a break, or `not in these matches` drawn as a line end, is a defect.
+To compare with main, `git archive main | tar -x -C DIR`, copy the lab and point
+its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
+
+## Etude: evaluation recovery and routing
+
+Run `uv run python examples/vectorized.py` twice under a fresh `ETUDE_HOME`: the
+first prints `etude: eval: 2 workers on metal for PANEL (default), 3 buckets,
+96 matches`, three `loaded` lines and `played=96 skipped=0`; the second
+`played=0 skipped=96`. `ETUDE_EVAL_WORKERS=1` shows `(ETUDE_EVAL_WORKERS)`.
+
+When the plan calls for a downstream smoke and the app still uses a retired
+API, point an integration branch of the app at the Etude revision under test.
+Adapt the affected call site there and run the planned workload. If the app
+will ship the integration, switch its dependency and lockfile to the published
+release before merging that branch.
+
+For failures, copy the prototype lab, set `seeds=(0, 1, 2)`, `games=48` and
+`play_batch=`, and switch behaviour with an environment variable (workers
+inherit the parent environment, and it leaves the committed source unchanged).
+A job's seeds share its `games` (16 per checkpoint here). Match a bucket with
+`"coin@1" in match.players[0].checkpoint.key`; `str(player)` does not contain it.
+
+- Crash: `os._exit(9)` at batch index 2 behind a marker file. Expect exit 1,
+  `etude: eval worker N crashed (exit status 9) in bucket … (…coin@1…)`, 34
+  stored, and the next plain `etude eval` plays exactly 14.
+- `RuntimeError` in the loader escapes `play_batch`: that batch's un-emitted
+  matches fail, a plain rerun reports `16 failed`, `--retry-failed` plays them.
+- `RetryRequested` emitted per match interrupts the whole group; the next
+  plain pass plays the rest.
+- Emitting a match twice raises `emit received an unknown or already-emitted
+  match`; earlier emits stay stored.
+- SIGINT `etude eval` (Python driver, 3 s sleep with 0.2 s per match) exits 0
+  with no summary line (pre-existing on main); the rerun plays only the rest.
+  Count with `statsdb(...).sql("select count(distinct match) from scores")`.
+- A 0.5.0 file (`git show 5d09649:examples/prototype.py`; variants with
+  `async def play`, `play_many=`, `agents=`) fails offline `etude check` with
+  the new signature as `fix:`. For a returning user, train and eval against a
+  `git archive 5d09649` export, then switch the lab's source to this checkout:
+  stored matches are skipped and more `games` plays only the new indices.
+
+For explicit match lists, `with evaluating(environment, experiment=...,
+matches=matches) as run: run.play(play)` or `run.play_batch(play_batch)`
+under `if __name__ == "__main__":`; pass `resume=True, run=NAME` to continue.
+Match keys exclude the environment. Routing and memory sizing are pinned in
+`tests/eval/test_schedule.py` and `tests/eval/test_pool.py`; never create
+resource pressure to check them.
 
 Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for
@@ -255,12 +331,16 @@ In a fresh lab home, run `uv run etude database upgrade --development` before
 launcher commands for unmerged SQL. Reads never initialize the database.
 `uv run etude launch experiment.py --pool local` submits pending work;
 `uv run etude wait --experiment experiment` drives it. Launch again to discover
-evals after training, then wait again. Read printed outcomes, logs and cleanup
+evals after training, then wait again. Read printed outcomes, logs (`etude logs --run RUN --job-only`) and cleanup
 receipts: exit 0 from wait alone does not establish success. `wait` takes no
 time limit and macOS has no `timeout`; bound it with the shell tool's own timeout. Each job uses an
 environment separate from the client. Keep `max_hours` and `max_usd` bounded.
 
 Check a continuation with `uv run etude continue --run ADDRESS --until updates=N`.
+The parent must have logged at least one metric row: `continue` refuses a
+clock that was only stepped (`a continuation needs a target on a clock its
+parent recorded`). A continuation keeps the parent's config, so a recipe that
+asserts its final count against `config.updates` fails past the old target.
 For the SSH scheduler path, submit frozen source once, make the client's
 checkout unavailable, and continue the retained run. The server must reuse its
 source archive without requiring another client checkout or transferring the
@@ -268,11 +348,76 @@ same archive again. Preserve source-free output fetch and launch-failure evidenc
 The controlled stand-in SSH scenario is
 `tests/launch/test_server.py::test_remote_launch_freezes_sources_config_and_returns_outputs`.
 
+An unreachable owned host: `etude machine add dead qa@10.255.255.1 --pool lab`
+times out in ConnectTimeout (30 s) with the ssh reason. The failed launch must
+not lock the run's address: relaunch with `--pool local` should admit it.
+A run's `max_hours` covers its whole attempt; a sleep per update that is longer
+than that settles `out_of_time` and retries. Time the steady state of `wait` by
+sampling `ps -o time=` of the child of `uv run` (`pgrep -P`).
 Placement errors need pending work: an empty owned pool quotes no free machine;
 a disabled pool refuses placement. Cancel lab work and wait for cleanup before
 finishing. Credentials for explicitly authorized bucket/remote scenarios come
 from Doppler, injected into the command; never print them. Keep each scenario's
 home and storage prefix isolated and remove only its own resources.
+
+To hold the local pool busy, add a second `TrainingJob` (`slow`) whose config
+sleeps 1 s per update for 40 updates, and `launch --job slow` first: the local
+pool has one place, so `launch --resume --job coin …` fails with `no free
+machine; etude queue would wait`, while `queue --resume --job coin …` records
+it. Drive the queue with `wait`. Extending a finished prototype seed with
+`run --resume --job coin --seed 0 --until updates=25` should preserve its
+20-update checkpoint and play eight new matches for its 25-update checkpoint.
+
+For `etude view` disconnects, open 30 raw
+sockets that send a GET and close with `SO_LINGER (1, 0)` (RST), then require
+a 200 afterwards and no traceback in the server output; the merge base prints
+`BrokenPipeError` for the same driver.
+
+## Etude: an owned SSH host on this Mac
+
+Remote Login is off and Docker is stopped, but an unprivileged sshd works.
+In the lab, generate `host_key` and `client_key` (`ssh-keygen -t ed25519 -N ''`),
+and run `/usr/sbin/sshd -f CONFIG -E LOG` with `Port 2222`, `ListenAddress
+127.0.0.1`, `HostKey`, `PidFile`, `AuthorizedKeysFile` (the client key),
+`UsePAM no`, `StrictModes no`, `PasswordAuthentication no` and `ForceCommand
+LAB/force.sh`. `force.sh` exports `HOME=LAB/remote/home`, `ETUDE_HOME` below it,
+`SHELL=/bin/sh` and a PATH with `~/.local/bin`, then `exec /bin/sh -c
+"$SSH_ORIGINAL_COMMAND"`: sessions and programs stay in the lab. Put an `ssh`
+shim first on the client PATH that runs `/usr/bin/ssh -F LAB/ssh_config "$@"`
+(a `qa-host` alias with port, key, `StrictHostKeyChecking no`), then `etude
+pool add lab` and `etude machine add qa qa-host --pool lab`. Stop sshd by its
+PidFile before finishing.
+
+The host needs `python3.12` on that PATH: link `$(uv python find 3.12)` into
+`remote/home/.local/bin`. Without it every probe exits 127 and the run only
+reads `renting`. The login shell runs `/etc/profile` (path_helper puts
+`/opt/homebrew/bin` first); to shadow a remote tool, prepend its folder in
+`LAB/remote/home/.profile`. The courier logs to `SESSION/worker.log`
+(`courier.log` stays empty): the post-receipt window is between its `receipt
+upload: confirmed` line and the `pid` file. Poll for that line every few ms,
+then SIGSTOP and SIGKILL the courier.
+Controlled faults, all on the real path:
+
+- Lost start reply / lost request: the client `ssh` shim reads stdin, and on a
+  `"action": "start"` payload with a one-shot `LAB/drop` file either sends it
+  and discards the reply, or never sends it; exit 255.
+- Paused install: delete `remote/home/.etude/programs` and shadow `uv` with a
+  script that sleeps 60 s on `--no-editable` while `LAB/remote/slow-sync` exists.
+  `boot-claim` holds the boot PID; kill its process group to simulate death.
+- Bucket-backed host: `machine add qa-r2 qa-host --storage r2` with the R2
+  storage of the RunPod section (lab needs `etude-sdk[eval,s3]`). Freeze the
+  courier with SIGSTOP from a driver polling `SESSION/courier-pid`, but only
+  after its ppid is 1: stopping it while its parent lives makes the parent's
+  exit SIGHUP the orphaned group. Edit stored objects with boto3 against
+  `https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com`; purge the prefix after.
+- Late flush: give the lab an append-only out file (a `flush` job appending a
+  line per update), delete the host's `track/experiment/RUN` folder, freeze the
+  resume's courier, append to the stored object, continue. Do not append to
+  an `out/coin-*.json` file: it is a by-reference checkpoint, so restore refuses it and
+  the retry's final delivery then fails forever, leaving the run `stopping`.
+
+A run stuck in delivery keeps `etude wait` waiting: bound waits with a Python
+driver that sends SIGINT. Read an SSH run's metrics from the host's track root.
 
 ## Etude: explicit launcher upgrades
 
@@ -323,6 +468,8 @@ CLI and library reads across experiments, and never rent as part of validation.
 Do not complete the Task on merge alone.
 
 Before QA, read the PR's CI (`gh pr checks N`, `gh run view RUN --log-failed`).
+An `unmerged or unproven migrations` failure in a fixture that upgrades a
+non-empty home means it patches `_merged` too late: patch it before the first upgrade.
 A `launcher.sqlite is not initialized` failure can mean a fixture sets its own
 `ETUDE_HOME` or calls `client._open(path)` without `upgrade(path,
 development=True)`. Conftest initializes only its autouse home. `etude smoke`
@@ -390,6 +537,16 @@ etude provider set runpod --kind runpod --storage r2
 etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 --max 1 --max-usd-per-hour 0.20
 etude ondemand add demo-gpu --provider runpod --gpu "NVIDIA RTX A6000" --vcpus 4 --memory-gb 16 --max 1 --max-usd-per-hour 0.75
 etude launch examples/prototype.py --rent demo-cpu --max-usd 0.50 && etude wait
+```
+
+With the R2 and RunPod credentials loaded, use a fresh `ETUDE_HOME` to check
+automatic GPU setup. Repeat `etude run` without `RUNPOD_API_KEY` to confirm
+that completed work can be reopened without a provider key.
+
+```sh
+export ETUDE_STORAGE=r2://YOUR_BUCKET/launch/QA_PREFIX
+etude limit set prototype --max-usd 2
+etude run examples/prototype.py --gpu L4 --provider runpod --timeout 1800
 etude machines --all                     # ended rentals read `deleted, …, ended`
 ```
 
@@ -403,7 +560,7 @@ only `rentable now` under its ceiling is worth a create. A queued run needs a lo
 `etude wait` from a Python subprocess driver that samples `etude status` and sends SIGINT
 (exit 130), since `wait` keeps waiting while creates are refused. A cancelled eval run reads
 as failed: the next launch needs `--retry-failed`. `etude report FILE --source r2://… --out DIR`.
-On a GPU the job log shows `etude: agents: … N inputs in M batches` for the shared agent process.
+The job log names the pool once: `etude: eval: K workers on DEVICE for …`.
 List pods with `curl -H "Authorization: Bearer $RUNPOD_API_KEY"
 https://api.runpod.io/v2/pods` (`.pods[]`); `rest.runpod.io` does not resolve
 here. Other sessions' `etude-*` pods may be present; touch only your own.
@@ -414,8 +571,9 @@ Shared slots cost cents on CPU: `ondemand add cpu3 … --slots 3`, then copy the
 with `seeds=(0, 1, 2)` and `max_usd=Decimal("0.006")` (a share of 0.26 h at $0.06 is
 $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in the clone.
 `etude rent cpu3 --hours 0.3 --max-usd 0.02` gives a manual machine whose free slots a
-launch fills; `etude terminate MACHINE` ends it. Read exact run dollars with
-`etude.launch.client.status(RUN).usd` (status rounds to cents). Open the lab
+launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
+completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
+after settlement. The machine total includes idle time. Open the lab
 `launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
 
 ## Etude: a live Lium check, when a Task authorizes spend

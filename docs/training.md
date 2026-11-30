@@ -69,9 +69,57 @@ registered state when due: by default every five minutes, or at `save_every`
 steps / `save_every_seconds` seconds. Call save each iteration; completion and
 planned stop save too. Register everything required to continue learning.
 
-For counters and other JSON state, pass `extra=YourPydanticModel()` to resume;
-the returned instance contains restored fields. The prototype uses this without
-PyTorch. The [persistence reference](dev/training.md) describes the stored layout.
+Register `export` and `restore` together to save custom files with JSON
+counters. Passing just one to `run.resume` raises `ValueError`. The same
+save can include PyTorch objects when needed.
+
+```python
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from etude.train.tracking import track
+
+
+class Counts(BaseModel):
+    games: int = 0
+
+
+def train(config: Config) -> None:
+    with track(config=config) as run:
+        learner = build_learner(config, seed=run.seed)
+
+        def export(folder: Path) -> None:
+            learner.write(folder / "weights.bin")
+
+        def restore(folder: Path) -> None:
+            learner.read(folder / "weights.bin")
+
+        counts = run.resume(export=export, restore=restore, extra=Counts(), name="learner")
+        for update in run.steps("updates", to=config.updates, save_every=25):
+            counts.games += learner.step()
+            run.save(name="learner")
+```
+
+Each `name` has its own save. Omit it from both calls for the default save.
+On a fresh run, Etude skips `restore`. On resume, it checks the seed and
+listed files, loads registered objects, fills in `extra`, then calls
+`restore(folder)`. Either way, callers supplying `extra` get the same
+instance back. A failed restore can change live objects while leaving the
+previous registration active.
+
+`export(folder)` receives an empty directory. Write regular files there or
+in subdirectories. Etude rejects hidden paths, symlinks and names ending in
+`.open` or `.partial`. Reserve the root `state.json`, each object name and
+its `<name>.pt` file for Etude. The keywords `export`, `restore`, `extra`
+and `name` are reserved.
+
+Without `extra`, `run.resume` returns the committed folder as a `Path`, or
+`None` on a fresh run. For manual loading, read your files from that folder
+and call `run.save(export=fn)` in the loop. Between saves Etude remembers
+`fn` for the next save or planned stop. If the call writes a save, `fn`
+replaces the previous exporter only after the save commits.
+See the [persistence reference](dev/training.md).
 
 A save is a whole snapshot, selected by a pointer written last. A crash while
 saving leaves the previous complete save. A second attempt reloads that save;
@@ -79,9 +127,12 @@ rows past its continuation coordinate are superseded. Scientific coordinates
 remain steps, transitions or optimizer updates, not rental time.
 
 Ctrl-C once requests a saved stop at the next safe boundary; a second interrupt
-is immediate. Respect `run.should_stop` in loops that do not use `run.steps`.
-A stopped attempt exits with code 75 and can continue elsewhere. Never launch
-a new process that deletes saves: delivery owns acknowledgment and retention.
+is immediate. At the start of each step, a pending stop saves each namespace
+whose declared clocks have moved since its last save. A newly declared clock
+starts at zero, so entering a new phase alone does not trigger a save.
+Respect `run.should_stop` in loops that do not use `run.steps`. A stopped attempt
+exits with code 75 and can continue elsewhere. Never launch a new process that
+deletes saves: delivery owns acknowledgment and retention.
 
 ## Checkpoints
 

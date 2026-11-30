@@ -19,6 +19,9 @@ def require_environment(name: str) -> str:
     return value
 
 
+AWS_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+
+
 class Keys(Record):
     access_key: str
     secret_key: str
@@ -36,8 +39,8 @@ class Keys(Record):
                 secret_key=require_environment("R2_SECRET_ACCESS_KEY"),
             )
         return Keys(
-            access_key=require_environment("AWS_ACCESS_KEY_ID"),
-            secret_key=require_environment("AWS_SECRET_ACCESS_KEY"),
+            access_key=require_environment(AWS_KEYS[0]),
+            secret_key=require_environment(AWS_KEYS[1]),
             session_token=os.environ.get("AWS_SESSION_TOKEN") or None,
         )
 

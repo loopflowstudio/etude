@@ -9,10 +9,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field
 from decimal import Decimal
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from etude.cli import main
 from etude.errors import LauncherError
@@ -21,53 +25,271 @@ from etude.launch.client import (
     cancel,
     fetch,
     launch,
+    limit,
+    limits,
     logs,
     queue,
     status,
     wait,
 )
 from etude.launch.database import launcher_file, upgrade
-from etude.launch.records import Pool
-from etude.launch.server import PythonClient, warning
+from etude.launch.logs import snapshot_stream
+from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
+from etude.launch.server import PythonClient, Source, install, loop, warning
+from etude.launch.source import resolve, retain, stored
 from etude.spec import Job, RunRequest, Runtime, Until
+from etude.storage import DirectoryStorage
 from etude.view_link import advertise
-from tests.launch.counting import job_text
-from tests.launch.fake import bench
+from tests.launch.counting import Counting, job_text
+from tests.launch.fake import Bench, bench
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
 
 
-def test_remote_commands_use_one_exchange_without_local_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    backend = bench(tmp_path / "backend")
-    exchanges = 0
+@dataclass
+class RemoteLauncher:
+    backend: Bench
+    local: Path
+    operations: list[str] = field(default_factory=list)
+    observations: list[RunObservation] = field(default_factory=list)
+
+
+@pytest.fixture
+def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLauncher:
+    remote = RemoteLauncher(backend=bench(tmp_path / "backend", slots=4), local=tmp_path / "client")
 
     def exchange(
         address: str, argv: Sequence[str], **options: object
     ) -> subprocess.CompletedProcess[bytes]:
-        nonlocal exchanges
-        exchanges += 1
         with monkeypatch.context() as scope:
             scope.setenv("ETUDE_SERVER_LOCAL", "1")
-            scope.setattr("etude.launch.cli.default", lambda: backend.scheduler)
+            scope.setenv("ETUDE_HOME", str(tmp_path / "backend"))
+            scope.setattr("etude.launch.cli.default", lambda: remote.backend.scheduler)
+            if data := options.get("input"):
+                assert isinstance(data, bytes)
+                operation = str(json.loads(data)["operation"])
+                remote.operations.append(operation)
+                scope.setattr(sys, "stdin", TextIOWrapper(BytesIO(data)))
+                stdout, stderr = StringIO(), StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    code = main(list(argv))
+                if operation == "observe_runs" and code == 0:
+                    remote.observations.append(
+                        RunObservation.model_validate_json(stdout.getvalue())
+                    )
+                return subprocess.CompletedProcess(
+                    argv, code, stdout.getvalue().encode(), stderr.getvalue().encode()
+                )
+            remote.operations.append(argv[0])
             code = main(list(argv))
         return subprocess.CompletedProcess(argv, code)
 
     monkeypatch.setattr("etude.launch.server._ssh", exchange)
-    local = tmp_path / "client"
-    local.mkdir()
-    monkeypatch.setenv("ETUDE_HOME", str(local))
-    (local / "server").write_text("fixture")
+    remote.local.mkdir()
+    monkeypatch.setenv("ETUDE_HOME", str(remote.local))
+    (remote.local / "server").write_text("fixture")
+    return remote
+
+
+def test_remote_commands_use_one_exchange_without_local_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_launcher: RemoteLauncher,
+) -> None:
+    backend, local, exchanges = (
+        remote_launcher.backend,
+        remote_launcher.local,
+        remote_launcher.operations,
+    )
     assert main(["pool", "add", "lab"]) == 0
     assert "lab" in capsys.readouterr().out
     assert main(["pools"]) == 0
     assert "lab" in capsys.readouterr().out
     assert main(["status"]) == 0
     assert "last loop: never" in capsys.readouterr().out
-    assert exchanges == 3
+    assert len(exchanges) == 3
+
+    assert main(["limit", "set", "ppo", "--max-usd", "0"]) == 0
+    assert "ppo  limited to $0.00; $0.00 committed" in capsys.readouterr().out
+    assert main(["limits"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "ppo  $0.00 of $0.00 committed",
+        "last loop: never",
+    ]
+    (configured,) = limits()
+    assert limit("ppo") == configured
+    assert limit("other") is None
+    assert len(exchanges) == 8
+
+    backend.scheduler.set_default(rent="l4")
+    file = tmp_path / "ppo.py"
+    file.write_text("""
+from etude.jobs import TrainingJob
+from tests.launch.tasks import Command, train_command
+
+def training_jobs() -> list[TrainingJob]:
+    return [TrainingJob(name="base", train=train_command, config=Command(command="true"),
+                        repo=None, max_hours=1, max_usd=1)]
+""")
+    assert main(["queue", str(file), "--source", str(tmp_path / "tracking")]) == 0
+    assert "ppo/base@0  new, not queued: limit $0.00" in capsys.readouterr().out
+    assert backend.scheduler.runs() == ()
+    assert (
+        len(exchanges) == 10
+    )  # Standing and limits, including the server's default in the limit read.
+
+    assert main(["queue", str(file), "--pool", "lab", "--source", str(tmp_path / "tracking")]) == 0
+    assert "ppo/base@0  new, queued" in capsys.readouterr().out
+    assert len(exchanges) == 15  # Standing before and after prepare, missing sources and submit.
+
+    backend.scheduler.set_default("lab")
+    assert main(["queue", str(file), "--source", str(tmp_path / "tracking"), "--resume"]) == 0
+    out = capsys.readouterr().out
+    assert "ppo/base@0  new, queued" in out and "committed" not in out
+    assert backend.scheduler.record("ppo/base@0").launch.version == 2
+    assert len(exchanges) == 21  # The owned default and its limit exemption share one read.
+
+    assert main(["limit", "unset", "ppo"]) == 0
+    assert limit("ppo") is None
+    assert len(exchanges) == 23
+    ceiling = backend.scheduler.set_limit("ppo", Decimal(3))
+    observation = PythonClient("fixture").observation(())
+    assert observation.limits == (ceiling,)
+    assert [entry.record.id for entry in observation.runs] == ["ppo/base@0"]
+    assert len(exchanges) == 24
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
+
+    counting = Counting(backend.store, backend.service)
+    for command in (("run", "--detach"), ("launch",), ("queue",)):
+        before = len(exchanges)
+        with counting.record():
+            assert main([*command, str(file), "--rent", "l4", "--source", "tset"]) == 1
+        assert len(exchanges) == before + 1  # Only the storage lookup reaches the server.
+        counts = counting.snapshot()
+        assert (counts.provider, counts.bucket) == (0, 0)
+        assert "--source 'tset' names no storage" in capsys.readouterr().err
+    assert [row.record.id for row in backend.scheduler.standing()] == ["ppo/base@0"]
+
+    assert main(["limit", "set", "rented", "--max-usd", "1"]) == 0
+    sources = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path / "delivery")}
+    monkeypatch.setattr(
+        "etude.storage.storage_from_uri", lambda uri, *, region=None: sources[uri, region]
+    )
+    attachment = [
+        "run",
+        str(file),
+        "--rent",
+        "l4",
+        "--source",
+        "test",
+        "--experiment",
+        "rented",
+        "--detach",
+    ]
+    assert main(attachment) == 75
+    assert backend.scheduler.record("rented/base@0").launch.rent == "l4"
+    assert (rented := backend.scheduler.limit("rented")) is not None
+    assert rented.max_usd == rented.committed_usd == 1
+    assert backend.service.creates == 1
+    assert not launcher_file(local).exists()
+    backend.scheduler.cancel("rented/base@0")
+    assert backend.scheduler.wait("rented/base@0")[0].rental_ended
+
+
+def test_attached_run_batches_ssh_standings_and_incremental_console(
+    remote_launcher: RemoteLauncher,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    backend = remote_launcher.backend
+    backend.service.seconds = 60
+    file = tmp_path / "batched_console.py"
+    file.write_text("""
+from etude.jobs import TrainingJob
+from tests.launch.tasks import Command, train_command
+
+def training_jobs() -> list[TrainingJob]:
+    return [TrainingJob(name="base", train=train_command, config=Command(command="true"),
+                        repo=None, seeds=(0, 1, 2, 3), max_hours=1, max_usd=1)]
+""")
+    args = [str(file), "--rent", "l4", "--source", str(tmp_path / "tracking")]
+    assert main(["launch", *args]) == 0
+    start = backend.clock()
+    backend.run(5)
+    label = file.stem
+    runs = tuple(f"{label}/base@{seed}" for seed in range(4))
+    partial, silent, missing, other_missing = (backend.scheduler.attempts(run)[0] for run in runs)
+    assert len({attempt.session for attempt in (partial, silent, missing, other_missing)}) == 1
+    opening = b"first line\npar"
+    backend.store.retain_log(snapshot_stream(partial.session, partial.id, "job", opening, False))
+    backend.store.retain_log(snapshot_stream(silent.session, silent.id, "job", b"", True))
+
+    def logs_for_attempt(
+        session: str, attempt: str | None = None, *, producer: str = "job"
+    ) -> LogStream:
+        if producer != "job":
+            lines = "\n".join(f"setup {i}" for i in range(22)) + "\n"
+            return snapshot_stream(session, attempt, producer, lines.encode(), True)
+        if attempt in {missing.id, other_missing.id}:
+            return snapshot_stream(session, attempt, producer, None, False)
+        assert attempt == partial.id
+        beginning = "first line\npartial\n"
+        tail = LogChunk(offset=100, text="last partial line")
+        return snapshot_stream(session, attempt, producer, beginning.encode(), False).model_copy(
+            update={
+                "chunks": (LogChunk(offset=0, text=beginning), tail),
+                "position": tail.offset + len(tail.text),
+                "truncated": True,
+            }
+        )
+
+    def advance_clock(pacer: object, active: Sequence[Standing]) -> None:
+        backend.clock.advance(30)
+        elapsed = (backend.clock() - start).total_seconds()
+        assert elapsed <= 95
+        if elapsed == 35:
+            backend.store.retain_log(
+                snapshot_stream(partial.session, partial.id, "job", opening + b"tial\n", False)
+            )
+
+    monkeypatch.setattr(backend.service, "logs", logs_for_attempt)
+    monkeypatch.setattr("etude.controller.complete._pause", advance_clock)
+    capsys.readouterr()
+    remote_launcher.operations.clear()
+    assert main(["run", *args]) == 0
+    output = capsys.readouterr().out
+    polls = remote_launcher.observations
+    assert remote_launcher.operations.count("observe_runs") == len(polls) == 4
+    assert "logs" not in remote_launcher.operations and "standing" not in remote_launcher.operations
+    assert [tuple(row.record.id for row in poll.runs) for poll in polls] == [runs] * 4
+
+    job = f"{partial.session}/{partial.id}"
+    streamed = [next(s for s in poll.consoles[runs[0]].streams if s.id == job) for poll in polls]
+    assert [stream.text for stream in streamed] == [
+        opening.decode(),
+        "",
+        "tial\n",
+        "last partial line",
+    ]
+    assert streamed[-1].truncated and not streamed[-1].complete
+    for row in ("first line", "partial", "last partial line"):
+        assert output.splitlines().count(f"{runs[0]} | {row}") == 1
+    assert "[retention truncated; some output not received]" in output
+    silent_log = next(s for s in polls[-1].consoles[runs[1]].streams if s.attempt == silent.id)
+    missing_log = next(s for s in polls[-1].consoles[runs[2]].streams if s.attempt == missing.id)
+    assert silent_log.received and silent_log.complete and not silent_log.text
+    assert not missing_log.received and not missing_log.complete
+    assert not any(line.startswith(f"{runs[1]} |") for line in output.splitlines())
+    for producer in ("bootstrap", "worker"):
+        setup = [
+            line for line in output.splitlines() if line.startswith(f"{runs[2]} | {producer} |")
+        ]
+        assert setup == [f"{runs[2]} | {producer} | setup {i}" for i in range(2, 22)]
+    assert not any(line.startswith(f"{runs[3]} |") for line in output.splitlines())
+    assert not launcher_file(remote_launcher.local).exists()
 
 
 @pytest.fixture(autouse=True)
@@ -122,17 +344,24 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     ssh.write_text(
         f"#!{sys.executable}\n"
         "import json, os, subprocess, sys\n"
-        "assert sys.argv[1:3] == ['--', 'server-alias']\n"
+        "args = sys.argv[1:]\n"
+        "if args and args[0] == '-G':\n"
+        "    print('connecttimeout none\\nserveraliveinterval 0\\nserveralivecountmax 3')\n"
+        "    raise SystemExit(0)\n"
+        "while len(args) >= 2 and args[0] == '-o':\n"
+        "    args = args[2:]\n"
+        "assert args[:2] == ['--', 'server-alias'], sys.argv\n"
+        "remote_cmd = args[2]\n"
         f"os.environ['ETUDE_HOME'] = {str(remote)!r}\n"
         f"os.chdir({str(remote)!r})\n"
-        "if '--server-request' in sys.argv[3]:\n"
+        "if '--server-request' in remote_cmd:\n"
         "    body = sys.stdin.buffer.read()\n"
         "    request = json.loads(body)\n"
         "    sources = request.get('submission', {}).get('sources', [])\n"
         f"    with open({str(remote / 'source-transfers')!r}, 'a') as log:\n"
         "        log.write(str(sum(len(s['body']) for s in sources)) + '\\n')\n"
-        "    raise SystemExit(subprocess.run(sys.argv[3], shell=True, input=body).returncode)\n"
-        "raise SystemExit(subprocess.call(sys.argv[3], shell=True))\n"
+        "    raise SystemExit(subprocess.run(remote_cmd, shell=True, input=body).returncode)\n"
+        "raise SystemExit(subprocess.call(remote_cmd, shell=True))\n"
     )
     ssh.chmod(0o700)
     # Nothing is installed on the stand-in server: the client sends its own code.
@@ -348,6 +577,38 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     assert not launcher_file(client).exists()
 
 
+def test_run_on_the_server_pool_admits_owned_work_under_a_zero_ceiling(
+    server: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    client, remote = server
+    path = tmp_path / "owned.py"
+    path.write_text("""from etude.jobs import TrainingJob
+from tests.launch.tasks import Command, RUNTIME, train_command
+
+def training_jobs() -> list[TrainingJob]:
+    return [TrainingJob(name="base", train=train_command, runtime=RUNTIME,
+                        config=Command(command="true"), repo=None, max_hours=1, max_usd=1)]
+""")
+    assert command("limit", "set", "owned", "--max-usd", "0").returncode == 0
+    result = command(
+        "run",
+        str(path),
+        "--pool",
+        "server",
+        "--source",
+        str(remote / "track"),
+        "--detach",
+    )
+    assert result.returncode == 75, result.stderr
+    scheduler = _open(remote)
+    assert scheduler.record("owned/base@0").launch.pool == "server"
+    assert (ceiling := scheduler.limit("owned")) is not None
+    assert ceiling.max_usd == ceiling.committed_usd == 0
+    assert not launcher_file(client).exists()
+    assert command("wait", "--experiment", "owned").returncode == 0
+
+
 def test_python_api_uses_server_and_preserves_checkpoint_ancestry(
     server: tuple[Path, Path],
     tmp_path: Path,
@@ -400,6 +661,10 @@ def test_log_deadline_includes_missing_server_installation(
         command: list[str], *, timeout: float, **options: object
     ) -> subprocess.CompletedProcess[bytes]:
         nonlocal elapsed, calls
+        if "-G" in command:
+            return subprocess.CompletedProcess(
+                command, 0, b"connecttimeout none\nserveraliveinterval 0\n", b""
+            )
         calls += 1
         duration = (1.0, install_seconds, 3.0)[calls - 1]
         elapsed += min(duration, timeout)
@@ -489,3 +754,67 @@ def test_remote_resume_keeps_one_run_and_its_previous_attempt(
     assert fetch(identity, "result", tmp_path / "resumed").read_text() == "20\n"
     assert not launcher_file(client).exists()
     assert len(_open(remote).runs(done=True)) == 1
+
+
+def test_server_loop_backs_off_while_steady_and_resets_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    b = bench(tmp_path)
+    assert not hasattr(b.scheduler, "pace_state")
+    sleeps: list[float] = []
+
+    class _Stop(BaseException):
+        pass
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) == 5:
+            # Queue a new run so the next pass sees a state change.
+            b.scheduler.queue(Job(command="true", max_hours=0.1, max_usd=Decimal(1)), rent="l4")
+        elif len(sleeps) >= 10:
+            raise _Stop
+
+    monkeypatch.setattr("etude.launch.server.time.sleep", fake_sleep)
+    with pytest.raises(_Stop):
+        loop(b.scheduler)
+    # Idle steady passes cap at 4 s so newly queued runs start promptly.
+    assert sleeps[:5] == [1.0, 2.0, 4.0, 4.0, 4.0]
+    # Active steady passes reset to 1 s on change, then back off to 10 s.
+    assert sleeps[5:10] == [1.0, 2.0, 4.0, 8.0, 10.0]
+
+
+def test_server_rejects_traversal_commits_and_sanitizes_remote_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    with pytest.raises(ValidationError):
+        Source(repo="r", commit="../../escape", sha256="0" * 64, body="")
+    with pytest.raises(LauncherError, match="invalid source commit"):
+        retain("r", "../../escape", b"body")
+    # Even if a pre-existing file sat at stored(repo, "../../escape"), resolve refuses the shortcut.
+    bad = stored("r", "../../escape")
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"body")
+    with pytest.raises(LauncherError):
+        resolve(str(tmp_path), "../../escape")
+
+    leaked = (
+        b"Proxy error https://token:SECRET789@proxy.example/simple\n"
+        b"Authorization: Bearer SECRET789\n"
+    )
+
+    def fail_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess([], 1, b"", leaked)
+
+    monkeypatch.setattr("etude.launch.server.subprocess.run", fail_run)
+    with pytest.raises(LauncherError) as install_err:
+        install("lab.local")
+    assert "SECRET789" not in str(install_err.value)
+    assert "token:" not in str(install_err.value)
+
+    with pytest.raises(LauncherError) as req_err:
+        PythonClient("lab.local").status("exp/job@0")
+    assert "SECRET789" not in str(req_err.value)
+    assert "token:" not in str(req_err.value)

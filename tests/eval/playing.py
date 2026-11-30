@@ -1,6 +1,6 @@
 """Small test panels executed through the public EvalRun lifetime."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 from etude.checkpoints import CheckpointRef
@@ -13,9 +13,9 @@ from etude.eval.records import (
     Rollup,
     RoundRobin,
 )
-from etude.eval.result import EvalResult, Result, Tables
+from etude.eval.result import EvalResult
 from etude.eval.tournament import _open_evaluation, evaluating
-from etude.jobs import Agents
+from etude.eval.worker import Play
 from etude.storage import Storage
 
 
@@ -24,8 +24,7 @@ def play_matches(
     experiment: str,
     environment: Environment,
     matches: Sequence[Match],
-    play: Callable[..., Tables | Result],
-    agents: Agents | None = None,
+    play: Play,
     run: str | None = None,
     directory: Path | str | None = None,
     storages: Sequence[Storage] = (),
@@ -42,15 +41,14 @@ def play_matches(
         rollups=rollups,
         resume=True,
     ) as active:
-        return active.play(play, agents=agents)
+        return active.play(play)
 
 
 def play_tournament(
     tournament: Benchmark | RoundRobin,
     *,
     experiment: str,
-    play: Callable[..., Tables | Result],
-    agents: Agents | None = None,
+    play: Play,
     checkpoint: CheckpointRef | None = None,
     checkpoints: Sequence[CheckpointRef] = (),
     enter: Sequence[Player] = (),
@@ -74,4 +72,4 @@ def play_tournament(
         lines=lines,
         resume=True,
     ) as active:
-        return active.play(play, agents=agents)
+        return active.play(play)
