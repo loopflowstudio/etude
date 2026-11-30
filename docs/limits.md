@@ -80,8 +80,10 @@ failure recovery requires.
   and dollar totals are unavailable. After the first tracking progress report,
   10 minutes with unchanged clocks or match tally while heartbeats continue reads
   **stalled** (console output does not count as progress, and a job that seals
-  less often than every 10 minutes reads **stalled** between seals); 10 minutes
-  with no push at all reads **no end recorded**.
+  less often than every 10 minutes reads **stalled** between seals). After
+  10 minutes without a push, an attempt with no recorded exit reads
+  **no end recorded**, and an evaluation awaiting delivery reads
+  **delivery unconfirmed**.
 - Time/dollar caps bound admitted rental allocations, not provider bills.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2

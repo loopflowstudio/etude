@@ -24,7 +24,7 @@ def upgrade() -> None:
             attempt_state text,
             state text GENERATED ALWAYS AS (
                 CASE
-                    WHEN attempt_state <> 'running' THEN attempt_state
+                    WHEN attempt_state NOT IN ('running','delivering') THEN attempt_state
                     WHEN outcome_attempt = latest_attempt_number AND file_state <> 'running' THEN file_state
                     ELSE coalesce(attempt_state, 'running')
                 END
@@ -45,7 +45,7 @@ def upgrade() -> None:
     op.execute("CREATE INDEX experiment_runs ON runs(experiment,address)")
     op.execute("""
         CREATE INDEX open_experiments ON runs(last_push_at,experiment)
-        WHERE state IN ('running','setting_up')
+        WHERE state IN ('running','setting_up','delivering')
     """)
     op.execute("""
         CREATE TABLE run_files (

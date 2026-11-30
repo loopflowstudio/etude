@@ -43,6 +43,7 @@ from etude.launch.records import GPU
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Finished, Packet
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
+from etude.launch.storage.files import RESULT
 from etude.launch.storage.s3 import Grant, PostForm
 from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import Courier
@@ -58,14 +59,14 @@ from etude.observations import (
     evidence_file,
 )
 from etude.page import DEFAULT_REPORT, Page, RunCharts, run_chart_data
-from etude.records import RunWriter
+from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter
 from etude.report import Report
 from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage, read_artifact
 from etude.storage_timeout import StorageUnavailable
-from etude.train.read import RunData, read
+from etude.train.read import RunData, read, read_all
 from etude.view import PushServer, _PushHandler
-from etude.view_postgres import PostgresView, _report_evidence
+from etude.view_postgres import PostgresView, _open_bucket, _report_evidence, _RunObject
 from tests.eval.games import play_with_evidence, play_with_large_pack
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import pair
@@ -216,7 +217,7 @@ def _register(origin: str, token: str, key: str, body: bytes) -> tuple[int, str]
 def _bucket_view(postgres: str, file: Path | None, secret: bytes) -> Iterator[str]:
     view = PostgresView(postgres, file)
     try:
-        with PushServer(("127.0.0.1", 0), view, view, secret, None) as server:
+        with PushServer(("127.0.0.1", 0), view, secret, None) as server:
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             worker.start()
             try:
@@ -269,6 +270,19 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
         for name in block.files:
             path = index.with_name(name)
             objects[path.relative_to(staged).as_posix()] = path.read_bytes()
+    for name, outcome in (
+        ("cached", RunOutcome(state="finished", counters=RunCounters())),
+        ("metrics", RunOutcome(state="failed", counters=RunCounters())),
+    ):
+        member = f"grouped/{name}"
+        folder = tmp_path / "sealed" / name
+        folder.mkdir()
+        (folder / "run.json").write_text(
+            RunRecord(id=member, experiment="grouped", kind="evaluation").model_dump_json()
+        )
+        (folder / "outcome.json").write_text(outcome.model_dump_json())
+        os.utime(folder / "outcome.json", (claim.timestamp() - 1, claim.timestamp() - 1))
+        members[member] = folder
     (root / "run.json").write_text(
         json.dumps(
             {"id": address, "experiment": "grouped", "kind": "evaluation", "members": list(members)}
@@ -294,7 +308,7 @@ def report() -> Report:
         client.create_bucket(Bucket="journals")
         cache = Cache(tmp_path / "receiver-cache")
         prefix = f"runs/{address}/"
-        storage = S3Storage("journals", prefix, client=client, cache=cache)
+        storage = S3Storage("journals", client=client, cache=cache)
         transport = BucketTransport()
 
         def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
@@ -351,22 +365,23 @@ def report() -> Report:
             body = (root / index_key).read_bytes()
             with monkeypatch.context() as without_s3:
                 without_s3.setitem(sys.modules, "boto3", None)
+                _open_bucket.cache_clear()
                 assert _post(origin, token, index_key, body) == 503
             assert "s3_requires_boto3" in capsys.readouterr().err
 
             unavailable = False
 
-            def open_storage(root: str) -> S3Storage:
+            def open_bucket(bucket: str) -> S3Storage:
                 nonlocal unavailable
                 if unavailable:
                     unavailable = False
                     page = _get(f"{origin}/runs/{address}?tab=files")
-                    assert '<span class="pill">running</span>' in page
+                    assert '<span class="pill">delivery unconfirmed</span>' in page
                     assert "<code>outcome.json</code>" not in page
                     raise StorageUnavailable("temporary bucket outage")
                 return storage
 
-            monkeypatch.setattr(view_postgres, "_open_storage", open_storage)
+            monkeypatch.setattr(view_postgres, "_open_bucket", open_bucket)
             assert _post(origin, token, index_key, body) == 409
             files_url = f"{origin}/runs/{address}?tab=files"
             notice = "waiting for storage verification"
@@ -408,13 +423,32 @@ def report() -> Report:
                         clocks={},
                         outputs=(),
                         exit_code=0,
+                        writers=(writer,),
                     ).model_dump_json()
                 )
             assert "INSERT INTO run_objects" not in sql_log.read_bytes()[mark:].decode()
             assert client.requests == baseline + early_objects
+            with psycopg.connect(postgres) as db:
+                db.execute(
+                    "UPDATE runs SET last_progress_at=now()-interval '12 minutes' WHERE address=%s",
+                    (address,),
+                )
             landing = _get(f"{origin}/runs/{address}")
-            assert '<span class="pill">running</span>' in landing and "Finished playing." in landing
+            assert (
+                '<span class="pill">delivering</span>' in landing and "Finished playing." in landing
+            )
+            assert "No open experiments" not in _get(origin + "/status")
             assert "<code>outcome.json</code>" not in _get(files_url)
+            # The worker knows the process exited even when the courier has not pushed.
+            with psycopg.connect(postgres) as db:
+                db.execute(
+                    "UPDATE runs SET last_push_at=now()-interval '11 minutes' WHERE address=%s",
+                    (address,),
+                )
+            assert '<span class="pill">delivery unconfirmed</span>' in _get(files_url)
+            assert "delivery unconfirmed" in _get(f"{origin}/runs/{address}?observe=1")
+            assert "1 delivery unconfirmed" in _get(origin + "/status")
+            assert "No open experiments" in _get(origin + "/status")
             unavailable = not extra_bytes
             courier.carry_out(final=True)
             files = _get(files_url)
@@ -422,9 +456,21 @@ def report() -> Report:
             assert notice not in files
             assert '<span class="pill">finished</span>' in files
             assert "<code>outcome.json</code>" in files
+            assert "<code>grouped/cached/outcome.json</code>" in files
+            assert "<code>grouped/metrics/outcome.json</code>" in files
             assert all(client.read[prefix + key] == 1 for key in objects)
             assert client.requests == baseline + len(objects) and client.list_pages == 0
             assert not list((cache.root / "locators").glob("*"))
+            # A delayed final worker message cannot reopen a delivered attempt.
+            with psycopg.connect(postgres) as db:
+                stored_observation = db.execute(
+                    "SELECT observation FROM attempts WHERE address=%s", (address,)
+                ).fetchone()
+            assert stored_observation
+            final = AttemptObservation.model_validate_json(stored_observation[0])
+            replay = final.model_copy(update={"producer_seq": final.producer_seq + 1})
+            assert _post(origin, token, None, replay.model_dump_json().encode()) == 200
+            assert '<span class="pill">finished</span>' in _get(files_url)
             # The resumed final flush keeps prior receipts, including receipts sent
             # before either the worker exited or the receiver failed.
             sql = sql_log.read_bytes()[mark:].decode()
@@ -468,6 +514,10 @@ def report() -> Report:
             assert client.requests == baseline + len(objects) + len(tables)
             with psycopg.connect(postgres) as db:
                 visible = _report_evidence(db, "grouped", {"grouped"}, set()).storage
+            outcomes = {run.address: run.stored_state for run in read_all(visible, "grouped")}
+            assert outcomes["grouped/cached"] == "finished"
+            failed_outcome = visible.get(f"grouped!games@0/{address}/grouped/metrics/outcome.json")
+            assert RunOutcome.model_validate_json(failed_outcome).state == "failed"
             with statsdb("grouped", visible) as stats:
                 digest = next(iter(block.blobs))
                 assert (
@@ -552,22 +602,31 @@ def report() -> Report:
             assert statements.count("FROM run_files WHERE") == 1  # the ingest replay check
 
 
-def test_hosted_retry_ignores_an_outcome_restored_before_its_claim(
-    postgres: str, tmp_path: Path
+@pytest.mark.parametrize("restored_writer", [None, "abcdef123456"], ids=["legacy", "other-writer"])
+def test_hosted_retry_closes_only_with_its_own_outcome(
+    postgres: str, tmp_path: Path, restored_writer: str | None
 ) -> None:
     secret = secrets.token_bytes()
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/new"
     journal = session / "attempts/retry"
-    journal.mkdir(parents=True)
+    outputs = journal / "outputs"
+    outputs.mkdir(parents=True)
     root = session.parent.parent / "track" / run
     root.mkdir(parents=True)
     (root / "run.json").write_text('{"id":"lab/coin@0","experiment":"lab","kind":"training"}')
     outcome = root / "outcome.json"
-    outcome.write_text('{"state":"failed","counters":{}}')
-    restored = datetime.now(UTC) - timedelta(seconds=1)
-    os.utime(outcome, (restored.timestamp(), restored.timestamp()))
-    (journal / "claim").write_text(datetime.now(UTC).isoformat())
+    outcome.write_text(
+        RunOutcome(state="failed", counters=RunCounters(), writer=restored_writer).model_dump_json()
+    )
+    claimed = datetime.now(UTC).replace(microsecond=0)
+    modified = claimed.timestamp() + (1 if restored_writer else -1)
+    os.utime(outcome, (modified, modified))
+    (journal / "claim").write_text(claimed.isoformat())
+    writer = RunWriter(writer="0123456789ab", started_ms=0, host="pod")
+    (root / "metrics").mkdir()
+    (root / "metrics" / f"{writer.writer}.json").write_text(writer.model_dump_json())
+    (outputs / RESULT).write_text(RunProgress(writers=(writer,)).model_dump_json())
 
     with _bucket_view(postgres, None, secret) as origin:
         grant = ViewGrant(
@@ -589,6 +648,81 @@ def test_hosted_retry_ignores_an_outcome_restored_before_its_claim(
         url = f"{origin}/runs/{run}"
         assert '<span class="pill">running</span>' in _get(url)
         assert "<code>outcome.json</code>" not in _get(url + "?tab=files")
+        outcome.write_text(
+            RunOutcome(
+                state="finished", counters=RunCounters(), writer=writer.writer
+            ).model_dump_json()
+        )
+        os.utime(outcome, (claimed.timestamp(), claimed.timestamp()))
+        with publish_attempt(session, "retry", run, threading.Event(), None):
+            pass
+        assert '<span class="pill">finished</span>' in _get(url)
+        assert "<code>outcome.json</code>" in _get(url + "?tab=files")
+
+
+def test_evaluation_objects_share_one_client_across_run_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "blocks/1/scores.parquet"
+    clients: list[CountedClient] = []
+    cache = Cache(tmp_path)
+
+    with mock_aws():
+        raw = boto3.client("s3", region_name="us-east-1")
+        raw.create_bucket(Bucket="etude-results")
+
+        def open_storage(root: str, *, region: str | None = None) -> Storage:
+            assert region == os.environ.get("AWS_REGION")
+            client = CountedClient(raw)
+            clients.append(client)
+            path = root.removeprefix("s3://")
+            bucket, _, prefix = path.partition("/")
+            return S3Storage(bucket, prefix, client=client, cache=cache)
+
+        monkeypatch.setattr(view_postgres, "storage_from_uri", open_storage)
+        _open_bucket.cache_clear()
+        try:
+            for n in range(40):
+                prefix = f"runs/%?lab#/games@{n}"
+                body = str(n).encode()
+                raw.put_object(Bucket="etude-results", Key=f"{prefix}/{key}", Body=body)
+                obj = _RunObject(f"s3://etude-results/{prefix}", key, Content.of(body))
+                storage, object_key = obj.location()
+                assert read_artifact(storage, object_key, obj.content) == body
+            assert len(clients) == 1
+            assert clients[0].requests == 40 and clients[0].list_pages == 0
+        finally:
+            _open_bucket.cache_clear()
+
+
+def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declarations(
+    postgres: str, tmp_path: Path
+) -> None:
+    file = tmp_path / "lab.py"
+    file.write_text("raise ValueError('broken report declaration')\n")
+    secret = secrets.token_bytes()
+    with _bucket_view(postgres, file, secret) as origin:
+        refresh = Request(origin + "/experiments/lab/report", data=b"")
+        with pytest.raises(HTTPError) as waiting:
+            urlopen(refresh, timeout=5)
+        with waiting.value as response:
+            assert response.code == 404 and b"Waiting for run files." in response.read()
+
+        grant = ViewGrant(
+            origin=origin,
+            run="lab/coin@0",
+            attempt="a",
+            attempt_number=1,
+            exp=int(time.time()) + 60,
+        )
+        record = RunRecord(id=grant.run, experiment="lab", kind="training")
+        assert (
+            _post(origin, grant.sign(secret), "run.json", record.model_dump_json().encode()) == 200
+        )
+        with pytest.raises(HTTPError) as broken:
+            urlopen(refresh, timeout=5)
+        with broken.value as response:
+            assert response.code == 500 and b"broken report declaration" in response.read()
 
 
 def test_hosted_view_suppresses_aborted_client_tracebacks(

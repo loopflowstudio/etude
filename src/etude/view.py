@@ -2,8 +2,8 @@
 
 ChartIndex joins discovered metadata and launcher standing through state_of.
 Chart readers publish sealed measurements independently, one experiment at a
-time. PushServer renders committed ViewReader snapshots and accepts worker
-updates through ObservationWriter. Both modes build reports on demand.
+time. PushServer accepts worker updates and renders committed Postgres
+snapshots. Both modes build reports on demand.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -35,12 +35,12 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from types import FrameType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from pydantic import TypeAdapter
 
-from etude.cache import Cache
+from etude.cache import Cache, ContentMismatch
 from etude.errors import EtudeError, LauncherError, explain
 from etude.experiment import find_eval_groups, locate_evaluation_members, state_of
 from etude.home import home
@@ -78,8 +78,12 @@ from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing, as_storage
 from etude.spec import Record, Until, declared_address, number
 from etude.storage import ListedStorage, ObjectVersion, S3Storage, Storage
+from etude.storage_timeout import StorageUnavailable
 from etude.train.read import RunData, RunSources, read_located, read_run_metadata, writer_name
 from etude.view_link import advertise, run_path
+
+if TYPE_CHECKING:
+    from etude.view_postgres import PostgresSnapshot, PostgresView
 
 _REFRESH = 5
 _REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
@@ -2591,8 +2595,11 @@ def _attempt_console(console: ConsoleObservation | None) -> str:
 def _hosted_state(
     phase: str, received: datetime, last_progress_at: datetime | None, now: datetime
 ) -> str:
-    if phase in ("running", "setting_up") and now - received >= _SILENT:
-        return "no end recorded"
+    if now - received >= _SILENT:
+        if phase == "delivering":
+            return "delivery unconfirmed"
+        if phase in ("running", "setting_up"):
+            return "no end recorded"
     if phase == "running" and last_progress_at is not None and now - last_progress_at >= _SILENT:
         return "stalled"
     return phase.replace("_", " ")
@@ -2626,27 +2633,6 @@ class RunRow:
         return _hosted_state(self.phase, self.received, self.last_progress_at, now)
 
 
-class ViewSnapshot(Protocol):
-    @property
-    def now(self) -> datetime: ...
-    def open_experiments(self) -> tuple[str, ...]: ...
-    def rows(self, experiment: str | None) -> list[RunRow]: ...
-    def detail(
-        self, address: str, *, tab: str, observe: bool, mounted: str | None = None
-    ) -> RunDetail | None: ...
-    def report_index(self) -> dict[str, ReportSummary]: ...
-    def report_ready(self, experiment: str, *, declared: bool) -> bool | None: ...
-    def experiments(self) -> set[str]: ...
-
-
-class ViewReader(Protocol):
-    @property
-    def files(self) -> Mapping[str, Path]: ...
-    def refresh_files(self) -> None: ...
-    def snapshot(self) -> AbstractContextManager[ViewSnapshot]: ...
-    def report(self, experiment: str, *, refresh: bool) -> str: ...
-
-
 def _hosted_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
     newest = max((r for r in rows if r.order is not None), key=lambda r: r.received, default=None)
     if newest is None:
@@ -2663,7 +2649,7 @@ def _waiting_for_push() -> str:
 class _HostedPages:
     """Render a single committed push snapshot with the same routes as the pull view."""
 
-    def __init__(self, view: ViewSnapshot) -> None:
+    def __init__(self, view: PostgresSnapshot) -> None:
         self.view = view
         self.open_experiments = view.open_experiments()
 
@@ -2690,7 +2676,12 @@ class _HostedPages:
         notice = _observation(
             "run",
             token,
-            message + (f" · {state}" if state in ("stalled", "no end recorded") else ""),
+            message
+            + (
+                f" · {state}"
+                if state in ("stalled", "no end recorded", "delivering", "delivery unconfirmed")
+                else ""
+            ),
         )
         if observe:
             return notice
@@ -2814,26 +2805,15 @@ class _HostedPages:
         return _live_status(_experiment_table(body, detail, "Waiting for the first push."))
 
 
-class ObservationWriter(Protocol):
-    def accept_observation(self, grant: ViewGrant, observation: AttemptObservation) -> None: ...
-
-    def accept_file(
-        self, grant: ViewGrant, key: str, digest: str, modified: datetime, body: bytes
-    ) -> None: ...
-
-    def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None: ...
-
-
 class PushServer(_ViewServer):
     def __init__(
         self,
         address: tuple[str, int],
-        reader: ViewReader,
-        writer: ObservationWriter,
+        store: PostgresView,
         secret: bytes,
         origin: str | None,
     ) -> None:
-        self.reader, self.writer = reader, writer
+        self.store = store
         self.secret, self.audience = secret, origin
         super().__init__(address, _PushHandler)
 
@@ -2842,28 +2822,33 @@ class _PushHandler(_ViewHandler):
     server: PushServer
 
     def _respond(self, *, refresh: bool) -> None:
+        # The local view runs without the optional Postgres driver.
+        from psycopg import OperationalError  # noqa: PLC0415
+
         url = urlsplit(self.path)
         if url.path == "/healthz":
             return self._reply(200, "ok")
         query = parse_qs(url.query)
         path = unquote(url.path)
         observe = query.get("observe") == ["1"]
-        reader = self.server.reader
+        store = self.server.store
         html: str | None
         rail: str | None = None
         report = _REPORT_ROUTE.fullmatch(path)
         try:
             if not observe and (report or path == "/reports"):
-                reader.refresh_files()
+                store.refresh_files()
             if report:
                 experiment = report[1]
-                with reader.snapshot() as view:
-                    ready = view.report_ready(experiment, declared=experiment in reader.files)
+                with store.snapshot() as view:
+                    ready = view.report_ready(experiment, declared=experiment in store.files)
                     rail = (
                         "" if query.get("embed") == ["1"] else _HostedPages(view).rail("/reports")
                     )
                 if ready is None:
                     return self._reply(404)
+                if refresh and not ready:
+                    return self._reply(404, "Waiting for run files.")
                 # Release the read transaction before building a missing or explicitly refreshed report.
                 html = _report_page(
                     experiment,
@@ -2871,19 +2856,19 @@ class _PushHandler(_ViewHandler):
                     rail,
                     observe,
                     refresh,
-                    lambda: reader.report(experiment, refresh=refresh),
+                    lambda: store.report(experiment, refresh=refresh),
                 )
                 code = 200
             else:
-                with reader.snapshot() as view:
+                with store.snapshot() as view:
                     pages = _HostedPages(view)
 
                     html = _browse_page(
                         pages,
                         path,
                         query,
-                        reader.files,
-                        partial(pages.reports, reader.files),
+                        store.files,
+                        partial(pages.reports, store.files),
                         observe=observe,
                     )
                     code = 200 if html else 404
@@ -2898,7 +2883,8 @@ class _PushHandler(_ViewHandler):
             print(reason, file=sys.stderr, flush=True)
             if report and rail is not None and not refresh:
                 return self._reply(500, _report_error_page(report[1], reason, rail), "text/html")
-            return self._reply(503, reason)
+            unavailable = isinstance(error, (OperationalError, StorageUnavailable, ContentMismatch))
+            return self._reply(503 if unavailable or not refresh else 500, reason)
         self._reply(code, html or "Not found.", "text/html")
 
     def do_POST(self) -> None:  # noqa: N802
@@ -2932,11 +2918,11 @@ class _PushHandler(_ViewHandler):
                 if len(data) != size:
                     raise EtudeError("incomplete_observation", 422)
                 if is_object:
-                    self.server.writer.accept_object(
+                    self.server.store.accept_object(
                         grant, ObjectObservation.model_validate_json(data)
                     )
                 else:
-                    self.server.writer.accept_observation(
+                    self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)
                     )
                 return self._reply(200)
@@ -2951,7 +2937,7 @@ class _PushHandler(_ViewHandler):
             body = self.rfile.read(size)
             if len(body) != size or sha256(body).hexdigest() != digest:
                 raise EtudeError("view_file_digest_mismatch", 422)
-            self.server.writer.accept_file(grant, key, digest, modified, body)
+            self.server.store.accept_file(grant, key, digest, modified, body)
         except EtudeError as error:
             return self._reply(error.status, error.code)
         except (ValueError, LauncherError):

@@ -63,6 +63,7 @@ from etude.storage import (
     read_artifact,
     storage_from_uri,
 )
+from etude.storage_timeout import StorageUnavailable
 from etude.train.block import decode
 from etude.train.read import read_located
 from etude.train.records import RowTable
@@ -103,8 +104,8 @@ _storage_lock = Lock()
 
 
 @lru_cache(maxsize=32)
-def _open_storage(root: str) -> Storage:
-    return storage_from_uri(root, region=os.environ.get("AWS_REGION"))
+def _open_bucket(bucket: str) -> Storage:
+    return storage_from_uri(bucket, region=os.environ.get("AWS_REGION"))
 
 
 @dataclass(frozen=True)
@@ -113,14 +114,20 @@ class _RunObject:
     key: str
     content: Content
 
-    def storage(self) -> Storage:
-        with _storage_lock:
-            storage = _open_storage(self.root)
-        if isinstance(storage, DirectoryStorage):
-            local = storage.root / self.key
-            if local.resolve() != local or not local.is_file():
-                raise FileNotFoundError(self.key)
-        return storage
+    def location(self) -> tuple[Storage, str]:
+        if self.root.startswith(("s3://", "r2://")):
+            scheme, _, path = self.root.partition("://")
+            bucket, _, prefix = path.partition("/")
+            # Bucket URIs carry literal object keys, including URL punctuation.
+            with _storage_lock:
+                storage = _open_bucket(f"{scheme}://{bucket}")
+            return storage, f"{prefix.rstrip('/')}/{self.key}" if prefix else self.key
+        storage = storage_from_uri(self.root)
+        assert isinstance(storage, DirectoryStorage)
+        local = storage.root / self.key
+        if local.resolve() != local or not local.is_file():
+            raise FileNotFoundError(self.key)
+        return storage, self.key
 
 
 @dataclass(frozen=True)
@@ -158,15 +165,19 @@ class EvidenceSnapshot:
         value = self._entry(key).value
         if isinstance(value, _RunObject):
             try:
-                return read_artifact(value.storage(), value.key, value.content)
+                storage, object_key = value.location()
+                return read_artifact(storage, object_key, value.content)
             except ContentMismatch as error:
                 raise ContentMismatch(f"{key}: {error}") from None
+            except (EtudeError, OSError) as error:
+                raise StorageUnavailable(f"{key}: {error}") from None
         return value
 
     def get_range(self, key: str, start: int, length: int) -> bytes:
         value = self._entry(key).value
         if isinstance(value, _RunObject):
-            return value.storage().get_range(value.key, start, length)
+            storage, object_key = value.location()
+            return storage.get_range(object_key, start, length)
         return value[start : start + length]
 
     def uri(self, key: str) -> str:
@@ -436,7 +447,7 @@ class PostgresView:
                     return
                 raise EtudeError("view_attempt_conflict", 409)
             state = (
-                ("running" if observation.awaiting_delivery else "finished")
+                ("delivering" if observation.awaiting_delivery else "finished")
                 if observation.outcome == "succeeded"
                 else observation.outcome or observation.phase
             )
@@ -590,8 +601,8 @@ class PostgresView:
             if visible:
                 continue
             try:
-                obj = _RunObject(root, key, content)
-                if not probe_artifact(obj.storage(), key):
+                storage, object_key = _RunObject(root, key, content).location()
+                if not probe_artifact(storage, object_key):
                     raise FileNotFoundError(key)
             except FileNotFoundError:
                 raise EtudeError("view_block_objects_undelivered", 409) from None
@@ -807,7 +818,7 @@ class PostgresSnapshot:
         rows = self.db.execute(
             """SELECT DISTINCT experiment FROM runs
                WHERE last_push_at > %s-interval '10 minutes'
-               AND state IN ('running','setting_up') ORDER BY experiment""",
+               AND state IN ('running','setting_up','delivering') ORDER BY experiment""",
             (self.now,),
         )
         return tuple(row[0] for row in rows)

@@ -144,7 +144,11 @@ training, block canonical bucket delivery, or delay machine cleanup.
     Postgres derives `last_progress_at` on its own clock and uses it with the last
     push to distinguish `stalled` from `no end recorded`. A replacement attempt
     starts with no progress timestamp. A successful attempt appears as
-    `finished` as soon as either its attempt observation or its outcome file arrives.
+    `finished` when its outcome file arrives or its final attempt observation
+    confirms there is no delivery pending. For a bucket-backed evaluation that
+    has exited successfully, the observation records `delivering` until the
+    courier's root outcome arrives. Ten minutes without a push changes its
+    displayed state to `delivery unconfirmed` and closes its Open listing.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
     `block.json` eval indexes, checkpoint *descriptors* with URI and SHA256;
@@ -169,6 +173,9 @@ training, block canonical bucket delivery, or delay machine cleanup.
   2. In a bucket session, the courier registers `*.parquet` and `blobs.zip`
      locators via `POST /api/observations/object`, then pushes `block.json` via
      `POST /api/observations/file` after each successful delivery pass. It
+     sends delivered member outcomes, including members without new blocks,
+     before the root outcome. The root outcome must match the delivered
+     snapshot. The attempt journal identifies its writer. The courier
      remembers acknowledgements for the attempt and retries its last push
      for up to 5 seconds, within the remaining delivery allowance. Directory
      sessions publish directly from the worker. The server reads 1 byte of
@@ -214,13 +221,18 @@ without turning the Etude Server into a multi-tenant Python PaaS:
 ## Hosted report reads
 
 The `hosted` extra includes the S3 client for the view's bucket probes. The
-`eval` extra supplies DuckDB for building evaluation reports. A build copies
-the report's evidence and registered object locators from a Postgres snapshot.
+server shares a client per bucket and resolves each grant's signed run prefix
+before reading the object. The `eval` extra supplies DuckDB for building
+evaluation reports. A build copies the report's evidence and registered
+object locators from a Postgres snapshot.
 It releases the connection before fetching any tables or opening DuckDB.
 The scope includes the experiment, its `Report.include` experiments and the
 run and checkpoint records needed to resolve relative seats. A saved report
 records the revisions of its inputs. The next visit after any input changes
 builds again and retains the last successful page if that build fails.
+An explicit refresh returns 404 while waiting for run files, 500 on a
+declaration or render error, and 503 when Postgres or registered evaluation
+storage cannot serve the evidence.
 
 The bucket courier publishes terminal evaluation outcomes after the view
 accepts the closing block indexes. The session worker can send its final
@@ -230,7 +242,7 @@ console while bucket delivery is still in flight.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, worker `AttemptPublisher` and courier publication after bucket delivery, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` stall liveness (`stalled` vs `no end recorded`), shared `ViewReader` pages. | Target baseline for PR #140; local SQLite `ChartIndex` still coexists. |
+| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, worker `AttemptPublisher` and courier publication after bucket delivery, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` for stall liveness, and shared view rendering. | Target baseline for PR #140; local SQLite `ChartIndex` still coexists. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |

@@ -9,12 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from etude.carriage import publication
 from etude.launch.schemas import Finished
 from etude.launch.storage.files import RESULT
 from etude.launch.worker import publisher
 from etude.launch.worker.publisher import AttemptPublisher, EvidencePublisher, publish_attempt
 from etude.observations import AttemptObservation, ViewContext, ViewGrantTarget
-from etude.records import RunProgress, RunWriter, Tally
+from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
 
 
 class _Receiver(ThreadingHTTPServer):
@@ -42,7 +43,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self.server.observations.append(observation)
         else:
-            self.server.evidence.append(self.path)
+            self.server.evidence.append(self.headers["X-Etude-Key"])
         self.send_response(200)
         self.end_headers()
 
@@ -190,3 +191,38 @@ def test_bucketless_publisher_skips_evaluation_blocks(
             pass
         assert [o.phase for o in receiver.observations] == ["running"] and not receiver.evidence
     assert capsys.readouterr().err.count("no storage root for evaluation blocks") == 1
+
+
+def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: Path) -> None:
+    journal = tmp_path / "attempts" / "a"
+    outputs = journal / "outputs"
+    outputs.mkdir(parents=True)
+    writer = RunWriter(writer="0123456789ab", started_ms=1, host="local")
+    (outputs / RESULT).write_text(RunProgress(writers=(writer,)).model_dump_json())
+    root = tmp_path / "track" / "lab/games@0"
+    root.mkdir(parents=True)
+    (root / "run.json").write_text(
+        RunRecord(id="lab/games@0", experiment="lab", kind="evaluation").model_dump_json()
+    )
+    outcome = root / "outcome.json"
+    outcome.write_text(
+        RunOutcome(state="failed", counters=RunCounters(), writer="abcdef123456").model_dump_json()
+    )
+    before = publication(root, tail_seconds=0)
+    outcome.write_text(
+        RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer).model_dump_json()
+    )
+    after = publication(root, tail_seconds=0)
+    with _receiver() as receiver:
+        target = ViewGrantTarget(
+            origin=f"http://127.0.0.1:{receiver.server_port}",
+            token="t",
+            context=ViewContext(
+                machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
+            ),
+        )
+        evidence = EvidencePublisher(root, target, journal)
+        evidence.publish_evaluation(before, final=False)
+        assert receiver.evidence == ["run.json"]
+        evidence.publish_evaluation(after, final=True)
+        assert receiver.evidence == ["run.json", "outcome.json"]

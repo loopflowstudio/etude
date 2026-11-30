@@ -509,13 +509,7 @@ def view(
 
         with (
             closing(PostgresView(url, path)) as store,
-            PushServer(
-                (host, port),
-                store,
-                store,
-                secret.encode(),
-                origin,
-            ) as server,
+            PushServer((host, port), store, secret.encode(), origin) as server,
         ):
             run_view(server, f"http://{host}:{server.server_port}")
         return

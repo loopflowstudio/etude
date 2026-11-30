@@ -482,15 +482,16 @@ passed.
   verification and local caching (zero bucket `LIST` calls). Install
   `etude-sdk[hosted,eval]` and supply read-only S3/R2 credentials on the view
   host to serve bucket-backed evaluation reports. Successful bucket-backed
-  evaluations show **finished** after their closing blocks commit.
+  evaluations show **delivering** until their closing evidence arrives. With
+  no push for 10 minutes they show **delivery unconfirmed**.
 - **Hosted report refresh.** Reports draw baselines from `Report(include=...)`
   and rebuild on the next visit when any of their stored inputs change. If a
   rebuild fails, the last successful report remains available.
 - **Stall liveness.** Once a training writer registers or evaluation reports its
   initial match tally, a running attempt that keeps heartbeating with no progress
   for 10 minutes reads `stalled` (showing **Last progress** beside **Last push**)
-  while keeping its experiment Open; 10 minutes with no push at all reads
-  `no end recorded`.
+  while keeping its experiment Open. An attempt with no recorded exit reads
+  `no end recorded` after 10 minutes without a push.
 
 See the [hosted view guide](../docs/tracking.md#hosted-view) and
 [limits](../docs/limits.md).

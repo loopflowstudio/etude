@@ -28,6 +28,7 @@ from typing import IO
 from etude.cache import Cache
 from etude.carriage import (
     OUT_PRESENT,
+    Publication,
     RecordedFile,
     checkpoint_file,
     checkpoint_file_name,
@@ -578,7 +579,7 @@ class Courier:
                 return
             del self._sent[run, key]
 
-    def _track(self, run: str, done: bool) -> tuple[str, ...]:
+    def _track(self, run: str, done: bool) -> Publication:
         """The job's tracked folder for this run, as it is, then what it retired.
 
         Which files are ready, their order and purpose follow `etude.carriage`.
@@ -629,7 +630,7 @@ class Courier:
         )
         self._clear(run, removed)
         prune_state(folder, acknowledged)
-        return snapshot.keys
+        return snapshot
 
     def carry_out(self, final: bool = False) -> None:
         """Send changed files before their attempt's completion record, and the worker's log.
@@ -731,7 +732,7 @@ class Courier:
         if done:
             # Before any file: what fails below must not hide how the job ended.
             self._note(run, attempt, record)
-        keys = self._track(run, done or final)
+        delivery = self._track(run, done or final)
         if (home / "log").exists():
             log = self._logs.setdefault(attempt, _Log(time.monotonic()))
             if done or final or log.due(time.monotonic()):
@@ -744,7 +745,7 @@ class Courier:
         if attempt not in self._views:
             self._views[attempt] = EvidencePublisher.open(self._home, attempt, run)
         if view := self._views[attempt]:
-            view.publish_evaluation(keys, final=done or final)
+            view.publish_evaluation(delivery, final=done or final)
         if done:
             self._delivered.add(attempt)
             self._views.pop(attempt)

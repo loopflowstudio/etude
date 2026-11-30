@@ -429,15 +429,18 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 | Surface | Evidence at the shared URL |
 | --- | --- |
 | Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report, show Console and Files, and flag blocks awaiting storage verification. |
-| Experiments | Each card shows its first drawable metric panel and run states (including `stalled` and `no end recorded`). Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
+| Experiments | Each card shows its first drawable metric panel and run states. Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
 | Report | The first visit and visits after new evidence arrives build from a Postgres snapshot and registered evaluation tables fetched by exact key. This includes baseline runs named by `Report(include=...)`. The view verifies each table’s byte length and SHA256 before caching it, without listing the bucket. Use **Refresh report** to pick up declaration edits. Unchanged tables stay cached. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
 | Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. A sealed eval block appears once its objects are readable in storage and its index commits. Files flags registered objects awaiting verification. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
 The run page waits for the first push. A successful run reads **finished**
-when the view receives either its outcome file or its final attempt update.
-For a bucket-backed evaluation, the courier sends the outcome after the view
-accepts the closing blocks. A replacement attempt reopens the run. Once a
+when the view receives its outcome file or receives a final attempt update
+with no delivery pending. A bucket-backed evaluation reads **delivering**
+after the worker reports a successful exit. It reads **finished** after the
+courier publishes the outcome and the view has accepted the closing blocks.
+After 10 minutes without a push, it reads **delivery unconfirmed** and stops
+holding its experiment Open. A replacement attempt reopens the run. Once a
 training writer registers or evaluation reports its initial
 match tally, a running attempt reads **stalled** after 10 minutes without a change
 in progress while heartbeats keep arriving (with **Last progress** beside

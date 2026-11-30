@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
+from etude.carriage import Publication
 from etude.deadline import call, limit_time, remaining
 from etude.errors import explain
 from etude.launch.logging import LIMIT, TRUNCATED, Console
@@ -38,7 +39,7 @@ from etude.observations import (
     evidence_file,
     member_folder,
 )
-from etude.records import RunRecord, Tally
+from etude.records import RunOutcome, RunRecord, Tally
 
 
 class _InTransit(ValueError):
@@ -121,69 +122,40 @@ class EvidencePublisher:
             return None
         return cls(session.parent.parent / "track" / run, target, session / "attempts" / attempt)
 
-    def is_evaluation(self) -> bool:
+    def _run_record(self) -> RunRecord | None:
         path = self.root / "run.json"
         if path.resolve().parent != path.parent.absolute():
-            return False
+            return None
         try:
             with os.fdopen(
                 os.open(path, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK), "rb"
             ) as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-                    return False
+                    return None
                 body = stream.read(MAX_FILE_BYTES + 1)
         except FileNotFoundError:
-            return False
-        return (
-            len(body) <= MAX_FILE_BYTES and RunRecord.model_validate_json(body).kind == "evaluation"
-        )
+            return None
+        return RunRecord.model_validate_json(body) if len(body) <= MAX_FILE_BYTES else None
 
-    def publish_evaluation(self, delivered: tuple[str, ...], *, final: bool) -> None:
+    def is_evaluation(self) -> bool:
+        record = self._run_record()
+        return record is not None and record.kind == "evaluation"
+
+    def publish_evaluation(self, delivered: Publication, *, final: bool) -> None:
         """Commit sealed blocks selected by the courier's successful upload pass."""
-        objects: dict[str, list[str]] = {}
-        indexes: list[str] = []
-        scopes = {""}
-        for key in delivered:
-            member, _, name = key.rpartition("/blocks/")
-            if member and not member_folder(member):
-                continue
-            name = "blocks/" + name if member else key
-            if evaluation_object(name):
-                folder = key.rsplit("/", 1)[0]
-                objects.setdefault(folder, []).append(key)
-            elif name.endswith("/block.json") and evaluation_file(name):
-                indexes.append(key)
-                scopes.add(member)
-        if not indexes and "outcome.json" not in delivered:
+        if "run.json" not in delivered.keys:
             return
-        # A receiver that missed the worker's pushes still needs these records
-        # to discover and interpret the delivered blocks.
-        keys: list[str] = []
-        outcomes: list[str] = []
-        for key in delivered:
-            member, _, name = key.rpartition("/")
-            if key.startswith("metrics/") and key.endswith(".json") and evidence_file(key):
-                keys.append(key)  # A grouped outcome belongs to its registered writer.
-            elif member in scopes:
-                if name in ("run.json", "environment.json", "tournament.json"):
-                    keys.append(key)
-                elif name == "outcome.json":
-                    outcomes.append(key)
-        for index in indexes:
-            keys.extend(objects.get(index.rsplit("/", 1)[0], ()))
-            keys.append(index)
-        # The root outcome closes the evaluation in the view. It travels only
-        # after the receiver acknowledges every selected block.
-        outcomes.sort(key=lambda key: key == "outcome.json")
         try:
             with limit_time(5):
-                if not indexes and not self.is_evaluation():
+                record = self._run_record()
+                if record is None or record.kind != "evaluation":
                     return
+                keys, outcomes = _evaluation_evidence(delivered.keys, record.members or ())
                 while True:
                     pending, failure = self.publish(keys)
                     if not (pending or failure):
-                        pending, failure = self.publish(outcomes)
+                        pending, failure = self.publish(outcomes, root_outcome=delivered.outcome)
                     self._diagnose(failure)
                     if not final or not (pending or failure):
                         return
@@ -198,7 +170,7 @@ class EvidencePublisher:
             print("hosted view: " + failure, file=sys.stderr, flush=True)
         self._failed = failure is not None
 
-    def _send(self, key: str) -> None:
+    def _send(self, key: str, root_outcome: bytes | None) -> None:
         remaining()
         is_object = key.endswith((".parquet", "/blobs.zip"))
         is_index = key.endswith("/block.json")
@@ -217,13 +189,6 @@ class EvidencePublisher:
         path = self.root / key
         info = path.stat(follow_symlinks=False)
         version = (info.st_ino, info.st_mtime_ns, info.st_size)
-        if key.rsplit("/", 1)[-1] == "outcome.json":
-            try:
-                claimed = datetime.fromisoformat((self.journal / "claim").read_text())
-            except FileNotFoundError:
-                return
-            if datetime.fromtimestamp(info.st_mtime, UTC) <= claimed:
-                return  # A restored run may hold the previous attempt's outcome.
         if not stat.S_ISREG(info.st_mode) or self._sent.get(key) == version:
             return
         if not is_object and info.st_size > MAX_FILE_BYTES:
@@ -258,6 +223,18 @@ class EvidencePublisher:
             body = stream.read(MAX_FILE_BYTES + 1)
         if len(body) > MAX_FILE_BYTES:
             raise ValueError("training evidence exceeds hosted view limit")
+        modified = datetime.fromtimestamp(info.st_mtime, UTC)
+        if key == "outcome.json":
+            if root_outcome is not None and body != root_outcome:
+                return  # The local outcome advanced after bucket delivery selected its blocks.
+            outcome = RunOutcome.model_validate_json(body)
+            progress = read_progress(self.journal)
+            # A restored root may still hold a previous attempt's outcome.
+            if outcome.writer is not None:
+                if all(writer.writer != outcome.writer for writer in progress.writers):
+                    return
+            elif progress.started_at is None or modified <= progress.started_at:
+                return
         self.post(
             "/api/observations/file",
             body,
@@ -265,7 +242,7 @@ class EvidencePublisher:
                 "Content-Type": "application/octet-stream",
                 "X-Etude-Key": key,
                 "X-Etude-Sha256": sha256(body).hexdigest(),
-                "X-Etude-Modified-At": datetime.fromtimestamp(info.st_mtime, UTC).isoformat(),
+                "X-Etude-Modified-At": modified.isoformat(),
             },
         )
         if key == "run.json":
@@ -302,7 +279,11 @@ class EvidencePublisher:
             client.close()
 
     def publish(
-        self, keys: Iterable[str], stopping: Callable[[], bool] | None = None
+        self,
+        keys: Iterable[str],
+        stopping: Callable[[], bool] | None = None,
+        *,
+        root_outcome: bytes | None = None,
     ) -> tuple[bool, str | None]:
         pending = False
         failure = None
@@ -310,7 +291,7 @@ class EvidencePublisher:
             if stopping is not None and stopping():
                 break
             try:
-                self._send(key)
+                self._send(key, root_outcome)
             except FileNotFoundError:
                 if key.endswith(("/block.json", ".parquet", "/blobs.zip")):
                     pending = True  # An eval outcome cannot overtake a missing seal.
@@ -323,6 +304,42 @@ class EvidencePublisher:
             except (OSError, HTTPException) as error:
                 return pending, explain(error)
         return pending, failure
+
+
+def _evaluation_evidence(
+    delivered: tuple[str, ...], members: tuple[str, ...]
+) -> tuple[list[str], list[str]]:
+    scopes = {"", *(member for member in members if member_folder(member))}
+    objects: dict[str, list[str]] = {}
+    indexes: list[str] = []
+    # A receiver that missed worker pushes still needs declarations and
+    # writer records, including members that produced no new block.
+    keys = ["run.json"]
+    outcomes: list[str] = []
+    for key in delivered:
+        member, _, name = key.rpartition("/blocks/")
+        if member in scopes:
+            name = "blocks/" + name if member else key
+            if evaluation_object(name):
+                objects.setdefault(key.rsplit("/", 1)[0], []).append(key)
+            elif name.endswith("/block.json") and evaluation_file(name):
+                indexes.append(key)
+        member, _, name = key.rpartition("/")
+        if member in scopes and name == "outcome.json":
+            outcomes.append(key)
+        elif member in scopes and name in ("run.json", "environment.json", "tournament.json"):
+            if key != "run.json":
+                keys.append(key)
+        elif member == "metrics" or member.endswith("/metrics"):
+            scope, _, _ = member.rpartition("/")
+            if scope in scopes and evaluation_file("metrics/" + name):
+                keys.append(key)
+    for index in indexes:
+        keys.extend(objects.get(index.rsplit("/", 1)[0], ()))
+        keys.append(index)
+    # The root outcome closes the evaluation only after all selected evidence.
+    outcomes.sort(key=lambda key: key == "outcome.json")
+    return keys, outcomes
 
 
 class AttemptPublisher:
