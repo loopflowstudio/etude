@@ -525,10 +525,11 @@ class _Report:
         if page == self.page and not final:
             return
         write(render(page, refresh=None if final else _PASS_SECONDS), self.path)
-        if self.page is None:
+        # A path first shown mid-run is repeated at the end, where a reader looks.
+        if self.page is None or final:
             print(f"report: {self.path}", flush=True)
-            if self.open:
-                webbrowser.open(self.path.resolve().as_uri())
+        if self.page is None and self.open:
+            webbrowser.open(self.path.resolve().as_uri())
         self.page = page
 
 

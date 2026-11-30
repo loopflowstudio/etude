@@ -666,7 +666,9 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
         return
     assert output.count("attached/base@0 | log of ") == 1
     assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
-    assert output.count("report: ") == 1
+    # Shown when evals start, and again as the closing word before cleanup.
+    assert output.count("report: ") == 2
+    assert output.splitlines()[-2].startswith("report: ")
     assert "rented machines deleted" in output
     assert (root / "reports/attached.html").is_file()
     if mode == "refused-seed":
