@@ -637,9 +637,9 @@ def test_courier_catches_up_training_after_a_view_outage_at_exit(
                 ).model_dump_json()
             )
             assert refused.wait(2)
-        unavailable = False
         url = origin + "/runs/" + address
         assert "Waiting for the run to appear in the hosted push feed" in _get(url + "?observe=1")
+        unavailable = False
         courier.carry_out(final=True)
         files = _get(url + "?tab=files")
         assert '<span class="pill">finished</span>' in files
