@@ -23,7 +23,6 @@ from etude.launch.source import source_archive
 from etude.launch.storage.files import (
     digest,
     parse_transfers,
-    read_result,
     select_output,
     write,
     write_bytes,
@@ -237,4 +236,3 @@ class DirectoryJournal:
         except (OSError, IndexError):
             pass
         return True
-

@@ -55,4 +55,5 @@ example. Import supported names from their defining modules; each module's
 summary of conventions, a minimal experiment file and the command list.
 
 For Etude development, read [the architecture](docs/dev/launcher.md#layout-and-dependency-rules),
-[testing](TESTING.md) and [conventions](AGENTS.md). Licensed under [MIT](LICENSE).
+[server architecture](docs/dev/server.md), [testing](TESTING.md) and
+[conventions](AGENTS.md). Licensed under [MIT](LICENSE).

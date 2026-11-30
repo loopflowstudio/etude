@@ -215,7 +215,6 @@ class ReadLink(Record):
     size_bytes: int = Field(ge=0)
 
 
-
 class Fetch(Record):
     """Read links to the files a session's work needs before it runs, each verified by digest."""
 

@@ -419,7 +419,6 @@ def view_url() -> str | None:
     return launcher_origin()
 
 
-
 def forward(address: str, argv: Sequence[str]) -> int:
     """Run the same CLI on the selected host, preserving its output and exit status."""
     return _ssh(address, argv).returncode

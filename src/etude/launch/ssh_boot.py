@@ -228,6 +228,8 @@ def handle_add(home: Path, request: dict[str, Any]) -> dict[str, Any]:
             for dest, body in staged:
                 if not dest.exists():
                     _write_bytes(dest, base64.b64decode(body))
+            if (grant := request.get("view_grant")) is not None:
+                _write_bytes(home / ".view" / f"{attempt}.json", json.dumps(grant).encode())
             _write_bytes(target, json.dumps(work).encode())
         if request.get("finish"):
             (home / "finish").touch()

@@ -49,6 +49,7 @@ from etude.storage import DirectoryStorage
 from etude.train.read import read
 from tests.launch.fake import open_database
 from tests.launch.test_runpod_machines import cloud
+from tests.launch.test_ssh import RELAY
 from tests.launch.test_worker_attempts import local
 
 
@@ -585,7 +586,7 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ssh_command = tmp_path / "ssh"
-    ssh_command.write_text('#!/bin/sh\nshift 3\nexec sh -c "$1"\n')
+    ssh_command.write_text(RELAY)
     ssh_command.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("ETUDE_REMOTE_PYTHON", sys.executable)
@@ -642,7 +643,7 @@ def report() -> Report:
 from tests.test_eval_groups import group, job
 
 if __name__ == "__main__":
-    hold_group(group(job("duel",None)))
+    hold_group(group(job("duel")))
 """)
     host = tmp_path / "host"
     host.mkdir()

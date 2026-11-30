@@ -439,4 +439,5 @@ Projection errors leave the last complete chart visible with the error.
 
 The view reads all run data from Postgres. Ingest requires an attempt token.
 The UI has no login. Use authentication or a private network when exposing it
-beyond loopback.
+beyond loopback. See [the server architecture reference](dev/server.md) for the
+storage tiers, evaluation digestion protocols and roadmap.

@@ -60,6 +60,7 @@ def test_only_evaluation_composers_import_evaluation() -> None:
         SOURCE / "etude/experiment.py",
         SOURCE / "etude/page.py",
         SOURCE / "etude/controller/smoke.py",
+        SOURCE / "etude/view_postgres.py",
     }
     for path, names in _imports("etude").items():
         if not path.is_relative_to(SOURCE / "etude/eval") and path not in composers:

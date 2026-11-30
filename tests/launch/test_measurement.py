@@ -223,11 +223,12 @@ def test_several_run_git_and_database_counts(
         # three each for EC2 and Lambda, the VM host script they share, the AWS
         # signer, the request every provider shares, the storage socket policy
         # it forwards to workers, and shared run-identity validation.
-        # The layout adds provisioner/scheduler packages, two scheduler leaves, and shared openssh argv.
-        (["pools"], 76, ("numpy", "boto3", "etude.launch.worker")),
+        # The layout adds provisioner/scheduler packages, two scheduler leaves, shared openssh argv,
+        # and hosted view link and observation records.
+        (["pools"], 77, ("numpy", "boto3", "etude.launch.worker")),
         (
             ["worker", "{directory}"],
-            40,  # includes attempt publication and its console reader
+            41,  # includes attempt publication, observations and its console reader
             (
                 "numpy",
                 "boto3",

@@ -46,7 +46,7 @@ from etude.storage import DirectoryStorage, ListedStorage, S3Storage, storage_fr
 from etude.train.block import Builder
 from etude.train.tracking import write_block
 from etude.view import Server, _Handler, _machines_table
-from etude.view_link import advertise, print_view
+from etude.view_link import print_view
 from tests.eval.games import play
 from tests.eval.playing import play_matches
 from tests.experiments import experiment_file
