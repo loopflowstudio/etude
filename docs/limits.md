@@ -93,7 +93,7 @@ failure recovery requires.
   **stalled** (console output does not count as progress, and a job that seals
   less often than every 10 minutes reads **stalled** between seals). After
   10 minutes without a push, an attempt with no recorded exit reads
-  **no end recorded**, and an evaluation awaiting delivery reads
+  **no end recorded**, and a bucket-backed run awaiting delivery reads
   **delivery unconfirmed**.
 - Time/dollar caps bound admitted rental allocations, not provider bills.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
