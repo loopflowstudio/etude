@@ -32,6 +32,11 @@ bucket-scanning view. A team deploys the same server to a shared host (for
 example Fly.io + Neon Postgres) and points every controller and workstation at
 its HTTPS origin.
 
+`src/etude/server/http.py` serves HTTP. `store.py` owns ingest and committed
+snapshots, and `pages.py` renders the live pages. `schema.py` applies Alembic
+revisions from `migrations/`. Live pages and offline reports share the packaged
+charts and styles in `server/static/`.
+
 The same visibility model covers both closed and open research: private spaces
 sit behind authentication, while public spaces expose read-only live runs,
 reports, leaderboards and replays. Open research teams — from small game-AI
@@ -163,7 +168,7 @@ training, block canonical bucket delivery, or delay machine cleanup.
     `BlockObservation`: the exact `block.json` text with its `key`, `sha256`
     and `modified_at`, and each `blocks/NAME/*.parquet` and
     `blocks/NAME/blobs.zip` it names (`key`, `sha256`, `size_bytes`,
-    `modified_at`) under the grant's signed `storage_root`. The view checks
+    `modified_at`) under the grant's signed `storage_root`. The server checks
     the objects against the index's own file list (422 on mismatch), probes
     storage outside the run lock, then takes the lock once to commit the
     index and its `run_objects` rows together.
@@ -189,7 +194,7 @@ training, block canonical bucket delivery, or delay machine cleanup.
      remembers acknowledgements for the attempt and retries its last push
      for up to 5 seconds, within the remaining delivery allowance. Directory
      sessions publish directly from the worker. Publishers resolve the host's
-     tracking directory. Publishers and the loopback view open regular files
+     tracking directory. Publishers and the loopback server open regular files
      without following symlinks inside a run. The server reads 1 byte of
      each object directly from storage before committing the block. It
      returns 409 while an object is missing, which the publisher retries,

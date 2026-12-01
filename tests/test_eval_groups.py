@@ -38,6 +38,7 @@ from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, ho
 from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
+from etude.observations import ServerSigner
 from etude.page import build as build_page
 from etude.reconciler.advance import Pass, advance
 from etude.reconciler.experiment import ExperimentFile, read_experiment
@@ -46,7 +47,6 @@ from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
 from etude.storage import DirectoryStorage, Storage, default_root
 from etude.train.read import read_all
-from etude.view_link import advertise
 from tests.eval.arithmetic import checkpoint
 from tests.launch.counting import Counting, job_text
 from tests.launch.fake import Bench, bench
@@ -152,19 +152,25 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
     monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
 
     def fail_record(
-        self: StoredRuns, added: TournamentRun, *, directory: Path | str | None, source: Storage
+        self: StoredRuns,
+        added: TournamentRun,
+        *,
+        directory: Path | str | None,
+        source: Storage,
+        server: ServerSigner | None = None,
     ) -> bool:
         raise OSError("tournament storage unavailable")
 
     monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
-    with advertise("http://127.0.0.1:8765"):
-        with pytest.raises(OSError, match="tournament storage unavailable"):
-            advance(
-                _shared_experiment(("first", "shared")),
-                source=shared_source,
-                target=ConfiguredTarget(pool="waiting"),
-                queued=True,
-            )
+    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("ETUDE_SERVER_SECRET", "fixture")
+    with pytest.raises(OSError, match="tournament storage unavailable"):
+        advance(
+            _shared_experiment(("first", "shared")),
+            source=shared_source,
+            target=ConfiguredTarget(pool="waiting"),
+            queued=True,
+        )
     (allocation,) = waiting_pool.scheduler.runs()
     assert capsys.readouterr().out.splitlines()[1:] == [
         f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",

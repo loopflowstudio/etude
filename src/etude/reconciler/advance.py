@@ -50,10 +50,10 @@ from etude.reconciler.diagnostics import declaration
 from etude.reconciler.experiment import ExperimentFile
 from etude.reconciler.smoke import smoke_file
 from etude.run import RunListing
+from etude.server.links import print_server
 from etude.spec import Job, RunRequest, Smoke, Until
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import Storage
-from etude.view_link import print_server
 
 
 @dataclass

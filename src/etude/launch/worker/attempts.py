@@ -57,7 +57,6 @@ from urllib.parse import unquote, urlsplit
 from etude.cache import Cache, Content
 from etude.errors import explain, sanitize
 from etude.launch.logging import LIMIT, TRUNCATED, Console, log_to
-from etude.launch.logs import ConsoleTail
 from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
 from etude.launch.schemas import Finished, Packet, Work, read_progress
@@ -621,6 +620,9 @@ def _commands(
     return result
 
 
+_CONSOLE_LINES = 500
+
+
 class _JobConsole:
     """Byte cursor in the local job log. Only whole sanitized lines leave the machine."""
 
@@ -636,7 +638,7 @@ class _JobConsole:
         self.lines.append(line)
         self.size += len(line.encode()) + 1
         self.gaps |= TRUNCATED in line
-        while self.size > LIMIT or len(self.lines) > ConsoleTail.max_lines:
+        while self.size > LIMIT or len(self.lines) > _CONSOLE_LINES:
             self.size -= len(self.lines.popleft().encode()) + 1
             self.gaps = True
 

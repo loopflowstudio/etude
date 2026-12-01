@@ -39,7 +39,6 @@ from etude.launch.remote_controller import PythonClient, Source, install, loop, 
 from etude.launch.source import resolve, retain, stored
 from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage
-from etude.view_link import advertise
 from tests.launch.counting import Counting, job_text
 from tests.launch.fake import Bench, bench
 from tests.launch.test_source import git
@@ -143,7 +142,7 @@ def training_jobs() -> list[TrainingJob]:
     assert "ppo/base@0  new, queued" in capsys.readouterr().out
     assert (
         len(exchanges) == 16
-    )  # Standing before and after prepare, missing sources, submit and view URL.
+    )  # Standing before and after prepare, missing sources, submit and server URL.
 
     backend.scheduler.set_default("lab")
     assert main(["queue", str(file), "--source", str(tmp_path / "tracking"), "--resume"]) == 0
@@ -152,16 +151,11 @@ def training_jobs() -> list[TrainingJob]:
     assert backend.scheduler.record("ppo/base@0").launch.version == 2
     assert (
         len(exchanges) == 23
-    )  # The owned default and its limit exemption share one read, plus view URL.
+    )  # The owned default and its limit exemption share one read, plus server URL.
 
     assert main(["limit", "unset", "ppo"]) == 0
     assert limit("ppo") is None
     assert len(exchanges) == 25
-    ceiling = backend.scheduler.set_limit("ppo", Decimal(3))
-    observation = PythonClient("fixture").observation(())
-    assert observation.limits == (ceiling,)
-    assert [entry.record.id for entry in observation.runs] == ["ppo/base@0"]
-    assert len(exchanges) == 26
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 
@@ -541,6 +535,8 @@ def test_remote_queue_preserves_choice_without_local_database(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, remote = server
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_SECRET", raising=False)
     assert command("pool", "add", "waiting").returncode == 0
     path = tmp_path / "queued.py"
     path.write_text(
@@ -557,27 +553,24 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     scheduler = _open(remote)
     assert all(scheduler.record(id).launch.autorun for id in ids)
     assert all(scheduler.read(id).phase == "queued" for id in ids)
-    with advertise("http://localhost:1234"):
-        assert f"server: http://localhost:1234/runs/{ids[0]}" in command("status", ids[0]).stdout
-        # Only the server knows the destination. Submission and status never contact it.
-        shim = tmp_path / "bin/ssh"
-        shim.write_text(
-            shim.read_text().replace(
-                "import json, os, subprocess, sys",
-                "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://view.example', ETUDE_SERVER_SECRET='fixture')",
-            )
+    assert "server:" not in command("status", ids[0]).stdout
+    # The controller supplies the URL. Submission and status need no web request.
+    shim = tmp_path / "bin/ssh"
+    shim.write_text(
+        shim.read_text().replace(
+            "import json, os, subprocess, sys",
+            "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://server.example', ETUDE_SERVER_SECRET='fixture')",
         )
-        monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-        monkeypatch.delenv("ETUDE_SERVER_SECRET", raising=False)
-        queued = command("queue", str(path), "--pool", "waiting")
-        assert queued.returncode == 0, queued.stderr
-        assert all(f"server: https://view.example/runs/{name}" in queued.stdout for name in ids)
-        shown = command("status", ids[0])
-        assert shown.returncode == 0, shown.stderr
-        assert (
-            f"server: https://view.example/runs/{ids[0]}" in shown.stdout
-            and "localhost" not in shown.stdout
-        )
+    )
+    queued = command("queue", str(path), "--pool", "waiting")
+    assert queued.returncode == 0, queued.stderr
+    assert all(f"server: https://server.example/runs/{name}" in queued.stdout for name in ids)
+    shown = command("status", ids[0])
+    assert shown.returncode == 0, shown.stderr
+    assert (
+        f"server: https://server.example/runs/{ids[0]}" in shown.stdout
+        and "localhost" not in shown.stdout
+    )
     assert not launcher_file(client).exists()
 
 

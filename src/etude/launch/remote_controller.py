@@ -31,14 +31,12 @@ from etude.errors import LauncherError, explain, sanitize
 from etude.home import CONTROLLER_FILE, home
 from etude.launch.database import launcher_file, open_home
 from etude.launch.errors import LaunchError, SchemaAdvanced
-from etude.launch.logs import ConsoleTail
 from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.records import (
     ExperimentLimit,
     Launch,
     LogSnapshot,
-    MachineStatus,
     Quote,
     RunObservation,
     Standing,
@@ -59,7 +57,6 @@ from etude.launch.usage import Usage
 from etude.observations import ServerOrigin, configured_origin
 from etude.records import RunRecord
 from etude.spec import Job, Record, RunRequest, expand_runs
-from etude.view_link import local_origin
 
 
 class Source(Record):
@@ -199,40 +196,6 @@ def read_limit(experiment: str, *, for_default_target: bool = False) -> Experime
     return limits[0] if limits else None
 
 
-class ObservationRequest(Record):
-    operation: Literal["observation"] = "observation"
-    consoles: tuple[str, ...]
-
-
-class LauncherObservation(Record):
-    runs: tuple[Standing, ...] = ()
-    limits: tuple[ExperimentLimit, ...] = ()
-    machines: tuple[MachineStatus, ...] | None = None
-    last_loop: datetime | None = None
-    consoles: dict[str, ConsoleTail] = Field(default_factory=dict)
-
-    @classmethod
-    def read(cls, consoles: tuple[str, ...], *, machines: bool = False) -> LauncherObservation:
-        with retained_scheduler() as scheduler:
-            if scheduler is None:
-                return cls()
-            runs = scheduler.standing()
-            requested = set(consoles)
-            return cls(
-                runs=runs,
-                limits=scheduler.limits(standing=runs),
-                machines=scheduler.machine_statuses() if machines else None,
-                last_loop=last_loop(),
-                consoles={
-                    item.record.id: ConsoleTail.from_snapshot(
-                        scheduler.logs(run=item.record.id), item.status
-                    )
-                    for item in runs
-                    if item.record.id in requested
-                },
-            )
-
-
 @contextmanager
 def retained_scheduler() -> Iterator[Scheduler | None]:
     """Open this machine's existing records without configuring providers or pools."""
@@ -278,7 +241,6 @@ type Request = Annotated[
     | RunObservationRequest
     | StorageRequest
     | LimitsRequest
-    | ObservationRequest
     | WaitRequest
     | EvidenceRequest
     | LogsRequest,
@@ -296,7 +258,6 @@ type Response = (
     | EncodedOutput
     | Usage
     | LogSnapshot
-    | LauncherObservation
     | RunObservation
     | tuple[ExperimentLimit, ...]
     | tuple[RunRecord, ...]
@@ -350,15 +311,11 @@ def _command(address: str, argv: Sequence[str]) -> list[str]:
     # A remote setting cannot forward again. No local environment/keys are serialized.
     root = '"${ETUDE_HOME:-$HOME/.etude}/programs/controller-' + _program()[0] + '"'
     run = root + "/.venv/bin/python -m etude"
-    # The remote CLI resolves the full run address. Give it the reader's local
-    # fallback when it will print a link, even if the controller has its own local view.
-    fallback = local_origin() if argv and argv[0] in ("status", "continue") else None
-    client_view = "ETUDE_CLIENT_VIEW_URL=" + shlex.quote(fallback or "")
     return ssh_command(
         address,
         login_shell(
             f"test -f {root}/ready || exit {_MISSING}; "
-            f"ETUDE_CONTROLLER_LOCAL=1 {client_view} exec {run} {shlex.join(argv)}"
+            f"ETUDE_CONTROLLER_LOCAL=1 exec {run} {shlex.join(argv)}"
         ),
     )
 
@@ -554,11 +511,6 @@ class PythonClient:
             )
         )
 
-    def observation(self, consoles: tuple[str, ...]) -> LauncherObservation:
-        return LauncherObservation.model_validate_json(
-            self._request(ObservationRequest(consoles=consoles))
-        )
-
     def record(self, run: str) -> RunRecord:
         return RunRecord.model_validate_json(
             self._request(RunOperation(operation="record", run=run))
@@ -614,9 +566,7 @@ class PythonClient:
 def receive(open_scheduler: Callable[[], Scheduler]) -> int:
     request = _REQUEST.validate_json(sys.stdin.buffer.read())
     response: Response
-    if isinstance(request, ObservationRequest):
-        response = LauncherObservation.read(request.consoles)
-    elif isinstance(request, ServerURLRequest):
+    if isinstance(request, ServerURLRequest):
         response = configured_origin()
     elif isinstance(request, (LimitsRequest, StorageRequest)):
         response = request.read_local()

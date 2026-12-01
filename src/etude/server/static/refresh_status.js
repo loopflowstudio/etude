@@ -44,23 +44,7 @@
       showExperimentTab();
       if (location.hash !== "#report") draw();
     });
-    document.addEventListener("click", async event => {
-      const button = event.target.closest(".command-bar button");
-      if (!button) return;
-      const command = button.querySelector("code");
-      try {
-        await navigator.clipboard.writeText(command.textContent);
-        button.parentElement.querySelector(".lbl").textContent = "Copied";
-      } catch {
-        // Plain HTTP can lack clipboard access. Leave the command selected for copying.
-        const range = document.createRange();
-        range.selectNodeContents(command);
-        const selection = window.getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        button.parentElement.querySelector(".lbl").textContent = "Use your copy shortcut";
-      }
-    });
+
   }
 
   if (charts) {
@@ -102,13 +86,6 @@
           location.reload();
           navigating = true;
           return;
-        }
-        const written = document.getElementById("last-write");
-        if (written) written.textContent = next.dataset.written;
-        const collected = document.getElementById("console-collected");
-        if (collected) {
-          collected.textContent = next.dataset.collected;
-          collected.hidden = !next.dataset.collected;
         }
       } else if (!railOnly) {
         const curves = next.querySelector(".run-curves");

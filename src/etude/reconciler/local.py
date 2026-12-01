@@ -43,12 +43,12 @@ from etude.reconciler.declarations import (
 from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
 from etude.reconciler.source import open_directory
 from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
+from etude.server.links import print_server
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
 from etude.train.read import RunData, read, read_located
 from etude.train.state import saved_states
-from etude.view_link import print_server
 
 
 def training_source(source: str | None) -> DirectoryStorage:

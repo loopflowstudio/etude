@@ -79,7 +79,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from functools import cache, cached_property
+from functools import cached_property
 from html import escape
 from importlib.util import cache_from_source
 from pathlib import Path
@@ -109,6 +109,7 @@ from etude.report import (
     Series,
 )
 from etude.run import DeclarationCache, RunListing, as_storage, under
+from etude.server.markup import read_asset
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -558,10 +559,10 @@ class _ReportRuns:
     """One build's source listing. Only evaluation can also depend on locally played matches."""
 
     source: RunListing
-    local_storage: DirectoryStorage | None
-    local_declarations: DeclarationCache
-    local_evidence: bool
-    include_standing: bool = True
+    local_storage: DirectoryStorage | None = None
+    local_declarations: DeclarationCache | None = None
+    cache_pages: bool = False
+    include_standing: bool = False
 
     @cached_property
     def local(self) -> RunListing | None:
@@ -585,18 +586,10 @@ class Pages:
     listing for run discovery.
     """
 
-    def __init__(
-        self,
-        source: Storage | Path | str,
-        *,
-        local: bool = True,
-    ) -> None:
+    def __init__(self, source: Storage | Path | str) -> None:
         self.storage = as_storage(source)
-        self._use_local = local
-        here = DirectoryStorage(default_root()) if local else None
-        self._local = (
-            here if here and store_identity(here) != store_identity(self.storage) else None
-        )
+        here = DirectoryStorage(default_root())
+        self._local = here if store_identity(here) != store_identity(self.storage) else None
         self._source_declarations: DeclarationCache = {}
         self._local_declarations: DeclarationCache = {}
         self._built: dict[tuple[Path | None, str], _BuiltPage] = {}
@@ -645,8 +638,8 @@ class Pages:
             RunListing.read(self.storage, known=self._source_declarations),
             self._local,
             self._local_declarations,
-            self._use_local,
-            include_standing=self._use_local,
+            cache_pages=True,
+            include_standing=True,
         )
 
     def _build(self, file: Path | None, runs: _ReportRuns, experiment: str | None = None) -> Page:
@@ -935,7 +928,7 @@ def _build_page(
     source = runs.source
     storage = source.storage
     report = loaded.report
-    cache_path = _page_cache_path(experiment, storage) if runs.local_evidence else None
+    cache_path = _page_cache_path(experiment, storage) if runs.cache_pages else None
     metrics_filter = None if report.other_metrics else frozenset(report.keys())
     flames = _flames(report)
     data = read_all(
@@ -969,7 +962,7 @@ def _build_page(
         # Load the evaluation query code only for reports with evaluations.
         from etude.experiment import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment, retained=retained if runs.local_evidence else ())
+        state = state_of(data, experiment, retained=retained)
         wanted = loaded.tournaments(state)
     local_versions = runs.local_versions(experiment) if state is not None else None
     lines = find_line_experiments(wanted)
@@ -2737,12 +2730,6 @@ def render_index(found: Index, *, refresh: float | None = None) -> str:
 def _payload(data: dict[str, object], refresh: float | None) -> str:
     stamp = {"generated_ms": time.time_ns() // 1_000_000, "refresh": refresh}
     return json.dumps(data | stamp, allow_nan=False).replace("<", "\\u003c")
-
-
-@cache
-def read_asset(name: str) -> str:
-    """Read a packaged page asset once. Authored report sources are versioned separately."""
-    return (Path(__file__).parent / name).read_text(encoding="utf-8")
 
 
 def _inline(

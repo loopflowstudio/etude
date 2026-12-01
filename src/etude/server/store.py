@@ -21,15 +21,10 @@ from threading import Lock
 from types import MappingProxyType
 from urllib.parse import unquote, urlsplit
 
-from alembic import command
-from alembic.config import Config
-from alembic.script import ScriptDirectory
 from psycopg import Connection
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
-from sqlalchemy import create_engine
-from sqlalchemy.engine import make_url
 
 from etude.block_file import BlockFile, parse
 from etude.cache import Content, ContentMismatch
@@ -50,16 +45,33 @@ from etude.observations import (
 )
 from etude.page import (
     DEFAULT_REPORT,
-    Pages,
     ReportDeclaration,
     _build_page,
     _ReportFile,
+    _ReportRuns,
+    experiment_files,
     read_report,
     run_chart_data,
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
-from etude.run import LocatedRun
+from etude.run import LocatedRun, RunListing
+from etude.server.projection import (
+    AttemptProgress,
+    RunDetail,
+    RunRow,
+    checkpoint_table,
+    panel_definition,
+    position,
+)
+from etude.server.reports import (
+    ReportBuilds,
+    ReportSummary,
+    declaration_commit,
+    render_report,
+    stale_report,
+)
+from etude.server.schema import head
 from etude.storage import (
     DirectoryStorage,
     ObjectVersion,
@@ -72,38 +84,6 @@ from etude.storage_timeout import StorageUnavailable
 from etude.train.block import decode
 from etude.train.read import read_located
 from etude.train.records import RowTable
-from etude.view import (
-    AttemptProgress,
-    ReportBuilds,
-    ReportSummary,
-    RunDetail,
-    RunRow,
-    checkpoint_table,
-    declaration_commit,
-    discover_files,
-    hosted_position,
-    panel_definition,
-    render_report,
-    stale_report,
-)
-
-
-def _migrations() -> Config:
-    cfg = Config()
-    cfg.set_main_option("script_location", str(Path(__file__).with_name("view_migrations")))
-    return cfg
-
-
-def upgrade(url: str) -> None:
-    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"))
-    try:
-        with engine.begin() as connection:
-            cfg = _migrations()
-            cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "head")
-    finally:
-        engine.dispose()
-
 
 _storage_lock = Lock()
 
@@ -153,7 +133,7 @@ class _Evidence:
 class EvidenceSnapshot:
     """Committed evidence only. Fetch threads share bytes and locators without a database."""
 
-    name = "Hosted push feed"
+    name = "Etude Server"
 
     def __init__(self, db: Connection, scope: str, entries: dict[str, _Evidence]) -> None:
         self._entries: Mapping[str, _Evidence] = MappingProxyType(entries)
@@ -416,7 +396,7 @@ class ServerStore:
                     and revision[0]
                     and db.execute("SELECT version_num FROM alembic_version").fetchone()
                 )
-                if current != (ScriptDirectory.from_config(_migrations()).get_current_head(),):
+                if current != (head(),):
                     raise ValueError("Etude Server schema needs etude server upgrade")
             self.path = path.absolute() if path else None
             self.files: dict[str, Path] = {}
@@ -438,7 +418,13 @@ class ServerStore:
 
     def refresh_files(self) -> None:
         try:
-            self.files = discover_files(self.path, self.files)
+            if self.path is not None:
+                files = (
+                    experiment_files(self.path, known=self.files.values())
+                    if self.path.is_dir()
+                    else [self.path]
+                )
+                self.files = {file.stem: file for file in files}
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
@@ -863,10 +849,10 @@ class ServerStore:
             return None
 
     @contextmanager
-    def snapshot(self) -> Iterator[PostgresSnapshot]:
+    def snapshot(self) -> Iterator[Snapshot]:
         with self.pool.connection() as db:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            yield PostgresSnapshot(db)
+            yield Snapshot(db)
 
     def report(self, experiment: str, *, refresh: bool) -> str:
         saved = None
@@ -917,7 +903,8 @@ class ServerStore:
                 page = _build_page(
                     experiment,
                     loaded,
-                    Pages(evidence.storage, local=False)._listings(),
+                    _ReportRuns(RunListing.read(evidence.storage)),
+                    retained=(),
                     require_lines=require_lines,
                 ).page
                 break
@@ -948,7 +935,7 @@ class ServerStore:
         return report.html
 
 
-class PostgresSnapshot:
+class Snapshot:
     def __init__(self, db: Connection) -> None:
         self.db = db
         row = db.execute("SELECT now()").fetchone()
@@ -1069,4 +1056,4 @@ def _position(
 ) -> str:
     """Format the clock facts psycopg decoded from `runs.reached` and `runs.attempt_progress`."""
     live = AttemptProgress.model_validate(progress) if progress else None
-    return hosted_position(reached, live, run_clock)
+    return position(reached, live, run_clock)

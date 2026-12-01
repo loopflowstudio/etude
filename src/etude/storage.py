@@ -33,7 +33,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import ValidationError
 
-from etude.cache import Artifact, Cache, Content, Fetched, Source
+from etude.cache import Artifact, Cache, Content, Fetched
 from etude.carriage import immutable
 from etude.deadline import call, remaining
 from etude.errors import EtudeError
@@ -547,43 +547,6 @@ class S3Storage:
                 del self._listed_versions[key]
             self._listed_versions.update(found)
         return found
-
-
-class ListedStorage:
-    """Read objects against a listing using the same verified cache as every bucket reader.
-
-    A matching listed version answers a mutable object's freshness check. Bucket
-    locators and ETags are identical to those of unlisted readers. A compaction
-    race can be retried by the next ingestion with a fresh listing.
-    """
-
-    def __init__(self, storage: Storage, objects: dict[str, str], cache: Cache) -> None:
-        self.storage, self.objects = storage, objects
-        self.cache = storage.cache if isinstance(storage, S3Storage) else cache
-        self.name = storage.name
-        self.uri = storage.uri
-        self.put, self.put_file, self.delete = storage.put, storage.put_file, storage.delete
-
-    def versions(self, prefix: str) -> dict[str, str]:
-        return {k: v for k, v in self.objects.items() if k.startswith(prefix)}
-
-    def keys(self, prefix: str) -> list[str]:
-        return sorted(k for k in self.objects if k.startswith(prefix))
-
-    def _object(self, key: str) -> tuple[Artifact, Source]:
-        version = self.objects.get(key)
-        if version is None:
-            raise FileNotFoundError(key)
-        if isinstance(self.storage, S3Storage):
-            return self.storage._object(key, version)
-        artifact = Artifact(location=self.uri(key), immutable=immutable(key), listed_etag=version)
-        return artifact, _StoredFile(self.storage, key, version=version)
-
-    def get(self, key: str) -> bytes:
-        return self.cache.read(*self._object(key))
-
-    def get_range(self, key: str, start: int, length: int) -> bytes:
-        return self.cache.read(*self._object(key), start=start, length=length)
 
 
 class _Object:

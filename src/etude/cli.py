@@ -474,25 +474,6 @@ def smoke_experiment(
     )
 
 
-@app.command()
-@kind(Kind.wait)
-def view(
-    path: Annotated[
-        Path | None, typer.Argument(exists=True, readable=True, help="an experiment file or folder")
-    ] = None,
-    source: SourceOption = None,
-    host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
-    port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
-) -> None:
-    """Serve live run charts and experiment reports from the selected source."""
-    # This command alone loads the live index and HTTP server.
-    from etude.reconciler.source import open_source
-    from etude.view import serve
-
-    storage = open_source(source)
-    serve(storage, path, (host, port))
-
-
 def _server_database_url(value: str | None) -> str:
     url = value or os.environ.get("ETUDE_SERVER_DATABASE_URL")
     if not url:
@@ -520,11 +501,11 @@ def server_run(
     from contextlib import closing
 
     from etude.observations import configured_origin
-    from etude.view import EtudeServer, run_view
 
     origin = configured_origin()
     try:
-        from etude.view_postgres import ServerStore
+        from etude.server.http import EtudeServer, serve
+        from etude.server.store import ServerStore
     except ModuleNotFoundError as error:
         raise ValueError("install etude-sdk[server] to run the Etude Server") from error
 
@@ -532,7 +513,7 @@ def server_run(
         closing(ServerStore(url, experiments)) as store,
         EtudeServer((host, port), store, secret.encode(), origin) as server,
     ):
-        run_view(server, server.origin)
+        serve(server)
 
 
 @server_app.command("upgrade")
@@ -542,13 +523,13 @@ def server_upgrade(
 ) -> None:
     """Apply the Etude Server's Postgres migrations."""
     url = _server_database_url(database_url)
-    # Only the migration command needs Alembic.
+    # This command loads the optional server dependencies.
     try:
-        from etude.view_postgres import upgrade
+        from etude.server.schema import upgrade
+
+        upgrade(url)
     except ModuleNotFoundError as error:
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
-
-    upgrade(url)
 
 
 @app.command()
@@ -770,8 +751,8 @@ def continue_run(
     from etude.observations import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
+    from etude.server.links import print_server
     from etude.storage import DirectoryStorage
-    from etude.view_link import print_server
 
     scheduler = launch_cli.default()
     try:
@@ -818,7 +799,6 @@ _HERE = (
     "logs",
     "report",
     "status",
-    "view",
     "checkpoints",
     "sync",
     "convert-eval",

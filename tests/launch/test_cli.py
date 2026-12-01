@@ -25,7 +25,6 @@ from etude.reconciler.local import train
 from etude.spec import Runtime
 from etude.storage import default_root
 from etude.storage_timeout import StorageUnavailable
-from etude.view_link import advertise
 from tests.launch.fake import bench
 
 
@@ -268,11 +267,13 @@ from etude.spec import Job, RunRequest
 def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command="echo hi"), max_hours=0.01, max_usd=1, name="base", repo=None)
 """
     )
-    with advertise("http://localhost:8765"):
+    with monkeypatch.context() as env:
+        env.setenv("ETUDE_SERVER_URL", "http://localhost:1")
+        env.setenv("ETUDE_SERVER_SECRET", "fixture")
         line, link = run(capsys, "launch", str(path))
         assert "new, running" in line
         run_id = line.split()[0]
-        assert link == f"server: http://localhost:8765/runs/{run_id}"
+        assert link == f"server: http://localhost:1/runs/{run_id}"
         assert "succeeded" in run(capsys, "wait", run_id)[0]
         shown = run(capsys, "status", run_id)
         assert "1 of 3 attempts used" in shown[0] and link in shown

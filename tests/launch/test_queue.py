@@ -22,7 +22,6 @@ from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage
 from etude.train.records import ParentRun
-from etude.view_link import advertise
 from tests.experiments import authored
 from tests.launch.fake import L4, bench, open_database
 from tests.train.tracking import open_run
@@ -270,19 +269,18 @@ def test_cli_continue_waits_without_capacity(
         )
         source = "test"
     argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
-    with advertise("http://127.0.0.1:8765"):
-        monkeypatch.setenv(
-            "ETUDE_CONTROLLER_LOCAL", "1"
-        )  # The receiving end of a forwarded command.
-        b.scheduler.set_limit("capacity", Decimal(1))
-        assert main(argv) == 1
-        assert "limited to $1.00" in capsys.readouterr().err
-        assert [run.id for run in b.store.runs()] == [parent]
-        b.scheduler.set_limit("capacity", Decimal(2))
-        assert main(argv) == 0
+    monkeypatch.setenv("ETUDE_CONTROLLER_LOCAL", "1")  # A forwarded command.
+    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("ETUDE_SERVER_SECRET", "fixture")
+    b.scheduler.set_limit("capacity", Decimal(1))
+    assert main(argv) == 1
+    assert "limited to $1.00" in capsys.readouterr().err
+    assert [run.id for run in b.store.runs()] == [parent]
+    b.scheduler.set_limit("capacity", Decimal(2))
+    assert main(argv) == 0
     output = capsys.readouterr().out
-    assert "server:" not in output
     child = output.split()[0]
+    assert f"server: http://127.0.0.1:8765/runs/{child}" in output
     record = b.scheduler.record(child)
     (given,) = record.launch.spec.environment
     handed = ParentRun.model_validate_json(given.value)

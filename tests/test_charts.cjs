@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
 const context = vm.createContext({});
-vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.curveScore = curveScore;", context);
+vm.runInContext(fs.readFileSync("src/etude/server/static/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.curveScore = curveScore;", context);
 
 function player(name, line, updates, run = null, ordinal = null) {
   return {name, line, at: {updates}, config: "{}", run, ordinal, placed: true};
@@ -55,7 +55,7 @@ function chartBrowser(hash = "", overview = null) {
       destroy() {}
     },
   });
-  vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8"), browser);
+  vm.runInContext(fs.readFileSync("src/etude/server/static/charts.js", "utf8"), browser);
   return {browser, document, location, plots};
 }
 
@@ -68,7 +68,7 @@ function renderPage(data, hash = "", overview = null) {
     training: {metrics: [], series: {}, bands: {}, timers: [], ...data.training, runs: data.training.runs.map(r => ({rows: 0, writers: [], ...r}))},
   };
   document.getElementById("data").textContent = JSON.stringify(full);
-  const script = fs.readFileSync("src/etude/page.html", "utf8").split("<script>\n")[1].split("</script>")[0];
+  const script = fs.readFileSync("src/etude/server/static/page.html", "utf8").split("<script>\n")[1].split("</script>")[0];
   vm.runInContext(script, browser);
   function click(section, text) {
     const find = el => el.onclick && el.textContent === text ? el : el.children.filter(c => typeof c !== "string").map(find).find(Boolean);
@@ -385,7 +385,7 @@ test("refresh failure leaves the page visible and a later success reloads once",
     location: {pathname: "/experiments/lab/report", reload: () => { reloads++; }},
     fetch: async () => { requests++; return {ok: !fail, text: async () => "source unavailable"}; },
   });
-  vm.runInContext(fs.readFileSync("src/etude/refresh_report.js", "utf8"), browser);
+  vm.runInContext(fs.readFileSync("src/etude/server/static/refresh_report.js", "utf8"), browser);
   assert.equal(requests, 0); // loading the chart script never polls
   await button.onclick();
   assert.equal(requests, 1); assert.equal(reloads, 0);
@@ -794,7 +794,7 @@ test("a visible run updates dates in place and reloads only when its content cha
     id: "run-observation", dataset: {refresh: "5000", version: "step-1"},
     textContent: "files observed 1 min ago",
   };
-  const collected = {}, error = {};
+  const error = {};
   const nav = {
     id: "view-rail", contains: () => false,
     replaceWith: next => { visibleNav = next; }, scrollTo() {},
@@ -803,13 +803,13 @@ test("a visible run updates dates in place and reloads only when its content cha
   const document = {
     hidden: false,
     querySelector: () => observation,
-    getElementById: id => ({"view-rail": visibleNav, "run-observation": observation, "console-collected": collected, "status-error": error})[id],
+    getElementById: id => ({"view-rail": visibleNav, "run-observation": observation, "status-error": error})[id],
     // Supply the fragment the browser would parse from the successful response.
     createElement: () => ({content: {firstElementChild: next}}),
   };
   const next = {
     nextElementSibling: {...nav, textContent: "local and lab"},
-    id: observation.id, dataset: {version: "step-1", collected: "Last collected 2 min ago"},
+    id: observation.id, dataset: {version: "step-1"},
     textContent: "files observed 2 min ago",
   };
   const url = "/runs/lab/base@0";
@@ -826,7 +826,7 @@ test("a visible run updates dates in place and reloads only when its content cha
       tick = () => { tick = undefined; return callback(); };
     },
   });
-  vm.runInContext(fs.readFileSync("src/etude/refresh_status.js", "utf8"), browser);
+  vm.runInContext(fs.readFileSync("src/etude/server/static/refresh_status.js", "utf8"), browser);
 
   await tick();
   assert.match(error.textContent, /503/);
@@ -836,7 +836,6 @@ test("a visible run updates dates in place and reloads only when its content cha
   assert.equal(error.textContent, "");
   assert.equal(visibleNav.textContent, "local and lab");
   assert.equal(observation.textContent, "files observed 2 min ago");
-  assert.equal(collected.textContent, "Last collected 2 min ago");
   next.dataset.version = "step-2";
   document.hidden = true;
   await tick();

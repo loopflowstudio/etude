@@ -20,12 +20,9 @@ from etude.launch.source import line
 from etude.records import RunRecord
 
 
-def launcher_facts(
-    status: Status, max_attempts: int, *, on_machine: str | None = None
-) -> list[str]:
-    """Launcher details shared by a CLI status and an indexed run line."""
+def _launcher_facts(status: Status, max_attempts: int) -> list[str]:
     facts = status.facts()
-    if status.machine and status.machine != on_machine:
+    if status.machine:
         facts.append(f"machine {status.machine}")
         if status.hardware:
             facts[-1] += f" ({status.hardware})"
@@ -38,7 +35,7 @@ def launcher_facts(
 
 def describe_status(status: Status, record: RunRecord) -> str:
     return ", ".join(
-        [status.phase_and_clock(), *launcher_facts(status, record.launch.spec.max_attempts)]
+        [status.phase_and_clock(), *_launcher_facts(status, record.launch.spec.max_attempts)]
     )
 
 
@@ -119,18 +116,16 @@ def show_ondemands(scheduler: Scheduler) -> None:
         print(each.name, "; ".join(parts) + _marks(scheduler, each.name), sep="  ")
 
 
-def describe_machine(status: MachineStatus, *, available: str = "available") -> str:
-    """Acquisition state, rental or owned window, and cost for CLI and web listings."""
+def _describe_machine(status: MachineStatus) -> str:
+    """Acquisition state, rental or owned window, and cost for a machine listing."""
     machine = status.machine
-    state = status.state
-    readiness = available if state == "available" else state
     if machine.kind != "rented":
         where = f" ({_here()})" if machine.kind == "local" else ""
         expiry = "never expires"
         if machine.expires_at is not None:
             verb = "expired" if machine.expired(status.observed_at) else "expires"
             expiry = f"{verb} {machine.expires_at:%Y-%m-%d %H:%M} UTC"
-        return f"{readiness}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
+        return f"{status.state}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
     if machine.refused_at is not None:
         return f"unavailable, nothing rented {machine.refused_at:%Y-%m-%d %H:%M} UTC"
     spent = status.cost
@@ -152,10 +147,10 @@ def describe_machine(status: MachineStatus, *, available: str = "available") -> 
     if status.spot:
         window += ", spot"
     hardware = f"{machine.hardware}, " if machine.hardware else ""
-    return f"{readiness}, {hardware}{window}, {cost}"
+    return f"{status.state}, {hardware}{window}, {cost}"
 
 
-def machine_warning(status: MachineStatus) -> str | None:
+def _machine_warning(status: MachineStatus) -> str | None:
     spent = status.cost
     if spent and spent.over_cap:
         return f"warning: {status.machine.name} bill exceeds its ${spent.rental.cap_usd:.4f} cap"
@@ -164,8 +159,8 @@ def machine_warning(status: MachineStatus) -> str | None:
 
 def show_machines(scheduler: Scheduler, *, ended: bool) -> None:
     for status in scheduler.machine_statuses(ended=ended):
-        print(status.machine.name, status.machine.supply, describe_machine(status), sep="  ")
-        if warning := machine_warning(status):
+        print(status.machine.name, status.machine.supply, _describe_machine(status), sep="  ")
+        if warning := _machine_warning(status):
             print(warning)
 
 

@@ -81,9 +81,9 @@ from etude.observations import ServerSigner
 from etude.publisher import publish_local
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations
+from etude.server.links import print_server
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
-from etude.view_link import print_server
 
 __all__ = ("evaluating", "scores", "ScorePoint", "Scores")
 
