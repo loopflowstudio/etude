@@ -72,16 +72,85 @@ vectorized engine `def play_batch(matches, emit) -> None`. Both are plain
 synchronous functions and mutually exclusive. Optional `workers=N` overrides the
 worker pool size. Local `etude eval` can run with `max_hours` omitted. Set a
 positive, finite `max_hours` for `etude check`, `etude launch`, `etude queue`
-and `etude smoke`. Compatible jobs share compute automatically. `workers=` is
-part of that grouping: jobs that leave `workers=None` share one machine-wide
-pool, while a job that sets `workers=N` only shares a machine with jobs setting
-the same value. The launcher prints one run address for the group. Its directory
-holds the launch declaration, writer and outcome, with the tournaments’ result
-directories beneath it. A retry can reuse their sealed matches on a fresh
-machine. Queries and reports keep the original tournament and match identifiers.
+and `etude smoke`. Compatible jobs share compute automatically; see
+[Grouping and shared matches](#grouping-and-shared-matches).
 
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
 Re-run the same command to play the remaining matches.
+
+## Grouping and shared matches
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
+    return (
+        etude.EvalJob(
+            tournament=EQUAL_TIME,
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+            setup_usd=Decimal("2.00"),
+        ),
+        etude.EvalJob(
+            tournament=EQUAL_UPDATES,
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+            setup_usd=Decimal("2.00"),
+        ),
+        etude.EvalJob(
+            tournament=CONTROL,
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+            setup_usd=Decimal("2.00"),
+        ),
+    )
+```
+
+```text
+eval equal-time: 12 new, 0 running, 0 failed, queued trial/evals-a1b2c3d4e5f6
+eval equal-updates: recorded, nothing to play
+eval control: 8 new, 0 running, 0 failed, queued trial/evals-a1b2c3d4e5f6
+```
+
+Compatible `EvalJob`s share one machine automatically. `workers=` is part of
+that grouping: jobs that leave `workers=None` share one machine-wide pool, while
+a job that sets `workers=N` groups only with jobs setting the same value. The
+launcher prints one run address for the group. Its directory holds the launch
+declaration, writer and outcome, with the tournaments’ result directories
+beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
+and reports keep the original tournament and match identifiers.
+
+- **One setup window per group.** Because the scheduler adds a rental's setup
+  window on top of `max_hours`, grouped jobs sum `max_hours` directly. When each
+  standalone `EvalJob` includes machine setup inside `max_usd`, set `setup_usd`
+  to that setup portion (`0 <= setup_usd <= max_usd`, finite; requires
+  `max_usd`). A lone job still budgets its full `max_usd`. A grouped launch
+  sums each job's play budget (`max_usd - setup_usd`, treating an omitted
+  `setup_usd` as `0`) plus the largest `setup_usd` in the group once:
+  `sum(max_usd - setup_usd) + max(setup_usd)`. Above, `equal-time` and `control`
+  share one machine with `max_hours=1.0` and `max_usd=Decimal("16.00")` instead
+  of `$18.00`; three `$9.00` jobs with `setup_usd=Decimal("2.00")` group to
+  `$23.00`, fitting under a `$25.00` experiment spending limit. Omitting
+  `setup_usd` keeps plain summation, and omitting `max_usd` on any job in the
+  group leaves the grouped `max_usd` unset. `setup_usd` does not split groups or
+  change scientific job identity.
+- **Overlapping tournaments.** Matches are reused across an experiment's
+  tournaments in the same environment. When every match a tournament schedules is
+  already delivered or claimed by an earlier tournament in the pass—such as
+  `equal-updates` above—Etude records the tournament definition and schedule
+  without launching a worker (`eval equal-updates: recorded, nothing to play`).
+  Archived reports built without `eval_jobs`, `statsdb` and `scores()` still
+  show that tournament and its shared matches. Once recorded, repeat passes
+  print `nothing to play` and write nothing; `--quote` also writes nothing.
 
 ## Config and seeds
 

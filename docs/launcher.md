@@ -119,7 +119,9 @@ An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
 Later passes see new checkpoints and submit their eval matches. Supply a
 positive, finite `max_hours` on every job for `check`, `launch`, `queue`,
-`smoke` and launched `run`. Jobs that can rent also need `max_usd`. Training
+`smoke` and launched `run`. Jobs that can rent also need `max_usd`; an `EvalJob`
+can set `setup_usd` for the machine setup portion of `max_usd` so grouped evals
+budget setup once per machine. Training
 seeds make independent runs. Eval seeds are indices in the match generator's
 panel.
 
@@ -501,7 +503,11 @@ from recorded launcher runs. A view with only run files shows `$0.00 committed`.
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
-evaluation, retries, continuations and smoke stages all count. A resume
+evaluation, retries, continuations and smoke stages all count. When compatible
+`EvalJob`s group onto one machine, the group's `max_usd` sums each job's play
+budget (`max_usd - setup_usd`) plus the largest `setup_usd` once rather than
+counting machine setup per tournament
+([Grouping and shared matches](evaluation.md#grouping-and-shared-matches)). A resume
 reserves any increase over the run's current commitment. Owned-only launches
 ask for zero dollars. Idle time on hand-rented machines, storage, transfers
 and unlabelled runs fall outside the total.

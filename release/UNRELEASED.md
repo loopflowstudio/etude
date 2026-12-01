@@ -2,6 +2,61 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Grouped eval setup budgets, overlapping tournaments and report pooling
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
+    return (
+        etude.EvalJob(
+            tournament=EQUAL_TIME,
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+            setup_usd=Decimal("2.00"),
+        ),
+        etude.EvalJob(
+            tournament=CONTROL,
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+            setup_usd=Decimal("2.00"),
+        ),
+    )
+```
+
+- **One setup window per grouped eval machine (`EvalJob.setup_usd`).** Set
+  `setup_usd` (`0 <= setup_usd <= max_usd`; requires `max_usd`) to the part of
+  an `EvalJob`'s standalone `max_usd` that pays for machine setup. Compatible
+  eval jobs sharing one machine budget
+  `sum(max_usd - setup_usd) + max(setup_usd)` instead of counting setup once per
+  tournament (`max_hours` stays a plain sum, since the scheduler adds setup
+  seconds on top). See
+  [Grouping and shared matches](../docs/evaluation.md#grouping-and-shared-matches).
+- **100%-overlapped tournaments are recorded.** When every match a tournament
+  schedules is already played or claimed by another tournament in the pass,
+  Etude records its tournament definition and schedule without launching a
+  worker (`eval NAME: recorded, nothing to play`), so archived reports without
+  `eval_jobs`, `statsdb` and `scores()` include it alongside its shared matches.
+- **Pooled multi-opponent seated points (value change).** A seated `Curve` point
+  meeting more than one opponent now pools all matches against its opponents for
+  both `value` and a 95% match-resampled `interval` (matching `compare`, with no
+  interval below two matches; tooltip prefix `pooled over N`). Previously,
+  multi-opponent seated points took an unweighted mean of per-opponent values
+  with no interval; points with unequal games per opponent will report the
+  match-pooled value instead.
+- **Declared seating notes.** Report panels recognize any seating declared by a
+  tournament in `eval_jobs(state)` or recorded in storage even before matches or
+  gaps exist, eliminating false missing-seating notes on fresh reports.
+  Undeclared seating names in a panel are joined into one note per panel. See
+  [Reports](../docs/tracking.md#reports).
+
 ## One streaming command: `etude run`
 
 ```sh
