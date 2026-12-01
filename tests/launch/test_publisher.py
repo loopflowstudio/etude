@@ -16,7 +16,12 @@ from etude.launch.schemas import Finished, read_progress
 from etude.launch.storage.files import RESULT
 from etude.launch.worker import publisher
 from etude.launch.worker.publisher import AttemptPublisher, EvidencePublisher, publish_attempt
-from etude.observations import AttemptObservation, ViewContext, ViewGrantTarget
+from etude.observations import (
+    AttemptObservation,
+    BlockObservation,
+    ViewContext,
+    ViewGrantTarget,
+)
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
 
 
@@ -30,9 +35,10 @@ class _Receiver(ThreadingHTTPServer):
         self.observations: list[AttemptObservation] = []
         self.evidence: list[str] = []
         self.final_evidence: tuple[str, ...] = ()
-        # Replies queued for a file or object key before it is accepted.
+        # Replies queued for a file or block index key before it is accepted.
         self.replies: dict[str, list[tuple[int, str]]] = {}
-        self.posted: list[str] = []  # Every file and object key posted, accepted or not.
+        self.posted: list[str] = []  # Every file and block index key posted, accepted or not.
+        self.blocks: list[BlockObservation] = []  # Every block posted, accepted or not.
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -51,6 +57,8 @@ class _Handler(BaseHTTPRequestHandler):
             if observation.phase == "done":
                 self.server.final_evidence = tuple(self.server.evidence)
         else:
+            if self.path == "/api/observations/block":
+                self.server.blocks.append(BlockObservation.model_validate_json(body))
             key = self.headers["X-Etude-Key"] or json.loads(body)["key"]
             self.server.posted.append(key)
             if queued := self.server.replies.get(key):
@@ -386,22 +394,32 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
     second.mkdir()
     (second / "block.json").write_text("{}")
     (second / "scores.parquet").write_bytes(b"more scores")
+    (second / "blobs.zip").write_bytes(b"pack")
     with _receiver() as receiver:
         if bad == "refused":
-            receiver.replies[folder + "/scores.parquet"] = [(409, "view_object_conflict")]
-        # The view never commits an index whose objects it lacks.
-        receiver.replies[folder + "/block.json"] = [(409, "view_block_objects_missing")]
+            receiver.replies[folder + "/block.json"] = [(422, "view_block_objects_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
         assert attempt._publish(final=True) == (False, None)
-        assert folder + "/block.json" not in receiver.posted
-        assert "blocks/00000000000000000002.cd/block.json" in receiver.evidence
+        assert (folder + "/block.json" in receiver.posted) == (bad == "refused")
+        # One request carries the later block's index and both of its objects.
+        later = [b for b in receiver.blocks if b.key.startswith("blocks/00000000000000000002")]
+        assert [[o.key for o in b.objects] for b in later] == [
+            [
+                "blocks/00000000000000000002.cd/blobs.zip",
+                "blocks/00000000000000000002.cd/scores.parquet",
+            ]
+        ]
         assert "outcome.json" not in receiver.evidence
         final = receiver.observations[-1]
         assert final.phase == "done" and final.awaiting_delivery
         assert final.console and final.console.complete and "Scored" in final.console.body
+        # A refused block is not sent again until its files change.
+        posted = len(receiver.posted)
+        assert attempt._publish(final=True) == (False, None)
+        assert len(receiver.posted) == posted
 
         (root / folder / "scores.parquet").unlink()
         (root / folder / "scores.parquet").write_bytes(b"replacement scores")
@@ -411,11 +429,11 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
         assert not receiver.observations[-1].awaiting_delivery
 
 
-def test_an_evaluation_block_commits_once_its_objects_are_registered(tmp_path: Path) -> None:
+def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Path) -> None:
     session, root, target = _evaluation(tmp_path)
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
-        receiver.replies[index] = [(409, "view_block_objects_missing"), (200, "")]
+        receiver.replies[index] = [(409, "view_block_objects_undelivered"), (200, "")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))

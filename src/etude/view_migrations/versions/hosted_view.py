@@ -22,6 +22,8 @@ def upgrade() -> None:
             last_push_at timestamptz NOT NULL DEFAULT now(),
             last_progress_at timestamptz,
             projection_error text,
+            -- Why the latest attempt's last evaluation block could not be read from storage.
+            block_error text,
             outcome_attempt integer,
             file_state text,
             attempt_state text,
@@ -72,11 +74,10 @@ def upgrade() -> None:
             address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
             key text NOT NULL, storage_root text NOT NULL, sha256 text NOT NULL,
             size_bytes bigint NOT NULL, attempt_number integer NOT NULL,
-            modified_at timestamptz NOT NULL, visible boolean NOT NULL DEFAULT false,
+            modified_at timestamptz NOT NULL,
             PRIMARY KEY (address, key)
         )
     """)
-    op.execute("CREATE INDEX unverified_run_objects ON run_objects(address) WHERE NOT visible")
     op.execute("""
         CREATE TABLE run_charts (
             address text PRIMARY KEY REFERENCES runs(address) ON DELETE CASCADE,

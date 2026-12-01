@@ -75,13 +75,13 @@ Etude's evaluation writer ([evaluation.md](evaluation.md)) already writes
 disjoint, lock-free `blocks/WRITTEN.WRITER/` folders that separate small
 pre-aggregated totals from bulk rows and replays:
 
-- **`block.json` (small index):** pushed to Postgres `run_files` once the
-  block's Parquet tables and `blobs.zip` are registered in `run_objects` and
+- **`block.json` (small index):** committed to Postgres `run_files` in the
+  same transaction as the block's `run_objects` rows, once each object is
   verified readable in storage (one 1-byte range read per object).
 - **`*.parquet` (`TABLE.parquet` and `ROLLUP.parquet`) + `blobs.zip` (bucket
-  objects):** uploaded once by the courier to the object store and registered
+  objects):** uploaded once by the courier to the object store and recorded
   in Postgres `run_objects` by exact key, SHA256 and byte length against the
-  grant's signed `storage_root`. Normal page loads never touch them. Baseline
+  grant's signed `storage_root`. Every row belongs to a committed block. Normal page loads never touch them. Baseline
   reports fetch registered Parquet tables on demand by exact key with SHA256
   verification and local caching (zero bucket `LIST` calls). In Phase 1, the
   server digests `ROLLUP.parquet` from the object store by exact key into
@@ -155,11 +155,16 @@ training, block canonical bucket delivery, or delay machine cleanup.
     displayed state to `delivery unconfirmed` and closes its Open listing.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
-    `block.json` eval indexes, checkpoint *descriptors* with URI and SHA256;
-    never model weights or Parquet bytes).
-  - `POST /api/observations/object` — registers `blocks/NAME/*.parquet` and
-    `blocks/NAME/blobs.zip` locators (`key`, `sha256`, `size_bytes`,
-    `modified_at`) under the grant's signed `storage_root` into `run_objects`.
+    checkpoint *descriptors* with URI and SHA256; never model weights or
+    Parquet bytes).
+  - `POST /api/observations/block` — one sealed eval block as a
+    `BlockObservation`: the exact `block.json` text with its `key`, `sha256`
+    and `modified_at`, and each `blocks/NAME/*.parquet` and
+    `blocks/NAME/blobs.zip` it names (`key`, `sha256`, `size_bytes`,
+    `modified_at`) under the grant's signed `storage_root`. The view checks
+    the objects against the index's own file list (422 on mismatch), probes
+    storage outside the run lock, then takes the lock once to commit the
+    index and its `run_objects` rows together.
 - **Standalone SDK (`track()`):** uses the exact same HTTP push protocol with a
   scoped project/run token, allowing runs launched on external schedulers
   (Slurm, Kubernetes, Ray, Iris or standalone Colab notebooks) to stream live
@@ -174,9 +179,8 @@ training, block canonical bucket delivery, or delay machine cleanup.
   computes `partial_totals`, and seals immutable blocks:
   1. Uploads `blobs.zip`, `*.parquet` (`TABLE.parquet` and `ROLLUP.parquet`)
      and `block.json` to the object store through the courier.
-  2. In a bucket session, the courier registers `*.parquet` and `blobs.zip`
-     locators via `POST /api/observations/object`, then pushes `block.json` via
-     `POST /api/observations/file` after each successful delivery pass. It
+  2. In a bucket session, the courier sends each delivered block in one
+     `POST /api/observations/block` after each successful delivery pass. It
      sends delivered member outcomes, including members without new blocks,
      before the root outcome. The root outcome must match the delivered
      snapshot. The attempt journal identifies its writer. The courier
@@ -185,9 +189,11 @@ training, block canonical bucket delivery, or delay machine cleanup.
      sessions publish directly from the worker. Publishers resolve the host's
      tracking directory. Publishers and the loopback view open regular files
      without following symlinks inside a run. The server reads 1 byte of
-     each registered object directly from storage before making the block
-     visible. It returns 409 for missing objects and logs storage faults
-     such as missing credentials or SDK support with a 503 response.
+     each object directly from storage before committing the block. It
+     returns 409 while an object is missing, which the publisher retries,
+     and leaves no rows. A storage fault such as missing credentials or SDK
+     support is logged, answered with 503 and kept in `runs.block_error`,
+     shown on the run until a block commits or a newer attempt starts.
   3. (Phase 1) Digests `ROLLUP.parquet` from the object store by exact key into
      Postgres summary tables and evicts local scratch and delivered blocks
      immediately after canonical upload and server acknowledgement so

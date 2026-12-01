@@ -42,6 +42,7 @@ from etude.identity import run_address
 from etude.local_files import open_regular_file
 from etude.observations import (
     AttemptObservation,
+    BlockObservation,
     ObjectObservation,
     ViewGrant,
     evidence_member,
@@ -254,7 +255,7 @@ def _report_evidence(
         entries.update(_report_files(db, lines, lines_only=True))
     for address, key, root, digest, size, at in db.execute(
         """SELECT address,key,run_objects.storage_root,sha256,size_bytes,modified_at
-           FROM runs JOIN run_objects USING(address) WHERE experiment=ANY(%s) AND visible""",
+           FROM runs JOIN run_objects USING(address) WHERE experiment=ANY(%s)""",
         (sorted(full),),
     ):
         entries[f"{address.replace('/', '!')}/{address}/{key}"] = _Evidence(
@@ -298,7 +299,8 @@ def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
     if grant.attempt_number > row[0]:
         db.execute(
             """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
-               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL
+               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
+               block_error=NULL
                WHERE address=%s""",
             (grant.attempt_number, grant.storage_root, grant.run),
         )
@@ -502,11 +504,72 @@ class PostgresView:
     def accept_file(
         self, grant: ViewGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
-        file = _RunFile.read(grant, key, digest, body)
+        if key.endswith("/block.json"):
+            raise EtudeError("view_block_needs_objects", 422)
+        self._accept(grant, _RunFile.read(grant, key, digest, body), key, digest, modified, body)
+
+    def accept_block(self, grant: ViewGrant, observation: BlockObservation) -> None:
+        """Commit a sealed evaluation block once storage holds every object it names.
+
+        Validation refuses before any write. Storage is probed outside the run lock;
+        a block whose objects are still uploading is refused as retryable (409).
+        """
+        key, body = observation.key, observation.body.encode()
+        if not key.endswith("/block.json") or sha256(body).hexdigest() != observation.sha256:
+            raise EtudeError("invalid_view_block", 422)
+        file = _RunFile.read(grant, key, observation.sha256, body)
+        objects = {o.key: o for o in observation.objects}
+        if len(objects) != len(observation.objects) or objects.keys() != file.objects.keys():
+            raise EtudeError("view_block_objects_mismatch", 422)
+        for object_key, pack in file.objects.items():
+            found = objects[object_key]
+            if pack is not None and pack != Content(
+                sha256=found.sha256, size_bytes=found.size_bytes
+            ):
+                raise EtudeError("view_block_pack_mismatch", 422)
+        root = grant.storage_root
+        if objects and root is None:
+            raise EtudeError("view_objects_need_storage", 422)
+        for o in observation.objects:
+            assert root is not None
+            try:
+                storage, object_key = _RunObject(root, o.key, o).location()
+                if not probe_artifact(storage, object_key):
+                    raise FileNotFoundError(o.key)
+            except FileNotFoundError:
+                raise EtudeError("view_block_objects_undelivered", 409) from None
+            except Exception as error:
+                reason = " ".join(explain(error).splitlines())
+                print(
+                    f"hosted view: evaluation storage probe failed: {reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                # Shown on the run until a block commits or a newer attempt starts.
+                with self.pool.connection() as db:
+                    db.execute(
+                        """UPDATE runs SET block_error=%s
+                           WHERE address=%s AND latest_attempt_number=%s""",
+                        (reason, grant.run, grant.attempt_number),
+                    )
+                raise EtudeError("view_block_storage_unavailable", 503) from None
+        self._accept(
+            grant, file, key, observation.sha256, observation.modified_at, body, observation.objects
+        )
+
+    def _accept(
+        self,
+        grant: ViewGrant,
+        file: _RunFile,
+        key: str,
+        digest: str,
+        modified: datetime,
+        body: bytes,
+        objects: tuple[ObjectObservation, ...] = (),
+    ) -> None:
+        """Retain one validated file, and a block's objects with its index, under the run lock."""
         block = file.block
         address = grant.run
-        if file.objects:
-            self._probe_objects(address, file.objects)
         with self.pool.connection() as db:
             run = _lock_run(db, grant)
             if not immutable(key) and grant.attempt_number < run.attempt_number:
@@ -521,10 +584,22 @@ class PostgresView:
                     return
                 if immutable(key):
                     raise EtudeError("view_evidence_conflict", 409)
-            if file.objects:
+            if objects:
                 db.execute(
-                    "UPDATE run_objects SET visible=true WHERE address=%s AND key=ANY(%s) AND NOT visible",
-                    (address, list(file.objects)),
+                    """INSERT INTO run_objects(address,key,storage_root,sha256,size_bytes,
+                                               attempt_number,modified_at)
+                       SELECT %s,key,%s,sha256,size_bytes,%s,modified_at
+                       FROM unnest(%s::text[],%s::text[],%s::bigint[],%s::timestamptz[])
+                           AS o(key,sha256,size_bytes,modified_at)""",
+                    (
+                        address,
+                        grant.storage_root,
+                        grant.attempt_number,
+                        [o.key for o in objects],
+                        [o.sha256 for o in objects],
+                        [o.size_bytes for o in objects],
+                        [o.modified_at for o in objects],
+                    ),
                 )
             if block:
                 cover = (
@@ -589,76 +664,17 @@ class PostgresView:
                 or key in ("run.json", "outcome.json")
                 or key.startswith("metrics/")
             )
+            # A committed block shows its storage was readable again.
             db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
                        projection_rev=projection_rev+%s,
-                       last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END
+                       last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END,
+                       block_error=CASE WHEN %s THEN NULL ELSE block_error END
                    WHERE address=%s""",
-                (int(projects), grant.attempt_number, address),
+                (int(projects), grant.attempt_number, key.endswith("/block.json"), address),
             )
         if projects and (changed := self._project(address)):
             self._queue_projections(*changed)
-
-    def accept_object(self, grant: ViewGrant, observation: ObjectObservation) -> None:
-        if grant.storage_root is None:
-            raise EtudeError("view_objects_need_storage", 422)
-        member, _ = evidence_member(observation.key, object_key=True)
-        with self.pool.connection() as db:
-            _lock_run(db, grant)
-            _check_member(db, grant.run, member)
-            staged = db.execute(
-                """INSERT INTO run_objects(address,key,storage_root,sha256,size_bytes,attempt_number,modified_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (
-                    grant.run,
-                    observation.key,
-                    grant.storage_root,
-                    observation.sha256,
-                    observation.size_bytes,
-                    grant.attempt_number,
-                    observation.modified_at,
-                ),
-            )
-            if staged.rowcount:
-                return
-            row = db.execute(
-                "SELECT sha256,size_bytes FROM run_objects WHERE address=%s AND key=%s",
-                (grant.run, observation.key),
-            ).fetchone()
-            if row != (observation.sha256, observation.size_bytes):
-                raise EtudeError("view_object_conflict", 409)
-
-    def _probe_objects(self, address: str, expected: dict[str, Content | None]) -> None:
-        # Registrations are immutable. Release the connection before probing storage;
-        # visibility changes only in the transaction that commits the sealed index.
-        with self.pool.connection() as db:
-            rows = db.execute(
-                """SELECT key,storage_root,sha256,size_bytes,visible FROM run_objects
-                   WHERE address=%s AND key=ANY(%s)""",
-                (address, list(expected)),
-            ).fetchall()
-        if len(rows) != len(expected):
-            raise EtudeError("view_block_objects_missing", 409)
-        for key, root, digest, size, visible in rows:
-            content = Content(sha256=digest, size_bytes=size)
-            if expected[key] is not None and expected[key] != content:
-                raise EtudeError("view_block_pack_mismatch", 409)
-            if visible:
-                continue
-            try:
-                storage, object_key = _RunObject(root, key, content).location()
-                if not probe_artifact(storage, object_key):
-                    raise FileNotFoundError(key)
-            except FileNotFoundError:
-                raise EtudeError("view_block_objects_undelivered", 409) from None
-            except Exception as error:
-                print(
-                    "hosted view: evaluation storage probe failed: "
-                    + " ".join(explain(error).splitlines()),
-                    file=sys.stderr,
-                    flush=True,
-                )
-                raise EtudeError("view_block_storage_unavailable", 503) from None
 
     def _panels(self, experiment: str) -> Report:
         file = self.files.get(experiment)
@@ -1012,13 +1028,9 @@ class PostgresSnapshot:
             )
         files = (
             """ARRAY(SELECT key FROM run_files WHERE address=runs.address
-                 UNION ALL SELECT key FROM run_objects WHERE address=runs.address AND visible ORDER BY key)"""
+                 UNION ALL SELECT key FROM run_objects WHERE address=runs.address ORDER BY key)"""
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
-        )
-        unverified = (
-            f"(kind='evaluation' OR {'true' if tab == 'files' else 'false'}) AND EXISTS "
-            "(SELECT 1 FROM run_objects WHERE address=runs.address AND NOT visible)"
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
@@ -1027,8 +1039,7 @@ class PostgresSnapshot:
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,reached,attempt_progress,run_clock,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
-                           runs.storage_root,
-                           coalesce({unverified},false) AS unverified_blocks
+                           runs.storage_root,block_error
                     FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address
                         AND attempts.number=runs.latest_attempt_number WHERE runs.address=%s""",
                 args,

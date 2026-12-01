@@ -439,10 +439,10 @@ computer’s local view. `quote` prints no link. Plain `etude train` and local
 
 | Surface | Evidence at the shared URL |
 | --- | --- |
-| Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report, show Console and Files, and flag blocks awaiting storage verification. An evaluation whose pool has no shared storage says its tables remain on its machine. |
+| Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report, show Console and Files, and say when the view could not read storage for a block. An evaluation whose pool has no shared storage says its tables remain on its machine. |
 | Experiments | Each card shows its first drawable metric panel and run states. Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
 | Report | The first visit and visits after new evidence arrives build from a Postgres snapshot and registered evaluation tables fetched by exact key. This includes baseline runs named by `Report(include=...)`. The view verifies each table’s byte length and SHA256 before caching it, without listing the bucket. A build also redraws experiment panels from an edited declaration in the background. Use **Refresh report** to rebuild after declaration edits. Unchanged tables stay cached. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
-| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. The tab refreshes as evidence commits. A sealed eval block appears once its objects are readable in storage and its index commits. Files flags registered objects awaiting verification. |
+| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. The tab refreshes as evidence commits. A sealed eval block appears, with its objects, once they are readable in storage. |
 | Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
 
 The run page waits for the first push. A replacement becomes current when its
@@ -468,9 +468,9 @@ the experiment Open.
 Each pushed file can be up to 32 MiB. Model weights and `out/` stay in
 canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
 in the run’s bucket (or local run directory on a loopback view) and are
-registered by exact key, byte length and SHA256 without a 32 MiB cap; the
-view reads one byte of each object directly from storage before making the
-block visible. The bucket courier pushes attempt state, console, sealed
+recorded by exact key, byte length and SHA256 without a 32 MiB cap; the
+view reads one byte of each object directly from storage before committing
+the block. The bucket courier pushes attempt state, console, sealed
 training metrics and run metadata while uploads run. Evaluation blocks and
 outcomes follow successful bucket delivery. The courier retries its closing
 push for up to 5 seconds within the remaining delivery allowance.

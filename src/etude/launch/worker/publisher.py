@@ -13,13 +13,13 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NoReturn
 from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
@@ -33,6 +33,7 @@ from etude.local_files import open_directory, open_regular_file
 from etude.observations import (
     MAX_FILE_BYTES,
     AttemptObservation,
+    BlockObservation,
     ConsoleObservation,
     ObjectObservation,
     ViewGrantTarget,
@@ -43,9 +44,11 @@ from etude.observations import (
 )
 from etude.records import RunOutcome, RunRecord, Tally
 
+_Version = tuple[int, int, int]  # inode, mtime_ns and size of one local file
+
 
 class _InTransit(ValueError):
-    """The view will accept an index once its objects reach storage."""
+    """The view will accept a block once its objects reach storage."""
 
 
 class _Refused(ValueError):
@@ -125,9 +128,10 @@ class EvidencePublisher:
         self.journal = journal
         self.target = target
         self.record: RunRecord | None = None
-        self._sent: dict[str, tuple[int, int, int]] = {}
+        # A file's version, or a block's index and objects; a block version is final.
+        self._sent: dict[str, tuple[_Version, ...]] = {}
         # Versions the view refused. Retrying them would hold back the run's outcome.
-        self._refused: dict[str, tuple[int, int, int]] = {}
+        self._refused: dict[str, tuple[_Version, ...]] = {}
         self._missing_root = False
         self._failed = False
 
@@ -156,98 +160,129 @@ class EvidencePublisher:
 
     def _send(self, key: str, root_outcome: bytes | None) -> None:
         remaining()
-        is_object = key.endswith((".parquet", "/blobs.zip"))
-        is_index = key.endswith("/block.json")
-        if is_object or is_index:
-            if key in self._sent:
-                return  # An acknowledged eval block file is immutable.
-            if self.target.storage_root is None:
-                if not self._missing_root:
-                    print(
-                        "hosted view: no storage root for evaluation blocks",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    self._missing_root = True
-                return
+        if key.endswith("/block.json"):
+            return self._send_block(key)
         with open_regular_file(self.root / key) as stream:
             info = os.fstat(stream.fileno())
             version = (info.st_ino, info.st_mtime_ns, info.st_size)
-            if self._sent.get(key) == version:
+            if self._sent.get(key) == (version,):
                 return
+            if self._refused.get(key) == (version,):
+                raise _Refused("refused earlier")
+            try:
+                if not self._send_open(key, stream, info, root_outcome):
+                    return
+            except _Refused as error:
+                self._refuse(key, (version,), error)
+        self._sent[key] = (version,)
+
+    def _send_block(self, key: str) -> None:
+        """Send a sealed evaluation block's index with every object in its folder, in one request.
+
+        A sealed folder is never rewritten; the view checks its objects against the
+        index's own list and probes storage for them, so one still uploading is `_InTransit`.
+        """
+        if key in self._sent:
+            return  # An acknowledged block is immutable.
+        if self.target.storage_root is None:
+            if not self._missing_root:
+                print(
+                    "hosted view: no storage root for evaluation blocks",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._missing_root = True
+            return
+        folder = key.rsplit("/", 1)[0]
+        sealed = "blocks/" + folder.rpartition("blocks/")[2]
+        names = sorted(
+            name for name in _names(self.root / folder) if evaluation_object(f"{sealed}/{name}")
+        )
+        with ExitStack() as files:
+            opened = [
+                (path, files.enter_context(open_regular_file(self.root / path)))
+                for path in (key, *(f"{folder}/{name}" for name in names))
+            ]
+            stats = [os.fstat(stream.fileno()) for _, stream in opened]
+            version = tuple((s.st_ino, s.st_mtime_ns, s.st_size) for s in stats)
             if self._refused.get(key) == version:
                 raise _Refused("refused earlier")
-            if not self._send_open(key, stream, info, root_outcome, is_object=is_object):
-                return
-        self._sent[key] = version
-
-    def _send_open(
-        self,
-        key: str,
-        stream: BinaryIO,
-        info: os.stat_result,
-        root_outcome: bytes | None,
-        *,
-        is_object: bool,
-    ) -> bool:
-        """Post the open file; False when this version is not the attempt's to send.
-
-        A refused version is remembered and reported once, then `_Refused` re-raised.
-        """
-        version = (info.st_ino, info.st_mtime_ns, info.st_size)
-        try:
-            if is_object:
-                if not info.st_size:
-                    raise _Refused("empty evaluation object")
-                digest = sha256()
-                while piece := stream.read(1024 * 1024):
-                    remaining()
-                    digest.update(piece)
-                object_ = ObjectObservation(
+            try:
+                index, *objects = opened
+                body = index[1].read(MAX_FILE_BYTES + 1)
+                if len(body) > MAX_FILE_BYTES:
+                    raise _Refused("evaluation block index exceeds hosted view limit")
+                sent = []
+                for (object_key, stream), stat in zip(objects, stats[1:], strict=True):
+                    if not stat.st_size:
+                        raise _Refused("empty evaluation object")
+                    digest = sha256()
+                    while piece := stream.read(1024 * 1024):
+                        remaining()
+                        digest.update(piece)
+                    sent.append(
+                        ObjectObservation(
+                            key=object_key,
+                            sha256=digest.hexdigest(),
+                            size_bytes=stat.st_size,
+                            modified_at=datetime.fromtimestamp(stat.st_mtime, UTC),
+                        )
+                    )
+                block = BlockObservation(
                     key=key,
-                    sha256=digest.hexdigest(),
-                    size_bytes=info.st_size,
-                    modified_at=datetime.fromtimestamp(info.st_mtime, UTC),
+                    sha256=sha256(body).hexdigest(),
+                    modified_at=datetime.fromtimestamp(stats[0].st_mtime, UTC),
+                    body=body.decode(errors="replace"),
+                    objects=tuple(sent),
                 )
                 self.post(
-                    "/api/observations/object",
-                    object_.model_dump_json().encode(),
+                    "/api/observations/block",
+                    block.model_dump_json().encode(),
                     {"Content-Type": "application/json"},
                 )
-                return True
-            body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
-            if info.st_size > MAX_FILE_BYTES or len(body) > MAX_FILE_BYTES:
-                raise _Refused("training evidence exceeds hosted view limit")
-            modified = datetime.fromtimestamp(info.st_mtime, UTC)
-            if key == "outcome.json":
-                if root_outcome is not None and body != root_outcome:
-                    return False  # The local outcome advanced after delivery selected its blocks.
-                outcome = RunOutcome.model_validate_json(body)
-                progress = read_progress(self.journal)
-                # A restored root may still hold a previous attempt's outcome.
-                if outcome.writer is not None:
-                    if all(writer.writer != outcome.writer for writer in progress.writers):
-                        return False
-                elif progress.started_at is None or modified <= progress.started_at:
+            except _Refused as error:
+                self._refuse(key, version, error)
+        self._sent[key] = version
+
+    def _refuse(self, key: str, version: tuple[_Version, ...], error: _Refused) -> NoReturn:
+        """Remember a refused version so it is reported once and never retried."""
+        self._refused[key] = version
+        print(f"hosted view: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
+        raise error
+
+    def _send_open(
+        self, key: str, stream: BinaryIO, info: os.stat_result, root_outcome: bytes | None
+    ) -> bool:
+        """Post the open file; False when this version is not the attempt's to send."""
+        body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
+        if info.st_size > MAX_FILE_BYTES or len(body) > MAX_FILE_BYTES:
+            raise _Refused("training evidence exceeds hosted view limit")
+        modified = datetime.fromtimestamp(info.st_mtime, UTC)
+        if key == "outcome.json":
+            if root_outcome is not None and body != root_outcome:
+                return False  # The local outcome advanced after delivery selected its blocks.
+            outcome = RunOutcome.model_validate_json(body)
+            progress = read_progress(self.journal)
+            # A restored root may still hold a previous attempt's outcome.
+            if outcome.writer is not None:
+                if all(writer.writer != outcome.writer for writer in progress.writers):
                     return False
-            record = RunRecord.model_validate_json(body) if key == "run.json" else None
-            self.post(
-                "/api/observations/file",
-                body,
-                {
-                    "Content-Type": "application/octet-stream",
-                    "X-Etude-Key": key,
-                    "X-Etude-Sha256": sha256(body).hexdigest(),
-                    "X-Etude-Modified-At": modified.isoformat(),
-                },
-            )
-            if record is not None:
-                self.record = record
-            return True
-        except _Refused as error:
-            self._refused[key] = version
-            print(f"hosted view: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
-            raise
+            elif progress.started_at is None or modified <= progress.started_at:
+                return False
+        record = RunRecord.model_validate_json(body) if key == "run.json" else None
+        self.post(
+            "/api/observations/file",
+            body,
+            {
+                "Content-Type": "application/octet-stream",
+                "X-Etude-Key": key,
+                "X-Etude-Sha256": sha256(body).hexdigest(),
+                "X-Etude-Modified-At": modified.isoformat(),
+            },
+        )
+        if record is not None:
+            self.record = record
+        return True
 
     def post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
         # Even a peer that slowly drips bytes cannot hold up final delivery.
@@ -267,10 +302,7 @@ class EvidencePublisher:
             with client.getresponse() as response:
                 if response.status != 200:
                     code = response.read(128).decode("ascii", errors="replace")
-                    if response.status == 409 and code in (
-                        "view_block_objects_missing",
-                        "view_block_objects_undelivered",
-                    ):
+                    if response.status == 409 and code == "view_block_objects_undelivered":
                         raise _InTransit(code)
                     if response.status == 409 and code == "superseded_attempt":
                         raise _Superseded(code)
@@ -293,42 +325,28 @@ class EvidencePublisher:
         """Send each file once.
 
         A refused evaluation block withholds this pass's outcome but is not retried:
-        its version is remembered, so the run never closes without its scores. An
-        index follows its objects, and is not sent while one is refused or missing.
+        its version is remembered, so the run never closes without its scores.
         """
         pending = False
         blocked_outcome = False
         failure = None
-        refused: set[str] = set()  # Block folders with a refused object.
-        missing: set[str] = set()  # Block folders with an object not yet on disk.
         for key in keys:
             if stopping is not None and stopping():
                 break
-            folder, _, name = key.rpartition("/")
-            if (pending or blocked_outcome or failure) and name == "outcome.json":
+            if (pending or blocked_outcome or failure) and key.rpartition("/")[2] == "outcome.json":
                 continue  # Do not close a run before the evidence this pass selected.
-            is_block = key.endswith(("/block.json", ".parquet", "/blobs.zip"))
-            if name == "block.json" and folder in refused:
-                blocked_outcome = True
-                continue
-            if name == "block.json" and folder in missing:
-                pending = True
-                continue
+            is_block = key.endswith("/block.json")
             try:
                 self._send(key, root_outcome)
             except FileNotFoundError:
-                if is_block:
-                    pending = True  # An eval outcome cannot overtake a missing seal.
-                    missing.add(folder)
+                pending |= is_block  # An eval outcome cannot overtake a missing seal.
                 continue  # A training file may have folded into a wider block.
             except _InTransit:
                 pending = True
             except _Superseded:
                 raise
             except _Refused:
-                if is_block:
-                    blocked_outcome = True
-                    refused.add(folder)
+                blocked_outcome |= is_block
             except ValueError as error:
                 # One refused record must not starve later sealed blocks.
                 failure = explain(error)
@@ -338,28 +356,21 @@ class EvidencePublisher:
 
 
 def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
+    """The delivered block indexes, then the outcomes that close them."""
     scopes = {"", *(member for member in members if member_folder(member))}
-    objects: dict[str, list[str]] = {}
     indexes: list[str] = []
-    keys: list[str] = []
     outcomes: list[str] = []
     for key in delivered:
         member, _, name = key.rpartition("/blocks/")
-        if member in scopes:
-            name = "blocks/" + name if member else key
-            if evaluation_object(name):
-                objects.setdefault(key.rsplit("/", 1)[0], []).append(key)
-            elif name.endswith("/block.json") and evaluation_file(name):
+        if member in scopes and name.endswith("/block.json"):
+            if evaluation_file("blocks/" + name if member else key):
                 indexes.append(key)
         member, _, name = key.rpartition("/")
         if member in scopes and name == "outcome.json":
             outcomes.append(key)
-    for index in indexes:
-        keys.extend(objects.get(index.rsplit("/", 1)[0], ()))
-        keys.append(index)
     # The root outcome closes the evaluation only after all selected evidence.
     outcomes.sort(key=lambda key: key == "outcome.json")
-    return keys + outcomes
+    return indexes + outcomes
 
 
 def _names(directory: Path) -> list[str]:
@@ -440,15 +451,8 @@ class AttemptPublisher:
         blocks = root / "blocks"
         # Prioritize the newest local seal in the final flush.
         for folder in sorted(_names(blocks), reverse=True):
-            prefix = f"blocks/{folder}/"
-            index = prefix + "block.json"
-            if not evaluation_file(index):
-                continue
-            names = _names(blocks / folder)
-            if "block.json" in names:
-                yield from (
-                    key for name in sorted(names) if evaluation_object(key := prefix + name)
-                )
+            index = f"blocks/{folder}/block.json"
+            if evaluation_file(index) and "block.json" in _names(blocks / folder):
                 yield index
         yield "outcome.json"
 

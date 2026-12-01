@@ -23,6 +23,8 @@ from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
+# A block request carries its index as JSON text, which escaping can enlarge.
+MAX_BLOCK_REQUEST_BYTES = 2 * MAX_FILE_BYTES
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
@@ -203,9 +205,21 @@ class ConsoleObservation(Record):
 
 
 class ObjectObservation(Content):
+    """One file a sealed evaluation block names, read from the attempt's storage root."""
+
     key: str
     size_bytes: int = Field(ge=1, le=2**63 - 1)
     modified_at: AwareDatetime
+
+
+class BlockObservation(Record):
+    """A sealed evaluation block: its `block.json` and every object it names, committed together."""
+
+    key: str
+    sha256: str
+    modified_at: AwareDatetime
+    body: str = Field(max_length=MAX_FILE_BYTES)
+    objects: tuple[ObjectObservation, ...]
 
 
 class AttemptObservation(Record):

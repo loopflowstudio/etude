@@ -70,10 +70,11 @@ failure recovery requires.
   workers refuse HTTP redirects. Pushed files are capped at 32 MiB and exclude
   weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`. Evaluation
   tables and packs stay in the run's bucket (or local run directory on a
-  loopback view) and are registered by exact key, byte length and SHA256; a
-  block becomes visible only after the view verifies each object is readable in
-  storage (one uncached 1-byte range read). Files flags blocks that are waiting
-  for verification. A view host serving bucket-backed evals needs read-only
+  loopback view) and are recorded by exact key, byte length and SHA256 with
+  the block's index; a block commits only after the view verifies each object
+  is readable in storage (one uncached 1-byte range read). A run says when the
+  view could not read storage for a block, until a block commits or a new
+  attempt starts. A view host serving bucket-backed evals needs read-only
   bucket credentials (`etude-sdk[hosted]` includes the S3 client) and
   `etude-sdk[eval]` to build evaluation reports. The server logs missing SDK support, credentials
   and storage outages. The bucket courier publishes attempt state, console,

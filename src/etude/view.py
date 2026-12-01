@@ -52,11 +52,12 @@ from etude.launch.records import ExperimentLimit, MachineStatus, Standing, Statu
 from etude.launch.server import LauncherObservation, PythonClient, selected
 from etude.launch.source import line
 from etude.observations import (
+    MAX_BLOCK_REQUEST_BYTES,
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
+    BlockObservation,
     ConsoleObservation,
-    ObjectObservation,
     ViewGrant,
     evidence_member,
 )
@@ -2546,7 +2547,8 @@ class RunDetail(Record):
     kind: str | None
     files: tuple[str, ...]
     storage_root: str | None
-    unverified_blocks: bool
+    # Why the latest attempt's last evaluation block could not be read from storage.
+    block_error: str | None
 
 
 class AttemptProgress(Record):
@@ -2579,9 +2581,12 @@ def hosted_position(
     return format_position(progress.clocks, run_clock, until) if progress else ""
 
 
-def _unverified_blocks(chart: RunDetail) -> str:
-    if chart.unverified_blocks:
-        return '<p role="status">Some evaluation blocks are waiting for storage verification.</p>'
+def _block_error(chart: RunDetail) -> str:
+    if chart.block_error:
+        return (
+            '<p role="status">The view could not read an evaluation block from storage; '
+            f"the worker will send it again. {escape(chart.block_error)}</p>"
+        )
     return ""
 
 
@@ -2592,14 +2597,14 @@ def _evaluation_storage(chart: RunDetail) -> str:
             '<p role="status">No shared storage is configured for this attempt; '
             "evaluation tables remain on its machine.</p>"
         )
-    return _unverified_blocks(chart)
+    return _block_error(chart)
 
 
 def _attempt_panel(chart: RunDetail, tab: str) -> str:
     attempt = chart.attempt
     if tab == "files":
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
-        notice = _unverified_blocks(chart) if chart.kind != "evaluation" else ""
+        notice = _block_error(chart) if chart.kind != "evaluation" else ""
         return f'<section class="sec"><h2>Files</h2><p>Evidence received by this view. Checkpoint weights and job outputs remain in canonical storage.</p>{notice}<ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
     checkpoints = f'<section class="sec"><h2>Checkpoints</h2>{marks}</section>'
@@ -2725,7 +2730,9 @@ class _HostedPages:
         if tab == "files":
             token += f"-{chart.evidence_revision}"
         state = _hosted_state(chart.state, chart.received, chart.last_progress_at, now)
-        token += f"-{chart.attempt_number}-{chart.sequence}-{int(chart.unverified_blocks)}-{state}"
+        token += (
+            f"-{chart.attempt_number}-{chart.sequence}-{int(chart.block_error is not None)}-{state}"
+        )
         notice = _observation(
             "run",
             token,
@@ -2962,8 +2969,8 @@ class _PushHandler(_ViewHandler):
         if _REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
             return self._respond(refresh=True)
         is_file = self.path == "/api/observations/file"
-        is_object = self.path == "/api/observations/object"
-        if not (is_file or is_object) and self.path != "/api/observations":
+        is_block = self.path == "/api/observations/block"
+        if not (is_file or is_block) and self.path != "/api/observations":
             return self._reply(404)
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
@@ -2980,7 +2987,14 @@ class _PushHandler(_ViewHandler):
             ):
                 raise EtudeError("content_length_required", 411)
             size = int(sizes[0])
-            if size > (MAX_FILE_BYTES if is_file else MAX_OBSERVATION_BYTES):
+            limit = (
+                MAX_FILE_BYTES
+                if is_file
+                else MAX_BLOCK_REQUEST_BYTES
+                if is_block
+                else MAX_OBSERVATION_BYTES
+            )
+            if size > limit:
                 raise EtudeError("view_file_too_large", 413)
             if not is_file:
                 if self.headers.get_content_type() != "application/json":
@@ -2988,9 +3002,9 @@ class _PushHandler(_ViewHandler):
                 data = self.rfile.read(size)
                 if len(data) != size:
                     raise EtudeError("incomplete_observation", 422)
-                if is_object:
-                    self.server.store.accept_object(
-                        grant, ObjectObservation.model_validate_json(data)
+                if is_block:
+                    self.server.store.accept_block(
+                        grant, BlockObservation.model_validate_json(data)
                     )
                 else:
                     self.server.store.accept_observation(

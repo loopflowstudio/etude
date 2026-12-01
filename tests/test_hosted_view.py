@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -58,6 +58,7 @@ from etude.observations import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
+    BlockObservation,
     ObjectObservation,
     ViewContext,
     ViewGrant,
@@ -213,15 +214,24 @@ def _post(
         return error.code
 
 
-def _register(origin: str, token: str, key: str, body: bytes) -> tuple[int, str]:
-    observation = ObjectObservation(
+def _post_block(
+    origin: str, token: str, key: str, body: bytes, objects: Mapping[str, bytes]
+) -> tuple[int, str]:
+    now = datetime.now(UTC)
+    observation = BlockObservation(
         key=key,
         sha256=sha256(body).hexdigest(),
-        size_bytes=len(body),
-        modified_at=datetime.now(UTC),
+        modified_at=now,
+        body=body.decode(),
+        objects=tuple(
+            ObjectObservation(
+                key=name, sha256=sha256(data).hexdigest(), size_bytes=len(data), modified_at=now
+            )
+            for name, data in objects.items()
+        ),
     )
     request = Request(
-        origin + "/api/observations/object",
+        origin + "/api/observations/block",
         data=observation.model_dump_json().encode(),
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
     )
@@ -341,9 +351,12 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
 ) -> None:
     member_posts: list[str] = []
     file_queries: dict[str, str] = {}
+    # Each block request the view handled, with the statements it ran.
+    block_requests: list[tuple[str, int, str]] = []
     sql_log = tmp_path / "sql.log"
     post = _PushHandler.do_POST
     accept_file = PostgresView.accept_file
+    accept_block = PostgresView.accept_block
 
     # While paused, the receiver refuses pushes and none is in flight.
     receiving = threading.Lock()
@@ -368,8 +381,17 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
         finally:
             file_queries[key] = sql_log.read_bytes()[offset:].decode()
 
+    def block_sql(view: PostgresView, grant: ViewGrant, observation: BlockObservation) -> None:
+        offset = sql_log.stat().st_size
+        try:
+            accept_block(view, grant, observation)
+        finally:
+            statements = sql_log.read_bytes()[offset:].decode()
+            block_requests.append((observation.key, len(observation.objects), statements))
+
     monkeypatch.setattr(_PushHandler, "do_POST", record_member_post)
     monkeypatch.setattr(PostgresView, "accept_file", file_sql)
+    monkeypatch.setattr(PostgresView, "accept_block", block_sql)
     session = tmp_path / "pod/sessions/s"
     attempt = session / "attempts/a"
     (attempt / "outputs").mkdir(parents=True)
@@ -511,16 +533,15 @@ def report() -> Report:
             assert not transport.objects
             assert f"<code>{first}/run.json</code>" in _get(files_url)
             assert f"<code>{first}/outcome.json</code>" not in _get(files_url)
-            # The early block's receipts alone are insufficient to make it visible.
-            for key, body in objects.items():
-                if key.startswith(first + "/"):
-                    assert _register(origin, token, key, body) == (200, "")
             body = (root / index_key).read_bytes()
+            early_files = {k: data for k, data in objects.items() if k.startswith(first + "/")}
             with monkeypatch.context() as without_s3:
                 without_s3.setitem(sys.modules, "boto3", None)
                 _open_bucket.cache_clear()
-                assert _post(origin, token, index_key, body) == 503
+                assert _post_block(origin, token, index_key, body, early_files)[0] == 503
             assert "s3_requires_boto3" in capsys.readouterr().err
+            notice = "could not read an evaluation block from storage"
+            assert notice in _get(f"{origin}/runs/{address}")
 
             unavailable = False
 
@@ -535,11 +556,15 @@ def report() -> Report:
                 return storage
 
             monkeypatch.setattr(view_postgres, "_open_bucket", open_bucket)
-            assert _post(origin, token, index_key, body) == 409
-            notice = "waiting for storage verification"
+            # Objects still uploading are retried by the worker, and leave no rows behind.
+            assert _post_block(origin, token, index_key, body, early_files) == (
+                409,
+                "view_block_objects_undelivered",
+            )
             files = _get(files_url)
             assert index_key not in files and notice in files
-            assert notice in _get(f"{origin}/runs/{address}")
+            with psycopg.connect(postgres) as db:
+                assert db.execute("SELECT count(*) FROM run_objects").fetchone() == (0,)
             report = f"{origin}/experiments/grouped/report"
             mark = sql_log.stat().st_size
             assert not _training(_get(report)).cells
@@ -628,10 +653,18 @@ def report() -> Report:
             assert "<code>grouped/cached/outcome.json</code>" in files
             assert "<code>grouped/metrics/outcome.json</code>" in files
             assert member_posts and len(member_posts) == len(set(member_posts))
-            assert all(
-                "SELECT projection_rev,key" not in file_queries[key]
-                for key in (*member_posts, *blocks)
-            )
+            assert all("SELECT projection_rev,key" not in file_queries[key] for key in member_posts)
+            # Each block commits in one request that takes the run lock once. The
+            # early block's outage and in-flight replies, and the final outage, each
+            # cost one request, not one per object.
+            committed = [request for request in block_requests if "FOR UPDATE" in request[2]]
+            assert sorted(key for key, _, _ in committed) == sorted(blocks)
+            assert len(block_requests) == len(blocks) + 2 + (not extra_bytes)
+            for key, count, statements in committed:
+                assert count == len(blocks[key].files)
+                assert statements.count("FOR UPDATE") == 1
+                assert statements.count("INSERT INTO run_objects") == 1
+                assert "SELECT projection_rev,key" not in statements
             assert all(client.read[prefix + key] == 1 for key in objects)
             assert client.requests == baseline + len(objects) and client.list_pages == 0
             assert not list((cache.root / "locators").glob("*"))
@@ -648,7 +681,7 @@ def report() -> Report:
             # The resumed final flush keeps prior receipts, including receipts sent
             # before either the worker exited or the receiver failed.
             sql = sql_log.read_bytes()[mark:].decode()
-            assert sql.count("INSERT INTO run_objects") == len(objects) - early_objects
+            assert sql.count("INSERT INTO run_objects") == len(blocks) - 1
             diagnostics = capsys.readouterr().err
             assert "409" not in diagnostics
             if not extra_bytes:
@@ -1502,30 +1535,81 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
         table = root / key
         table.parent.mkdir(parents=True)
         table.write_bytes(b"scores")
-        assert _register(origin, token, key, table.read_bytes()) == (200, "")
-        # Another staged object keeps the unverified-block notice unchanged.
-        assert _register(
-            origin, token, "blocks/00000000000000000002.ab/scores.parquet", b"next"
-        ) == (
-            200,
-            "",
-        )
         run = f"{origin}/runs/{address}"
 
         def version(tab: str) -> str:
             return _get(f"{run}?tab={tab}&observe=1").split('data-version="')[1].split('"')[0]
 
         files, charts = version("files"), version("charts")
-        assert key not in _get(f"{run}?tab=files")
-        assert (
-            _post(
-                origin, token, f"blocks/{block.name}/block.json", block.model_dump_json().encode()
-            )
-            == 200
-        )
+        index = f"blocks/{block.name}/block.json"
+        assert _post_block(
+            origin, token, index, block.model_dump_json().encode(), {key: b"scores"}
+        ) == (200, "")
         assert key in _get(f"{run}?tab=files")
         assert version("files") != files
         assert version("charts") == charts
+
+
+def _block(root: Path, written_ns: int) -> tuple[str, bytes, dict[str, bytes]]:
+    """A sealed one-table block under `root`: its index key, index and objects."""
+    block = Block(writer="ab", written_ns=written_ns, matches=(), tables=("scores",))
+    key = f"blocks/{block.name}/scores.parquet"
+    (root / key).parent.mkdir(parents=True)
+    (root / key).write_bytes(b"scores")
+    return f"blocks/{block.name}/block.json", block.model_dump_json().encode(), {key: b"scores"}
+
+
+def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_not_read(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = "lab/games@0"
+    root = tmp_path.resolve() / address
+    secret = secrets.token_bytes()
+    record = RunRecord(id=address, experiment="lab", kind="evaluation").model_dump_json().encode()
+
+    def outage(storage: Storage, key: str) -> bool:
+        raise OSError("bucket offline")
+
+    with _bucket_view(postgres, None, secret) as origin:
+
+        def token(number: int) -> str:
+            return ViewGrant(
+                origin=origin,
+                run=address,
+                attempt="ab"[number - 1],
+                attempt_number=number,
+                exp=int(time.time()) + 60,
+                storage_root=root.as_uri(),
+            ).sign(secret)
+
+        run = f"{origin}/runs/{address}"
+        notice = "could not read an evaluation block from storage"
+        first = token(1)
+        assert _post(origin, first, "run.json", record) == 200
+        one, two, three = (_block(root, n) for n in (1, 2, 3))
+        monkeypatch.setattr(view_postgres, "probe_artifact", outage)
+        assert _post_block(origin, first, *one)[0] == 503
+        assert notice in _get(run) and "bucket offline" in _get(run)
+        monkeypatch.setattr(view_postgres, "probe_artifact", probe_artifact)
+        # The next committed block shows storage is readable again.
+        assert _post_block(origin, first, *one) == (200, "")
+        assert notice not in _get(run)
+
+        # The first attempt dies with one block unreadable and one refused.
+        monkeypatch.setattr(view_postgres, "probe_artifact", outage)
+        assert _post_block(origin, first, *two)[0] == 503
+        monkeypatch.setattr(view_postgres, "probe_artifact", probe_artifact)
+        assert _post_block(origin, first, two[0], two[1], {})[0] == 422
+        assert notice in _get(run)
+
+        second = token(2)
+        assert _post(origin, second, "run.json", record) == 200
+        assert _post_block(origin, second, *three) == (200, "")
+        for tab in ("", "?tab=files", "?tab=console"):
+            assert notice not in _get(run + tab)
+        with psycopg.connect(postgres) as db:
+            rows = db.execute("SELECT key FROM run_objects ORDER BY key").fetchall()
+        assert rows == [(next(iter(one[2])),), (next(iter(three[2])),)]
 
 
 def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declarations(
@@ -2328,35 +2412,45 @@ if __name__ == "__main__":
         index_key = index.relative_to(root).as_posix().replace(name, later)
         index_data = {**json.loads(index.read_bytes()), "written_ns": int(written) + 1}
         body = json.dumps(index_data).encode()
-        assert _post(origin, token, index_key, body) == 409
+        # Blocks and their objects arrive only together, on their own route.
+        assert _post(origin, token, index_key, body) == 422
         assert _post(origin, token, later_key, table.read_bytes()) == 422
+        objects = {
+            path.relative_to(root).as_posix().replace(name, later): path.read_bytes()
+            for path in index.parent.iterdir()
+            if path != index
+        }
         no_root = grant.model_copy(update={"storage_root": None}).sign(secret.encode())
-        assert _register(origin, no_root, key, table.read_bytes()) == (
+        assert _post_block(origin, no_root, index_key, body, objects) == (
             422,
             "view_objects_need_storage",
         )
         remote = grant.model_copy(update={"origin": "https://example.invalid"}).sign(
             secret.encode()
         )
-        assert _register(origin, remote, key, table.read_bytes()) == (403, "view_file_root_refused")
-        assert _register(origin, token, key, table.read_bytes()) == (200, "")
-        assert _register(origin, token, key, b"changed") == (409, "view_object_conflict")
-        objects = [path for path in index.parent.iterdir() if path != index]
-        for path in objects:
-            object_key = path.relative_to(root).as_posix().replace(name, later)
-            assert _register(origin, token, object_key, path.read_bytes()) == (200, "")
-        # A rejected index may already have some tables. All stay hidden until it commits.
+        assert _post_block(origin, remote, index_key, body, objects) == (
+            403,
+            "view_file_root_refused",
+        )
+        assert _post_block(origin, token, index_key, body, {}) == (
+            422,
+            "view_block_objects_mismatch",
+        )
         incomplete = {**index_data, "tables": [*index_data["tables"], "missing"]}
-        assert _post(origin, token, index_key, json.dumps(incomplete).encode()) == 409
+        assert _post_block(origin, token, index_key, json.dumps(incomplete).encode(), objects) == (
+            422,
+            "view_block_objects_mismatch",
+        )
         files_url = origin + "/runs/" + address + "?tab=files"
+        assert _post_block(origin, token, index_key, body, objects) == (
+            409,
+            "view_block_objects_undelivered",
+        )
         assert later_key not in _get(files_url)
-        assert _post(origin, token, index_key, body) == 409
-        assert later_key not in _get(files_url)
-        for path in objects:
-            destination = root / path.relative_to(root).as_posix().replace(name, later)
-            destination.parent.mkdir(exist_ok=True)
-            destination.write_bytes(path.read_bytes())
-        assert _post(origin, token, index_key, body) == 200
+        for object_key, data in objects.items():
+            (root / object_key).parent.mkdir(exist_ok=True)
+            (root / object_key).write_bytes(data)
+        assert _post_block(origin, token, index_key, body, objects) == (200, "")
         assert later_key in _get(files_url)
         with psycopg.connect(postgres) as db:
             assert (
