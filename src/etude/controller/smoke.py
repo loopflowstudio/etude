@@ -141,7 +141,7 @@ def _evaluate(
     steps: list[SmokeStep] = []
     runnable = []
     for job in jobs:
-        tournament = job.declared(experiment).tournament
+        tournament = job.recorded(experiment).tournament
         outside = (
             tournament.experiments - {experiment}
             if isinstance(tournament, Benchmark)
@@ -158,17 +158,17 @@ def _evaluate(
             )
         else:
             tiny = job.model_copy(update={"tournament": _tiny_tournament(tournament)})
-            runnable.append((tiny, tiny.declared(experiment)))
-    lines = read_tournament_lines(listing, state, (declared for _, declared in runnable))
+            runnable.append((tiny, tiny.recorded(experiment)))
+    lines = read_tournament_lines(listing, state, (recorded for _, recorded in runnable))
     batches: dict[str, list[Job]] = {}
     path = definition.file
     assert path is not None
-    for tiny, declared in runnable:
+    for tiny, recorded in runnable:
         pending = played(
-            declared.tournament,
+            recorded.tournament,
             experiment=experiment,
-            checkpoints=declared.checkpoints,
-            enter=declared.entrants,
+            checkpoints=recorded.checkpoints,
+            enter=recorded.entrants,
             lines=lines,
             storages=[store],
         ).new

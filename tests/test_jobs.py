@@ -49,14 +49,14 @@ from tests.train.tracking import open_run
 def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> None:
     unnamed = EvalJob(play=play, vs=Code(name="fair"), games=1, repo=None)
     assert unnamed.tournament is None
-    assert unnamed.declared("experiment").tournament.name == "experiment"
+    assert unnamed.recorded("experiment").tournament.name == "experiment"
     (lowered,) = evaluation_group(unnamed.plain()).evaluations
     assert isinstance(lowered.definition, Benchmark)
     assert lowered.definition.name == "games"
     assert [seating.name for seating in lowered.definition.seatings] == ["fair"]
     named = EvalJob(play=play, vs=Code(name="fair"), games=1, name="comparison")
     assert isinstance(named.tournament, Benchmark)
-    assert named.declared("experiment").tournament.name == "comparison"
+    assert named.recorded("experiment").tournament.name == "comparison"
     assert named.tournament.environment == environment(play)
 
 
@@ -84,7 +84,7 @@ def test_short_eval_job_sets_process_variables_and_names_self_play() -> None:
 def test_explicit_eval_job_sets_game_environment_on_the_benchmark() -> None:
     state = ExperimentState(experiment="coin")
     short = EvalJob(play=play, vs=CheckpointSlot(), games=1)
-    default = short.declared("duel").tournament
+    default = short.recorded("duel").tournament
     assert isinstance(default, Benchmark)
     given = environment("duel", files=(Path(__file__),), config={"rules": "second"})
     benchmark = default.model_copy(update={"environment": given})

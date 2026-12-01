@@ -1700,7 +1700,7 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
 
     wanted = []
     for job in asked(want, state, local=True):
-        declared = job.declared(state.experiment)
+        declared = job.recorded(state.experiment)
         wanted.append(
             Tournament(
                 definition=declared.tournament,

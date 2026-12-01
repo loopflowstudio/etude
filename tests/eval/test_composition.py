@@ -213,7 +213,7 @@ def test_author_loading_failure_only_fails_matches_seating_that_leaf(tmp_path: P
         hold_group(group(*jobs), directory=tmp_path)
     for active in jobs:
         found = played(
-            active.declared().tournament,
+            active.recorded().tournament,
             experiment="grouped",
             enter=active.enter,
             directory=tmp_path,

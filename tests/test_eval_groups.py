@@ -673,7 +673,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     for selected in jobs:
         # Retain a partial delivery, then resume the remaining match and fail it.
         with evaluating(
-            selected.declared().tournament,
+            selected.recorded().tournament,
             experiment="grouped",
             enter=selected.enter,
             directory=source.root,
@@ -686,7 +686,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
         with (
             pytest.raises(RetryRequested if transient else EtudeError),
             evaluating(
-                selected.declared().tournament,
+                selected.recorded().tournament,
                 experiment="grouped",
                 enter=selected.enter,
                 directory=source.root,
@@ -932,7 +932,7 @@ def test_a_deadline_before_play_stops_the_tournament_with_retryable_matches(
     with pytest.raises(Terminated, match="execution deadline"):
         hold_group(group(active), directory=tmp_path)
     result = played(
-        active.declared().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
     )
     assert len(result.new) == len(result.failed) == len(result.retry) == 1
     db = statsdb("grouped", tmp_path)

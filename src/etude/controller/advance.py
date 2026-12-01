@@ -230,7 +230,7 @@ def advance(
             for line, _ in lines.values():
                 print(line)
             raise
-    tournaments = [job.declared(experiment.name) for job in jobs]
+    tournaments = [job.recorded(experiment.name) for job in jobs]
     others = find_line_experiments(tournaments) - {experiment.name}
     policy_lines = read_tournament_lines(
         RunListing.read(source, experiments=others) if scoped and others else listing,
