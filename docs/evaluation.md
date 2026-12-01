@@ -94,7 +94,6 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
             checkpoints=state.checkpoints,
             max_hours=0.5,
             max_usd=Decimal("9.00"),
-            setup_usd=Decimal("2.00"),
         ),
         etude.EvalJob(
             tournament=EQUAL_UPDATES,
@@ -102,7 +101,6 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
             checkpoints=state.checkpoints,
             max_hours=0.5,
             max_usd=Decimal("9.00"),
-            setup_usd=Decimal("2.00"),
         ),
         etude.EvalJob(
             tournament=CONTROL,
@@ -110,7 +108,6 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
             checkpoints=state.checkpoints,
             max_hours=0.5,
             max_usd=Decimal("9.00"),
-            setup_usd=Decimal("2.00"),
         ),
     )
 ```
@@ -127,22 +124,11 @@ a job that sets `workers=N` groups only with jobs setting the same value. The
 launcher prints one run address for the group. Its directory holds the launch
 declaration, writer and outcome, with the tournaments’ result directories
 beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
-and reports keep the original tournament and match identifiers.
+and reports keep the original tournament and match identifiers. A group's
+`max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
+any job omits it); the scheduler adds the machine's setup window on top of the
+hours.
 
-- **One setup window per group.** Because the scheduler adds a rental's setup
-  window on top of `max_hours`, grouped jobs sum `max_hours` directly. When each
-  standalone `EvalJob` includes machine setup inside `max_usd`, set `setup_usd`
-  to that setup portion (`0 <= setup_usd <= max_usd`, finite; requires
-  `max_usd`). A lone job still budgets its full `max_usd`. A grouped launch
-  sums each job's play budget (`max_usd - setup_usd`, treating an omitted
-  `setup_usd` as `0`) plus the largest `setup_usd` in the group once:
-  `sum(max_usd - setup_usd) + max(setup_usd)`. Above, `equal-time` and `control`
-  share one machine with `max_hours=1.0` and `max_usd=Decimal("16.00")` instead
-  of `$18.00`; three `$9.00` jobs with `setup_usd=Decimal("2.00")` group to
-  `$23.00`, fitting under a `$25.00` experiment spending limit. Omitting
-  `setup_usd` keeps plain summation, and omitting `max_usd` on any job in the
-  group leaves the grouped `max_usd` unset. `setup_usd` does not split groups or
-  change scientific job identity.
 - **Overlapping tournaments.** Matches are reused across an experiment's
   tournaments in the same environment. When every match a tournament schedules is
   already delivered or claimed by another tournament—such as
