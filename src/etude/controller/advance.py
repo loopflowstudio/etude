@@ -284,10 +284,11 @@ def advance(
                 for match in pending
                 if match.key not in failed_matches or match.key in retryable
             ]
-        # A tournament with a worker already assigned will arrive with that worker's results.
+        # A stopped allocation leaves matches to retry. A live owner will deliver its record.
         matchless = (
             not quote
             and not pending
+            and not done.stopped
             and bool(found.delivered or found.failed or new_matches)
             and all(
                 name not in owners.get(match.key, ())
