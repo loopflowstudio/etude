@@ -253,10 +253,18 @@ storage cannot serve the evidence.
 Each attempt has one publisher. The session worker publishes from disk for
 directory and SSH work. In bucket sessions the courier starts bootstrap
 publishers after storing the start receipt and spawning the worker. Each
-publisher waits for its attempt's start marker, including publishers for work
-placed through the inbox. It then streams state, console, metadata and sealed
-training metrics from disk. Evaluation blocks and outcomes follow successful
-bucket delivery. The final flush sends the root outcome after the files it closes.
+session publisher waits for its attempt to start, including for work placed
+through the inbox. It then streams state, console, metadata and sealed training
+metrics from disk. Evaluation blocks and outcomes follow successful bucket
+delivery. Local CLI commands use the same publisher, with progress from the
+job's output directory and a short-lived grant signed in the parent process.
+The final flush sends the root outcome after the files it closes.
+
+The server registers an attempt and assigns its number under the run row lock
+on its first accepted push. The server sees attempts in arrival order, even
+when a host begins while offline or its clock disagrees with the controller's.
+Only the latest registered attempt can change live state and mutable evidence.
+Previously registered attempts can still send immutable evidence.
 
 Ingest projects the receiving run and queues a background refresh for
 siblings with changed panels or unfinished projections. Startup reconciles
@@ -266,7 +274,7 @@ projections in the background. **Refresh report** reconciles synchronously.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); start-time attempt fencing for both local CLI (`etude run`/`train`/`eval`) and launched runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
+| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); first-contact attempt fencing for both local CLI (`etude run`/`train`/`eval`) and launched runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: Controller intent & spend push** | Push controller intent, queue/placement/spend updates, pushed report declarations and controller-side replay (including stored-run publishing) to the server; restore the Machines view from pushed controller state. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |

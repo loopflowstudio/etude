@@ -37,6 +37,7 @@ from etude.launch.listing import show_quote
 from etude.launch.records import Standing
 from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
+from etude.observations import ServerSigner
 from etude.reconciler.declarations import (
     asked,
     format_known_run,
@@ -319,13 +320,14 @@ def advance(
             )
             for match in pending:
                 claims.owners[match.key] = {name}
+    server = ServerSigner.configured() if target is None and (groups or to_record) else None
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]
         if target is None:
             try:
-                held = _play_here(members, executables[0], state, source, directory)
+                held = _play_here(members, executables[0], state, source, directory, server)
             except EtudeError as error:
                 if error.code != "match_failed":
                     raise
@@ -382,7 +384,7 @@ def advance(
         for decision, resolved in to_record:
             assert stored is not None
             decision.recorded = stored.record_tournament(
-                resolved, directory=directory, source=source
+                resolved, directory=directory, source=source, server=server
             )
     finally:
         # A failed write must still leave the addresses of any submitted runs visible.
@@ -420,6 +422,7 @@ def _play_here(
     state: ExperimentState,
     source: Storage,
     directory: Path | str | None,
+    server: ServerSigner | None,
 ) -> tuple[EvalResult, ...]:
     """Play with the same verified artifacts a launched run receives as inputs."""
     with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:
@@ -438,6 +441,7 @@ def _play_here(
                 storages=[source],
                 assigned=False,
                 stop=stop,
+                server=server,
             )
         except Terminated as error:
             raise Stopped(str(error)) from error

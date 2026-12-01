@@ -28,7 +28,6 @@ from etude.launch.records import (
     MachineTemplate,
     Offer,
     OnDemand,
-    Outcome,
     Output,
     Provider,
     Storage,
@@ -36,6 +35,7 @@ from etude.launch.records import (
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation, Packet, Progress, Work
 from etude.observations import ServerGrantTarget
+from etude.records import Outcome
 
 L4 = MachineTemplate(
     provider="fake",

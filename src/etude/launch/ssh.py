@@ -30,8 +30,9 @@ from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.records import BootstrapLinks, LogProducer, LogStream
 from etude.launch.schemas import Finished, Observation, Packet, Progress, Work
 from etude.launch.source import source_archive
-from etude.launch.storage.files import parse_result, parse_transfers
+from etude.launch.storage.files import parse_transfers
 from etude.observations import ServerGrantTarget
+from etude.records import parse_result
 from etude.spec import Record
 from etude.storage_timeout import storage_environment
 

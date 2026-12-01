@@ -40,7 +40,6 @@ from etude.launch.provenance import frontier
 from etude.launch.records import (
     RETRYABLE,
     TRY_EXEMPT,
-    Cause,
     Diagnostic,
     ExperimentCeiling,
     Hardware,
@@ -50,7 +49,6 @@ from etude.launch.records import (
     LogStream,
     Machine,
     OnDemand,
-    Outcome,
     Output,
     Pool,
     Prepared,
@@ -65,7 +63,7 @@ from etude.launch.records import (
     require_spending_limit,
 )
 from etude.launch.usage import Transfer
-from etude.records import RunRecord, RunWriter, Tally
+from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.spec import Job, Record, Smoke, SourcePosition
 
 __all__ = ("Database", "inspect", "upgrade", "Schema", "Upgrade")

@@ -10,19 +10,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from etude import publisher
 from etude.block_file import tail_key
 from etude.carriage import publication
-from etude.launch.schemas import Finished, read_progress
-from etude.launch.storage.files import RESULT
-from etude.launch.worker import publisher
-from etude.launch.worker.publisher import AttemptPublisher, EvidencePublisher, publish_attempt
+from etude.launch.schemas import Finished
+from etude.launch.worker.attempts import AttemptJournal, open_evidence, publish_attempt
 from etude.observations import (
     AttemptObservation,
     BlockObservation,
     ServerContext,
     ServerGrantTarget,
 )
-from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
+from etude.publisher import AttemptPublisher, EvidencePublisher
+from etude.records import RESULT, RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
 
 
 class _Receiver(ThreadingHTTPServer):
@@ -147,7 +147,7 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
-        evidence = EvidencePublisher.open(session, "a", address)
+        evidence = open_evidence(session, "a", address)
         assert evidence is not None
 
         journal = session / "attempts" / "a"
@@ -169,7 +169,10 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
         (root / "group").symlink_to(outside, target_is_directory=True)
         (root / "environment.json").symlink_to(outside / "member" / "run.json")
 
-        assert AttemptPublisher(evidence)._publish(final=False) == (False, None)
+        assert AttemptPublisher(evidence, AttemptJournal(journal).read)._publish(final=False) == (
+            False,
+            None,
+        )
         assert receiver.evidence == ["run.json", block]
 
 
@@ -193,13 +196,13 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         target = ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
         )
+        journal_read = AttemptJournal(journal).read
         attempt = AttemptPublisher(
-            EvidencePublisher(tmp_path / "track", target, journal),
-            halt=threading.Event(),
+            EvidencePublisher(tmp_path / "track", lambda: target), journal_read
         )
 
         def observe() -> None:
-            attempt._observe(read_progress(journal))
+            attempt._observe(journal_read())
 
         observe()
         setup = receiver.observations[-1]
@@ -308,8 +311,8 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
                 machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
-        evidence = EvidencePublisher(root, target, journal)
-        attempt = AttemptPublisher(evidence, courier=True)
+        evidence = EvidencePublisher(root, lambda: target)
+        attempt = AttemptPublisher(evidence, AttemptJournal(journal).read, courier=True)
         assert attempt._publish(final=False) == (False, None)
         assert receiver.evidence == ["run.json"]
         assert attempt._publish(final=True) == (False, None)
@@ -372,9 +375,11 @@ def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -
         receiver.replies[index] = [(409, "server_block_pack_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
-        evidence = EvidencePublisher(root, target, session / "attempts" / "a")
+        evidence = EvidencePublisher(root, lambda: target)
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
-        assert AttemptPublisher(evidence)._publish(final=False) == (False, None)
+        assert AttemptPublisher(evidence, AttemptJournal(session / "attempts" / "a").read)._publish(
+            final=False
+        ) == (False, None)
         target.place(session, "a")
         with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
             pass
@@ -400,7 +405,9 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
             receiver.replies[folder + "/block.json"] = [(422, "server_block_objects_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
-        attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))
+        attempt = AttemptPublisher(
+            EvidencePublisher(root, lambda: target), AttemptJournal(session / "attempts" / "a").read
+        )
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
         assert attempt._publish(final=True) == (False, None)
         assert (folder + "/block.json" in receiver.posted) == (bad == "refused")
@@ -436,7 +443,9 @@ def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Pa
         receiver.replies[index] = [(409, "server_block_objects_undelivered"), (200, "")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
-        attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))
+        attempt = AttemptPublisher(
+            EvidencePublisher(root, lambda: target), AttemptJournal(session / "attempts" / "a").read
+        )
         assert attempt._publish(final=False) == (True, None)
         assert index not in receiver.evidence
         assert attempt._publish(final=False) == (False, None)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
@@ -30,6 +31,21 @@ Name = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"
 Writer = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0)]
+RESULT = "etude-result.json"
+
+Outcome = Literal[
+    "succeeded", "failed", "cancelled", "over_budget", "out_of_time", "lost", "stopped"
+]
+# Why infrastructure lost an attempt. Only "lost" attempts carry a cause.
+Cause = Literal[
+    "capacity_refused",
+    "setup_failed",
+    "input_undelivered",
+    "machine_lost_before_start",
+    "machine_lost",
+    "spot_machine_lost",
+    "create_unconfirmed",
+]
 
 
 class Record(BaseModel):
@@ -302,3 +318,21 @@ class RunProgress(Record):
     clocks: dict[str, FiniteFloat] = Field(default_factory=dict)
     tally: Tally | None = None
     writers: tuple[RunWriter, ...] = ()
+
+
+def parse_result(raw: bytes | str | None) -> RunProgress:
+    """Validate job-owned progress once; unreadable or partial reports mean no progress."""
+    if raw is None:
+        return RunProgress()
+    try:
+        return RunProgress.model_validate_json(raw, strict=True)
+    except ValueError:
+        return RunProgress()
+
+
+def read_result(outputs: Path) -> RunProgress:
+    """Validate job-owned progress once; unreadable or partial reports mean no progress."""
+    try:
+        return parse_result((outputs / RESULT).read_bytes())
+    except OSError:
+        return RunProgress()

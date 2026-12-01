@@ -96,6 +96,7 @@ class EvalRun(Run):
         matches: Sequence[Match],
         assigned: bool,
         progress: _Report | None = None,
+        outputs: str | None = None,
     ) -> None:
         # Load DuckDB when converting evaluation records.
         import duckdb  # noqa: PLC0415
@@ -127,7 +128,7 @@ class EvalRun(Run):
             done=sum(match.key in self.done for match in self.matches),
             writer=self.writer,
             run=self,
-            outputs=os.environ.get("ETUDE_OUTPUT_DIR") if assigned else None,
+            outputs=outputs,
         )
         self._report.write()
 
@@ -422,7 +423,7 @@ def _group_progress(
 
 
 class _Report:
-    """Under `etude launch`, how far the eval run has got, for the launcher's status.
+    """Match progress for the parent that owns this attempt.
 
     `etude-result.json` in `ETUDE_OUTPUT_DIR` holds a tally, the shape of
     `etude.records.Tally`; evaluation does not import the launcher.

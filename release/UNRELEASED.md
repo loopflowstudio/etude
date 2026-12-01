@@ -609,7 +609,8 @@ and print `server:` links.
   verification and local caching (zero bucket `LIST` calls). Supply read-only
   S3/R2 credentials on the server host to serve bucket-backed evaluation
   reports.
-- **Bucket delivery and liveness.** Attempts are fenced by start time. A bucket
+- **Bucket delivery and liveness.** The server orders attempts by their first
+  accepted push. The latest attempt owns live status and mutable files. A bucket
   courier publishes live curves, run metadata, attempt state and console during
   uploads; evaluation blocks and outcomes follow bucket delivery. A successful
   exit shows **delivering** while uploads finish, **finished** once closing

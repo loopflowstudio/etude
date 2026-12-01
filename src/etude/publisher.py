@@ -1,6 +1,6 @@
 """Publish attempt observations and sealed evidence from the attempt's host.
 
-Directory workers and bucket couriers publish live evidence from disk.
+Local commands and session workers publish from disk.
 Bucket evaluation blocks and outcomes follow canonical delivery.
 """
 
@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
+import socket
 import sys
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -19,16 +20,14 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import BinaryIO, NoReturn
 from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
 from etude.carriage import Publication
 from etude.deadline import call, limit_time, remaining
-from etude.errors import explain
-from etude.launch.logging import LIMIT, TRUNCATED, Console
-from etude.launch.logs import ConsoleTail
-from etude.launch.schemas import Progress, read_progress
+from etude.errors import explain, sanitize
 from etude.local_files import open_directory, open_regular_file
 from etude.observations import (
     MAX_FILE_BYTES,
@@ -36,13 +35,17 @@ from etude.observations import (
     BlockObservation,
     ConsoleObservation,
     ObjectObservation,
+    ServerContext,
     ServerGrantTarget,
+    ServerSigner,
     evaluation_file,
     evaluation_object,
     evidence_file,
+    loopback,
     member_folder,
 )
-from etude.records import RunOutcome, RunRecord, Tally
+from etude.records import Cause, Outcome, RunOutcome, RunProgress, RunRecord, Tally, read_result
+from etude.spec import Until
 
 _Version = tuple[int, int, int]  # inode, mtime_ns and size of one local file
 
@@ -68,65 +71,25 @@ class FilesSent:
     failure: str | None
 
 
-class _JobConsole:
-    """Byte cursor in the local job log. Only whole sanitized lines leave the machine."""
+@dataclass(frozen=True)
+class AttemptState:
+    """One sample of the attempt's execution, job-owned progress and console."""
 
-    def __init__(self) -> None:
-        self.position = 0
-        self.lines: deque[str] = deque()
-        self.size = 0
-        self.gaps = False
-        self._skip_partial = False
-        self.console = Console("job", retain=self._retain)
-
-    def _retain(self, line: str) -> None:
-        self.lines.append(line)
-        self.size += len(line.encode()) + 1
-        self.gaps |= TRUNCATED in line
-        while self.size > LIMIT or len(self.lines) > ConsoleTail.max_lines:
-            self.size -= len(self.lines.popleft().encode()) + 1
-            self.gaps = True
-
-    def collect(self, path: Path, finished: bool) -> ConsoleObservation | None:
-        try:
-            stream = path.open("rb")
-        except FileNotFoundError:
-            return None
-        with stream:
-            # Snapshot the end so a noisy producer cannot monopolize publication.
-            end = os.fstat(stream.fileno()).st_size
-            if end - self.position > LIMIT:
-                self.position = end - LIMIT
-                self.lines.clear()
-                self.size = 0
-                self.gaps = self._skip_partial = True
-                self.console = Console("job", retain=self._retain)
-            stream.seek(self.position)
-            while self.position < end:
-                chunk = stream.read(min(end - self.position, 65536))
-                if not chunk:
-                    break
-                self.position += len(chunk)
-                if self._skip_partial:
-                    # Starting inside a line could expose the rest of a credential.
-                    _, newline, chunk = chunk.partition(b"\n")
-                    self._skip_partial = not newline
-                self.console.write(chunk)
-        complete = finished and self.position == end
-        if complete:
-            self.console.write(b"", final=True)
-        return ConsoleObservation(
-            position=self.position, body="\n".join(self.lines), gaps=self.gaps, complete=complete
-        )
+    started_at: datetime | None
+    progress: RunProgress
+    finished_at: datetime | None = None
+    outcome: Outcome | None = None
+    cause: Cause | None = None
+    exit_code: int | None = None
+    console: ConsoleObservation | None = None
 
 
 class EvidencePublisher:
     """Send one attempt's sealed evidence, remembering each acknowledged version."""
 
-    def __init__(self, root: Path, target: ServerGrantTarget, journal: Path) -> None:
+    def __init__(self, root: Path, target: Callable[[], ServerGrantTarget]) -> None:
         self.root = root
-        self.journal = journal
-        self.target = target
+        self._target = target
         self.record: RunRecord | None = None
         # A file's version, or a block's index and objects; a block version is final.
         self._sent: dict[str, tuple[_Version, ...]] = {}
@@ -135,30 +98,16 @@ class EvidencePublisher:
         self._missing_root = False
         self._failed = False
 
-    @classmethod
-    def open(cls, session: Path, attempt: str, run: str) -> EvidencePublisher | None:
-        private = session / ".server" / (attempt + ".json")
-        try:
-            target = ServerGrantTarget.model_validate_json(private.read_bytes())
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError):
-            print("Etude Server: cannot read attempt grant", file=sys.stderr, flush=True)
-            return None
-        try:
-            # Host paths may be links. The run and its contents belong to the job.
-            track = (session.parent.parent / "track").resolve()
-        except (OSError, RuntimeError) as error:
-            print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
-            return None
-        return cls(track / run, target, session / "attempts" / attempt)
+    @property
+    def target(self) -> ServerGrantTarget:
+        return self._target()
 
     def _diagnose(self, failure: str | None) -> None:
         if failure and not self._failed:
             print("Etude Server: " + failure, file=sys.stderr, flush=True)
         self._failed = failure is not None
 
-    def _send(self, key: str, root_outcome: bytes | None) -> None:
+    def _send(self, key: str, root_outcome: bytes | None, state: AttemptState) -> None:
         remaining()
         if key.endswith("/block.json"):
             return self._send_block(key)
@@ -170,7 +119,7 @@ class EvidencePublisher:
             if self._refused.get(key) == (version,):
                 raise _Refused("refused earlier")
             try:
-                if not self._send_open(key, stream, info, root_outcome):
+                if not self._send_open(key, stream, info, root_outcome, state):
                     return
             except _Refused as error:
                 self._refuse(key, (version,), error)
@@ -251,7 +200,12 @@ class EvidencePublisher:
         raise error
 
     def _send_open(
-        self, key: str, stream: BinaryIO, info: os.stat_result, root_outcome: bytes | None
+        self,
+        key: str,
+        stream: BinaryIO,
+        info: os.stat_result,
+        root_outcome: bytes | None,
+        state: AttemptState,
     ) -> bool:
         """Post the open file; False when this version is not the attempt's to send."""
         body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
@@ -262,12 +216,11 @@ class EvidencePublisher:
             if root_outcome is not None and body != root_outcome:
                 return False  # The local outcome advanced after delivery selected its blocks.
             outcome = RunOutcome.model_validate_json(body)
-            progress = read_progress(self.journal)
             # A restored root may still hold a previous attempt's outcome.
             if outcome.writer is not None:
-                if all(writer.writer != outcome.writer for writer in progress.writers):
+                if all(writer.writer != outcome.writer for writer in state.progress.writers):
                     return False
-            elif progress.started_at is None or modified <= progress.started_at:
+            elif state.started_at is None or modified <= state.started_at:
                 return False
         record = RunRecord.model_validate_json(body) if key == "run.json" else None
         self.post(
@@ -290,14 +243,15 @@ class EvidencePublisher:
             call(lambda: self._exchange(route, body, headers))
 
     def _exchange(self, route: str, body: bytes, headers: dict[str, str]) -> None:
-        url = urlsplit(self.target.origin)
+        target = self.target
+        url = urlsplit(target.origin)
         assert url.hostname is not None
         connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
         # A single exchange never follows a redirect carrying the grant.
         client = connection(url.hostname, url.port, timeout=remaining(5))
         try:
             client.request(
-                "POST", route, body, {**headers, "Authorization": "Bearer " + self.target.token}
+                "POST", route, body, {**headers, "Authorization": "Bearer " + target.token}
             )
             with client.getresponse() as response:
                 if response.status != 200:
@@ -318,6 +272,7 @@ class EvidencePublisher:
     def publish(
         self,
         keys: Iterable[str],
+        state: AttemptState,
         stopping: Callable[[], bool] | None = None,
         *,
         root_outcome: bytes | None = None,
@@ -337,7 +292,7 @@ class EvidencePublisher:
                 continue  # Do not close a run before the evidence this pass selected.
             is_block = key.endswith("/block.json")
             try:
-                self._send(key, root_outcome)
+                self._send(key, root_outcome, state)
             except FileNotFoundError:
                 pending |= is_block  # An eval outcome cannot overtake a missing seal.
                 continue  # A training file may have folded into a wider block.
@@ -385,18 +340,20 @@ class AttemptPublisher:
     def __init__(
         self,
         evidence: EvidencePublisher,
+        read_state: Callable[[], AttemptState],
         *,
         courier: bool = False,
-        halt: threading.Event | None = None,
+        claimed: Callable[[], bool] | None = None,
+        halted: Callable[[], bool] | None = None,
     ) -> None:
         self.evidence = evidence
-        self.journal = evidence.journal
-        self.console = _JobConsole()
+        self.read_state = read_state
         self.last: AttemptObservation | None = None
         self.heartbeat = 0.0
         self.sequence = 0
         self.courier = courier
-        self.halt = halt
+        self.claimed = claimed
+        self.halted = halted
         self._delivery: Publication | None = None
         self._acknowledged: Publication | None = None
         self._finish_by: float | None = None
@@ -456,8 +413,9 @@ class AttemptPublisher:
                 yield index
         yield "outcome.json"
 
-    def _observe(self, progress: Progress, *, awaiting_delivery: bool = False) -> None:
+    def _observe(self, state: AttemptState, *, awaiting_delivery: bool = False) -> None:
         now = time.monotonic()
+        progress = state.progress
         # Keep the last known position across unreadable results and HTTP failures.
         if (progress.writers or progress.clocks or progress.tally is not None) and (
             self._progress_at is None
@@ -467,20 +425,20 @@ class AttemptPublisher:
             self._progress_at = now
             self._clocks = progress.clocks
             self._tally = progress.tally
-        done = progress.finished_at is not None
+        done = state.finished_at is not None
         observation = AttemptObservation(
             producer_seq=1,
-            phase="done" if done else "running" if progress.started_at else "setting_up",
-            started_at=progress.started_at,
-            finished_at=progress.finished_at,
-            outcome=progress.outcome,
-            cause=progress.cause,
-            exit_code=progress.exit_code,
+            phase="done" if done else "running" if state.started_at else "setting_up",
+            started_at=state.started_at,
+            finished_at=state.finished_at,
+            outcome=state.outcome,
+            cause=state.cause,
+            exit_code=state.exit_code,
             clocks=progress.clocks,
             tally=progress.tally,
             progress_idle_seconds=0 if self._progress_at is not None else None,
             context=self.evidence.target.context,
-            console=self.console.collect(self.journal / "log", done),
+            console=state.console,
             awaiting_delivery=awaiting_delivery,
         )
         # The advancing idle duration alone does not trigger a push.
@@ -509,27 +467,12 @@ class AttemptPublisher:
             self._stop.is_set()
             or self._finish_by is not None
             and time.monotonic() >= self._finish_by
-            or self.halt is not None
-            and self.halt.is_set()
-            and not (self.journal / "finished.json").exists()
+            or self.halted is not None
+            and self.halted()
         )
 
-    @classmethod
-    def start(
-        cls,
-        session: Path,
-        attempt: str,
-        run: str,
-        *,
-        courier: bool = False,
-        halt: threading.Event | None = None,
-    ) -> AttemptPublisher | None:
-        evidence = EvidencePublisher.open(session, attempt, run)
-        if evidence is None:
-            return None
-        publisher = cls(evidence, courier=courier, halt=halt)
-        publisher._thread.start()
-        return publisher
+    def start(self) -> None:
+        self._thread.start()
 
     def delivered(self, snapshot: Publication) -> None:
         self._delivery = snapshot
@@ -551,7 +494,7 @@ class AttemptPublisher:
     def run(self) -> None:
         # A placed attempt may never get a slot. Only the session worker can
         # start it, and a push would supersede the run's previous attempt.
-        while self.courier and not (self.journal / "run").exists():
+        while self.claimed is not None and not self.claimed():
             self._wake.clear()
             if self._stopping() or self._finish_by is not None:
                 return
@@ -581,13 +524,13 @@ class AttemptPublisher:
             self._wake.wait(0.25 if final else delay)
 
     def _publish(self, final: bool) -> tuple[bool, str | None]:
-        progress = read_progress(self.journal)
-        succeeded = progress.outcome == "succeeded"
+        state = self.read_state()
+        succeeded = state.outcome == "succeeded"
         awaiting_delivery = succeeded and self.courier and not final
         failure = None
         if not succeeded or awaiting_delivery:
             try:
-                self._observe(progress, awaiting_delivery=awaiting_delivery)
+                self._observe(state, awaiting_delivery=awaiting_delivery)
             except _Superseded:
                 raise
             except ValueError as error:
@@ -597,6 +540,7 @@ class AttemptPublisher:
             delivery = None
         sent = self.evidence.publish(
             self._files(final=final, delivery=delivery),
+            state,
             self._stopping,
             root_outcome=None if delivery is None else delivery.outcome,
         )
@@ -610,24 +554,79 @@ class AttemptPublisher:
         ):
             # Without its outcome the view must not read the run as finished; the
             # observation still closes the console.
-            self._observe(progress, awaiting_delivery=sent.outcome_blocked)
+            self._observe(state, awaiting_delivery=sent.outcome_blocked)
         return sent.pending, failure
 
 
 @contextmanager
-def publish_attempt(
-    session: Path, attempt: str, run: str, halt: threading.Event, deadline: datetime | None
-) -> Iterator[None]:
-    if (session / "courier-claim").exists():
-        yield
-        return
-    publisher = AttemptPublisher.start(session, attempt, run, halt=halt)
-    if publisher is None:
-        yield
-        return
-    try:
-        yield
-    finally:
-        publisher.finish(
-            min(5, max(0, (deadline - datetime.now(UTC)).total_seconds())) if deadline else 5
+def publish_local(
+    signer: ServerSigner,
+    run: str,
+    root: Path,
+    *,
+    storage_root: str | None = None,
+    until: Until | None = None,
+    source: str | None = None,
+    config: str | None = None,
+    stops: tuple[type[Exception], ...],
+) -> Iterator[Path]:
+    """Publish a CLI attempt from disk while its parent owns the signing key."""
+    attempt = secrets.token_hex(16)
+    started_at = datetime.now(UTC)
+    storage_root = root.as_uri() if loopback(signer.origin) else storage_root
+    context = ServerContext(
+        machine=socket.gethostname(),
+        hardware=None,
+        max_attempts=1,
+        until=until,
+        source=source,
+        config=sanitize(config) if config else config,
+    )
+
+    def target() -> ServerGrantTarget:
+        # The CLI can run indefinitely. Each request carries a short-lived grant
+        # for the same attempt, including after a long receiver outage.
+        return signer.issue(
+            run=run,
+            attempt=attempt,
+            expires=int(time.time()) + 3600,
+            context=context,
+            storage_root=storage_root,
         )
+
+    with TemporaryDirectory(prefix="etude-progress-") as directory:
+        outputs = Path(directory)
+        final: AttemptState | None = None
+
+        def read_state() -> AttemptState:
+            # Read the terminal facts together so a sample cannot see a partial finish.
+            terminal = final
+            return terminal or AttemptState(started_at, read_result(outputs))
+
+        publisher = AttemptPublisher(EvidencePublisher(root, target), read_state)
+        publisher.start()
+        outcome: Outcome
+        try:
+            yield outputs
+        except stops:
+            outcome, exit_code = "stopped", 75
+            raise
+        except KeyboardInterrupt:
+            outcome, exit_code = "stopped", 130
+            raise
+        except BaseException:
+            outcome, exit_code = "failed", 1
+            raise
+        else:
+            outcome, exit_code = "succeeded", 0
+        finally:
+            finished_at = datetime.now(UTC)
+            final = AttemptState(
+                started_at, read_result(outputs), finished_at, outcome, exit_code=exit_code
+            )
+            try:
+                seconds = remaining(5)
+            except TimeoutError:
+                seconds = 0
+            assert seconds is not None
+            publisher.finish(seconds)

@@ -13,7 +13,7 @@ def upgrade() -> None:
             experiment text NOT NULL,
             kind text,
             job text,
-            latest_attempt_number integer NOT NULL,
+            latest_attempt_number bigint NOT NULL DEFAULT 0,
             -- The latest attempt's signed bucket root; NULL when its pool has no shared storage.
             storage_root text,
             accepted_rev bigint NOT NULL DEFAULT 0,
@@ -24,7 +24,7 @@ def upgrade() -> None:
             projection_error text,
             -- Why the latest attempt's last evaluation block could not be read from storage.
             block_error text,
-            outcome_attempt integer,
+            outcome_attempt bigint,
             file_state text,
             attempt_state text,
             state text GENERATED ALWAYS AS (
@@ -60,7 +60,7 @@ def upgrade() -> None:
         CREATE TABLE run_files (
             address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
             key text NOT NULL, sha256 text NOT NULL, body bytea NOT NULL,
-            attempt_number integer NOT NULL, modified_at timestamptz NOT NULL,
+            attempt_number bigint NOT NULL, modified_at timestamptz NOT NULL,
             writer text, seq_first bigint, seq_last bigint, level bigint,
             PRIMARY KEY (address, key)
         )
@@ -73,7 +73,7 @@ def upgrade() -> None:
         CREATE TABLE run_objects (
             address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
             key text NOT NULL, storage_root text NOT NULL, sha256 text NOT NULL,
-            size_bytes bigint NOT NULL, attempt_number integer NOT NULL,
+            size_bytes bigint NOT NULL, attempt_number bigint NOT NULL,
             modified_at timestamptz NOT NULL,
             PRIMARY KEY (address, key)
         )
@@ -87,14 +87,16 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE attempts (
             address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
-            number integer NOT NULL,
-            attempt_id text NOT NULL UNIQUE,
-            producer_seq bigint NOT NULL,
-            console_position bigint NOT NULL,
-            finished boolean NOT NULL,
-            summary text NOT NULL,
-            observation text NOT NULL,
-            PRIMARY KEY (address, number)
+            -- Allocated under the run lock when this attempt first publishes.
+            number bigint NOT NULL,
+            attempt_id text NOT NULL,
+            producer_seq bigint NOT NULL DEFAULT 0,
+            console_position bigint NOT NULL DEFAULT -1,
+            finished boolean NOT NULL DEFAULT false,
+            summary text,
+            observation text,
+            PRIMARY KEY (address, number),
+            UNIQUE (address, attempt_id)
         )
     """)
     op.execute("""

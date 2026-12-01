@@ -32,6 +32,8 @@ from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import TrainingRunSummary, load_job_function
 from etude.launch import client
+from etude.observations import ServerSigner, configured_origin
+from etude.publisher import publish_local
 from etude.reconciler.declarations import (
     format_known_run,
     read_training_jobs,
@@ -144,7 +146,9 @@ def train(
                                 file=sys.stderr if json_output else sys.stdout,
                             )
                             print_server(
-                                prior.address, file=sys.stderr if json_output else sys.stdout
+                                prior.address,
+                                origin=configured_origin(),
+                                file=sys.stderr if json_output else sys.stdout,
                             )
                             if reattach is not None:
                                 status = _known_status(
@@ -214,6 +218,7 @@ def train(
                 break
             if not resume or (prior.state == "finished" and until is None):
                 print(f"{label}  {prior.state}", flush=True)
+                print_server(prior.address, origin=configured_origin())
                 return _known_status(reattach, prior, job=file.stem, seed=0)
     return _train_each(
         [
@@ -374,6 +379,7 @@ def _prepare(
         address=address,
         experiment=label,
         seconds=seconds,
+        until=until,
     )
 
 
@@ -394,6 +400,7 @@ class _Training:
     address: str
     experiment: str
     seconds: float | None
+    until: Until | None
 
     def show_resume(self, reattach: str) -> None:
         show_resume(reattach, job=self.values["ETUDE_JOB_NAME"], seed=self.values.get("ETUDE_SEED"))
@@ -452,7 +459,11 @@ def _train_each(
                     "run_already_finished", detail=f"{finished}; give --until with a later target"
                 )
             print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
-            print_server(attempt.address, file=sys.stderr if json_output else sys.stdout)
+            print_server(
+                attempt.address,
+                origin=configured_origin(),
+                file=sys.stderr if json_output else sys.stdout,
+            )
             if json_output:
                 _print_outcome(attempt.address, attempt.experiment, stopped=False)
             continue
@@ -483,21 +494,47 @@ def _train_each(
 def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
     assert attempt.recipe is not None and attempt.settings is not None
+    signer = ServerSigner.configured()
+    root = Path(attempt.values["ETUDE_OUT"]).parent
+    base = Path(attempt.values["ETUDE_TRACK_DIR"])
+    publishing = (
+        publish_local(
+            signer,
+            attempt.address,
+            base.resolve() / root.relative_to(base),
+            until=attempt.until,
+            source=attempt.values.get("ETUDE_COMMIT"),
+            config=attempt.settings.model_dump_json(),
+            stops=(Stopped,),
+        )
+        if signer
+        else nullcontext()
+    )
+    if not json_output:
+        print(attempt.address, flush=True)
+    print_server(
+        attempt.address,
+        origin=signer.origin if signer else None,
+        file=sys.stderr if json_output else sys.stdout,
+    )
     stopped = False
     failure: str | None = None
-    with _training_attempt(attempt):
-        if not json_output:
-            print(attempt.address, flush=True)
-        print_server(attempt.address, file=sys.stderr if json_output else sys.stdout)
-        try:
-            with redirect_stdout(sys.stderr) if json_output else nullcontext():
-                attempt.recipe(attempt.settings)
-        except Stopped:
-            stopped = True
-        except Exception as error:  # noqa: BLE001 - the recipe is authored code
-            if not complete:
+    try:
+        with publishing as outputs, _training_attempt(attempt, outputs):
+            try:
+                with redirect_stdout(sys.stderr) if json_output else nullcontext():
+                    attempt.recipe(attempt.settings)
+            except Stopped:
                 raise
-            failure = explain(error)
+            except Exception as error:  # noqa: BLE001 - the recipe is authored code
+                if complete:
+                    failure = explain(error)
+                raise
+    except Stopped:
+        stopped = True
+    except Exception:  # noqa: BLE001 - a recipe failure may be reported before continuing
+        if failure is None:
+            raise
     if failure is not None:
         remaining()
         print(f"{attempt.address} failed: {sanitize(failure)}", file=sys.stderr, flush=True)
@@ -587,8 +624,12 @@ def _resume_target(
 
 
 @contextmanager
-def _training_attempt(attempt: _Training) -> Iterator[None]:
-    values = dict(attempt.values)
+def _training_attempt(attempt: _Training, outputs: Path | None = None) -> Iterator[None]:
+    values = {
+        key: value for key, value in attempt.values.items() if not key.startswith("ETUDE_SERVER_")
+    }
+    if outputs is not None:
+        values["ETUDE_OUTPUT_DIR"] = str(outputs)
     if (seconds := remaining(attempt.seconds)) is not None:
         values["ETUDE_DEADLINE"] = datetime.fromtimestamp(time.time() + seconds, UTC).isoformat()
     # Clear inherited launch settings: a local call is its own attempt.

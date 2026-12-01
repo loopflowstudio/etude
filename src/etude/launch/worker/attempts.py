@@ -43,6 +43,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -55,14 +56,17 @@ from urllib.parse import unquote, urlsplit
 
 from etude.cache import Cache, Content
 from etude.errors import explain, sanitize
-from etude.launch.logging import Console, log_to
-from etude.launch.records import Cause, Outcome, Output, Prepared
+from etude.launch.logging import LIMIT, TRUNCATED, Console, log_to
+from etude.launch.logs import ConsoleTail
+from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
-from etude.launch.schemas import Finished, Packet, Work
-from etude.launch.storage.files import RESULT, append_usage, digest, read_result, write
+from etude.launch.schemas import Finished, Packet, Work, read_progress
+from etude.launch.storage.files import append_usage, digest, write
 from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
-from etude.launch.worker.publisher import publish_attempt
+from etude.observations import ConsoleObservation, ServerGrantTarget
+from etude.publisher import AttemptPublisher, AttemptState, EvidencePublisher
+from etude.records import RESULT, Cause, Outcome, RunProgress, read_result
 from etude.spec import Input, Record, Runtime, number
 
 # Set when the worker is told to end: running phases stop as they would at SIGTERM.
@@ -156,7 +160,13 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
         or name.startswith(("NVIDIA_", "CUDA_"))
     }
     # The job's own; Etude's names below win.
-    environment.update({variable.name: variable.value for variable in work.environment})
+    environment.update(
+        {
+            variable.name: variable.value
+            for variable in work.environment
+            if not variable.name.startswith("ETUDE_SERVER_")
+        }
+    )
     # The job may activate its own environment; never inherit the client's Python.
     client_bin = Path(sys.executable).parent
     environment["PATH"] = os.pathsep.join(
@@ -609,6 +619,140 @@ def _commands(
             ):
                 result = Exit(code=cleanup.code if cleanup.code else 1)
     return result
+
+
+class _JobConsole:
+    """Byte cursor in the local job log. Only whole sanitized lines leave the machine."""
+
+    def __init__(self) -> None:
+        self.position = 0
+        self.lines: deque[str] = deque()
+        self.size = 0
+        self.gaps = False
+        self._skip_partial = False
+        self.console = Console("job", retain=self._retain)
+
+    def _retain(self, line: str) -> None:
+        self.lines.append(line)
+        self.size += len(line.encode()) + 1
+        self.gaps |= TRUNCATED in line
+        while self.size > LIMIT or len(self.lines) > ConsoleTail.max_lines:
+            self.size -= len(self.lines.popleft().encode()) + 1
+            self.gaps = True
+
+    def collect(self, path: Path, finished: bool) -> ConsoleObservation | None:
+        try:
+            stream = path.open("rb")
+        except FileNotFoundError:
+            return None
+        with stream:
+            # Snapshot the end so a noisy producer cannot monopolize publication.
+            end = os.fstat(stream.fileno()).st_size
+            if end - self.position > LIMIT:
+                self.position = end - LIMIT
+                self.lines.clear()
+                self.size = 0
+                self.gaps = self._skip_partial = True
+                self.console = Console("job", retain=self._retain)
+            stream.seek(self.position)
+            while self.position < end:
+                chunk = stream.read(min(end - self.position, 65536))
+                if not chunk:
+                    break
+                self.position += len(chunk)
+                if self._skip_partial:
+                    # Starting inside a line could expose the rest of a credential.
+                    _, newline, chunk = chunk.partition(b"\n")
+                    self._skip_partial = not newline
+                self.console.write(chunk)
+        complete = finished and self.position == end
+        if complete:
+            self.console.write(b"", final=True)
+        return ConsoleObservation(
+            position=self.position, body="\n".join(self.lines), gaps=self.gaps, complete=complete
+        )
+
+
+class AttemptJournal:
+    """Translate a session journal into samples for one publisher."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.console = _JobConsole()
+
+    def read(self) -> AttemptState:
+        state = read_progress(self.path)
+        return AttemptState(
+            started_at=state.started_at,
+            progress=RunProgress(clocks=state.clocks, tally=state.tally, writers=state.writers),
+            finished_at=state.finished_at,
+            outcome=state.outcome,
+            cause=state.cause,
+            exit_code=state.exit_code,
+            console=self.console.collect(self.path / "log", state.finished_at is not None),
+        )
+
+
+def open_evidence(session: Path, attempt: str, run: str) -> EvidencePublisher | None:
+    private = session / ".server" / (attempt + ".json")
+    try:
+        target = ServerGrantTarget.model_validate_json(private.read_bytes())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        print("Etude Server: cannot read attempt grant", file=sys.stderr, flush=True)
+        return None
+    try:
+        # Host paths may be links. The run and its contents belong to the job.
+        track = (session.parent.parent / "track").resolve()
+    except (OSError, RuntimeError) as error:
+        print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
+        return None
+    return EvidencePublisher(track / run, lambda: target)
+
+
+def start_publisher(
+    session: Path,
+    attempt: str,
+    run: str,
+    *,
+    courier: bool = False,
+    halt: threading.Event | None = None,
+) -> AttemptPublisher | None:
+    evidence = open_evidence(session, attempt, run)
+    if evidence is None:
+        return None
+    journal = AttemptJournal(session / "attempts" / attempt)
+    publisher = AttemptPublisher(
+        evidence,
+        journal.read,
+        courier=courier,
+        claimed=(journal.path / "run").exists if courier else None,
+        halted=None
+        if halt is None
+        else lambda: halt.is_set() and not (journal.path / "finished.json").exists(),
+    )
+    publisher.start()
+    return publisher
+
+
+@contextmanager
+def publish_attempt(
+    session: Path, attempt: str, run: str, halt: threading.Event, deadline: datetime | None
+) -> Iterator[None]:
+    if (session / "courier-claim").exists():
+        yield
+        return
+    publisher = start_publisher(session, attempt, run, halt=halt)
+    if publisher is None:
+        yield
+        return
+    try:
+        yield
+    finally:
+        publisher.finish(
+            min(5, max(0, (deadline - datetime.now(UTC)).total_seconds())) if deadline else 5
+        )
 
 
 def _attempt(session: Path, packet: Packet, work: Work) -> None:

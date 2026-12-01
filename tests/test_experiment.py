@@ -25,7 +25,7 @@ from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating, checkpo
 from etude.eval.tournament import evaluating, scores
 from etude.experiment import observe, state_of
 from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_group
-from etude.launch.records import Outcome, Standing, Status
+from etude.launch.records import Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.reconciler.advance import advance
@@ -34,6 +34,7 @@ from etude.reconciler.local import _place_inputs
 from etude.records import (
     Clock,
     Continuation,
+    Outcome,
     RunCounters,
     RunOutcome,
     RunRecord,

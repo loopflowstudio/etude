@@ -1,5 +1,7 @@
 """Attempt-scoped authority and portable run evidence shared by publisher and receiver."""
 
+from __future__ import annotations
+
 import base64
 import hmac
 import os
@@ -17,8 +19,7 @@ from etude.cache import Content
 from etude.carriage import within
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
-from etude.launch.records import Cause, Hardware, Outcome
-from etude.records import Tally
+from etude.records import Cause, Outcome, Tally
 from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
@@ -123,7 +124,6 @@ class ServerGrant(Record):
     origin: ServerOrigin
     run: str
     attempt: str
-    attempt_number: int = Field(ge=1)
     exp: int
     storage_root: StorageRoot | None = None
 
@@ -137,7 +137,7 @@ class ServerGrant(Record):
         return payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
 
     @classmethod
-    def verify(cls, token: str, secret: bytes, origin: str | None) -> "ServerGrant":
+    def verify(cls, token: str, secret: bytes, origin: str | None) -> ServerGrant:
         try:
             payload, signature = token.split(".")
             expected = hmac.digest(secret, payload.encode("ascii"), "sha256").hex()
@@ -181,11 +181,35 @@ class ServerSigner(Record):
             raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET together")
         return None
 
+    def issue(
+        self,
+        *,
+        run: str,
+        attempt: str,
+        expires: int,
+        context: ServerContext,
+        storage_root: StorageRoot | None,
+    ) -> ServerGrantTarget:
+        grant = ServerGrant(
+            origin=self.origin,
+            run=run,
+            attempt=attempt,
+            exp=expires,
+            storage_root=storage_root,
+        )
+        return ServerGrantTarget(
+            origin=self.origin,
+            token=grant.sign(self.secret),
+            context=context,
+            storage_root=storage_root,
+        )
+
 
 class ServerContext(Record):
     machine: str
-    hardware: Hardware | None
+    hardware: str | None
     max_attempts: int
+    attempt_number: int | None = Field(default=None, ge=1)
     until: Until | None
     source: str | None
     config: str | None

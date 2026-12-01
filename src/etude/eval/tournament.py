@@ -36,7 +36,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -76,10 +76,14 @@ from etude.eval.records import (
 )
 from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
+from etude.identity import run_address
+from etude.observations import ServerSigner
+from etude.publisher import publish_local
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations
 from etude.stopping import Stopped
-from etude.storage import DirectoryStorage, Storage, default_root, store_identity
+from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
+from etude.view_link import print_server
 
 __all__ = ("evaluating", "scores", "ScorePoint", "Scores")
 
@@ -206,6 +210,7 @@ def _open_evaluation(
     resume: bool = False,
     assigned: bool = True,
     progress: _Report | None = None,
+    server: ServerSigner | None = None,
 ) -> Iterator[EvalRun]:
     """Open the run once. A tournament also records the definition it will resume."""
     if isinstance(definition, TournamentRun):
@@ -229,36 +234,54 @@ def _open_evaluation(
     )
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
-    if isinstance(definition, TournamentRun):
-        _record_tournament(declared.root, definition)
-    path = declared.root / _ENVIRONMENT_FILE
-    if not path.is_file():
-        DirectoryStorage(declared.root).put(
-            _ENVIRONMENT_FILE, environment.model_dump_json().encode()
+    publishing: AbstractContextManager[Path | None] = nullcontext()
+    if server is not None:
+        address = run_address(declared.record.id, experiment)
+        print_server(address, origin=server.origin)
+        bucket = next(
+            (place.uri(address) for place in storages if isinstance(place, S3Storage)), None
         )
-    elif Environment.model_validate_json(path.read_bytes()) != environment:
-        raise EtudeError("eval_run_environment_conflict", 409)
-    writer = EvalRun(
-        declared.root,
-        declared.name,
-        destinations(declared.base, storages),
-        tuple(rollups),
-        experiment=experiment,
-        environment=environment,
-        matches=matches,
-        assigned=assigned,
-        progress=progress,
-    )
-    try:
-        yield writer
-    except (Stopped, Terminated):
-        writer.finish("stopped")
-        raise
-    except BaseException:
-        writer.finish("failed")
-        raise
-    else:
-        writer.finish("finished")
+        publishing = publish_local(
+            server,
+            address,
+            declared.base.resolve() / declared.root.relative_to(declared.base),
+            storage_root=bucket,
+            stops=(Stopped, Terminated),
+        )
+    with publishing as outputs:
+        if isinstance(definition, TournamentRun):
+            _record_tournament(declared.root, definition)
+        path = declared.root / _ENVIRONMENT_FILE
+        if not path.is_file():
+            DirectoryStorage(declared.root).put(
+                _ENVIRONMENT_FILE, environment.model_dump_json().encode()
+            )
+        elif Environment.model_validate_json(path.read_bytes()) != environment:
+            raise EtudeError("eval_run_environment_conflict", 409)
+        writer = EvalRun(
+            declared.root,
+            declared.name,
+            destinations(declared.base, storages),
+            tuple(rollups),
+            experiment=experiment,
+            environment=environment,
+            matches=matches,
+            assigned=assigned,
+            progress=progress,
+            outputs=str(outputs)
+            if outputs is not None
+            else (os.environ.get("ETUDE_OUTPUT_DIR") if assigned else None),
+        )
+        try:
+            yield writer
+        except (Stopped, Terminated):
+            writer.finish("stopped")
+            raise
+        except BaseException:
+            writer.finish("failed")
+            raise
+        else:
+            writer.finish("finished")
 
 
 @contextmanager
@@ -274,6 +297,7 @@ def _open_play(
     storages: Sequence[Storage] = (),
     assigned: bool = False,
     progress: _Report | None = None,
+    server: ServerSigner | None = None,
 ) -> Iterator[Playing]:
     """Open an explicitly addressed game queue, with or without a tournament."""
     with _open_evaluation(
@@ -284,6 +308,7 @@ def _open_play(
         directory=directory,
         storages=storages,
         progress=progress,
+        server=server,
         resume=True,
         assigned=assigned,
     ) as active:
@@ -543,7 +568,12 @@ class StoredRuns:
         return cached
 
     def record_tournament(
-        self, added: TournamentRun, *, directory: Path | str | None, source: Storage
+        self,
+        added: TournamentRun,
+        *,
+        directory: Path | str | None,
+        source: Storage,
+        server: ServerSigner | None = None,
     ) -> bool:
         """Write the tournament record without playing matches. Return whether it was written."""
         # Author config models become JSON values in stored holds. Name and compare
@@ -568,6 +598,7 @@ class StoredRuns:
             storages=[source],
             resume=True,
             assigned=False,
+            server=server,
         ):
             pass
         self._run_ends[local] = True

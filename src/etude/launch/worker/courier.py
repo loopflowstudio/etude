@@ -64,7 +64,7 @@ from etude.launch.schemas import (
     log_piece,
 )
 from etude.launch.storage.download import Download, StoredContentMismatch, download
-from etude.launch.storage.files import RESULT, append_usage, read_result, write
+from etude.launch.storage.files import append_usage, write
 from etude.launch.storage.s3 import (
     PART_BYTES,
     Bucket,
@@ -77,9 +77,10 @@ from etude.launch.storage.s3 import (
     read_version,
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
-from etude.launch.worker.attempts import input_path, remove_tree, seed_out
-from etude.launch.worker.publisher import AttemptPublisher
+from etude.launch.worker.attempts import input_path, remove_tree, seed_out, start_publisher
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
+from etude.publisher import AttemptPublisher
+from etude.records import RESULT, read_result
 from etude.storage_timeout import StorageUnavailable
 
 ROOT = Path("/run/etude/sessions")
@@ -470,7 +471,7 @@ class Courier:
             (self._home / "finish").touch()  # after any work, so the session runs it first
 
     def start_view(self, attempt: str, run: str) -> None:
-        if view := AttemptPublisher.start(self._home, attempt, run, courier=True):
+        if view := start_publisher(self._home, attempt, run, courier=True):
             self._views[attempt] = view
 
     def _unsent(self, path: Path, run: str, key: str) -> _Upload | None:

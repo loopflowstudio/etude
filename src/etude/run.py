@@ -47,6 +47,7 @@ from etude.errors import EtudeError
 from etude.identity import resume_conflicts, run_address
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.records import (
+    RESULT,
     Clock,
     Continuation,
     Record,
@@ -825,13 +826,13 @@ def report_progress(
     descriptor = os.open(outputs, os.O_RDONLY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        path = Path(outputs) / "etude-result.json"
+        path = Path(outputs) / RESULT
         previous = (
             RunProgress.model_validate_json(path.read_bytes()) if path.exists() else RunProgress()
         )
         writers = {record.writer: record for record in previous.writers}
         writers[writer.writer] = writer
         current = RunProgress(clocks=clocks, tally=tally, writers=tuple(writers.values()))
-        DirectoryStorage(Path(outputs)).put("etude-result.json", current.model_dump_json().encode())
+        DirectoryStorage(Path(outputs)).put(RESULT, current.model_dump_json().encode())
     finally:
         os.close(descriptor)

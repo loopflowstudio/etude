@@ -89,6 +89,7 @@ from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_typ
 from etude.experiment_file import git_checkout
 from etude.identity import SAFE_NAME, run_address, stored_owner
 from etude.launch.records import Standing, Status
+from etude.observations import ServerSigner
 from etude.out import MEMBERSHIP, OutFile, OutFiles, OutMember
 from etude.records import ArtifactRef, Continuation, Record, RunRecord
 from etude.run import RunListing, as_storage, declare, destinations, under
@@ -992,6 +993,7 @@ def _hold_group(
     storages: Sequence[Storage],
     assigned: bool,
     stop: Path | None = None,
+    server: ServerSigner | None = None,
 ) -> tuple[EvalResult, ...]:
     results: list[EvalResult] = []
     failures: list[EtudeError | RetryRequested] = []
@@ -1040,16 +1042,15 @@ def _hold_group(
                         storages=() if launched else storages,
                         assigned=assigned,
                         progress=progress,
+                        server=server,
                     )
                 )
             )
             members.append(member)
-        report = progress or plays[0].run._report
-        report.total = sum(len(each.run.matches) for each in plays)
-        report.done = sum(each.skipped for each in plays)
-        for each in plays:
-            each.run._report = report
-        report.write()
+        if progress is not None:
+            progress.total = sum(len(each.run.matches) for each in plays)
+            progress.done = sum(each.skipped for each in plays)
+            progress.write()
         outcomes = play_together(plays, workers=group.evaluations[0].workers, checkout=checkout)
         # The final match can finish after Ctrl-C without leaving pending work.
         if (

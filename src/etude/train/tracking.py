@@ -1100,11 +1100,11 @@ class TrainingRun(Run):
             self._folded_at = time.monotonic()
 
     def _report_progress(self) -> None:
-        """Under `etude launch`, say how far the run has got, for the launcher's status.
+        """Report clock progress to the parent that owns this attempt.
 
         `etude-result.json` in `ETUDE_OUTPUT_DIR` holds the highest value
         logged on each clock. It is progress only: checkpoints are this
-        run's records, never the launcher's.
+        run's records.
         """
         report_progress(
             outputs=os.environ.get("ETUDE_OUTPUT_DIR"),

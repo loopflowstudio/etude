@@ -62,9 +62,13 @@ failure recovery requires.
   terminal progress and static `etude report` HTML, not live browser curves.
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
-  best-effort HTTP observations authenticated by attempt-scoped tokens (fenced
-  by attempt start time); job child processes never receive `ETUDE_SERVER_*` and
-  publishers refuse HTTP redirects. Pushed files are capped at 32 MiB and
+  best-effort HTTP observations authenticated by attempt-scoped tokens. The
+  server orders attempts by their first accepted push. After it sees a new
+  attempt, earlier attempts can still contribute sealed evidence. The latest
+  attempt owns live status and mutable files. An attempt that was offline
+  from the start enters this order when its first push reaches the server.
+  Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
+  HTTP redirects. Pushed files are capped at 32 MiB and
   exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.
   Evaluation tables and packs stay in the run's bucket (or local run directory
   on a loopback server) and are recorded by exact key, byte length and SHA256
@@ -79,7 +83,7 @@ failure recovery requires.
   bucket delivery, with a 5-second closing retry within the delivery allowance.
   A run without a shared bucket pushing to an HTTPS server omits evaluation
   tables and says so on its pages while still publishing curves and state.
-  Plain `etude train` writes its console to the terminal; launched runs stream
+  Local CLI runs write their console to the terminal. Launched runs stream
   retained console tails. Server outages never block training or bucket
   delivery, but a lost machine or missed run can leave a gap on the server while
   the directory or bucket remains the portable scientific record (read stored

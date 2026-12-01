@@ -229,8 +229,9 @@ With `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` set, every CLI run publishes
 and prints a `server:` link:
 
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
-  grant in the parent process and stream state, curves, checkpoints, files and
-  (against a loopback server) eval blocks directly from the run directory.
+  grant in the parent process and stream state, curves and file metadata.
+  Evaluation uses files in the run directory with a loopback server, or
+  objects in the supplied bucket with a remote server.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
   `etude queue`, `etude continue` and `etude status RUN` inherit the
   controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
@@ -301,7 +302,7 @@ storage faults and server restarts.
 **Liveness, delivery and outages.** Visible pages poll every 5 seconds,
 updating timestamps in place and reloading only when run details or chart
 inputs change. The run page waits for the first push; a replacement attempt
-becomes current when it starts publishing (attempts are fenced by start time).
+becomes current when the server accepts its first push.
 
 - **Finished and delivering.** A worker sends sealed evidence before reporting
   a successful exit. A run reads **finished** once the server has its

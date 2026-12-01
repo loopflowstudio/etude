@@ -279,32 +279,42 @@ class _ReportLines(Exception):
 
 @dataclass(frozen=True)
 class _LockedRun:
-    attempt_number: int
+    number: int
+    current: bool
     kind: str | None
 
 
 def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
-    """All evidence for an address is ordered by the same row lock."""
+    """Register first accepted contact and serialize all evidence for one address."""
     db.execute(
-        """INSERT INTO runs(address,experiment,latest_attempt_number,storage_root)
-           VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-        (grant.run, grant.experiment, grant.attempt_number, grant.storage_root),
+        """INSERT INTO runs(address,experiment) VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+        (grant.run, grant.experiment),
     )
     row = db.execute(
-        """SELECT latest_attempt_number,kind FROM runs
-           WHERE address=%s FOR UPDATE""",
+        """SELECT latest_attempt_number,kind FROM runs WHERE address=%s FOR UPDATE""",
         (grant.run,),
     ).fetchone()
     assert row is not None
-    if grant.attempt_number > row[0]:
-        db.execute(
-            """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
-               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
-               block_error=NULL
-               WHERE address=%s""",
-            (grant.attempt_number, grant.storage_root, grant.run),
-        )
-    return _LockedRun(max(int(row[0]), grant.attempt_number), row[1])
+    latest, kind = row
+    # Read after taking the lock so a concurrent first push has already registered.
+    known = db.execute(
+        "SELECT number FROM attempts WHERE address=%s AND attempt_id=%s",
+        (grant.run, grant.attempt),
+    ).fetchone()
+    if known is not None:
+        return _LockedRun(known[0], known[0] == latest, kind)
+    number = latest + 1
+    db.execute(
+        "INSERT INTO attempts(address,number,attempt_id) VALUES (%s,%s,%s)",
+        (grant.run, number, grant.attempt),
+    )
+    db.execute(
+        """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
+           last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
+           block_error=NULL WHERE address=%s""",
+        (number, grant.storage_root, grant.run),
+    )
+    return _LockedRun(number, True, kind)
 
 
 def _check_member(
@@ -433,53 +443,48 @@ class ServerStore:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
-        number = grant.attempt_number
         position = observation.console.position if observation.console else -1
         finished = observation.phase == "done"
         body = observation.model_dump_json()
         context = observation.context
-        # Render headers on every tab without reading a retained console or job config.
-        summary = " · ".join(
-            part
-            for part in (
-                f"Attempt {number} of {context.max_attempts}",
-                context.machine,
-                str(context.hardware) if context.hardware else "",
-                observation.cause,
-            )
-            if part
-        )
         with self.pool.connection() as db:
             run = _lock_run(db, grant)
-            if number < run.attempt_number:
+            if not run.current:
                 raise EtudeError("superseded_attempt", 409)
+            # Render headers on every tab without reading a retained console or job config.
+            label = (
+                f"Attempt {context.attempt_number} of {context.max_attempts}"
+                if context.attempt_number is not None
+                else f"Attempt {run.number}"
+            )
+            summary = " · ".join(
+                part
+                for part in (label, context.machine, context.hardware, observation.cause)
+                if part
+            )
             accepted = db.execute(
-                """INSERT INTO attempts(address,number,attempt_id,producer_seq,console_position,finished,summary,observation)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT(address,number) DO UPDATE SET producer_seq=excluded.producer_seq,
-                   console_position=excluded.console_position,finished=excluded.finished,
-                   summary=excluded.summary,observation=excluded.observation
-                   WHERE attempts.attempt_id=excluded.attempt_id
-                     AND attempts.producer_seq < excluded.producer_seq
-                     AND attempts.console_position <= excluded.console_position
-                     AND (NOT attempts.finished OR excluded.finished)""",
+                """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
+                   summary=%s,observation=%s WHERE address=%s AND number=%s
+                   AND producer_seq < %s AND console_position <= %s AND (NOT finished OR %s)""",
                 (
-                    grant.run,
-                    number,
-                    grant.attempt,
                     observation.producer_seq,
                     position,
                     finished,
                     summary,
                     body,
+                    grant.run,
+                    run.number,
+                    observation.producer_seq,
+                    position,
+                    finished,
                 ),
             )
             if not accepted.rowcount:
                 # A lost HTTP reply can replay the same snapshot. It was already counted as a push.
                 replay = db.execute(
                     """SELECT 1 FROM attempts WHERE address=%s AND number=%s
-                       AND attempt_id=%s AND observation=%s""",
-                    (grant.run, number, grant.attempt, body),
+                       AND observation=%s""",
+                    (grant.run, run.number, body),
                 ).fetchone()
                 if replay:
                     return
@@ -551,8 +556,10 @@ class ServerStore:
                 with self.pool.connection() as db:
                     db.execute(
                         """UPDATE runs SET block_error=%s
-                           WHERE address=%s AND latest_attempt_number=%s""",
-                        (reason, grant.run, grant.attempt_number),
+                           WHERE address=%s AND EXISTS(
+                               SELECT 1 FROM attempts WHERE attempts.address=runs.address
+                               AND number=runs.latest_attempt_number AND attempt_id=%s)""",
+                        (reason, grant.run, grant.attempt),
                     )
                 raise EtudeError("server_block_storage_unavailable", 503) from None
         self._accept(
@@ -574,7 +581,7 @@ class ServerStore:
         address = grant.run
         with self.pool.connection() as db:
             run = _lock_run(db, grant)
-            if not immutable(key) and grant.attempt_number < run.attempt_number:
+            if not immutable(key) and not run.current:
                 raise EtudeError("superseded_attempt", 409)
             _check_member(db, address, file.member, file.record)
             old = db.execute(
@@ -582,7 +589,7 @@ class ServerStore:
                 (address, key),
             ).fetchone()
             if old:
-                if old[0] == digest and (key != "outcome.json" or old[1] == grant.attempt_number):
+                if old[0] == digest and (key != "outcome.json" or old[1] == run.number):
                     return
                 if immutable(key):
                     raise EtudeError("server_evidence_conflict", 409)
@@ -596,7 +603,7 @@ class ServerStore:
                     (
                         address,
                         grant.storage_root,
-                        grant.attempt_number,
+                        run.number,
                         [o.key for o in objects],
                         [o.sha256 for o in objects],
                         [o.size_bytes for o in objects],
@@ -639,7 +646,7 @@ class ServerStore:
                     key,
                     digest,
                     body,
-                    grant.attempt_number,
+                    run.number,
                     modified,
                     block.writer if block else None,
                     block.first if block else None,
@@ -673,7 +680,7 @@ class ServerStore:
                        last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END,
                        block_error=CASE WHEN %s THEN NULL ELSE block_error END
                    WHERE address=%s""",
-                (int(projects), grant.attempt_number, key.endswith("/block.json"), address),
+                (int(projects), run.number, key.endswith("/block.json"), address),
             )
         if projects and (changed := self._project(address)):
             self._queue_projections(*changed)

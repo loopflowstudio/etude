@@ -57,7 +57,6 @@ from etude.launch.records import (
     STOCK_IMAGE,
     TRY_EXEMPT,
     Availability,
-    Cause,
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
@@ -74,7 +73,6 @@ from etude.launch.records import (
     MachineTemplate,
     Offer,
     OnDemand,
-    Outcome,
     Phase,
     PlacementWait,
     Pool,
@@ -126,13 +124,12 @@ from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
 from etude.observations import (
     ServerContext,
-    ServerGrant,
     ServerGrantTarget,
     ServerSigner,
     loopback,
     validate_storage_root,
 )
-from etude.records import RunRecord, RunSubmission
+from etude.records import Cause, Outcome, RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest, expand_runs, job_id
 from etude.storage_timeout import StorageUnavailable
 
@@ -2629,21 +2626,15 @@ class Scheduler:
             and (directory := execution.track_directory) is not None
         ):
             root = (directory.resolve() / attempt.run).as_uri()
-        grant = ServerGrant(
-            origin=signer.origin,
+        return signer.issue(
             run=attempt.run,
             attempt=attempt.id,
-            attempt_number=attempt.number,
-            exp=int(expires.timestamp()),
-            storage_root=root,
-        )
-        return ServerGrantTarget(
-            origin=signer.origin,
-            token=grant.sign(signer.secret),
+            expires=int(expires.timestamp()),
             storage_root=root,
             context=ServerContext(
                 machine=session.machine,
-                hardware=session.hardware,
+                hardware=str(session.hardware) if session.hardware else None,
+                attempt_number=attempt.number,
                 max_attempts=spec.max_attempts,
                 until=spec.until,
                 source=spec.revision,
