@@ -1,15 +1,17 @@
 """Render the live pages and refresh fragments from one committed snapshot."""
 
+import json
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import escape
 from itertools import groupby
 from pathlib import Path
 from urllib.parse import quote
 
+from etude.identity import SAFE_NAME, run_address
 from etude.observations import ConsoleObservation
 from etude.page import render_overview, render_run
 from etude.server.links import run_path
@@ -17,6 +19,7 @@ from etude.server.markup import read_asset, table
 from etude.server.projection import RunDetail, RunRow, display_state
 from etude.server.reports import ReportSummary
 from etude.server.store import Snapshot
+from etude.spec import number
 
 _REFRESH = 5
 REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
@@ -48,13 +51,12 @@ class Pages:
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
-        token = f"{chart.revision}-{sha256((chart.error or '').encode()).hexdigest()[:12]}"
+        details = json.dumps((chart.error, chart.block_error, chart.parent))
+        token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
         if tab == "files":
             token += f"-{chart.evidence_revision}"
         state = display_state(chart.state, chart.received, chart.last_progress_at, now)
-        token += (
-            f"-{chart.attempt_number}-{chart.sequence}-{int(chart.block_error is not None)}-{state}"
-        )
+        token += f"-{chart.attempt_number}-{chart.sequence}-{state}"
         notice = _observation(
             "run",
             token,
@@ -75,22 +77,26 @@ class Pages:
             + f"<p>{_run_summary(chart, state)}</p>"
         )
         if evaluation:
-            heading += _evaluation_storage(chart)
+            heading += _evaluation_storage(chart, state)
             if chart.storage_root is not None:
                 heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
-            section = _attempt_panel(chart, "files" if tab == "files" else "console")
+            section = _attempt_panel(chart, "files" if tab == "files" else "console", state)
             return _document(address, heading + links + notice + section)
+        if tab == "overview":
+            heading += _continuation(chart)
         heading += _run_tabs(tab) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
                 address,
                 chart.payload,
                 heading,
-                _attempt_panel(chart, tab) if tab == "overview" else "",
+                _overview_facts(chart, state) + _attempt_panel(chart, tab, state)
+                if tab == "overview"
+                else "",
                 _WAITING_FOR_METRICS,
             )
-        return _document(address, heading + _attempt_panel(chart, tab))
+        return _document(address, heading + _attempt_panel(chart, tab, state))
 
     def experiments(self) -> str:
         rows = self.snapshot.rows(None)
@@ -179,9 +185,9 @@ class Pages:
                         else _WAITING_FOR_METRICS
                     )
                 else:
-                    section = _attempt_panel(found, tab)
+                    section = _attempt_panel(found, tab, state)
                 if evaluation:
-                    section += _evaluation_storage(found)
+                    section += _evaluation_storage(found, state)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
                 detail = _run_detail(selected, pick, tab, section, _run_summary(found, state))
@@ -504,30 +510,65 @@ def _document(title: str, body: str) -> str:
     )
 
 
-def _block_error(chart: RunDetail) -> str:
+def _continuation(chart: RunDetail) -> str:
+    edge = chart.continuation
+    if edge is None:
+        return ""
+    name = edge.parent.source_id
+    recorded = run_address(name, chart.experiment) if SAFE_NAME.fullmatch(name) else name
+    parent = _run_link(chart.parent) if chart.parent else escape(recorded)
+    return f"<p>Continued from {parent} at {escape(edge.clock)} {number(edge.value)}</p>"
+
+
+def _overview_facts(chart: RunDetail, state: str) -> str:
+    facts = [("Latest metric", chart.latest)] if chart.latest else []
+    if chart.pace:
+        target = chart.progress.until if chart.progress else None
+        clock = target.clock if target else chart.run_clock
+        rate = chart.pace.rates.get(clock) if clock else None
+        if rate is not None:
+            facts.append(("Mean pace", f"{rate:.4g} {clock}/s"))
+        if state == "running" and target and rate and chart.reached:
+            seconds = max(0, target.value - chart.reached[target.clock]) / rate
+            try:
+                sampled = datetime.fromtimestamp(chart.pace.sample_ms / 1000, UTC)
+                end = sampled + timedelta(seconds=seconds)
+            except (OverflowError, ValueError, OSError):
+                pass  # The projected date lies outside the calendar.
+            else:
+                facts.append(("Ends about", end.strftime("%Y-%m-%d %H:%M UTC")))
+    return "".join(f"<p><b>{label}</b> {escape(value)}</p>" for label, value in facts)
+
+
+def _block_error(chart: RunDetail, state: str) -> str:
     if chart.block_error:
+        retry = (
+            " The worker will send it again."
+            if state in ("running", "setting up", "stalled", "delivering")
+            else ""
+        )
         return (
-            '<p role="status">The server could not read an evaluation block from storage; '
-            f"the worker will send it again. {escape(chart.block_error)}</p>"
+            '<p role="status">The server could not read an evaluation block from storage.'
+            f"{retry} {escape(chart.block_error)}</p>"
         )
     return ""
 
 
-def _evaluation_storage(chart: RunDetail) -> str:
+def _evaluation_storage(chart: RunDetail, state: str) -> str:
     """Where an evaluation's tables can be read, or why the server cannot read them."""
     if chart.storage_root is None:
         return (
             '<p role="status">No shared storage is configured for this attempt; '
             "evaluation tables remain on its machine.</p>"
         )
-    return _block_error(chart)
+    return _block_error(chart, state)
 
 
-def _attempt_panel(chart: RunDetail, tab: str) -> str:
+def _attempt_panel(chart: RunDetail, tab: str, state: str) -> str:
     attempt = chart.attempt
     if tab == "files":
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
-        notice = _block_error(chart) if chart.kind != "evaluation" else ""
+        notice = _block_error(chart, state) if chart.kind != "evaluation" else ""
         return f'<section class="sec"><h2>Files</h2><p>Evidence received by the server. Checkpoint weights and job outputs remain in canonical storage.</p>{notice}<ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
     checkpoints = f'<section class="sec"><h2>Checkpoints</h2>{marks}</section>'

@@ -325,9 +325,10 @@ becomes current when the server accepts its first push.
   loopback server) without a 32 MiB cap and are registered by exact key, byte
   length and SHA256. The server reads 1 byte of each object directly from
   storage before committing the block; if storage cannot be read, the run notes
-  the error until a block commits or a newer attempt starts. A run without a
-  shared bucket pushing to an HTTPS server publishes curves, console and state
-  and notes that its evaluation tables remain on its machine.
+  the error until the current attempt publishes a block whose objects pass
+  the storage probe or a newer attempt starts. A run without a shared bucket
+  pushing to an HTTPS server publishes curves, console and state and notes
+  that its evaluation tables remain on its machine.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for

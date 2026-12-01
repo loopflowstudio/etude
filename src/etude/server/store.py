@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -19,7 +20,7 @@ from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -61,6 +62,7 @@ from etude.server.projection import (
     RunDetail,
     RunRow,
     checkpoint_table,
+    mean_pace,
     panel_definition,
     position,
 )
@@ -125,13 +127,33 @@ class _RunObject:
 
 
 @dataclass(frozen=True)
+class _RowTableFile:
+    """A content-addressed row table survives projection and metric compaction."""
+
+    pool: ConnectionPool
+    address: str
+    key: str
+    digest: str
+
+    def read(self) -> bytes:
+        with self.pool.connection() as db:
+            row = db.execute(
+                "SELECT body FROM run_files WHERE address=%s AND key=%s AND sha256=%s",
+                (self.address, self.key, self.digest),
+            ).fetchone()
+        if row is None:
+            raise StorageUnavailable(f"{self.address}/{self.key}: row table missing")
+        return bytes(row[0])
+
+
+@dataclass(frozen=True)
 class _Evidence:
     version: ObjectVersion
-    value: bytes | _RunObject
+    value: bytes | _RunObject | _RowTableFile
 
 
 class EvidenceSnapshot:
-    """Committed evidence only. Fetch threads share bytes and locators without a database."""
+    """Snapshot bytes and locators, with independent reads for immutable files."""
 
     name = "Etude Server"
 
@@ -165,7 +187,7 @@ class EvidenceSnapshot:
                 raise ContentMismatch(f"{key}: {error}") from None
             except (EtudeError, OSError) as error:
                 raise StorageUnavailable(f"{key}: {error}") from None
-        return value
+        return value.read() if isinstance(value, _RowTableFile) else value
 
     def get_range(self, key: str, start: int, length: int) -> bytes:
         value = self._entry(key).value
@@ -175,19 +197,20 @@ class EvidenceSnapshot:
                 return storage.get_range(object_key, start, length)
             except (EtudeError, OSError) as error:
                 raise StorageUnavailable(f"{key}: {error}") from None
-        return value[start : start + length]
+        body = value.read() if isinstance(value, _RowTableFile) else value
+        return body[start : start + length]
 
     def uri(self, key: str) -> str:
         return self._uri + key
 
     def put(self, key: str, data: bytes) -> None:
-        raise TypeError("view evidence is read-only")
+        raise TypeError("server evidence is read-only")
 
     def put_file(self, key: str, path: Path) -> None:
-        raise TypeError("view evidence is read-only")
+        raise TypeError("server evidence is read-only")
 
     def delete(self, key: str) -> bool:
-        raise TypeError("view evidence is read-only")
+        raise TypeError("server evidence is read-only")
 
 
 def _file(digest: str, at: datetime, body: bytes) -> _Evidence:
@@ -195,50 +218,84 @@ def _file(digest: str, at: datetime, body: bytes) -> _Evidence:
 
 
 def _report_files(
-    db: Connection, experiments: set[str], *, lines_only: bool
-) -> dict[str, _Evidence]:
+    db: Connection, pool: ConnectionPool, experiments: set[str], *, lines_only: bool
+) -> dict[str, dict[str, _Evidence]]:
     # Relative seats only need learner provenance and checkpoint metadata.
     keys = (
         "AND kind IS DISTINCT FROM 'evaluation' AND "
-        "(key IN ('run.json','outcome.json') OR starts_with(key,'checkpoints/'))"
+        "(key IN ('run.json','outcome.json') OR starts_with(key,'checkpoints/') "
+        r"OR key ~ '^metrics/[0-9a-f]{12}\.json$')"
         if lines_only
         else ""
     )
-    return {
-        f"{address.replace('/', '!')}/{address}/{key}": _file(digest, at, body)
-        for address, key, digest, at, body in db.execute(
-            f"""SELECT address,key,sha256,modified_at,body FROM runs JOIN run_files USING(address)
-                WHERE experiment=ANY(%s) {keys}""",
-            (sorted(experiments),),
+    files: dict[str, dict[str, _Evidence]] = defaultdict(dict)
+    for address, key, digest, at, body in db.execute(
+        f"""SELECT address,key,sha256,modified_at,
+                   CASE WHEN NOT starts_with(key,'artifacts/') THEN body END
+            FROM runs JOIN run_files USING(address)
+            WHERE experiment=ANY(%s) AND job IS NOT NULL {keys}""",
+        (sorted(experiments),),
+    ):
+        files[address][key] = (
+            _file(digest, at, body)
+            if body is not None
+            else _Evidence(ObjectVersion(digest, at), _RowTableFile(pool, address, key, digest))
         )
-    }
+    return files
+
+
+def _report_listing(
+    db: Connection, experiment: str, files: dict[str, dict[str, _Evidence]]
+) -> RunListing:
+    entries: dict[str, _Evidence] = {}
+    folders: dict[str, list[str]] = defaultdict(list)
+    for address, evidence in sorted(files.items()):
+        if (declaration := evidence.get("run.json")) is None:
+            continue
+        assert isinstance(declaration.value, bytes)
+        record = RunRecord.model_validate_json(declaration.value)
+        # Each accepted address is one segment. A compact run can own a member
+        # at the same relative path as a separately published, qualified run.
+        root = quote(address, safe="") + "/"
+        members = {member for member in record.members or () if member + "/run.json" in evidence}
+        folders[record.name].append(root)
+        for member in sorted(members):
+            folders[member.rsplit("/", 1)[-1]].append(root + member + "/")
+        for key, entry in evidence.items():
+            member, _ = evidence_member(key, object_key=isinstance(entry.value, _RunObject))
+            if not member or member in members:
+                entries[root + key] = entry
+    storage = EvidenceSnapshot(db, f"reports/{experiment}", entries)
+    return RunListing(storage, storage.versions(""), folders=dict(folders))
 
 
 @dataclass(frozen=True)
 class _ReportEvidence:
-    storage: EvidenceSnapshot
+    listing: RunListing
     experiments: tuple[str, ...]
     revisions: dict[str, int]
 
 
 def _report_evidence(
-    db: Connection, experiment: str, full: set[str], extra_lines: set[str]
+    db: Connection, pool: ConnectionPool, experiment: str, full: set[str], extra_lines: set[str]
 ) -> _ReportEvidence:
-    entries = _report_files(db, full, lines_only=False)
+    files = _report_files(db, pool, full, lines_only=False)
     tournaments = (
         TournamentRun.model_validate_json(entry.value)
-        for key, entry in entries.items()
-        if key.endswith("/tournament.json") and isinstance(entry.value, bytes)
+        for evidence in files.values()
+        for key, entry in evidence.items()
+        if key.rsplit("/", 1)[-1] == "tournament.json" and isinstance(entry.value, bytes)
     )
     lines = (find_line_experiments(tournaments) | extra_lines) - full
     if lines:
-        entries.update(_report_files(db, lines, lines_only=True))
+        files.update(_report_files(db, pool, lines, lines_only=True))
     for address, key, root, digest, size, at in db.execute(
         """SELECT address,key,run_objects.storage_root,sha256,size_bytes,modified_at
-           FROM runs JOIN run_objects USING(address) WHERE experiment=ANY(%s)""",
+           FROM runs JOIN run_objects USING(address)
+           WHERE experiment=ANY(%s) AND job IS NOT NULL""",
         (sorted(full),),
     ):
-        entries[f"{address.replace('/', '!')}/{address}/{key}"] = _Evidence(
+        files[address][key] = _Evidence(
             ObjectVersion(digest, at, size=size),
             _RunObject(root, key, Content(sha256=digest, size_bytes=size)),
         )
@@ -249,7 +306,7 @@ def _report_evidence(
             (list(experiments),),
         ).fetchall()
     )
-    return _ReportEvidence(EvidenceSnapshot(db, experiment, entries), experiments, revisions)
+    return _ReportEvidence(_report_listing(db, experiment, files), experiments, revisions)
 
 
 class _ReportLines(Exception):
@@ -538,7 +595,7 @@ class ServerStore:
                     file=sys.stderr,
                     flush=True,
                 )
-                # Shown on the run until a block commits or a newer attempt starts.
+                # Shown until the current attempt verifies storage or a newer attempt starts.
                 with self.pool.connection() as db:
                     db.execute(
                         """UPDATE runs SET block_error=%s
@@ -574,8 +631,14 @@ class ServerStore:
                 "SELECT sha256,attempt_number FROM run_files WHERE address=%s AND key=%s",
                 (address, key),
             ).fetchone()
+            recovered = run.current and bool(objects)
             if old:
                 if old[0] == digest and (key != "outcome.json" or old[1] == run.number):
+                    if recovered:
+                        db.execute(
+                            "UPDATE runs SET block_error=NULL WHERE address=%s AND block_error IS NOT NULL",
+                            (address,),
+                        )
                     return
                 if immutable(key):
                     raise EtudeError("server_evidence_conflict", 409)
@@ -659,14 +722,14 @@ class ServerStore:
                 or key in ("run.json", "outcome.json")
                 or key.startswith("metrics/")
             )
-            # A committed block shows its storage was readable again.
+            # Only a real storage probe from the current attempt can clear the notice.
             db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
                        projection_rev=projection_rev+%s,
                        last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END,
                        block_error=CASE WHEN %s THEN NULL ELSE block_error END
                    WHERE address=%s""",
-                (int(projects), run.number, key.endswith("/block.json"), address),
+                (int(projects), run.number, recovered, address),
             )
         if projects and (changed := self._project(address)):
             self._queue_projections(*changed)
@@ -797,7 +860,9 @@ class ServerStore:
             checkpoints = checkpoint_table(data)
             definition = None if evaluation else panel_definition(report)
             headline = charts.headline if charts else None
-            reached = None if evaluation or not data.reached else Jsonb(data.reached)
+            reached = {} if evaluation else data.reached
+            pace = None if evaluation else mean_pace(data, reached)
+            source_key = None if evaluation else Jsonb(record.source_key.model_dump(mode="json"))
             error = None
         except (Exception, SystemExit) as exc:
             charts, error = None, explain(exc)
@@ -813,17 +878,21 @@ class ServerStore:
                 return None
             published = db.execute(
                 """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
-                       reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s
+                       reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s,
+                       source_key=%s,continuation=%s,pace=%s
                    WHERE address=%s AND projection_rev=%s""",
                 (
                     outcome_attempt,
                     file_state,
-                    reached,
+                    Jsonb(reached) if reached else None,
                     headline.model_dump_json(exclude_defaults=True) if headline else None,
                     " · ".join(headline.latest()) if headline else None,
                     headline.order if headline else None,
                     definition,
                     clock,
+                    source_key,
+                    Jsonb(record.continues.model_dump(mode="json")) if record.continues else None,
+                    Jsonb(pace.model_dump(mode="json")) if pace else None,
                     address,
                     revision,
                 ),
@@ -891,7 +960,7 @@ class ServerStore:
         lines: set[str] = set()
         while True:
             with self.snapshot() as view:
-                evidence = _report_evidence(view.db, experiment, full, lines)
+                evidence = _report_evidence(view.db, self.pool, experiment, full, lines)
                 # Fence builds finishing out of order on separate web hosts.
                 started = view.now
 
@@ -903,7 +972,7 @@ class ServerStore:
                 page = _build_page(
                     experiment,
                     loaded,
-                    _ReportRuns(RunListing.read(evidence.storage)),
+                    _ReportRuns(evidence.listing),
                     retained=(),
                     require_lines=require_lines,
                 ).page
@@ -1028,12 +1097,32 @@ class Snapshot:
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
         )
+        overview = tab == "overview" and not observe
+        facts = (
+            "latest,pace,continuation"
+            if overview
+            else "NULL AS latest,NULL AS pace,NULL AS continuation"
+        )
+        # Two matches make the recorded source ambiguous. A visible parent can
+        # arrive after its child, so resolve against this snapshot even on polls.
+        parent = (
+            """(SELECT CASE WHEN count(*)=1 AND min(address)<>runs.address THEN min(address) END FROM (
+                       SELECT address FROM runs AS source
+                       WHERE source.experiment=runs.experiment
+                         AND source.source_key IS NOT NULL
+                         AND source.source_key=runs.continuation->'parent'
+                       LIMIT 2
+                   ) AS sources)"""
+            if tab == "overview"
+            else "NULL"
+        )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
                 f"""SELECT published_rev AS revision,accepted_rev AS evidence_revision,
                            last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
-                           state,summary,reached,attempt_progress,run_clock,
+                           state,summary,reached,attempt_progress AS progress,run_clock,
+                           {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
                            runs.storage_root,block_error
                     FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address
@@ -1042,9 +1131,9 @@ class Snapshot:
             ).fetchone()
         if row is None:
             return None
-        row["position"] = _position(
-            row.pop("reached"), row.pop("attempt_progress"), row.pop("run_clock")
-        )
+        progress = AttemptProgress.model_validate(row["progress"]) if row["progress"] else None
+        row["progress"] = progress
+        row["position"] = position(row["reached"], progress, row["run_clock"])
         row["payload"] = row["payload"] or None
         if row["attempt"] is not None:
             row["attempt"] = AttemptObservation.model_validate_json(row["attempt"])

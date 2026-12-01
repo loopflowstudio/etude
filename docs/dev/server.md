@@ -200,7 +200,8 @@ training, block canonical bucket delivery, or delay machine cleanup.
      returns 409 while an object is missing, which the publisher retries,
      and leaves no rows. A storage fault such as missing credentials or SDK
      support is logged, answered with 503 and kept in `runs.block_error`,
-     shown on the run until a block commits or a newer attempt starts.
+     shown on the run until the current attempt publishes a block whose
+     objects pass the storage probe or a newer attempt starts.
   3. (Phase 1) Digests `ROLLUP.parquet` from the object store by exact key into
      Postgres summary tables and evicts local scratch and delivered blocks
      immediately after canonical upload and server acknowledgement so
@@ -243,8 +244,10 @@ The `server` extra includes Postgres, Alembic and the S3 client for bucket
 probes; DuckDB is in the base package for building evaluation reports. The
 server shares a client per bucket and resolves each grant's signed run prefix
 before reading the object. A build copies the report's evidence and registered
-object locators from a Postgres snapshot.
-It releases the connection before fetching any tables or opening DuckDB.
+object locators from a Postgres snapshot. Evaluation groups supply their
+member folders from their run declarations. JSON row tables are immutable and
+are read by their stored digest on demand. The build releases the snapshot
+connection before fetching tables or opening DuckDB.
 The scope includes the experiment, its `Report.include` experiments and the
 run and checkpoint records needed to resolve relative seats. A saved report
 records the revisions of its inputs. The next visit after any input changes

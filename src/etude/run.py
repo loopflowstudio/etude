@@ -665,7 +665,8 @@ def _read_declaration(storage: Storage, key: str, version: str | None) -> RunRec
 
 class RunListing:
     """One source discovery. Training copies share a declaration. Tournament copies
-    keep their physical folder until the observer can identify their launch."""
+    keep their physical folder until the observer can identify their launch.
+    A catalogued source can supply those folders directly."""
 
     def __init__(
         self,
@@ -676,11 +677,13 @@ class RunListing:
         missing: Callable[[str, FileNotFoundError], RunRecord | None] | None = None,
         known: DeclarationCache | None = None,
         executor: Executor | None = None,
+        folders: dict[str, list[str]] | None = None,
     ) -> None:
         self.storage = storage
         self.objects = objects
         self.keys = sorted(objects)
-        self._all_folders = run_folders(self.keys)
+        self._catalog = folders
+        self._all_folders = run_folders(self.keys) if folders is None else folders
         self.folders = self._all_folders
         if run is not None:
             self.folders = {run: self.folders[run]} if run in self.folders else {}
@@ -711,17 +714,17 @@ class RunListing:
     @cached_property
     def declarations(self) -> list[LocatedRun]:
         found: dict[tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
-        folders = [folder for copies in self.folders.values() for folder in copies]
+        folders = [(name, folder) for name, copies in self.folders.items() for folder in copies]
+        paths = (folder for _, folder in folders)
         records = (
-            self._executor.map(self.declaration, folders)
+            self._executor.map(self.declaration, paths)
             if self._executor
-            else map(self.declaration, folders)
+            else map(self.declaration, paths)
         )
-        for folder, file in zip(folders, records, strict=True):
+        for (name, folder), file in zip(folders, records, strict=True):
             if file is not None:
                 # A tournament name can occur in several independent launches.
                 copy = folder if file.kind == "evaluation" else ""
-                name = folder.rstrip("/").rsplit("/", 1)[-1]
                 found.setdefault((file.experiment, name, copy), (file, []))[1].append(folder)
         return [
             LocatedRun(
@@ -764,6 +767,17 @@ class RunListing:
             for key in self.keys_in(run.folders)
             if (version := self.objects[key]) is not None
         }
+
+    def subset(self, objects: Mapping[str, str | None]) -> RunListing:
+        """Keep the selected objects and the catalogued folders they declare."""
+        folders = None
+        if self._catalog is not None:
+            folders = {
+                name: selected
+                for name, copies in self._catalog.items()
+                if (selected := [folder for folder in copies if folder + "run.json" in objects])
+            }
+        return RunListing(self.storage, objects, known=dict(self._known), folders=folders)
 
     @cached_property
     def _members(self) -> dict[str, list[str]]:

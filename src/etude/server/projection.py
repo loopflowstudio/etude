@@ -1,20 +1,28 @@
 """Commit-ready chart fragments and read models for the run and experiment pages."""
 
+from __future__ import annotations
+
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from html import escape
+from math import isfinite
 from typing import Self
 
 from etude.observations import AttemptObservation
-from etude.records import Tally
+from etude.records import Continuation, Tally
 from etude.report import Report
 from etude.server.markup import table
 from etude.spec import Record, Until, number
 from etude.train.read import RunData
 
 _SILENT = timedelta(minutes=10)
+
+
+class RunPace(Record):
+    rates: dict[str, float]
+    sample_ms: int  # Wall time of the last sealed row, independent of push time.
 
 
 class RunDetail(Record):
@@ -29,6 +37,13 @@ class RunDetail(Record):
     state: str
     summary: str | None
     position: str | None
+    run_clock: str | None
+    progress: AttemptProgress | None
+    reached: dict[str, float] | None
+    latest: str | None
+    pace: RunPace | None
+    continuation: Continuation | None
+    parent: str | None
     attempt: AttemptObservation | None
     checkpoints: str | None
     experiment: str
@@ -110,6 +125,26 @@ def position(
             reached, run_clock, until if until and until.clock in reached else None
         )
     return _format_position(progress.clocks, run_clock, until) if progress else ""
+
+
+def mean_pace(data: RunData, reached: dict[str, float]) -> RunPace | None:
+    """Clock units per second between this run's first and latest sealed rows."""
+    if not data.blocks:
+        return None
+    first, last = data.blocks[0].header, data.blocks[-1].header
+    seconds = (last.wall_last - first.wall_first) / 1000
+    if seconds <= 0:
+        return None
+    # Absolute clocks can start at a parent's coordinate. Count only the child's delta.
+    start = {c.name: c.first for c in first.clocks if c.first is not None}
+    rates = {}
+    for c in last.clocks:
+        if c.last is None or c.name not in start or c.last != reached.get(c.name):
+            continue
+        rate = (c.last - start[c.name]) / seconds
+        if rate >= 0 and isfinite(rate):
+            rates[c.name] = rate
+    return RunPace(rates=rates, sample_ms=last.wall_last) if rates else None
 
 
 def panel_definition(report: Report) -> str:

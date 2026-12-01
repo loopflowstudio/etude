@@ -25,13 +25,14 @@ from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import boto3  # type: ignore[import-untyped]
 import psycopg
 import pytest
 from moto import mock_aws
+from psycopg_pool import ConnectionPool
 
 from etude import publisher
 from etude.block_file import parse, tail_key
@@ -39,7 +40,7 @@ from etude.cache import Cache, Content
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.eval.block import Block
-from etude.eval.query import read_blobs, statsdb
+from etude.eval.query import _open_statsdb, read_blobs
 from etude.launch.schemas import Bootstrap, Delivery, Finished, Inbox, Packet, Work
 from etude.launch.ssh import AddRequest, StartRequest
 from etude.launch.ssh_boot import handle_add
@@ -60,8 +61,17 @@ from etude.observations import (
     evidence_file,
 )
 from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
-from etude.records import RESULT, RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter
-from etude.report import Report
+from etude.records import (
+    RESULT,
+    Clock,
+    Continuation,
+    RunCounters,
+    RunOutcome,
+    RunProgress,
+    RunRecord,
+    RunWriter,
+)
+from etude.report import Matches, Report
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
 from etude.server.http import EtudeServer, _ServerHandler
@@ -70,7 +80,9 @@ from etude.server.store import ServerStore, _open_bucket, _report_evidence, _Run
 from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage, probe_artifact, read_artifact
 from etude.storage_timeout import StorageUnavailable
+from etude.train.block import Builder, encode
 from etude.train.read import RunData, read, read_all
+from etude.train.records import RowTable, TablePoint
 from tests.eval.games import play_with_evidence, play_with_large_pack
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import pair
@@ -404,7 +416,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
     members: dict[str, Path] = {}
     blocks: dict[str, Block] = {}
     objects: dict[str, bytes] = {}
-    for name in ("duel",) if extra_bytes else ("duel", "relay", "final"):
+    for name in ("duel",) if extra_bytes else ("duel", "metrics", "final"):
         staged = tmp_path / "sealed" / name
         play_tournament(
             tournament(name),
@@ -414,6 +426,17 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
             directory=staged,
         )
         (index,) = staged.rglob("block.json")
+        if name == "metrics":
+            # The member's own run.json is authoritative even when its folder
+            # has the same name as a training run's metric directory.
+            previous = index.parents[2]
+            renamed = staged / "grouped" / name
+            previous.rename(renamed)
+            record = RunRecord.model_validate_json((renamed / "run.json").read_bytes())
+            (renamed / "run.json").write_text(
+                record.model_copy(update={"id": "grouped/metrics"}).model_dump_json()
+            )
+            index = renamed / index.relative_to(previous)
         member = index.parents[2].relative_to(staged).as_posix()
         members[member] = index.parents[2]
         key = index.relative_to(staged).as_posix()
@@ -424,7 +447,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
             objects[path.relative_to(staged).as_posix()] = path.read_bytes()
     for name, outcome in (
         ("cached", RunOutcome(state="finished", counters=RunCounters())),
-        ("metrics", RunOutcome(state="failed", counters=RunCounters())),
+        ("blocks", RunOutcome(state="failed", counters=RunCounters())),
     ):
         member = f"grouped/{name}"
         folder = tmp_path / "sealed" / name
@@ -647,7 +670,7 @@ def report() -> Report:
             assert '<span class="pill">finished</span>' in files
             assert "<code>outcome.json</code>" in files
             assert "<code>grouped/cached/outcome.json</code>" in files
-            assert "<code>grouped/metrics/outcome.json</code>" in files
+            assert "<code>grouped/blocks/outcome.json</code>" in files
             assert member_posts and len(member_posts) == len(set(member_posts))
             assert all("SELECT projection_rev,key" not in file_queries[key] for key in member_posts)
             # Each block commits in one request that takes the run lock once. The
@@ -706,7 +729,9 @@ def report() -> Report:
 
             with monkeypatch.context() as reading:
                 reading.setattr(postgres_store, "read_artifact", read_table)
-                assert any(cell.value == 3 for cell in _training(_get(report)).cells)
+                page = _training(_get(report))
+                assert any(cell.value == 3 for cell in page.cells)
+                assert Matches(tournament="metrics") in page.selections
             statements = sql_log.read_bytes()[mark:].decode()
             assert statements.count(": SELECT ") == 9
             assert statements.count("INSERT INTO reports") == 1
@@ -715,13 +740,17 @@ def report() -> Report:
             with urlopen(Request(report, data=b""), timeout=5) as refreshed:
                 assert any(cell.value == 3 for cell in _training(refreshed.read().decode()).cells)
             assert client.requests == baseline + len(objects) + len(tables)
-            with psycopg.connect(postgres) as db:
-                visible = _report_evidence(db, "grouped", {"grouped"}, set()).storage
-            outcomes = {run.address: run.stored_state for run in read_all(visible, "grouped")}
+            with (
+                ConnectionPool(postgres, open=False) as connections,
+                connections.connection() as db,
+            ):
+                listing = _report_evidence(db, connections, "grouped", {"grouped"}, set()).listing
+            visible = listing.storage
+            outcomes = {run.address: run.stored_state for run in read_all(listing, "grouped")}
             assert outcomes["grouped/cached"] == "finished"
-            failed_outcome = visible.get(f"grouped!games@0/{address}/grouped/metrics/outcome.json")
-            assert RunOutcome.model_validate_json(failed_outcome).state == "failed"
-            with statsdb("grouped", visible) as stats:
+            assert outcomes["grouped/blocks"] == "failed"
+            assert outcomes["grouped/metrics"] == "finished"
+            with _open_statsdb("grouped", listing) as stats:
                 digest = next(iter(block.blobs))
                 assert (
                     sha256(dict(read_blobs(stats, visible, [digest]))[digest]).hexdigest() == digest
@@ -736,7 +765,7 @@ def report() -> Report:
             with monkeypatch.context() as unavailable_storage:
                 unavailable_storage.setattr(postgres_store, "_open_bucket", offline)
                 with pytest.raises(StorageUnavailable, match="blobs.zip: offline"):
-                    visible.get_range(f"grouped!games@0/{address}/{pack}", 0, 1)
+                    visible.get_range(f"{quote(address, safe='')}/{pack}", 0, 1)
 
 
 def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
@@ -1140,6 +1169,34 @@ def report() -> Report:
                 == 1
             )
             assert statements.count("FROM run_files WHERE") == 1  # the ingest replay check
+
+
+def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Path) -> None:
+    record = RunRecord(id="lab/coin@0", experiment="lab", kind="training")
+    table = RowTable(rows=({"value": 1},)).model_dump_json().encode()
+    digest = sha256(table).hexdigest()
+    writer = "0123456789ab"
+    rows = Builder(("steps",))
+    rows.add(1, {"steps": 1}, {"plays": digest})
+    secret = secrets.token_bytes()
+    with _live_server(postgres, None, secret) as origin:
+        token = ServerGrant(
+            origin=origin, run=record.id, attempt="a", exp=int(time.time()) + 60
+        ).sign(secret)
+        assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
+        assert _post(origin, token, f"artifacts/{digest}.json", table) == 200
+        assert _post(origin, token, tail_key(0, writer), encode(rows.columns(writer, 0))) == 200
+
+        with ConnectionPool(postgres, open=False) as connections:
+            with connections.connection() as db:
+                listing = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            (run,) = read_all(listing)
+            log = tmp_path / "sql.log"
+            mark = log.stat().st_size
+            assert run.read_table("plays", "steps") == (TablePoint(x=1, rows=({"value": 1},)),)
+            sql = log.read_bytes()[mark:].decode()
+            assert sql.count(": SELECT") == 1
+            assert "SELECT body FROM run_files WHERE address=" in sql
 
 
 def test_file_push_reprojects_only_its_run_until_report_panels_change(
@@ -1554,9 +1611,10 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
     root = tmp_path.resolve() / address
     secret = secrets.token_bytes()
     record = RunRecord(id=address, experiment="lab", kind="evaluation").model_dump_json().encode()
+    problem = "bucket offline"
 
     def outage(storage: Storage, key: str) -> bool:
-        raise OSError("bucket offline")
+        raise OSError(problem)
 
     with _live_server(postgres, None, secret) as origin:
 
@@ -1571,12 +1629,35 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
 
         run = f"{origin}/runs/{address}"
         notice = "could not read an evaluation block from storage"
+        retry = "The worker will send it again."
+        observe = run + "?observe=1"
         first = token(1)
         assert _post(origin, first, "run.json", record) == 200
         one, two, three = (_block(root, n) for n in (1, 2, 3))
         monkeypatch.setattr(postgres_store, "probe_artifact", outage)
         assert _post_block(origin, first, *one)[0] == 503
-        assert notice in _get(run) and "bucket offline" in _get(run)
+        assert all(text in _get(run) for text in (notice, "bucket offline", retry))
+        first_error = _get(observe)
+        problem = "credentials expired"
+        assert _post_block(origin, first, *one)[0] == 503
+        assert (
+            _get(observe).split('data-version="')[1].split('"')[0]
+            != (first_error.split('data-version="')[1].split('"')[0])
+        )
+        for state, shown in (
+            ("running", "no end recorded"),
+            ("delivering", "delivery unconfirmed"),
+            ("failed", "failed"),
+        ):
+            with psycopg.connect(postgres) as db:
+                db.execute(
+                    """UPDATE runs SET attempt_state=%s,last_push_at=now()-interval '11 minutes'
+                       WHERE address=%s""",
+                    (state, address),
+                )
+            for url in (run, f"{origin}/experiments/lab/status"):
+                html = _get(url)
+                assert shown in html and problem in html and retry not in html
         monkeypatch.setattr(postgres_store, "probe_artifact", probe_artifact)
         # The next committed block shows storage is readable again.
         assert _post_block(origin, first, *one) == (200, "")
@@ -1591,12 +1672,28 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
 
         second = token(2)
         assert _post(origin, second, "run.json", record) == 200
+        assert notice not in _get(run)
+        monkeypatch.setattr(postgres_store, "probe_artifact", outage)
+        assert _post_block(origin, second, *three)[0] == 503
+        monkeypatch.setattr(postgres_store, "probe_artifact", probe_artifact)
+        empty = Block(writer="ab", written_ns=4, matches=())
+        assert _post_block(
+            origin, second, f"blocks/{empty.name}/block.json", empty.model_dump_json().encode(), {}
+        ) == (200, "")
+        assert _post_block(origin, first, *two) == (200, "")
+        assert notice in _get(run)
         assert _post_block(origin, second, *three) == (200, "")
         for tab in ("", "?tab=files", "?tab=console"):
             assert notice not in _get(run + tab)
+        monkeypatch.setattr(postgres_store, "probe_artifact", outage)
+        assert _post_block(origin, second, *three)[0] == 503
+        assert notice in _get(run)
+        monkeypatch.setattr(postgres_store, "probe_artifact", probe_artifact)
+        assert _post_block(origin, second, *three) == (200, "")
+        assert notice not in _get(run)
         with psycopg.connect(postgres) as db:
             rows = db.execute("SELECT key FROM run_objects ORDER BY key").fetchall()
-        assert rows == [(next(iter(one[2])),), (next(iter(three[2])),)]
+        assert rows == [(next(iter(block[2])),) for block in (one, two, three)]
 
 
 def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2012,6 +2109,90 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         pages = positions(origin)
         assert all("updates 100" in page for page in pages)
         assert not any("/ 200" in page for page in pages)
+
+
+def test_overview_updates_a_continuation_link_and_estimates_its_end(
+    postgres: str, tmp_path: Path
+) -> None:
+    secret = secrets.token_bytes()
+    parent = RunRecord(id="lab@0", experiment="lab", kind="training")
+    child = RunRecord(
+        id="lab/child@0",
+        experiment="lab",
+        kind="training",
+        clocks=(
+            Clock(name="updates", kind="step", meaning="optimizer updates"),
+            Clock(name="steps", kind="step", meaning="training steps"),
+        ),
+        continues=Continuation(parent=parent.source_key, clock="steps", value=1000),
+    )
+    sampled = datetime(2026, 10, 1, 12, tzinfo=UTC)
+    wall_ms = int(sampled.timestamp() * 1000)
+    rows = Builder(("updates", "steps"))
+    rows.add(wall_ms - 60_000, {"steps": 1000, "updates": 10}, {"loss": 2})
+    rows.add(wall_ms, {"steps": 1400, "updates": 20}, {"loss": 1})
+    writer = "0123456789ab"
+    with _live_server(postgres, None, secret) as origin:
+        grant = ServerGrant(origin=origin, run=child.id, attempt="a", exp=int(time.time()) + 60)
+        token = grant.sign(secret)
+        assert _post(origin, token, "run.json", child.model_dump_json().encode()) == 200
+        assert _post(origin, token, tail_key(0, writer), encode(rows.columns(writer, 0))) == 200
+        run = f"{origin}/runs/{child.id}"
+        first = _get(run)
+        assert "Continued from lab@0 at steps 1000" in first
+        assert "<b>Mean pace</b> 0.1667 updates/s" in first
+        assert "Ends about" not in first
+        observation = AttemptObservation(
+            producer_seq=1,
+            phase="running",
+            started_at=sampled,
+            finished_at=None,
+            outcome=None,
+            cause=None,
+            exit_code=None,
+            clocks={"steps": 1500},
+            tally=None,
+            context=ServerContext(
+                machine="bench",
+                hardware=None,
+                max_attempts=1,
+                until=Until(clock="steps", value=1800),
+                source=None,
+                config=None,
+            ),
+            console=None,
+        )
+        assert _post(origin, token, None, observation.model_dump_json().encode()) == 200
+        before = _get(run + "?observe=1")
+        parent_token = grant.model_copy(update={"run": parent.id}).sign(secret)
+        assert _post(origin, parent_token, "run.json", parent.model_dump_json().encode()) == 200
+        mark = (tmp_path / "sql.log").stat().st_size
+        after = _get(run + "?observe=1")
+        queries = (tmp_path / "sql.log").read_bytes()[mark:].decode()
+        assert "run_files" not in queries and "run_charts" not in queries
+        assert queries.count(": SELECT") == 3
+        assert (
+            before.split('data-version="')[1].split('"')[0]
+            != (after.split('data-version="')[1].split('"')[0])
+        )
+        html = _get(run)
+        assert 'Continued from <a href="/runs/lab@0">lab@0</a> at steps 1000' in html
+        assert "steps 1400 / 1800" in html
+        assert "<b>Mean pace</b> 6.667 steps/s" in html
+        assert "<b>Ends about</b> 2026-10-01 12:01 UTC" in html
+        assert "<b>Latest metric</b> loss 1" in html
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                """UPDATE runs SET last_progress_at=now()-interval '11 minutes'
+                   WHERE address=%s""",
+                (child.id,),
+            )
+        stale = _get(run)
+        assert '<span class="pill">stalled</span>' in stale and "Ends about" not in stale
+        alias = parent.model_copy(update={"id": "lab/lab@0"})
+        alias_token = grant.model_copy(update={"run": alias.id}).sign(secret)
+        assert _post(origin, alias_token, "run.json", alias.model_dump_json().encode()) == 200
+        assert "Continued from lab@0 at steps 1000" in _get(run)
 
 
 def test_worker_publishes_live_curve(

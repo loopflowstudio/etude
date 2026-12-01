@@ -1550,7 +1550,7 @@ def _included_statsdb_listing(
     digest = hashlib.sha256(
         json.dumps([inc.model_dump(mode="json") for inc in includes], sort_keys=True).encode()
     ).hexdigest()[:12]
-    scoped = RunListing(source.storage, selected, known=dict(source._known))
+    scoped = source.subset(selected)
     return scoped, tuple(extra_exps), f"inc-{digest}"
 
 
@@ -1655,7 +1655,7 @@ def _held_tournaments(
                         inc_objects[key] = source.objects.get(key)
         if not inc_objects:
             continue
-        inc_listing = RunListing(source.storage, inc_objects, known=dict(source._known))
+        inc_listing = source.subset(inc_objects)
         inc_runs = StoredRuns.read(inc.experiment, inc_listing)
         inc_wanted: dict[str, Tournament] = {}
         for t_name in inc.tournaments:
