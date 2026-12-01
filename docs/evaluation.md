@@ -131,12 +131,12 @@ hours.
 
 - **Overlapping tournaments.** Matches are reused across an experiment's
   tournaments in the same environment. When every match a tournament schedules is
-  already delivered or claimed by another tournament—such as
-  `equal-updates` above—Etude records the tournament definition and schedule
-  without launching a worker (`eval equal-updates: recorded, nothing to play`).
-  Archived reports built without `eval_jobs`, `statsdb` and `scores()` still
-  show that tournament and its shared matches. If the spending limit refuses
-  the claims, the report still shows the schedule with matches left to play.
+  already delivered, failed or claimed elsewhere, Etude records the tournament
+  definition and schedule without launching a worker
+  (`eval equal-updates: recorded, nothing to play`). Archived reports built
+  without `eval_jobs` show the tournament and any shared failures. The schedule
+  also remains available in `statsdb` and `scores()`. If the spending limit
+  refuses the claims, the report shows the schedule with matches left to play.
   Repeat passes reuse the record, and `--quote` leaves storage untouched.
 
 ## Config and seeds

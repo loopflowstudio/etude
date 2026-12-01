@@ -268,11 +268,15 @@ class _TournamentMatches:
 class EvalRunSummary(_RunObservation):
     name: str
     state: RunState
-    matches: tuple[str, ...] = ()
     file_state: RunState | None = None
     _tournament_matches: tuple[_TournamentMatches, ...] = field(
-        default=(), repr=False, compare=False, kw_only=True
+        default=(), repr=False, kw_only=True
     )
+
+    @property
+    def matches(self) -> tuple[str, ...]:
+        """Match keys in launch order across the run's tournaments."""
+        return tuple(key for schedule in self._tournament_matches for key in schedule.matches)
 
     @property
     def address(self) -> str:

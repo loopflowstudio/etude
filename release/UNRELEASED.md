@@ -30,10 +30,11 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
 ```
 
 - **100%-overlapped tournaments are recorded.** When every match a tournament
-  schedules is already played or claimed by another tournament,
+  schedules is already delivered, failed or claimed elsewhere,
   Etude records its tournament definition and schedule without launching a
   worker (`eval NAME: recorded, nothing to play`), so archived reports without
-  `eval_jobs`, `statsdb` and `scores()` include it alongside its shared matches.
+  `eval_jobs` include it alongside its shared results and failures. The
+  schedule remains available in `statsdb` and `scores()`.
 - **Pooled multi-opponent seated points (value change).** A seated `Curve` point
   meeting more than one opponent now pools its matches against those opponents
   in the newest environment that has them, for both `value` and a 95%

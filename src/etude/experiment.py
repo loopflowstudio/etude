@@ -165,11 +165,7 @@ def state_of(
                 for spec in group.evaluations
             )
             summary = evals.get(record.id) or jobs.EvalRunSummary(name=name, state="queued")
-            summary = replace(
-                summary,
-                matches=tuple(key for schedule in schedules for key in schedule.matches),
-                _tournament_matches=schedules,
-            )
+            summary = replace(summary, _tournament_matches=schedules)
             evals[record.id] = _join_allocation(summary, item)
             continue
         spec = record.launch.spec

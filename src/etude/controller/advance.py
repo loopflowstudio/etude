@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -287,10 +288,13 @@ def advance(
         matchless = (
             not quote
             and not pending
-            and not done.failed
-            and not stopped
-            and bool(found.delivered or new_matches)
-            and all(name not in owners[match.key] for match in new_matches)
+            and bool(found.delivered or found.failed or new_matches)
+            and all(
+                name not in owners.get(match.key, ())
+                for match in chain(
+                    new_matches, found.failed, (each.match for each in found.delivered)
+                )
+            )
         )
         if pending or matchless:
             function = experiment.eval
