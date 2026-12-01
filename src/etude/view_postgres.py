@@ -280,6 +280,8 @@ class _ReportLines(Exception):
 class _LockedRun:
     attempt_number: int
     kind: str | None
+    run_clock: str | None
+    projected: bool
 
 
 def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
@@ -290,7 +292,9 @@ def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
         (grant.run, grant.experiment, grant.attempt_number, grant.storage_root),
     )
     row = db.execute(
-        "SELECT latest_attempt_number,kind FROM runs WHERE address=%s FOR UPDATE", (grant.run,)
+        """SELECT latest_attempt_number,kind,run_clock,published_rev>0 FROM runs
+           WHERE address=%s FOR UPDATE""",
+        (grant.run,),
     ).fetchone()
     assert row is not None
     if grant.attempt_number > row[0]:
@@ -300,7 +304,7 @@ def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
                WHERE address=%s""",
             (grant.attempt_number, grant.storage_root, grant.run),
         )
-    return _LockedRun(max(int(row[0]), grant.attempt_number), row[1])
+    return _LockedRun(max(int(row[0]), grant.attempt_number), row[1], row[2], row[3])
 
 
 def _check_member(
@@ -444,7 +448,8 @@ class PostgresView:
             if part
         )
         with self.pool.connection() as db:
-            if number < _lock_run(db, grant).attempt_number:
+            run = _lock_run(db, grant)
+            if number < run.attempt_number:
                 raise EtudeError("superseded_attempt", 409)
             accepted = db.execute(
                 """INSERT INTO attempts(address,number,attempt_id,producer_seq,console_position,finished,summary,observation)
@@ -455,7 +460,8 @@ class PostgresView:
                    WHERE attempts.attempt_id=excluded.attempt_id
                      AND attempts.producer_seq < excluded.producer_seq
                      AND attempts.console_position <= excluded.console_position
-                     AND (NOT attempts.finished OR excluded.finished)""",
+                     AND (NOT attempts.finished OR excluded.finished)
+                   RETURNING xmax = 0""",
                 (
                     grant.run,
                     number,
@@ -477,6 +483,15 @@ class PostgresView:
                 if replay:
                     return
                 raise EtudeError("view_attempt_conflict", 409)
+            # xmax is 0 only for an inserted row: the attempt's first observation.
+            # Its target joins the sealed position, which a projection formats.
+            (first,) = accepted.fetchone() or (False,)
+            reproject = (
+                bool(first)
+                and context.until is not None
+                and run.projected
+                and run.kind != "evaluation"
+            )
             state = (
                 ("delivering" if observation.awaiting_delivery else "finished")
                 if observation.outcome == "succeeded"
@@ -485,16 +500,20 @@ class PostgresView:
             db.execute(
                 """UPDATE runs SET last_push_at=now(),
                    last_progress_at=coalesce(now()-make_interval(secs => %s),last_progress_at),
-                   attempt_state=%s,machine=%s,attempt_position=%s
+                   attempt_state=%s,machine=%s,attempt_position=%s,
+                   projection_rev=projection_rev+%s
                    WHERE address=%s""",
                 (
                     observation.progress_idle_seconds,
                     state,
                     observation.context.machine,
-                    attempt_position(observation),
+                    attempt_position(observation, run.run_clock),
+                    int(reproject),
                     grant.run,
                 ),
             )
+        if reproject:
+            self._project(grant.run)
 
     def accept_file(
         self, grant: ViewGrant, key: str, digest: str, modified: datetime, body: bytes
@@ -760,6 +779,13 @@ class PostgresView:
             if expected_revision is not None and expected_revision != revision:
                 return None
             outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
+            latest = view.db.execute(
+                "SELECT observation FROM attempts WHERE address=%s ORDER BY number DESC LIMIT 1",
+                (address,),
+            ).fetchone()
+            until = (
+                AttemptObservation.model_validate_json(latest[0]).context.until if latest else None
+            )
             storage = EvidenceSnapshot(
                 view.db,
                 address,
@@ -783,7 +809,9 @@ class PostgresView:
             checkpoints = checkpoint_table(data)
             definition = None if evaluation else panel_definition(report)
             headline = charts.headline if charts else None
-            position = format_position(data.reached, clock)
+            # Sealed progress leads the live attempt's; an evaluation's match tally leads instead.
+            target = until if until and until.clock in data.reached else None
+            position = "" if evaluation else format_position(data.reached, clock, target)
             error = None
         except (Exception, SystemExit) as exc:
             charts, error = None, explain(exc)
@@ -943,7 +971,7 @@ class PostgresSnapshot:
         where = "" if experiment is None else "WHERE experiment=%s"
         rows = self.db.execute(
             f"""SELECT experiment,address,job,state,last_push_at,last_progress_at,
-                   coalesce(nullif(attempt_position,''),position),machine,panel_order,
+                   coalesce(nullif(position,''),attempt_position),machine,panel_order,
                    panel_definition || ':' || run_clock,{panel}
                 FROM runs {where} ORDER BY experiment,address""",
             () if experiment is None else (experiment,),
@@ -1006,7 +1034,7 @@ class PostgresSnapshot:
                 f"""SELECT published_rev AS revision,accepted_rev AS evidence_revision,
                            last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
-                           state,summary,coalesce(nullif(attempt_position,''),position) AS position,
+                           state,summary,coalesce(nullif(position,''),attempt_position) AS position,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
                            runs.storage_root,
                            coalesce({unverified},false) AS unverified_blocks

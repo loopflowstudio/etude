@@ -2549,10 +2549,11 @@ class RunDetail(Record):
     unverified_blocks: bool
 
 
-def attempt_position(attempt: AttemptObservation) -> str:
+def attempt_position(attempt: AttemptObservation, run_clock: str | None) -> str:
+    """The live position, shown until a sealed block gives the run its own."""
     if attempt.tally:
         return str(attempt.tally)
-    return format_position(attempt.clocks, None, attempt.context.until)
+    return format_position(attempt.clocks, run_clock, attempt.context.until)
 
 
 def _unverified_blocks(chart: RunDetail) -> str:

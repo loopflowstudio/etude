@@ -1732,6 +1732,69 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         assert '<span class="pill">setting up</span>' in _get(charts)
 
 
+def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_path: Path) -> None:
+    secret = secrets.token_bytes()
+    source = tmp_path / "tracking"
+    address = "lab/coin@0"
+    # Two clocks; the run's first declared clock, updates, is its position clock.
+    with open_run(
+        experiment="lab", run="coin@0", clocks=["updates", "steps"], directory=source
+    ) as run:
+        run.log({"loss": 1.0}, updates=100, steps=6400)
+    root = source / address
+    keys = ["run.json"] + [
+        path.relative_to(root).as_posix()
+        for path in sorted((root / "metrics").iterdir())
+        if evidence_file(path.relative_to(root).as_posix())
+    ]
+
+    def observe(until: Until | None, clocks: dict[str, float]) -> AttemptObservation:
+        return AttemptObservation(
+            producer_seq=1,
+            phase="running" if clocks else "setting_up",
+            started_at=datetime.now(UTC) if clocks else None,
+            finished_at=None,
+            outcome=None,
+            cause=None,
+            exit_code=None,
+            clocks=clocks,
+            tally=None,
+            context=ViewContext(
+                machine="pod", hardware=None, max_attempts=2, until=until, source=None, config=None
+            ),
+            console=None,
+        )
+
+    def positions(origin: str) -> list[str]:
+        url = f"{origin}/runs/{address}"
+        header = _get(url).split('<nav class="tabs" aria-label="Run tabs"')[0]
+        return [header, _get(origin + "/experiments/lab/status"), _get(origin + "/status")]
+
+    target = Until(clock="updates", value=200)
+    with _bucket_view(postgres, None, secret) as origin:
+        first = ViewGrant(
+            origin=origin, run=address, attempt="a", attempt_number=1, exp=int(time.time()) + 60
+        ).sign(secret)
+        assert _post(origin, first, "run.json", (root / "run.json").read_bytes()) == 200
+        live = observe(None, {"steps": 3200, "updates": 50})
+        assert _post(origin, first, None, live.model_dump_json().encode()) == 200
+        assert all("updates 50" in page for page in positions(origin))
+        for key in keys[1:]:
+            assert _post(origin, first, key, (root / key).read_bytes()) == 200
+        assert all("updates 100" in page for page in positions(origin))
+        assert not any("steps 3200" in page for page in positions(origin))
+
+        second = ViewGrant(
+            origin=origin, run=address, attempt="b", attempt_number=2, exp=int(time.time()) + 60
+        ).sign(secret)
+        setup = observe(target, {})
+        assert _post(origin, second, None, setup.model_dump_json().encode()) == 200
+        assert _post(origin, second, "run.json", (root / "run.json").read_bytes()) == 200
+        pages = positions(origin)
+        assert all("updates 100 / 200" in page for page in pages)
+        assert not any("Target updates" in page for page in pages)
+
+
 def test_worker_publishes_live_curve(
     postgres: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
