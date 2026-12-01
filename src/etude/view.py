@@ -73,7 +73,7 @@ from etude.page import (
     render_run,
     run_chart_data,
 )
-from etude.records import BUILT_IN_NAMES, Continuation, RunRecord
+from etude.records import BUILT_IN_NAMES, Continuation, RunRecord, Tally
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing, as_storage
 from etude.spec import Record, Until, declared_address, number
@@ -2549,11 +2549,34 @@ class RunDetail(Record):
     unverified_blocks: bool
 
 
-def attempt_position(attempt: AttemptObservation, run_clock: str | None) -> str:
-    """The live position, shown until a sealed block gives the run its own."""
-    if attempt.tally:
-        return str(attempt.tally)
-    return format_position(attempt.clocks, run_clock, attempt.context.until)
+class AttemptProgress(Record):
+    """How far the hosted run's latest attempt says it has got."""
+
+    clocks: dict[str, float]
+    tally: Tally | None
+    until: Until | None
+
+    @classmethod
+    def of(cls, attempt: AttemptObservation) -> AttemptProgress:
+        return cls(clocks=attempt.clocks, tally=attempt.tally, until=attempt.context.until)
+
+
+def hosted_position(
+    reached: dict[str, float] | None, progress: AttemptProgress | None, run_clock: str | None
+) -> str:
+    """One position for a hosted run, with the rules of the local view's `_position`.
+
+    Sealed clocks lead once any block has arrived; the live attempt supplies the
+    target and, before the first seal, its own clocks. An evaluation shows its tally.
+    """
+    if progress and progress.tally:
+        return str(progress.tally)
+    until = progress.until if progress else None
+    if reached:
+        return format_position(
+            reached, run_clock, until if until and until.clock in reached else None
+        )
+    return format_position(progress.clocks, run_clock, until) if progress else ""
 
 
 def _unverified_blocks(chart: RunDetail) -> str:

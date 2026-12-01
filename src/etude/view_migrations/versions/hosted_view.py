@@ -33,8 +33,10 @@ def upgrade() -> None:
                 END
             ) STORED,
             machine text,
-            attempt_position text,
-            position text,
+            -- The latest attempt's AttemptProgress; cleared when a newer attempt starts.
+            attempt_progress jsonb,
+            -- Sealed {clock: value}; NULL for evaluations and before the first block.
+            reached jsonb,
             headline text,
             latest text,
             panel_order integer,

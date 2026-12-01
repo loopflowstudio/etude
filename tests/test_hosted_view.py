@@ -1781,29 +1781,53 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         header = _get(url).split('<nav class="tabs" aria-label="Run tabs"')[0]
         return [header, _get(origin + "/experiments/lab/status"), _get(origin + "/status")]
 
-    target = Until(clock="updates", value=200)
-    with _bucket_view(postgres, None, secret) as origin:
-        first = ViewGrant(
-            origin=origin, run=address, attempt="a", attempt_number=1, exp=int(time.time()) + 60
+    def grant(origin: str, attempt: int) -> str:
+        return ViewGrant(
+            origin=origin,
+            run=address,
+            attempt=str(attempt),
+            attempt_number=attempt,
+            exp=int(time.time()) + 60,
         ).sign(secret)
-        assert _post(origin, first, "run.json", (root / "run.json").read_bytes()) == 200
+
+    def published() -> int:
+        with psycopg.connect(postgres) as db:
+            row = db.execute("SELECT published_rev FROM runs WHERE address=%s", (address,))
+            return int((row.fetchone() or (0,))[0])
+
+    sql_log = tmp_path / "sql.log"
+    with _bucket_view(postgres, None, secret) as origin:
+        first = grant(origin, 1)
         live = observe(None, {"steps": 3200, "updates": 50})
         assert _post(origin, first, None, live.model_dump_json().encode()) == 200
+        # Without a record the view knows no position clock yet.
+        assert all("steps 3200" in page for page in positions(origin))
+        assert _post(origin, first, "run.json", (root / "run.json").read_bytes()) == 200
         assert all("updates 50" in page for page in positions(origin))
+        mark = sql_log.stat().st_size
         for key in keys[1:]:
             assert _post(origin, first, key, (root / key).read_bytes()) == 200
+        assert "FROM attempts" not in sql_log.read_bytes()[mark:].decode()
         assert all("updates 100" in page for page in positions(origin))
         assert not any("steps 3200" in page for page in positions(origin))
 
-        second = ViewGrant(
-            origin=origin, run=address, attempt="b", attempt_number=2, exp=int(time.time()) + 60
-        ).sign(secret)
-        setup = observe(target, {})
+        second = grant(origin, 2)
+        revision = published()
+        setup = observe(Until(clock="updates", value=200), {})
         assert _post(origin, second, None, setup.model_dump_json().encode()) == 200
+        # A target joins the sealed position without republishing charts.
+        assert published() == revision
         assert _post(origin, second, "run.json", (root / "run.json").read_bytes()) == 200
         pages = positions(origin)
         assert all("updates 100 / 200" in page for page in pages)
         assert not any("Target updates" in page for page in pages)
+
+        # A resume that drops its target drops the stale one with it.
+        resumed = observe(None, {}).model_dump_json().encode()
+        assert _post(origin, grant(origin, 3), None, resumed) == 200
+        pages = positions(origin)
+        assert all("updates 100" in page for page in pages)
+        assert not any("/ 200" in page for page in pages)
 
 
 def test_worker_publishes_live_curve(
