@@ -5,7 +5,7 @@ Offline reference for experiment authors and coding agents.
 ## Workflow
 
 Save the example below as `experiment.py` in a uv project with
-`etude-sdk[eval]` installed.
+`etude-sdk` installed.
 
 ```sh
 uv run etude check experiment.py
@@ -33,6 +33,12 @@ uv run etude run experiment.py --open
 - `etude launch` starts what fits and queues the rest (`--quote` prices the
   pass without submitting or renting); `etude queue` records intent without
   waiting for a provider. Running either again submits only missing work.
+- `etude server upgrade` and `etude server run [--experiments PATH]` run the
+  Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
+  and reports. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` where you train
+  or launch so local and launched runs push to it.
+- `etude controller` manages this computer or a remote SSH controller
+  (`controller set`, `unset`, `run`, `upgrade`).
 - Every command is one of three kinds: **read** (answers locally, never waits
   on another machine), **ask** (records intent and returns ids) or **wait**
   (contacts another machine and accepts an optional time limit).
@@ -188,11 +194,12 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Set your bucket URI and inject bucket credentials and a provider key through
-your secret store. Quote first and set the experiment ceiling before renting.
+Install `etude-sdk[controller]` for launching and S3/R2 bucket access. Set your
+bucket URI and inject bucket credentials and a provider key through your secret
+store. Quote first and set the experiment ceiling before renting.
 
 ```sh
-uv add 'etude-sdk[eval,s3]'
+uv add 'etude-sdk[controller]'
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set --max-usd 5 experiment

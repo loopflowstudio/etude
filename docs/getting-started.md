@@ -20,7 +20,7 @@ experiment. It learns a coin's bias, publishes a JSON checkpoint, compares its
 predictions with a fair-coin baseline, and reports the win rate without a model
 library. For a separate project, copy it as `experiment.py` and copy
 [`coin_model.py`](../examples/coin_model.py) beside it. Run `uv init` if needed, then
-`uv add 'etude-sdk[eval]'`.
+`uv add etude-sdk`.
 
 `etude check` runs the file's declarations locally and prints the planned
 matches. If a declaration fails, it points to the source line and shows a fix
@@ -112,11 +112,13 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Set your bucket URI in `ETUDE_STORAGE` and inject the provider and bucket
-credentials through your secret store. Substitute your bucket and region.
+Install the `controller` extra for launching and S3/R2 bucket access (`uv add 'etude-sdk[controller]'`
+in a separate project). Set your bucket URI in `ETUDE_STORAGE` and inject the
+provider and bucket credentials through your secret store. Substitute your
+bucket and region.
 
 ```sh
-uv sync --extra s3
+uv sync --extra controller
 export AWS_REGION=us-west-2
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run examples/prototype.py --gpu L4 --quote

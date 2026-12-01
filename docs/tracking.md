@@ -1,7 +1,7 @@
 # Tracking and reports
 
-This guide is for authors recording metrics, reading results, watching live runs
-and choosing a report; [training](training.md) owns learning state and
+This guide is for authors recording metrics, reading results, running the Etude
+Server and choosing a report; [training](training.md) owns learning state and
 checkpoints.
 
 ```python
@@ -38,9 +38,11 @@ match table path in [evaluation](evaluation.md).
 Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
 Add destinations with
 `storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
-Install `etude-sdk[s3]` for S3 or R2. S3 uses normal AWS configuration; R2 uses
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Inject secrets
-from your secret store; never put them in a declaration or checkpoint.
+Install `etude-sdk[controller]` for S3 or R2 bucket access—including
+`storage_from_uri`, `etude sync`, `etude report --source` and launching. S3
+uses normal AWS configuration; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY`. Inject secrets from your secret store; never put them
+in a declaration or checkpoint.
 
 Storage writes files, not an Etude-hosted database. A launched run's courier
 carries those files to its bucket. Readers see only delivered results. Retain
@@ -102,15 +104,17 @@ uv run etude report examples --open
 ```
 
 `etude report` writes a self-contained, printable HTML page you can archive or
-commit to git. Omit the file path and pass `--experiment NAME` to build the
-default report for an experiment driven by `etude.Experiment(NAME)`. For a
-folder, it writes one page per experiment file and an `index.html` with their
-scores. `--watch SECONDS` rewrites on change.
+commit to git, and is how you read stored runs that predate the Etude Server or
+were missed during an outage. Omit the file path and pass `--experiment NAME` to
+build the default report for an experiment driven by `etude.Experiment(NAME)`.
+For a folder, it writes one page per experiment file and an `index.html` with
+their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source`
+uses `etude-sdk[controller]` for S3 or R2 access.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude
 remembers key boundaries in its local cache to divide later listings into
-parallel requests across reports, live view refreshes and `statsdb` reads.
+parallel requests across reports and `statsdb` reads.
 Added, replaced and deleted records show up on the next build.
 
 The report joins training progress with eval results. `Score` names the table
@@ -142,353 +146,168 @@ measurements. See the [report declarations](../src/etude/report.py) for the
 supported panel fields and [record semantics](dev/tracking.md) when developing
 Etude itself.
 
-## Live view
+## Etude Server
 
-Leave the view running in one terminal.
+Run one Postgres-backed server locally or shared across a team to watch live
+curves, consoles, checkpoints and reports. Local development and shared team
+deployments run the exact same server binary and schema.
 
-```sh
-uv run etude view examples/prototype.py
+```text
+# Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
+$ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 5432:5432 postgres:17
+
+# On the server host, install etude-sdk[server] (plus your project for custom report() panels)
+$ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+$ export ETUDE_SERVER_SECRET=...
+$ uv run --extra server etude server upgrade
+$ uv run --extra server etude server run --experiments examples/prototype.py
+http://127.0.0.1:8765/
+
+# In another terminal, or in a remote `etude controller` environment
+$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
+$ export ETUDE_SERVER_SECRET=...
+$ uv run etude run examples/prototype.py
+...
+server: http://127.0.0.1:8765/runs/prototype
 ```
 
-In a second terminal, run `uv run etude train examples/prototype.py`. Open the
-link it prints, `http://127.0.0.1:8765/runs/prototype`, to see the
-coin's training curve, config and checkpoint.
+`etude server run [--experiments PATH] [--database-url URL] [--host HOST]
+[--port PORT]` listens on `127.0.0.1:8765` by default and prints its origin.
+`--experiments PATH` is an optional Python file or folder containing
+experiment `report()` declarations; omit it to use the built-in default report.
+Both `server run` and `server upgrade` require a Postgres URL via
+`ETUDE_SERVER_DATABASE_URL` or `--database-url`, failing if absent. Run
+`etude server upgrade` before starting a new release. At startup the server
+checks the schema revision, serves health checks at `/healthz` and reconciles
+chart projections in the background.
 
-`etude view [PATH] [--source SOURCE] [--host HOST] [--port PORT]` serves a
-read-only view. `PATH` is a Python file or folder containing the experiment's
-`report()` declaration. Omit it to use the default report. `--source` chooses
-where to read run files from. It defaults to this computer's runs directory
-and accepts a directory (as a path or the `file://` address Etude prints),
-`s3://bucket/prefix` or `r2://bucket/prefix`.
-Bucket sources need read credentials. Viewing requires no machine-provider key.
-The view listens on `127.0.0.1:8765` by default and prints its address.
+Install `etude-sdk[server]` on the server host (it brings Postgres, Alembic and
+the S3/R2 client, alongside DuckDB from the base package for evaluation
+reports). When rendering custom experiment reports, install your project beside
+`etude-sdk[server]` in the server's environment. To serve bucket-backed
+evaluation results, supply read-only bucket credentials in the server's
+environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
+`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
 
-To browse a bucket’s history, open the experiment list. The view lists the
-source and reads run declarations, outcomes and any writer records it needs
-to identify a resume. For `run.json` files larger than 8 KiB, discovery
-checks the first 4 KiB. If the prefix rules out an Etude declaration, discovery
-skips the rest and remembers that version across restarts. When the listing
-confirms a cached Etude declaration’s version, discovery reads its prefix and body locally.
-Experiments and run tables appear before charts load.
-Open runs chart in the background. A directory also charts its completed
-runs, one experiment at a time.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` together wherever you run or
+launch experiments, injecting the secret from your secret store. For remote
+workers, set `ETUDE_SERVER_URL` to the reachable HTTPS origin. Setting
+`ETUDE_SERVER_URL` on the server host restricts accepted grants to that HTTPS
+or loopback HTTP origin. Each attempt receives a private signed token scoped to
+its run and attempt; job child processes never receive `ETUDE_SERVER_*`, and
+publishers refuse HTTP redirects. The UI has no login: put authentication or a
+private network in front of it beyond loopback.
 
-In S3 or R2, opening a historical run or selecting its **Curves** or
-**Checkpoints** tab loads that run’s metrics and checkpoint records. You can
-read its state, config and file names while it loads. If that first read
-fails, the view shows the error and the chart and checkpoint sections say
-they are retrying. The view remembers which runs you opened across restarts.
-Opening an experiment’s **Report**
-reads the data for that report separately. Passing an experiment file
-selects its report code and still discovers runs across the source.
-The [hosted view](#hosted-view) receives updates directly from launched workers.
+With `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` set, every CLI run publishes
+and prints a `server:` link:
 
-A local view advertises its address in `ETUDE_HOME/view`. While it runs,
-`train`, `launch`, `queue`, `continue` and `status RUN` print a `view:` link.
-Launchers configured for a hosted view print its address. A declared run uses
-`EXPERIMENT/JOB@SEED`, such as `experiment/base@0`. For a file defining
-`train(config)` with optional `eval_jobs`, `etude train` uses the experiment
-name, such as `prototype`. `train --json` prints the link on stderr. Starting
-a second local view redirects links to it. When it closes, a surviving view
-advertises again at its next index pass. A link
-opened before the run appears names the source the view is watching.
+- Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
+  grant in the parent process and stream state, curves, checkpoints, files and
+  (against a loopback server) eval blocks directly from the run directory.
+- Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
+  `etude queue`, `etude continue` and `etude status RUN` inherit the
+  controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
+
+`train --json` prints the link on stderr. `quote` prints no link. A declared
+run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`); a plain
+`train(config)` file uses `EXPERIMENT` (such as `prototype`). Without a
+configured server, runs write files locally or to your bucket as usual, and
+`etude report` builds offline static HTML reports—including for stored runs
+that predate the server or were missed during an outage.
 
 | Path | What you see |
 | --- | --- |
-| `/` | Experiment cards, Open before Completed, with live curves, run states, spend and latest file write |
+| `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
 | `/status` | The experiment list used to refresh `/` |
-| `/experiments/NAME` | Spending commitments, run table and selected run detail on Status, with a separate Report tab |
-| `/experiments/NAME/status` | The spending summary, table and URL-selected detail used to refresh Status |
+| `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
+| `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
 | `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
-| `/runs/ADDRESS` | Training Overview, or an evaluation’s status and link to its report |
+| `/runs/ADDRESS` | Training Overview, or an evaluation's status and link to its report |
 | `/runs/ADDRESS?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
-| `/runs/ADDRESS?observe=1` | Current source ages and the version of the run shown in the tab |
-| `/machines` | Held machines with their pool or on-demand, readiness, window and cost. Each occupied slot links to its run and shows its state and clock. |
-| `/machines/status` | The inventory used to refresh the Machines page |
-| `/reports` | Experiment states and the reports built in this view |
+| `/runs/ADDRESS?observe=1` | Current push/progress ages and the version of the run shown in the tab |
+| `/reports` | Experiment states and the reports built on this server |
 | `/reports/status` | The rows used to refresh the reports index |
-
-Open **Reports** and select an experiment to see its report. An experiment
-with runs is **Open** while any run is active, then **Completed**. A
-declaration with no runs reads **Waiting** until the first successful file
-listing, then **Not started**. **Never** means this view has yet to build it.
-After a successful build, the row shows its UTC build time, the declaration
-file’s Git revision (**Working tree** for a local version, **Default** for
-the built-in report), and **Runs drawn** (a training run count or **Eval only**).
-**Headline** shows the primary evaluation curve’s score at each job’s or
-external line’s latest evaluated checkpoint. Before there is a score it uses
-the first drawable ML series, including ungrouped metrics. Different latest
-values appear as a low–high range. These build details stay with the
-served report until a successful refresh. If a run file listing or launcher
-read fails, Reports shows the error above the last known rows. In local mode,
-restarting the view clears the build details.
+| `/healthz` | Process and database health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
-Use the side rail to switch pages, open an active experiment or jump to a
-held machine’s row. Idle machines are marked. The hourly total counts each
-held rental once, including idle rentals. The loop age dates the last
-scheduler heartbeat. A local database without a heartbeat shows **No server
-loop**, as when using `etude wait`. A file-only view shows **No launcher**.
-With a selected server, **On user@host** links to Machines. The rail shows
-**Awaiting launcher** or **Awaiting server** before an observation. A failed
-read shows **Launcher unavailable** or **Server unavailable** until the next
-successful read. Previously observed held machines and the last heartbeat
-age stay visible during the outage.
-The rail updates with the visible page, including
-beside a report you have already built. Below 700 px it becomes a scrollable
-top row. Printing omits it.
+The side rail switches between Experiments and Reports and lists open
+experiments. Below 700 px it becomes a scrollable top row; printing omits it.
+Machine inventory and spending live on the controller (`etude machines` and
+`etude limits`); the server shows each attempt's assigned machine and reported
+hardware without reading `launcher.sqlite`.
 
-**Experiments.** Each card at `/` shows the first drawable ML series in report order.
-An authored series keeps its title and metric keys. When no authored series
-has a drawable value, each run contributes its first drawable ungrouped metric
-in logging order. Its key titles the curve and labels the value in the run
-table’s **Latest metric** column. The curve draws bucket means. **Latest
-metric** and single-run chart headers show the last finite logged endpoint
-on the report clock. A multi-seed chart header shows the final seed mean. If a
-reduced bucket ends in a nonfinite value, the display uses its finite mean.
-A log panel uses positive values. Counters and diagnostics can lead when there
-is no drawable series. Metric curves use the report clock. When a bucket run
-finishes with new files before anyone has viewed it, opening the run loads
-its final curve. Hover over a curve to read its value.
-A panel without a curve leaves the run summary on its own. Each dot links to
-a run and names its state. Dollars sum the launcher’s recorded run costs,
-with `~` when any share is estimated.
+**Experiments.** Each card at `/` shows the first drawable ML series in report
+order (or each run's first drawable ungrouped metric when no authored series
+has data), with hover readouts and run-state dots showing push and progress
+ages. Open `/experiments/prototype?run=prototype&tab=curves` to inspect a run's
+**Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
+copy the URL to share that selection. Click a command to copy it for your
+terminal.
 
-Open `/experiments/prototype?run=prototype&tab=curves` to see the coin’s curves
-beside the run table. Each row shows the run and job, state or queue reason,
-clock, last file write, **Latest metric** from training, machine and dollars.
-**Not loaded** in the Clock column means the run’s charts have yet to load.
-Once loaded, a dash means the index has no value for that cell. Select a run
-to inspect its **Console**, **Curves**, **Config** or **Checkpoints**. Picking another run
-keeps the same tab. Copy the URL to share that selection, or open the run’s
-own page from the detail heading.
+**Runs.** Open `/runs/prototype` for **Overview**: clock, **Latest metric**,
+mean pace, **Ends about** (UTC ETA for a running job with a target and positive
+pace), assigned machine and last push, beside the first two report panels with
+data, checkpoints and console tail. Mean pace divides the change in the
+displayed clock between the first and latest sealed training rows by their
+elapsed seconds. A continued run (`etude continue`) shows
+**Continued from PARENT at CLOCK VALUE** with a link to its parent; both runs
+belong to one learner line while the child adds its own sealed points toward
+its target. **Charts** shows all recorded series, counters and diagnostics in
+`ml` then `perf` order, followed by ungrouped metrics. **Console** shows the
+last 500 lines of retained output for launched runs (plain `etude train` writes
+its console to your terminal). **Files** lists committed run records, metric
+blocks, checkpoint descriptors, JSON row tables and registered evaluation
+Parquet tables and `blobs.zip` packs, refreshing as evidence commits. Changing
+a clock or smoothing preserves the choice in the URL across refreshes.
 
-Click a command to copy it for your terminal. The view supplies launch, eval
-and report commands when it knows the experiment file. The cancel command
-names the unfinished runs on the selected launcher.
+**Reports.** Open **Report** on an experiment (or browse `/reports`) to view
+the experiment report. The first visit and visits after new evidence arrives
+build from a Postgres snapshot and registered evaluation tables fetched from
+storage by exact key, including baselines named by `Report(include=...)`. The
+server verifies each table's byte length and SHA256 before caching it, with
+zero bucket `LIST` calls. A build also refreshes changed experiment panels in
+the background; use **Refresh report** after editing `report()`. Unchanged
+tables stay cached, and the last successful report survives declaration errors,
+storage faults and server restarts.
 
-Open **Report** to load the experiment report in a separate frame.
-Before the first run files arrive, the pane shows **Waiting for run files**. Once the
-view indexes its first training or evaluation run, the visible tab builds the
-report. If the build fails, the pane shows the reason and offers **Retry report**.
-After a successful build, use **Refresh report** to see newer data. Status
-refreshes keep your place in the report. An experiment stays open
-while it has unfinished launcher work or an active file-only run. A file-only
-run reads **no end recorded** and stops keeping its experiment open when the
-view confirms 10 minutes without a write and finds no outcome. It measures
-that interval from the last write to the start of the listing that supplied
-the run’s file facts. During a storage outage, the run keeps its last
-observed file state.
+**Liveness, delivery and outages.** Visible pages poll every 5 seconds,
+updating timestamps in place and reloading only when run details or chart
+inputs change. The run page waits for the first push; a replacement attempt
+becomes current when it starts publishing (attempts are fenced by start time).
 
-**Runs.** Open `/runs/prototype` for **Overview**. It shows the
-clock, **Latest metric**, mean pace, dollars spent, occupied machine’s
-rental rate and last file write. The first two report panels with data sit
-beside the console tail and saved checkpoints. A dashed line marks the
-latest checkpoint when the curve’s clock places it. The default group of
-ungrouped metrics previews its first drawable metric here. Charts shows the whole group.
-Opening Overview keeps the run URL clean. Changing a clock or smoothing adds
-just that choice to the link and preserves it across refreshes.
+- **Finished and delivering.** A worker sends sealed evidence before reporting
+  a successful exit. A run reads **finished** once the server has its
+  successful outcome file or a successful exit with no delivery pending; a
+  failed or stopped outcome from the same attempt refines an exit-0 finish. A
+  bucket-backed run reads **delivering** after a successful exit while its
+  courier uploads files and keeps sending heartbeats and the final console,
+  then **finished** once closing evidence commits.
+- **Stalled and silent runs.** Once a training writer registers or evaluation
+  reports its initial match tally, a running attempt reads **stalled** after 10
+  minutes with unchanged clocks or tally while heartbeats keep arriving
+  (showing **Last progress** beside **Last push**) and keeps its experiment
+  Open; setup, non-tracking scripts and console output alone do not trigger or
+  clear `stalled`. After 10 minutes without any push, an unfinished attempt
+  reads **no end recorded** (or **delivery unconfirmed** while awaiting bucket
+  delivery) and stops holding its experiment Open.
+- **Bring-your-own-bucket evals.** Each pushed file can be up to 32 MiB; model
+  weights and `out/` stay in canonical storage. Evaluation `*.parquet` tables
+  and `blobs.zip` stay in the run's bucket (or local run directory on a
+  loopback server) without a 32 MiB cap and are registered by exact key, byte
+  length and SHA256. The server reads 1 byte of each object directly from
+  storage before committing the block; if storage cannot be read, the run notes
+  the error until a block commits or a newer attempt starts. A run without a
+  shared bucket pushing to an HTTPS server publishes curves, console and state
+  and notes that its evaluation tables remain on its machine.
+- **Outage resilience.** During a server outage, training and bucket delivery
+  continue unaffected. A live or resumed worker catches up from local files,
+  including compacted blocks. The bucket courier retries its closing push for
+  up to 5 seconds within its remaining delivery allowance. If a machine exits
+  before a push succeeds, the bucket remains the portable scientific record and
+  can be read with `etude report`. Projection errors keep the last complete
+  chart visible beside the error; a training push after editing or repairing
+  `report()` renders that run and queues siblings for background refresh.
 
-Mean pace divides the change in the displayed clock between the first and
-latest sealed training rows by their elapsed seconds. Both rows must give
-that clock. For a running job with a target and positive pace, **Ends about**
-adds the remaining clock distance divided by that pace to the latest row’s
-time. The estimate is shown in UTC.
-
-Open **Files** for the indexed storage keys belonging to the run, including
-open metric blocks. Copy a tab’s URL to share that view. **Charts** opens with the recorded series and counters from `report()`,
-in `ml` order, then `perf` order. Remaining metrics follow in first-logged
-order. The report supplies the default clock, units and scales. Performance
-appears when a diagnostic has data, such as a timer breakdown or a measured
-writer span. Checkpoint pace starts with the first measured interval on a
-step clock. A writer restart leaves a gap. Checkpoints show their saved
-clock positions. For a launched run, the page also shows placement,
-hardware, cost, attempts and source revision when available. All four pages
-show the launcher’s clock until run files appear, then the sealed file position.
-A replacement allocation shows **setting up** beside the previous curve and
-checkpoints. Its writer can confirm **running** before the next launcher
-poll. An explicit resume shows **queued** as soon as the launcher reopens
-the run. A recorded result for the current allocation can appear while its
-machine slot is still occupied.
-
-```sh
-uv run etude continue --run paced/talk@0 --until updates=200
-```
-
-When the view runs on this computer, a local continuation prints the child's
-live link as soon as it queues. With a selected launcher, run
-`etude status CHILD` on this computer for the link. The child page and its experiment row
-show **Continued from paced/talk@0 at updates 150** when 150 was the inherited
-position. Follow the parent link to see its curve and checkpoints. The child
-shows its own target of 200 and adds its own sealed points as they arrive.
-Both runs belong to one learner line from submission. A copy containing only
-the child still shows its recorded parent and starting position.
-
-`last file write` dates the run files. On a run page, `files observed` dates
-the listing that supplied that run’s file facts. On the overview, experiment
-and machine pages, `Run files listed` dates the most recent successful listing.
-If a writer replaces a listed metric block before the view reads it, that
-run keeps its previous chart, file state and observation date while other runs
-advance. Its experiment row shows the older observation beside the last write.
-A recorded scheduler heartbeat appears as `last loop`. When the file and
-launcher observations differ by more than 5 seconds, `launcher observed` dates the launcher facts.
-
-Open the evaluation link printed by the launcher to see its match count and
-retained console. A launch that plays several tournaments occupies one row
-on the experiment page. Its last file write includes all its tournaments.
-The experiment report shows their scores separately. After copying a new
-launch with `etude sync`, the same run path shows its recorded outcome from
-the copied files alone.
-
-Opening Overview or Console for a launched training run requests the retained
-console available through
-`etude logs --run RUN`. The first visit can show **Waiting for retained console**
-until the next launcher poll. It opens at the end of the last 500 lines of
-retained output, dates the latest collection and marks gaps. Plain
-`etude train` writes its console to the terminal.
-
-**Refresh.** Every 5 seconds, a visible tab checks the view’s index. A finished
-run can still receive its final metrics, and an idle overview can show a newly
-queued job. When only dates change, the run page updates them in place. When
-run details or chart inputs change, the page reloads with its chart choices
-in the URL. The experiment report stays mounted while status updates. A failed
-check keeps the current page visible and retries on the next check.
-The view indexes run files in the background under `ETUDE_HOME/views`. Reading
-a run graph uses the last published index, including during a bucket scan.
-While storage is slow or unavailable, new queue entries, placement, retained console
-and local machine inventory still appear. Charts keep their last indexed position,
-including after a view restart. Before the first successful file pass, the view shows
-known launcher runs with **File observation unavailable**. It shows any config
-the launcher supplied. Missing config, curves and checkpoints wait for the
-files. A declared experiment with no known runs says **Waiting for the first
-file observation**. A failed **Refresh report** leaves the last report visible.
-When storage recovers, the clock and curves advance together. The files in
-your directory or bucket are the portable record.
-
-You can edit `report()` while runs are writing. Their clocks and curves keep
-advancing while the view reads the edit. If it fails, the affected experiment
-and run pages show the error. Run charts keep the last working panels,
-including after a restart, and use default panels until the first successful
-declaration. A later index pass publishes the repaired panels.
-
-Without a launcher database the view reads runs from files, and Machines says
-“No launcher is used here.” With `etude server set`, the view polls the selected
-server for run status and requested consoles at most once every 30 seconds.
-While a reply is pending or a read fails, the view joins fresh run files to
-the last successful observation from that launcher, including after a restart.
-A failed read shows its reason. Selecting another launcher leaves your indexed
-runs and charts visible. The view clears the previous launcher’s placement,
-queued jobs and console. It keeps showing your files while it waits for the
-selected launcher.
-Use `--source` to select the matching run files. The Machines page names the
-selected server and directs you to `etude machines`.
-
-### Hosted view
-
-Use a worker on the view host in an existing pool named `lab`. Add a
-`training_jobs()` declaration to the prototype.
-[Declare jobs for the prototype](getting-started.md#rent-a-gpu-for-the-same-experiment)
-
-```text
-# On the view host, install etude-sdk[hosted].
-# Add the eval extra to build evaluation reports.
-$ export ETUDE_VIEW_DATABASE_URL=postgresql://user@host/etude_view
-$ export ETUDE_VIEW_SECRET=...
-$ uv run --extra hosted etude view-upgrade
-$ uv run --extra hosted etude view examples/prototype.py --push --host 127.0.0.1 --port 8765
-http://127.0.0.1:8765/
-
-# In the submitting terminal or SSH `etude server` environment
-$ export ETUDE_VIEW_URL=http://127.0.0.1:8765
-$ export ETUDE_VIEW_SECRET=...
-$ uv run etude launch examples/prototype.py --pool lab --job prototype --seed 0
-...
-view: http://127.0.0.1:8765/runs/prototype/prototype@0
-```
-
-For remote workers, set `ETUDE_VIEW_URL` to the reachable HTTPS origin. Supply
-the same `ETUDE_VIEW_SECRET` to the launcher and the view from your secret store.
-The launcher requires the URL and secret together. Set `ETUDE_VIEW_AUDIENCE`
-on the view host to accept grants only for that HTTPS or loopback HTTP
-origin. The launcher gives each worker a private token scoped to its run
-and attempt. Workers refuse HTTP redirects.
-
-Run `etude view-upgrade` before starting a release. The server checks the
-schema revision at startup and serves health checks at `/healthz` while
-reconciling charts in the background. Both commands accept `--database-url`
-in place of `ETUDE_VIEW_DATABASE_URL`.
-Only the view host needs `etude-sdk[hosted]`, which includes the S3 client.
-To serve bucket-backed evaluation results, supply read-only bucket
-credentials in the view host’s environment (AWS credentials and
-`AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or `R2_ACCOUNT_ID`,
-`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2); install
-`etude-sdk[eval]` to build evaluation reports.
-
-Plain `etude view [PATH] [--source SOURCE]` reads its local index even with a
-database URL in the environment. Use `--push` to receive observations.
-The two modes have separate data sources. `--push` with `--source` and
-`--database-url` without `--push` are errors. A push view leaves the local
-address in `ETUDE_HOME/view` available.
-
-Open the link printed by `run` (on a launched target), `launch`, `queue`,
-`continue` or `status RUN`. The selected launcher supplies the hosted origin,
-including over SSH. Without a configured origin, the command uses the invoking
-computer’s local view. `quote` prints no link. Plain `etude train` and local
-`etude run` publish only to their configured tracking destinations.
-
-| Surface | Evidence at the shared URL |
-| --- | --- |
-| Run | Every tab shows the latest attempt’s state, machine and reported position, with **Last progress** beside **Last push** once tracking or evaluation begins. Training Overview shows sealed curves, config, checkpoints and the last 500 console lines. Evaluation runs link to their experiment report, show Console and Files, and say when the view could not read storage for a block. An evaluation whose pool has no shared storage says its tables remain on its machine. |
-| Experiments | Each card shows its first drawable metric panel and run states. Hover over a run dot for its push and progress ages. The table shows these ages, the latest values and the selected run’s details. Visible pages refresh every 5 seconds. |
-| Report | The first visit and visits after new evidence arrives build from a Postgres snapshot and registered evaluation tables fetched by exact key. This includes baseline runs named by `Report(include=...)`. The view verifies each table’s byte length and SHA256 before caching it, without listing the bucket. A build also redraws experiment panels from an edited declaration in the background. Use **Refresh report** to rebuild after declaration edits. Unchanged tables stay cached. The last successful build survives declaration errors, missing or mismatched bucket objects, and web restarts. |
-| Files | Run and outcome records, metric blocks, checkpoint records and JSON row tables, plus registered evaluation Parquet tables and `blobs.zip` packs. Eval groups include tournament and environment records. The tab refreshes as evidence commits. A sealed eval block appears, with its objects, once they are readable in storage. |
-| Machines and Dollars | The launcher holds inventory and spending. The hosted view shows the assigned machine and reported hardware for each attempt. |
-
-The run page waits for the first push. A replacement becomes current when its
-attempt starts publishing. The run page and experiment Status show the attempt
-summary while curves wait for the first sealed metrics. The worker sends sealed
-evidence before reporting a successful exit. A run reads **finished** once the
-view has its successful outcome file or a successful exit with no delivery
-pending. A failed or stopped outcome recorded by that attempt can refine a
-successful process exit. A bucket-backed run reads **delivering** after a successful
-exit while the courier uploads its files. The courier keeps sending
-heartbeats and the final console during delivery. The run reads **finished**
-once the view has accepted its closing evidence.
-After 10 minutes without a push, it reads **delivery unconfirmed** and stops
-holding its experiment Open. A replacement attempt reopens the run. Once a
-training writer registers or evaluation reports its initial
-match tally, a running attempt reads **stalled** after 10 minutes without a change
-in progress while heartbeats keep arriving (with **Last progress** beside
-**Last push**) and keeps its experiment Open; setup, non-tracking scripts and
-console output alone do not trigger or clear `stalled`. An unfinished attempt
-with no push at all for 10 minutes reads **no end recorded** and stops holding
-the experiment Open.
-
-Each pushed file can be up to 32 MiB. Model weights and `out/` stay in
-canonical storage. Evaluation Parquet tables and `blobs.zip` packs also stay
-in the run’s bucket (or local run directory on a loopback view) and are
-recorded by exact key, byte length and SHA256 without a 32 MiB cap; the
-view reads one byte of each object directly from storage before committing
-the block. The bucket courier pushes attempt state, console, sealed
-training metrics and run metadata while uploads run. Evaluation blocks and
-outcomes follow successful bucket delivery. The courier retries its closing
-push for up to 5 seconds within the remaining delivery allowance.
-A remote machine with no
-bucket publishes curves, console and state to an HTTPS view and skips
-evaluation tables. During a view outage, training and bucket delivery
-continue. A live or resumed worker catches up from its local files, including
-compacted blocks. A gap can persist if the machine exits before a push succeeds.
-Projection errors leave the last complete chart visible with the error.
-A push after a change to `report()` renders the pushing run with the new
-panels and queues its siblings for a background refresh. The next successful
-training push after a declaration repair also queues failed siblings.
-Panel refreshes leave cached reports that include the experiment available
-until new evidence arrives or someone refreshes the report.
-
-The view reads training state, curves and reports from Postgres, and reads
-registered evaluation objects from storage using read-only credentials. It
-never reads `launcher.sqlite` or lists buckets. Ingest requires an attempt
-token. The UI has no login. Use authentication or a private network when
-exposing it beyond loopback. See [the server architecture reference](dev/server.md)
-for the storage tiers, evaluation digestion protocols and roadmap.
+See [the server architecture reference](dev/server.md) for the storage tiers,
+protocols and roadmap.

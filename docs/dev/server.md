@@ -13,22 +13,23 @@ app stacks:
 
 1. **Controller (your machine or SSH host).** Holds provider keys, bucket write
    credentials, spending limits and launch authority (`launcher.sqlite`,
-   `etude run`, `etude launch`, `etude server`). Provider credentials never
+   `etude run`, `etude launch`, `etude controller`). Provider credentials never
    reach the shared server.
 2. **Etude Server (one shared Postgres-backed service).** Unifies live
    experiment tracking, evaluation digestion, reports and the research
    knowledge layer (spaces, Inquiries, Control Cohorts / `etude gate`, Curated
    Findings and community submissions) in one service and one database.
 
-Today the Etude Server is the hosted view, `etude view --push`, which
-controllers reach through `ETUDE_VIEW_URL`. It is distinct from
-`etude server`, the SSH host that runs the controller.
+The Etude Server runs via `etude server run` (with schema migrations via
+`etude server upgrade`) and receives pushes at `ETUDE_SERVER_URL`. The SSH
+controller role uses `etude controller` (`controller set`, `unset`, `run`,
+`upgrade`).
 
 Solo development runs the same server binary against a local Postgres instance
-(`ETUDE_VIEW_URL=http://localhost:8765`), removing the split between a local
-SQLite bucket-scanning view and a hosted push server. A team deploys the same
-server to a shared host (for example Fly.io + Neon Postgres) and points every
-controller at its HTTPS origin.
+(`ETUDE_SERVER_URL=http://127.0.0.1:8765`), with no separate SQLite
+bucket-scanning view. A team deploys the same server to a shared host (for
+example Fly.io + Neon Postgres) and points every controller and workstation at
+its HTTPS origin.
 
 The same visibility model covers both closed and open research: private spaces
 sit behind authentication, while public spaces expose read-only live runs,
@@ -53,7 +54,7 @@ standing control cohorts.
 
 ## Three-tier storage and Parquet/DuckDB layer
 
-Per-laptop bucket scans (`etude view --source r2://...`) and local
+Per-laptop bucket scans and local
 `~/.etude/statsdb/*.duckdb` caches break down as buckets grow: listing hundreds
 of thousands of keys delays first paint by minutes, and downloading raw eval
 Parquet and blob packs fills developer disks. At the same time, copying raw
@@ -139,10 +140,10 @@ training, block canonical bucket delivery, or delay machine cleanup.
 
 - **Object store:** `Courier` delivers canonical checkpoints, save-state and
   sealed `.blk` files unchanged.
-- **Server (attempt-scoped `ViewGrant`, with optional signed `storage_root`):**
+- **Server (attempt-scoped `ServerGrant`, with optional signed `storage_root`):**
   - `POST /api/observations` — coalesced `AttemptObservation`: `phase`,
     `started_at`, `progress_idle_seconds`, `clocks`, `tally`, `outcome`, `cause`,
-    `exit_code`, display `ViewContext` and incremental sanitized console tail.
+    `exit_code`, display `ServerContext` and incremental sanitized console tail.
     The worker measures idle time with its monotonic clock from the first
     tracking report in `etude-result.json` or the latest clock or tally change.
     Postgres derives `last_progress_at` on its own clock and uses it with the last
@@ -230,12 +231,12 @@ without turning the Etude Server into a multi-tenant Python PaaS:
   as separate services that call Etude's API rather than inside the Etude
   Server process.
 
-## Hosted report reads
+## Server report reads
 
-The `hosted` extra includes the S3 client for the view's bucket probes. The
+The `server` extra includes Postgres, Alembic and the S3 client for bucket
+probes; DuckDB is in the base package for building evaluation reports. The
 server shares a client per bucket and resolves each grant's signed run prefix
-before reading the object. The `eval` extra supplies DuckDB for building
-evaluation reports. A build copies the report's evidence and registered
+before reading the object. A build copies the report's evidence and registered
 object locators from a Postgres snapshot.
 It releases the connection before fetching any tables or opening DuckDB.
 The scope includes the experiment, its `Report.include` experiments and the
@@ -264,9 +265,9 @@ projections in the background. **Refresh report** reconciles synchronously.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | Postgres 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`), Alembic `etude view-upgrade`, offline HMAC `ViewGrant` with signed `storage_root`, one `AttemptPublisher` owned by the worker or bucket courier, probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports, `last_progress_at` for stall liveness, and shared view rendering. | Target baseline for PR #140. |
+| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); start-time attempt fencing for both local CLI (`etude run`/`train`/`eval`) and launched runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
-| **Phase 2: One view path & controller push** | Retire local SQLite bucket-scanning `ChartIndex` (`etude view` uses Postgres locally and hosted); add controller intent/spend push. | Follow-up task (`etude`). |
+| **Phase 2: Controller intent & spend push** | Push controller intent, queue/placement/spend updates, pushed report declarations and controller-side replay (including stored-run publishing) to the server; restore the Machines view from pushed controller state. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |
 | **Phase 4: Unified research app & community spaces** | Spaces with `public`/`private` visibility and per-space BYOB bucket config, author/agent provenance and `users/<handle>/` namespaces, Inquiry DAG (`refines`), Curated Findings, Recommendation ledger, community policy submissions and static-bundle plug-in applets over the read-only data API. | Follow-up task (`b7b06c` / Studio convergence). |
-| **Deployment (`manabot`)** | Provision Fly.io + Neon Postgres for the shared Manabot server, configure controller `ETUDE_VIEW_URL`/`ETUDE_VIEW_SECRET`, run `etude view-upgrade`, verify live Colab L4 runs pushing curves and evals, and measure Neon warm/cold latency. | Follow-up task (`manabot`). |
+| **Deployment (`manabot`)** | Provision Fly.io + Neon Postgres for the shared Manabot server, update `manabot/pyproject.toml` to role extras, configure `ETUDE_SERVER_URL`/`ETUDE_SERVER_SECRET`, run `etude server upgrade`, verify live Colab L4 runs pushing curves and evals, and measure Neon warm/cold latency. | Follow-up task (`manabot`). |
