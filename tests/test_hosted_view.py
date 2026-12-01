@@ -345,11 +345,19 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
     post = _PushHandler.do_POST
     accept_file = PostgresView.accept_file
 
+    # While paused, the receiver refuses pushes and none is in flight.
+    receiving = threading.Lock()
+    paused = threading.Event()
+
     def record_member_post(handler: _PushHandler) -> None:
-        key = handler.headers.get("X-Etude-Key", "")
-        if key.startswith("grouped/") and "/blocks/" not in key:
-            member_posts.append(key)
-        post(handler)
+        with receiving:
+            if paused.is_set():
+                handler._reply(503)
+                return
+            key = handler.headers.get("X-Etude-Key", "")
+            if key.startswith("grouped/") and "/blocks/" not in key:
+                member_posts.append(key)
+            post(handler)
 
     def file_sql(
         view: PostgresView, grant: ViewGrant, key: str, digest: str, modified: datetime, body: bytes
@@ -587,6 +595,8 @@ def report() -> Report:
             assert "No open experiments" not in _get(origin + "/status")
             assert "<code>outcome.json</code>" not in _get(files_url)
             # A stale delivery observation stops holding the experiment open.
+            with receiving:
+                paused.set()
             with psycopg.connect(postgres) as db:
                 db.execute(
                     "UPDATE runs SET last_push_at=now()-interval '11 minutes' WHERE address=%s",
@@ -596,6 +606,7 @@ def report() -> Report:
             assert "delivery unconfirmed" in _get(f"{origin}/runs/{address}?observe=1")
             assert "1 delivery unconfirmed" in _get(origin + "/status")
             assert "No open experiments" in _get(origin + "/status")
+            paused.clear()
             unavailable = not extra_bytes
             (attempt / "outputs/result.bin").write_bytes(b"eval output")
             with ThreadPoolExecutor(max_workers=1) as pool:
