@@ -19,12 +19,12 @@ to the bucket; on RunPod it deletes its own pod when delivery finishes, with an
 independent guardian bounding its lifetime. Supplying links for machines Etude
 did not make is outside this build.
 
-The bucket serves two purposes: results survive a deleted on-demand machine,
-and it is the only communication channel for a rented machine. The scheduler
-writes work and stop requests to the inbox; the worker reads it and uploads
-logs, progress and outputs. No inbound connection is needed. This computer and
-owned SSH hosts need no bucket; an owned host can optionally use one for records
-that outlive its disk. Only Amazon S3 is supported.
+The bucket carries control messages and retains results after a rented machine
+is deleted. The scheduler writes work and stop requests to the inbox. The
+worker reads it and uploads logs, progress and outputs. It can also push live
+observations to the Etude Server. Both connections are outbound from the
+worker. This computer and owned SSH hosts can run from disk. An owned host can
+use S3 or R2 to retain records independently of its disk.
 
 ## Retained launch evidence
 

@@ -672,8 +672,8 @@ def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
 def default_root() -> Path:
     """Where runs are written and read when nothing says otherwise.
 
-    One place per computer, so a report or the server finds every run started
-    here without being told where to look. The launcher sets `ETUDE_TRACK_DIR`
+    One place per computer, so a local report finds its runs without being
+    told where to look. The launcher sets `ETUDE_TRACK_DIR`
     for a job; `ETUDE_HOME` moves everything Etude keeps.
     """
     given = os.environ.get("ETUDE_TRACK_DIR")

@@ -52,6 +52,8 @@ completed training and delivered matches. Increase `games` to add seed
 indices while keeping matches you've already played. Use `--source DIR` to
 choose where the records and report go. To run the steps separately, use
 `etude train`, `etude eval` and `etude report`.
+For live curves and shared reports, start the [Etude Server](tracking.md#etude-server)
+before running the prototype.
 
 Repeat the same `etude run` command after a saved stop. For a failed run, use
 the printed `etude run --resume` command to finish in the same records directory.

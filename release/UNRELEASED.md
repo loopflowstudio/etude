@@ -561,7 +561,7 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 
 ```sh
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at a shared Postgres)
-docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 5432:5432 postgres:17
+docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
 
 # On the server host, install etude-sdk[server] (plus your project for custom reports)
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
@@ -602,8 +602,9 @@ and print `server:` links.
   the controller (`etude machines`, `etude limits`); the server's Machines page
   is removed until controller push lands.
 - **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
-  `blobs.zip` stay in the run's bucket (or local run directory on a loopback
-  server) and are registered in Postgres by exact key, byte length and SHA256.
+  `blobs.zip` stay in the run's bucket or, when both the server URL and bind
+  address are loopback, the local run directory. Postgres records their exact
+  keys, byte lengths and SHA256 digests.
   Each sealed block commits only after the server confirms its objects are
   readable in storage; reports fetch each table by exact key with SHA256
   verification and local caching (zero bucket `LIST` calls). Supply read-only

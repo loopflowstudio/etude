@@ -1,8 +1,7 @@
 # Etude Server architecture and protocols
 
-This reference is for maintainers evolving the shared Etude Server, its Postgres
-and DuckDB/Parquet digestion layer, and its protocols with controllers, workers,
-evaluation runners and standalone SDK runs. Authors start with
+This reference covers the shared Etude Server, its protocols and the roadmap
+for the research layer. Authors start with
 [tracking](../tracking.md) and [launcher](../launcher.md).
 
 ## Three roles
@@ -13,10 +12,10 @@ The same three roles serve a team deployment or a local setup.
    credentials, spending limits and launch authority (`launcher.sqlite`,
    `etude run`, `etude launch`, `etude controller`). Provider credentials never
    reach the shared server.
-2. **Server (a shared Postgres web service in the cloud or locally).** Unifies live
-   experiment tracking, evaluation digestion, reports and the research
-   knowledge layer (spaces, Inquiries, Control Cohorts / `etude gate`, Curated
-   Findings and community submissions) in one service and one database.
+2. **Server (a shared Postgres web service in the cloud or locally).** Serves
+   live run state, curves, console tails and reports. It reads evaluation tables
+   from the team's bucket by registered key. The research layer builds on the
+   same service and database.
 3. **Worker (local or rented compute).** Runs training and evaluation on the
    base install, delivers bulk artifacts to the bucket, and pushes observations
    and object locators to the server.
@@ -37,26 +36,21 @@ snapshots, and `pages.py` renders the live pages. `schema.py` applies Alembic
 revisions from `migrations/`. Live pages and offline reports share the packaged
 charts and styles in `server/static/`.
 
-The same visibility model covers both closed and open research: private spaces
-sit behind authentication, while public spaces expose read-only live runs,
-reports, leaderboards and replays. Open research teams — from small game-AI
-projects like Manabot to open frontier-model labs like Marin — can share live
-progress and accept external policy or experiment submissions under contributor
-namespaces (`users/<handle>/...`) without exposing maintainer launch keys or
-standing control cohorts.
+The baseline serves one shared workspace. Put an authentication proxy or
+private network in front of it for team access, including for report refresh.
+The planned spaces model extends this to private workspaces and public
+read-only runs, reports, leaderboards and replays.
 
 ### Fundamental commitments
 
 1. **Bring Your Own Bucket (BYOB).** Canonical bulk artifacts — checkpoints,
-   raw `TABLE.parquet`, and `blobs.zip` — stay in each space's own GCS, S3 or
-   R2 bucket. The server never forces terabytes into Etude-managed storage,
+   raw `TABLE.parquet`, and `blobs.zip` — stay in the team's S3 or R2 bucket.
+   The server never forces terabytes into Etude-managed storage,
    avoids cross-cloud bulk copies, and leaves every artifact readable without
    Etude.
 2. **Same binary hosted or self-hosted.** One server binary and Postgres schema
-   (partitioned by `space_id`, `visibility` and per-space bucket config) powers
-   both multi-tenant hosted Etude (public spaces for open research, private
-   spaces for closed teams) and self-hosted deployments inside a team's own VPC
-   for cloud egress locality, compliance or zero lock-in.
+   serve local and shared deployments. The same design carries forward to
+   multi-tenant hosted Etude and self-hosted deployments inside a team's VPC.
 
 ## Three-tier storage and Parquet/DuckDB layer
 
@@ -67,12 +61,14 @@ Parquet and blob packs fills developer disks. At the same time, copying raw
 evaluation tables into Postgres `BYTEA` rows does not scale to tens of
 thousands of games.
 
-The server splits storage across three tiers, each doing the job it is built
-for:
+The roadmap builds on three storage tiers. The baseline commits observations
+and training evidence to Postgres and uses DuckDB to build reports from
+registered Parquet tables. Incremental rollup digestion, replay reads,
+compaction and the research layer are planned work.
 
 | Tier | Owns | Contract |
 | --- | --- | --- |
-| **Object store (R2 / S3)** | Model checkpoints and weights, `out/`, eval `blobs.zip` (replays), raw eval `TABLE.parquet`, canonical training `.blk` backups. | Immutable bulk record ("you own your own data"). Never stored in Postgres `BYTEA`; never `LIST`ed by the server or developer machines. |
+| **Object store (R2 / S3)** | Model checkpoints and weights, `out/`, eval `blobs.zip` (replays), raw eval `TABLE.parquet`, canonical training `.blk` backups. | Portable scientific record. The server uses exact keys for evaluation objects and retains training metric blocks for projection. |
 | **Postgres** | **Catalog and live relational truth:** spaces (`public`/`private`), author and human/agent provenance, runs, attempts, stall-aware liveness (`phase`, `last_progress_at`), console tails, checkpoint URIs and digests, precomputed training chart projections, incrementally digested eval rollups and tournament tables, `etude gate` verdicts, cached reports, and the research ontology (Inquiries, Control Cohorts, Findings, Recommendations). | Sub-50 ms page reads and atomic per-run fencing (`FOR UPDATE`). Stores exact object-store keys and `(offset, size_bytes)` blob spans for every sealed eval block. |
 | **Server-side DuckDB** | **Analytical digestion and ad-hoc SQL** inside or beside the Etude Server, backed by a bounded, self-evicting disk cache. | Reads object storage **only by exact keys from Postgres** (zero bucket `LIST` calls) for deep SQL over raw `TABLE.parquet` and optional post-run compaction of a finished run's small `blocks/*/TABLE.parquet` files into one sorted Parquet shard. |
 
@@ -106,6 +102,7 @@ shard and updates the run's Postgres pointer.
 
 All writes are unidirectional and idempotent. A server outage must never abort
 training, block canonical bucket delivery, or delay machine cleanup.
+The diagram includes the planned controller pushes and research layer.
 
 ```text
   Controller (keys, budgets, launcher.sqlite)
@@ -131,16 +128,16 @@ training, block canonical bucket delivery, or delay machine cleanup.
 
 ### Controller -> Server
 
-- Authenticated with a controller or user token; provider keys stay local.
-- Publishes experiment and run intent before placement: target space,
-  visibility (`public` or `private`), namespace (`users/<handle>/...` vs.
-  shared), author and agent provenance, config and planned jobs, plus optional
-  queue/placement/spend updates.
-- Mints or requests short-lived, attempt-scoped ingest grants for launched
-  workers.
-- Read commands (`etude status`, `etude gate`, `etude query`) query the server
-  over HTTP rather than listing object storage or maintaining local SQLite or
-  DuckDB mirrors.
+The controller signs an attempt-scoped grant for each launched worker.
+The parent of a local CLI run signs its own grant and starts the same
+publisher against its run directory. The server verifies the grant before
+reading any evidence. File roots require both a loopback grant origin and a
+loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
+accepted origin. The controller keeps provider credentials and answers
+launcher queries from its own database.
+
+Phase 2 adds controller-to-server pushes for experiment and run intent,
+queue, placement and spend. Later phases add users, provenance and spaces.
 
 ### Worker (training) -> Object Store and Server
 
@@ -172,10 +169,9 @@ training, block canonical bucket delivery, or delay machine cleanup.
     the objects against the index's own file list (422 on mismatch), probes
     storage outside the run lock, then takes the lock once to commit the
     index and its `run_objects` rows together.
-- **Standalone SDK (`track()`):** uses the exact same HTTP push protocol with a
-  scoped project/run token, allowing runs launched on external schedulers
-  (Slurm, Kubernetes, Ray, Iris or standalone Colab notebooks) to stream live
-  curves, annotations and evals into the server without adopting `etude launch`.
+- **Standalone SDK (`track()`, Phase 3):** will use the same HTTP push protocol
+  with a scoped project/run token for schedulers and notebooks that run outside
+  the Etude CLI.
 
 ### Eval Job <-> Eval Runner -> Object Store and Server
 

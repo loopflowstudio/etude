@@ -233,7 +233,7 @@ class Courier:
         # membership by content; other files by their size and mtime then.
         self._sent: dict[tuple[str, str], str | tuple[int, float]] = {}
         self._logs: dict[str, _Log] = {}
-        self._views: dict[str, AttemptPublisher] = {}
+        self._publishers: dict[str, AttemptPublisher] = {}
         self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
@@ -466,13 +466,13 @@ class Courier:
                     _diagnose("source fetch", error, attempt)
                     raise
                 entry.work.place(self._home, entry.server_grant)
-                self.start_view(attempt, entry.work.run)
+                self.start_publication(attempt, entry.work.run)
         if inbox.finish:
             (self._home / "finish").touch()  # after any work, so the session runs it first
 
-    def start_view(self, attempt: str, run: str) -> None:
-        if view := start_publisher(self._home, attempt, run, courier=True):
-            self._views[attempt] = view
+    def start_publication(self, attempt: str, run: str) -> None:
+        if publisher := start_publisher(self._home, attempt, run, courier=True):
+            self._publishers[attempt] = publisher
 
     def _unsent(self, path: Path, run: str, key: str) -> _Upload | None:
         stat = path.stat()
@@ -744,30 +744,30 @@ class Courier:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
         self._note(run, attempt, record)
-        if view := self._views.get(attempt):
-            view.delivered(delivery)
+        if publisher := self._publishers.get(attempt):
+            publisher.delivered(delivery)
             if done or final:
                 try:
                     allowance = remaining(5)
                     assert allowance is not None
                 except TimeoutError:
                     allowance = 0
-                view.finish(allowance)
-                self._views.pop(attempt)
+                publisher.finish(allowance)
+                self._publishers.pop(attempt)
         if done:
             self._delivered.add(attempt)
             remove_tree(outputs)
 
     def clean_session(self) -> None:
         """Remove session payloads after confirmed final delivery, keeping small control files."""
-        self.close_views()
+        self.close_publishers()
         for name in ("sources", "inputs", "attempts"):
             remove_tree(self._home / name)
 
-    def close_views(self) -> None:
-        for view in self._views.values():
-            view.close()
-        self._views.clear()
+    def close_publishers(self) -> None:
+        for publisher in self._publishers.values():
+            publisher.close()
+        self._publishers.clear()
 
     def _note(self, run: str, attempt: str, record: AttemptRecord) -> None:
         """Publish changes even when the exit and delivery records have the same size."""
@@ -898,7 +898,7 @@ def _serve(
         if owned_setup:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
         for work in packet.work:
-            courier.start_view(work.attempt, work.run)
+            courier.start_publication(work.attempt, work.run)
         while process.poll() is None:
             for step in (courier.bring_in, courier.carry_out):
                 try:
@@ -952,7 +952,7 @@ def _serve(
             failure = failure or error
         finally:
             if courier is not None:
-                courier.close_views()
+                courier.close_publishers()
             if owned_setup:
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if failure is not None and original_error is None:

@@ -8,6 +8,7 @@ import sys
 from datetime import datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from types import FrameType
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -49,6 +50,7 @@ class EtudeServer(ThreadingHTTPServer):
         self.store = store
         self.secret, self.audience = secret, audience
         super().__init__(address, _ServerHandler)
+        self.allows_file_roots = ip_address(str(self.server_address[0])).is_loopback
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
         self.origin = f"http://{host}:{self.server_port}"
 
@@ -167,6 +169,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
             grant = ServerGrant.verify(token, self.server.secret, self.server.audience)
+            if (
+                grant.storage_root
+                and grant.storage_root.startswith("file://")
+                and not self.server.allows_file_roots
+            ):
+                raise EtudeError("server_file_root_refused", 403)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes

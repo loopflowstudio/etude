@@ -34,9 +34,9 @@ Rules a caller can rely on:
   or the launcher's own retry), and must give the config and seed the run
   started with.
 - **Continuation is lineage.** A run may name a parent run, a clock and the
-  value it continues from. The parent is unchanged. The report does not join
-  the two yet. A launched continuation (`etude continue`) declares this
-  itself, from where its parent stood (`ETUDE_CONTINUES`).
+  value it continues from. A launched continuation (`etude continue`) records
+  where its parent stood (`ETUDE_CONTINUES`). The server's run Overview
+  links to the parent when that run's identity resolves in the same experiment.
 - **Reads are bucketed and keep extremes**: per bucket first, last, min, max,
   mean, count and a count of NaN or infinite values. A range with fewer points
   than buckets returns the points themselves.
@@ -58,13 +58,15 @@ Rules a caller can rely on:
   one to load, and each published checkpoint in `out/checkpoints/`,
   named for where its first clock stood (`updates-00001000/`); a checkpoint
   file copied from outside `out` is in `checkpoints/` with its record.
-  [Training](training.md#what-is-on-disk) shows the layout. Under the launcher
+  [Training](../training.md#what-is-on-disk) shows the layout. Under the launcher
   the same folder in the bucket also holds `attempts/ATTEMPT.json` and the
   pieces of the job's log it names, under `attempts/ATTEMPT.log/`.
   The allocation's `RunAttempt.writers` holds each tracking context's metadata,
   including its run and first-row cutoff. Several writers still use one attempt
   and one share of the machine's cost. `read(...).writers` gives the contexts
-  that wrote a run.
+  that wrote a run. The Etude Server projects a subset of these records from
+  attempt-scoped pushes. Its report reads JSON row tables and registered
+  evaluation objects as needed. See [the server protocol](server.md#actor-protocols).
   A run's id is unique within its experiment. Runs stored before this
   layout, in a flat `RUN/` folder with a `state.json` outcome, read the same.
   A custom storage can return `etude.storage.ObjectVersion(tag, modified)` values

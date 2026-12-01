@@ -51,11 +51,11 @@ _Version = tuple[int, int, int]  # inode, mtime_ns and size of one local file
 
 
 class _InTransit(ValueError):
-    """The view will accept a block once its objects reach storage."""
+    """The server will accept a block once its objects reach storage."""
 
 
 class _Refused(ValueError):
-    """The view will never accept this version of a file; a rewrite may be accepted."""
+    """The server refused this file version and may accept a rewrite."""
 
 
 class _Superseded(ValueError):
@@ -93,7 +93,7 @@ class EvidencePublisher:
         self.record: RunRecord | None = None
         # A file's version, or a block's index and objects; a block version is final.
         self._sent: dict[str, tuple[_Version, ...]] = {}
-        # Versions the view refused. Retrying them would hold back the run's outcome.
+        # Retrying versions the server has refused would hold back the run's outcome.
         self._refused: dict[str, tuple[_Version, ...]] = {}
         self._missing_root = False
         self._failed = False
@@ -128,7 +128,7 @@ class EvidencePublisher:
     def _send_block(self, key: str) -> None:
         """Send a sealed evaluation block's index with every object in its folder, in one request.
 
-        A sealed folder is never rewritten; the view checks its objects against the
+        A sealed folder is never rewritten; the server checks its objects against the
         index's own list and probes storage for them, so one still uploading is `_InTransit`.
         """
         if key in self._sent:
@@ -552,7 +552,7 @@ class AttemptPublisher:
             and not awaiting_delivery
             and not (sent.pending or failure or self._stopping())
         ):
-            # Without its outcome the view must not read the run as finished; the
+            # Without its outcome the server must not read the run as finished; the
             # observation still closes the console.
             self._observe(state, awaiting_delivery=sent.outcome_blocked)
         return sent.pending, failure

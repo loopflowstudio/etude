@@ -70,8 +70,9 @@ failure recovery requires.
   Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
   HTTP redirects. Pushed files are capped at 32 MiB and
   exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.
-  Evaluation tables and packs stay in the run's bucket (or local run directory
-  on a loopback server) and are recorded by exact key, byte length and SHA256
+  Evaluation tables and packs stay in the run's bucket or, when both the
+  server URL and bind address are loopback, the local run directory. They are
+  recorded by exact key, byte length and SHA256
   with the block's index; a block commits only after the server verifies each
   object is readable in storage (one uncached 1-byte range read). A run notes
   storage read failures until the latest attempt commits a block with objects or

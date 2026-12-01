@@ -176,12 +176,12 @@ Etude itself.
 Etude's three roles share the same workflow locally and in a team. The
 controller on your laptop or SSH host launches jobs. Workers on local or
 rented compute run jobs with the base install and push live observations.
-The shared server serves curves, consoles, checkpoints and reports from
-Postgres in the cloud or locally.
+The shared server serves curves, consoles, checkpoint metadata and reports
+from Postgres and registered evaluation tables.
 
 ```text
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
-$ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 5432:5432 postgres:17
+$ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
 
 # On the server host, install etude-sdk[server] (plus your project for custom report() panels)
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
@@ -218,20 +218,19 @@ environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` together wherever you run or
 launch experiments, injecting the secret from your secret store. For remote
-workers, set `ETUDE_SERVER_URL` to the reachable HTTPS origin. Setting
-`ETUDE_SERVER_URL` on the server host restricts accepted grants to that HTTPS
-or loopback HTTP origin. Each attempt receives a private signed token scoped to
-its run and attempt; job child processes never receive `ETUDE_SERVER_*`, and
-publishers refuse HTTP redirects. The UI has no login: put authentication or a
-private network in front of it beyond loopback.
+workers, set `ETUDE_SERVER_URL` to the reachable HTTPS origin. Set it on a shared
+server as well to restrict grants to that origin. Each attempt receives a private
+signed token scoped to its run and attempt. Job child processes never receive
+`ETUDE_SERVER_*`, and publishers refuse HTTP redirects. Protect the UI with an
+authentication proxy or private network when sharing it beyond loopback.
 
 With `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` set, every CLI run publishes
 and prints a `server:` link:
 
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
   grant in the parent process and stream state, curves and file metadata.
-  Evaluation uses files in the run directory with a loopback server, or
-  objects in the supplied bucket with a remote server.
+  Evaluation uses files in the run directory when the server URL and bind
+  address are both loopback. A remote server reads objects in the supplied bucket.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
   `etude queue`, `etude continue` and `etude status RUN` inherit the
   controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
@@ -256,7 +255,7 @@ that predate the server or were missed during an outage.
 | `/runs/ADDRESS?observe=1` | Current push/progress ages and the version of the run shown in the tab |
 | `/reports` | Experiment states and the reports built on this server |
 | `/reports/status` | The rows used to refresh the reports index |
-| `/healthz` | Process and database health check |
+| `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
 The side rail switches between Experiments and Reports and lists open

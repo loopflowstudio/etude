@@ -520,7 +520,7 @@ def report() -> Report:
         )
         secret = secrets.token_bytes()
         with _live_server(postgres, file, secret) as origin, ExitStack() as lifecycle:
-            lifecycle.callback(courier.close_views)
+            lifecycle.callback(courier.close_publishers)
             grant = ServerGrant(
                 origin=origin,
                 run=address,
@@ -542,7 +542,7 @@ def report() -> Report:
                     config=None,
                 ),
             ).place(session, "a")
-            courier.start_view("a", address)
+            courier.start_publication("a", address)
             files_url = f"{origin}/runs/{address}?tab=files"
             _wait_for(lambda: f"{first}/run.json" in file_queries)
             with psycopg.connect(postgres) as db:
@@ -808,7 +808,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
     monkeypatch.setattr(ServerStore, "accept_observation", receive)
     secret = secrets.token_bytes()
     with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
-        lifecycle.callback(courier.close_views)
+        lifecycle.callback(courier.close_publishers)
 
         def target(run: str, attempt: str, number: int = 1) -> ServerGrantTarget:
             return ServerGrantTarget(
@@ -833,7 +833,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
         (session / "courier-claim").touch()
         (session / "work").mkdir()
         target(address, "a").place(session, "a")
-        courier.start_view("a", address)
+        courier.start_publication("a", address)
         url = f"{origin}/runs/{address}"
         assert "Waiting for the run to appear" in _get(url + "?observe=1")
         journal.mkdir(parents=True)
@@ -967,7 +967,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
 
     monkeypatch.setattr(_ServerHandler, "do_POST", receive)
     with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
-        lifecycle.callback(courier.close_views)
+        lifecycle.callback(courier.close_publishers)
         storage_root = f"s3://journals/{prefix.rstrip('/')}"
         grant = ServerGrant(
             origin=origin,
@@ -1027,7 +1027,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
                 ).model_dump_json()
             )
         assert not refused.is_set()
-        courier.start_view("a", address)
+        courier.start_publication("a", address)
         url = origin + "/runs/" + address
         with ThreadPoolExecutor(max_workers=1) as pool:
             delivery = pool.submit(courier.carry_out, final=True)
@@ -1834,6 +1834,25 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
         assert _post(origin, grant.sign(secret.encode()), "run.json", run) == 403
         granted = grant.model_copy(update={"origin": configured})
         assert _post(origin, granted.sign(secret.encode()), "run.json", run) == 200
+
+
+def test_server_on_all_interfaces_refuses_a_signed_local_root(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = secrets.token_hex()
+    monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+    with _server(tmp_path, host="0.0.0.0") as origin:
+        grant = ServerGrant(
+            origin=origin,
+            run="lab/coin@0",
+            attempt="first",
+            exp=int(time.time()) + 60,
+            storage_root=tmp_path.resolve().as_uri(),
+        )
+        record = RunRecord(id=grant.run, experiment="lab", kind="training").model_dump_json()
+        assert _post(origin, grant.sign(secret.encode()), "run.json", record.encode()) == 403
+        bucket = grant.model_copy(update={"storage_root": "s3://test-runs/lab/coin@0"})
+        assert _post(origin, bucket.sign(secret.encode()), "run.json", record.encode()) == 200
 
 
 def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
