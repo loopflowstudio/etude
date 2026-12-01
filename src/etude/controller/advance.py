@@ -26,7 +26,7 @@ from etude.controller.experiment import ExperimentFile
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.pool import Terminated
-from etude.eval.records import digest, find_line_experiments
+from etude.eval.records import TournamentRun, digest, find_line_experiments
 from etude.eval.result import EvalResult
 from etude.eval.tournament import StoredRuns, played
 from etude.experiment import TrainingRuns, observe, read_tournament_lines
@@ -249,6 +249,7 @@ def advance(
     decisions: list[TournamentDecision] = []
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
     groups: dict[str, list[_PendingEvaluation]] = {}
+    to_record: list[tuple[TournamentDecision, TournamentRun]] = []
     for evaluation, recorded in zip(jobs, tournaments, strict=True):
         name = recorded.tournament.name
         environment = recorded.tournament.environment.identity
@@ -315,10 +316,7 @@ def advance(
                     for match in pending:
                         owners[match.key] = {name}
                 else:
-                    assert stored is not None
-                    done.recorded = stored.record_hold(
-                        evaluation.hold(state, policy_lines), directory=directory, source=source
-                    )
+                    to_record.append((done, evaluation.resolved(state, policy_lines)))
         decisions.append(done)
     for group in groups.values():
         members = [each.spec for each in group]
@@ -371,6 +369,9 @@ def advance(
             for decision in decisions:
                 if decision.launched:
                     decision.state = placed[decision.launched]
+    for decision, resolved in to_record:
+        assert stored is not None
+        decision.recorded = stored.record_tournament(resolved, directory=directory, source=source)
     for line, address in lines.values():
         print(line)
         if not quote and address is not None:

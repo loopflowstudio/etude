@@ -327,8 +327,8 @@ def eval_jobs(state):
     assert [note for note in archived.notes if note.startswith("A Curve panel")] == [
         "A Curve panel names seatings 'vs-0', 'vs-1' and 314 more, which no tournament declares.",
         "A Curve panel names seatings 'vs-0', 'typo-0' and 4 more, which no tournament declares.",
-        "A Curve panel names tournament 'standing', which no eval job or stored run declares.",
-        "A Curve panel names tag 'anchor', which no seating has.",
+        "A Curve panel names tournament 'standing', which no tournament declares.",
+        "A Curve panel names tag 'anchor', which no tournament declares.",
     ]
 
 

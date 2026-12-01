@@ -1209,6 +1209,6 @@ def test_policy_key_refuses_held_run_without_experiment(tmp_path: Path) -> None:
     )
     state = ExperimentState(experiment="league")
     with pytest.raises(EtudeError, match="checkpoint_names_no_experiment"):
-        job.hold(state, ())
+        job.resolved(state, ())
     with pytest.raises(EtudeError, match="checkpoint_names_no_experiment"):
         job.lower(state)

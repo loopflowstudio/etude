@@ -733,7 +733,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 11
+_PAGE_CACHE_VERSION = 12
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -2216,6 +2216,7 @@ def _selections(
         selections[OutsideTournaments()] = None
     selections.update(dict.fromkeys(Matches(tournament=t, tag=tag) for t, tag in tags))
     notes: list[str] = []
+    undeclared = "which no tournament declares."
     for panel in report.evals:
         if panel.matches is None:
             continue
@@ -2229,14 +2230,11 @@ def _selections(
                 unknown.append(name)
                 continue
             if chosen.tournament is not None and chosen.tournament not in tournaments:
-                notes.append(
-                    f"A {title} names tournament {chosen.tournament!r}, "
-                    "which no eval job or stored run declares."
-                )
+                notes.append(f"A {title} names tournament {chosen.tournament!r}, {undeclared}")
             if chosen.tag is not None and not any(
                 tag == chosen.tag and chosen.tournament in (None, t) for t, tag in tags
             ):
-                notes.append(f"A {title} names tag {chosen.tag!r}, which no seating has.")
+                notes.append(f"A {title} names tag {chosen.tag!r}, {undeclared}")
                 continue
             # A seating or tag named without a tournament covers every tournament holding it.
             if chosen.seating is not None or chosen.tag is not None:
@@ -2248,7 +2246,7 @@ def _selections(
                 if len(unknown) <= 2
                 else f"{', '.join(unknown[:2])} and {len(unknown) - 2} more"
             )
-            notes.append(f"A {title} names {noun} {shown}, which no tournament declares.")
+            notes.append(f"A {title} names {noun} {shown}, {undeclared}")
     # Union selections follow their components so result-aware resolution can use
     # the component cells. SQL unions rows before compare computes any statistic.
     selections.update(

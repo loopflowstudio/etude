@@ -17,7 +17,7 @@ from etude.call import Function
 from etude.carriage import put_back, restore_set
 from etude.controller.advance import advance
 from etude.controller.experiment import ExperimentFile, read_experiment
-from etude.errors import EtudeError, RetryRequested
+from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import block, pool
 from etude.eval.match import environment
 from etude.eval.pool import Terminated
@@ -100,6 +100,37 @@ def job(name: str, *, games: int = 1, workers: int | None = None) -> EvalJob:
         max_hours=0.1,
         max_usd=Decimal(1),
     )
+
+
+def test_a_later_lowering_error_leaves_shared_tournaments_unrecorded(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "source")
+    measured = MeasuredStorage(source)
+    working = tmp_path / "working"
+    first = tournament("first")
+    shared = first.model_copy(update={"name": "shared"})
+    later = tournament("later")
+    entrants = (Code(name="left"), Code(name="right"))
+
+    def local_play(match: Match) -> Tables:
+        return plain(match)
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        return [
+            EvalJob(tournament=first, enter=entrants, play=plain, repo=None),
+            EvalJob(tournament=shared, enter=entrants, play=plain, repo=None),
+            EvalJob(tournament=later, enter=entrants, play=local_play, repo=None),
+        ]
+
+    with pytest.raises(LauncherError, match="must be defined at the top of an importable module"):
+        advance(
+            ExperimentFile(name="grouped", eval=declare),
+            source=measured,
+            directory=working,
+        )
+
+    assert measured.uploads == 0
+    assert not source.keys("grouped/")
+    assert not working.exists()
 
 
 def group(*jobs: EvalJob) -> EvalGroup:

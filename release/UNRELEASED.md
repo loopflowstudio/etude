@@ -44,7 +44,8 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
 ```
 
 With one new checkpoint, `equal-time` takes the 12 matches shared by both
-tournaments. The same pass records `equal-updates` and prints this status line.
+tournaments. After submitting the launch, the same pass records
+`equal-updates` and prints this status line.
 
 ```text
 eval equal-updates: 0 new, 12 running, 0 failed, recorded

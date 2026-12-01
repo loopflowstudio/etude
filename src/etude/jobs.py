@@ -803,7 +803,7 @@ class EvalJob(Job):
             )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
-    def hold(self, state: ExperimentState, lines: Sequence[Line]) -> TournamentRun:
+    def resolved(self, state: ExperimentState, lines: Sequence[Line]) -> TournamentRun:
         """Resolve the tournament's checkpoint references and pairings for storage."""
         if state.experiment and any(not checkpoint.experiment for checkpoint in self.checkpoints):
             raise EtudeError(
@@ -828,20 +828,20 @@ class EvalJob(Job):
         lines: Sequence[Line] = (),
     ) -> Job:
         """Freeze selected matches and verified inputs once, before grouping."""
-        held = self.hold(state, lines)
+        resolved = self.resolved(state, lines)
         options = _options(self)
-        options["name"] = held.tournament.name
+        options["name"] = resolved.tournament.name
         game = self._game()
         repo = _repo(game, options)
         experiment = state.experiment or None
         selected = (
-            tuple(each.match for each in assemble([held]).schedule())
+            tuple(each.match for each in assemble([resolved]).schedule())
             if matches is None
             else tuple(matches)
         )
         given: dict[str, tuple[Input, ...]] = {}
         if self.checkpoint is not None:
-            ref = held.checkpoints[0]
+            ref = resolved.checkpoints[0]
             name = f"checkpoint-{digest(ref.key)[:16]}{PurePosixPath(checkpoint_file_name(ref.artifact.uri)).suffix}"
             given[ref.key] = (
                 checkpoint_inputs_for(self.checkpoint, name)
@@ -863,7 +863,7 @@ class EvalJob(Job):
                 inputs[item.name] = item
             files[key] = name
         spec = Evaluation(
-            tournament=held,
+            tournament=resolved,
             experiment=experiment,
             play=_locate_function(game, repo),
             batch=self.play_batch is not None,

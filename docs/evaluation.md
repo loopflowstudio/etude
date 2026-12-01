@@ -131,7 +131,8 @@ hours.
 
 - **Overlapping tournaments.** Tournaments in the same experiment and
   environment share matches. Etude records a tournament even when it
-  has nothing left to play and prints `recorded` on the pass that writes it.
+  has nothing left to play. The pass writes these schedules after submitting
+  launches or finishing local play and prints `recorded` for each new record.
   `--quote` leaves storage untouched.
 
 ## Config and seeds

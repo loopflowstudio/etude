@@ -542,10 +542,10 @@ class StoredRuns:
         self._by_environment[environment] = cached
         return cached
 
-    def record_hold(
+    def record_tournament(
         self, added: TournamentRun, *, directory: Path | str | None, source: Storage
     ) -> bool:
-        """Deliver a hold with no matches to play if it adds to the stored tournament."""
+        """Store a tournament's schedule without playing matches. Return whether it was written."""
         # Author config models become JSON values in stored holds. Name and compare
         # them in that form so the address also matches holds saved via launch config.
         added = TournamentRun.model_validate_json(added.model_dump_json())
