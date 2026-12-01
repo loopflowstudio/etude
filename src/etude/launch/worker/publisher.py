@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
@@ -44,6 +45,14 @@ from etude.records import RunOutcome, RunRecord, Tally
 
 class _InTransit(ValueError):
     """The view will accept an index once its objects reach storage."""
+
+
+class _Refused(ValueError):
+    """The view will never accept this version of a file; a rewrite may be accepted."""
+
+
+class _Superseded(ValueError):
+    """A newer attempt owns the run, so this attempt has nothing left to publish."""
 
 
 class _JobConsole:
@@ -107,6 +116,8 @@ class EvidencePublisher:
         self.target = target
         self.record: RunRecord | None = None
         self._sent: dict[str, tuple[int, int, int]] = {}
+        # Versions the view refused. Retrying them would hold back the run's outcome.
+        self._refused: dict[str, tuple[int, int, int]] = {}
         self._missing_root = False
         self._failed = False
 
@@ -154,6 +165,27 @@ class EvidencePublisher:
             version = (info.st_ino, info.st_mtime_ns, info.st_size)
             if self._sent.get(key) == version:
                 return
+            if self._refused.get(key) == version:
+                raise _Refused("refused earlier")
+            if not self._send_open(key, stream, info, root_outcome, is_object=is_object):
+                return
+        self._sent[key] = version
+
+    def _send_open(
+        self,
+        key: str,
+        stream: BinaryIO,
+        info: os.stat_result,
+        root_outcome: bytes | None,
+        *,
+        is_object: bool,
+    ) -> bool:
+        """Post the open file; False when this version is not the attempt's to send.
+
+        A refused version is remembered and reported once, then `_Refused` re-raised.
+        """
+        version = (info.st_ino, info.st_mtime_ns, info.st_size)
+        try:
             if is_object:
                 digest = sha256()
                 while piece := stream.read(1024 * 1024):
@@ -170,38 +202,39 @@ class EvidencePublisher:
                     object_.model_dump_json().encode(),
                     {"Content-Type": "application/json"},
                 )
-                self._sent[key] = version
-                return
-            if info.st_size > MAX_FILE_BYTES:
-                raise ValueError("training evidence exceeds hosted view limit")
-            body = stream.read(MAX_FILE_BYTES + 1)
-        if len(body) > MAX_FILE_BYTES:
-            raise ValueError("training evidence exceeds hosted view limit")
-        modified = datetime.fromtimestamp(info.st_mtime, UTC)
-        if key == "outcome.json":
-            if root_outcome is not None and body != root_outcome:
-                return  # The local outcome advanced after bucket delivery selected its blocks.
-            outcome = RunOutcome.model_validate_json(body)
-            progress = read_progress(self.journal)
-            # A restored root may still hold a previous attempt's outcome.
-            if outcome.writer is not None:
-                if all(writer.writer != outcome.writer for writer in progress.writers):
-                    return
-            elif progress.started_at is None or modified <= progress.started_at:
-                return
-        if key == "run.json":
-            self.record = RunRecord.model_validate_json(body)
-        self.post(
-            "/api/observations/file",
-            body,
-            {
-                "Content-Type": "application/octet-stream",
-                "X-Etude-Key": key,
-                "X-Etude-Sha256": sha256(body).hexdigest(),
-                "X-Etude-Modified-At": modified.isoformat(),
-            },
-        )
-        self._sent[key] = version
+                return True
+            body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
+            if info.st_size > MAX_FILE_BYTES or len(body) > MAX_FILE_BYTES:
+                raise _Refused("training evidence exceeds hosted view limit")
+            modified = datetime.fromtimestamp(info.st_mtime, UTC)
+            if key == "outcome.json":
+                if root_outcome is not None and body != root_outcome:
+                    return False  # The local outcome advanced after delivery selected its blocks.
+                outcome = RunOutcome.model_validate_json(body)
+                progress = read_progress(self.journal)
+                # A restored root may still hold a previous attempt's outcome.
+                if outcome.writer is not None:
+                    if all(writer.writer != outcome.writer for writer in progress.writers):
+                        return False
+                elif progress.started_at is None or modified <= progress.started_at:
+                    return False
+            if key == "run.json":
+                self.record = RunRecord.model_validate_json(body)
+            self.post(
+                "/api/observations/file",
+                body,
+                {
+                    "Content-Type": "application/octet-stream",
+                    "X-Etude-Key": key,
+                    "X-Etude-Sha256": sha256(body).hexdigest(),
+                    "X-Etude-Modified-At": modified.isoformat(),
+                },
+            )
+            return True
+        except _Refused as error:
+            self._refused[key] = version
+            print(f"hosted view: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
+            raise
 
     def post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
         # Even a peer that slowly drips bytes cannot hold up final delivery.
@@ -223,9 +256,11 @@ class EvidencePublisher:
                     code = response.read(128).decode("ascii", errors="replace")
                     if response.status == 409 and code == "view_block_objects_undelivered":
                         raise _InTransit(code)
+                    if response.status == 409 and code == "superseded_attempt":
+                        raise _Superseded(code)
                     if response.status in (409, 413, 422):
                         suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
-                        raise ValueError(
+                        raise _Refused(
                             f"hosted view refused observation (HTTP {response.status}{suffix})"
                         )
                     raise HTTPException(f"hosted view returned HTTP {response.status}")
@@ -254,6 +289,11 @@ class EvidencePublisher:
                 continue  # A training file may have folded into a wider block.
             except _InTransit:
                 pending = True
+            except _Superseded:
+                raise
+            except _Refused:
+                if key.endswith(("/block.json", ".parquet", "/blobs.zip")):
+                    pending = True  # An evaluation never closes without its scores.
             except ValueError as error:
                 # One refused record must not starve later sealed blocks.
                 failure = explain(error)
@@ -488,6 +528,9 @@ class AttemptPublisher:
                 # Reuse the closing allowance for every file and the final observation.
                 with limit_time(None if until is None else until - time.monotonic()):
                     pending, failure = self._publish(final)
+            except _Superseded:
+                print("hosted view: a newer attempt owns this run", file=sys.stderr, flush=True)
+                return
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
             self.evidence._diagnose(failure)
@@ -506,6 +549,8 @@ class AttemptPublisher:
         if not succeeded or awaiting_delivery:
             try:
                 self._observe(progress, awaiting_delivery=awaiting_delivery)
+            except _Superseded:
+                raise
             except ValueError as error:
                 failure = explain(error)
         delivery = self._delivery

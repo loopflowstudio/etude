@@ -1300,6 +1300,60 @@ def test_hosted_retry_closes_only_with_its_own_outcome(
         assert "<code>outcome.json</code>" in _get(url + "?tab=files")
 
 
+def test_a_run_with_refused_evidence_still_finishes(
+    postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = secrets.token_bytes()
+    run = "lab/coin@0"
+    session = tmp_path / "host/sessions/s"
+    journal = session / "attempts/a"
+    (journal / "outputs").mkdir(parents=True)
+    root = session.parent.parent / "track" / run
+    (root / "artifacts").mkdir(parents=True)
+    (root / "run.json").write_text('{"id":"lab/coin@0","experiment":"lab","kind":"training"}')
+    # The publisher refuses an oversized table; the view refuses an invalid environment.
+    with (root / "artifacts" / f"{'0' * 64}.json").open("wb") as table:
+        table.truncate(MAX_FILE_BYTES + 1)
+    (root / "environment.json").write_text("{}")
+    started = datetime.now(UTC) - timedelta(seconds=5)
+    (journal / "claim").write_text(started.isoformat())
+    (journal / "log").write_text("Job started\nLast words\n")
+    (root / "outcome.json").write_text(
+        RunOutcome(state="finished", counters=RunCounters()).model_dump_json()
+    )
+    (journal / "finished.json").write_text(
+        Finished(
+            finished_at=datetime.now(UTC),
+            outcome="succeeded",
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=0,
+            writers=(),
+        ).model_dump_json()
+    )
+    with _bucket_view(postgres, None, secret) as origin:
+        grant = ViewGrant(
+            origin=origin, run=run, attempt="a", attempt_number=1, exp=int(time.time()) + 60
+        )
+        ViewGrantTarget(
+            origin=origin,
+            token=grant.sign(secret),
+            context=ViewContext(
+                machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+        ).place(session, "a")
+        with publish_attempt(session, "a", run, threading.Event(), None):
+            pass
+        url = f"{origin}/runs/{run}"
+        assert '<span class="pill">finished</span>' in _get(url)
+        assert "Last words" in _get(url + "?tab=console")
+        files = _get(url + "?tab=files")
+        assert "<code>outcome.json</code>" in files and "artifacts/" not in files
+    err = capsys.readouterr().err
+    assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
+
+
 def test_evaluation_objects_share_one_client_across_run_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
