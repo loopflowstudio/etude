@@ -543,12 +543,15 @@ class StoredRuns:
         return cached
 
     def record_hold(
-        self, added: TournamentRun, *, run: str, directory: Path | str | None, source: Storage
+        self, added: TournamentRun, *, directory: Path | str | None, source: Storage
     ) -> bool:
         """Deliver a hold with no matches to play if it adds to the stored tournament."""
+        # Author config models become JSON values in stored holds. Name and compare
+        # them in that form so the address also matches holds saved via launch config.
+        added = TournamentRun.model_validate_json(added.model_dump_json())
         name = added.tournament.name
         held = self.tournaments.get(name, [])
-        local = run.removeprefix(self.experiment + "/")
+        local = f"{folder_name(name)}-{digest(_resumed(added))[:12]}"
         ended = self._run_ends.get(local)
         if ended:
             return False
@@ -559,7 +562,7 @@ class StoredRuns:
         with _open_evaluation(
             added,
             experiment=self.experiment,
-            run=run,
+            run=f"{self.experiment}/{local}",
             matches=(),
             directory=directory,
             storages=[source],

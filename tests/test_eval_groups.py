@@ -11,6 +11,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from pydantic import BaseModel
 
 from etude.call import Function
 from etude.carriage import put_back, restore_set
@@ -50,6 +51,37 @@ def plain(match: Match) -> Tables:
 
 def fail_shared_match(match: Match) -> Tables:
     raise ValueError("shared match failed")
+
+
+class SharedRules(BaseModel):
+    stake: Decimal = Decimal("1.25")
+
+
+def test_a_shared_hold_keeps_its_stored_address_without_a_launch_job(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "source")
+    first = RoundRobin[SharedRules](
+        name="first", environment=environment("shared"), config=SharedRules(), games=1
+    )
+    second = first.model_copy(update={"name": "second"})
+    entrants = (Code(name="left"), Code(name="right"))
+
+    def local_play(match: Match) -> Tables:
+        return plain(match)
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        return [
+            EvalJob(tournament=first, enter=entrants, play=plain, repo=None),
+            EvalJob(tournament=second, enter=entrants, play=local_play, repo=None),
+        ]
+
+    result = advance(
+        ExperimentFile(name="grouped", eval=declare), source=source, directory=source.root
+    )
+    owner, shared = result.tournaments
+    assert owner.played == 1 and shared.recorded and shared.played == 0
+    assert [key for key in source.keys("grouped/second-") if key.endswith("/tournament.json")] == [
+        "grouped/second-7afdfdd858ac/tournament.json",
+    ]
 
 
 def tournament(name: str, *, games: int = 1) -> RoundRobin:

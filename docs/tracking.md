@@ -155,8 +155,9 @@ appears when a curve has a reference against its selected opponent. Top-of-page
 notes cover unplaced outside checkpoints drawn as anchors, drawn values played
 in more than one environment (each shown from the environment whose latest
 match is newest), and panel `Matches` with unknown tournament, tag or seating
-names. Any seating declared by a tournament in `eval_jobs(state)` or recorded in
-storage counts as known even before checkpoints exist or matches are scheduled.
+names. Seatings and their tags are known as soon as a tournament declares them
+in `eval_jobs(state)` or in storage. The Matches control offers those tags even
+before matches are scheduled.
 Undeclared seating names in one panel join into a single note (for example,
 `A Curve panel names seatings 'vs-typo', 'vs-b' and 3 more, which no tournament declares.`).
 

@@ -84,7 +84,7 @@ from etude.eval.run import (
     _terminable,
     play_together,
 )
-from etude.eval.tournament import _open_play, _resumed
+from etude.eval.tournament import _open_play
 from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type, game_config
 from etude.experiment_file import git_checkout
 from etude.identity import SAFE_NAME, run_address, stored_owner
@@ -552,12 +552,7 @@ class Evaluation(Record):
             raise EtudeError("evaluation_names_no_experiment", 422)
         if self.run:
             return run_address(self.run, self.experiment)
-        # A matchless hold can add to its tournament without adding any matches.
-        identity = digest(
-            sorted(match.key for match in self.matches)
-            if self.matches
-            else _resumed(self.tournament)
-        )
+        identity = digest(sorted(match.key for match in self.matches))
         return f"{self.experiment}/{folder_name(self.definition.name)}-{identity[:12]}"
 
     def relocate(self, files: Mapping[str, str]) -> Evaluation:
@@ -808,6 +803,21 @@ class EvalJob(Job):
             )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
+    def hold(self, state: ExperimentState, lines: Sequence[Line]) -> TournamentRun:
+        """Resolve the tournament's checkpoint references and pairings for storage."""
+        if state.experiment and any(not checkpoint.experiment for checkpoint in self.checkpoints):
+            raise EtudeError(
+                "checkpoint_names_no_experiment",
+                422,
+                detail="Use checkpoints from a named experiment",
+                fix='state.run("base@0").checkpoints',
+            )
+        recorded = self.recorded(state.experiment)
+        experiment = state.experiment or None
+        bound = recorded.bind(lines, experiment=experiment) if experiment is not None else recorded
+        resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
+        return bound.model_copy(update={"seated": resolved.seated})
+
     def plain(self) -> Job:
         return self.lower(ExperimentState(experiment=self.experiment or ""))
 
@@ -818,27 +828,20 @@ class EvalJob(Job):
         lines: Sequence[Line] = (),
     ) -> Job:
         """Freeze selected matches and verified inputs once, before grouping."""
-        if state.experiment and any(not checkpoint.experiment for checkpoint in self.checkpoints):
-            raise EtudeError(
-                "checkpoint_names_no_experiment",
-                422,
-                detail="Use checkpoints from a named experiment",
-                fix='state.run("base@0").checkpoints',
-            )
+        held = self.hold(state, lines)
         options = _options(self)
-        recorded = self.recorded(state.experiment)
-        options["name"] = recorded.tournament.name
+        options["name"] = held.tournament.name
         game = self._game()
         repo = _repo(game, options)
         experiment = state.experiment or None
-        bound = recorded.bind(lines, experiment=experiment) if experiment is not None else recorded
-        resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
         selected = (
-            tuple(each.match for each in resolved.schedule()) if matches is None else tuple(matches)
+            tuple(each.match for each in assemble([held]).schedule())
+            if matches is None
+            else tuple(matches)
         )
         given: dict[str, tuple[Input, ...]] = {}
         if self.checkpoint is not None:
-            ref = recorded.checkpoints[0]
+            ref = held.checkpoints[0]
             name = f"checkpoint-{digest(ref.key)[:16]}{PurePosixPath(checkpoint_file_name(ref.artifact.uri)).suffix}"
             given[ref.key] = (
                 checkpoint_inputs_for(self.checkpoint, name)
@@ -860,7 +863,7 @@ class EvalJob(Job):
                 inputs[item.name] = item
             files[key] = name
         spec = Evaluation(
-            tournament=bound.model_copy(update={"seated": resolved.seated}),
+            tournament=held,
             experiment=experiment,
             play=_locate_function(game, repo),
             batch=self.play_batch is not None,

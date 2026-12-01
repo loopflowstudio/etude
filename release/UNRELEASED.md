@@ -10,17 +10,31 @@ from decimal import Decimal
 import etude
 
 
+def against_control(name: str) -> etude.Benchmark:
+    return etude.Benchmark(
+        name=name,
+        environment=etude.environment(play),
+        seatings=(
+            etude.Seating(
+                name="vs-control",
+                players=(etude.CheckpointSlot(), etude.Code(name="control")),
+                games=12,
+            ),
+        ),
+    )
+
+
 def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
     return (
         etude.EvalJob(
-            tournament=EQUAL_TIME,
+            tournament=against_control("equal-time"),
             play=play,
             checkpoints=state.checkpoints,
             max_hours=0.5,
             max_usd=Decimal("9.00"),
         ),
         etude.EvalJob(
-            tournament=CONTROL,
+            tournament=against_control("equal-updates"),
             play=play,
             checkpoints=state.checkpoints,
             max_hours=0.5,
@@ -29,13 +43,16 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
     )
 ```
 
-- **100%-overlapped tournaments are recorded.** When every match a tournament
-  schedules is already delivered, failed or claimed elsewhere,
-  Etude records its tournament definition and schedule without launching a
-  worker and appends `, recorded` to its status. Archived reports without
-  `eval_jobs` include its schedule, shared results, and failures. Stopped
-  allocations leave unplayed matches in the schedule and keep their
-  `--retry-failed` guidance. The schedule is available in `statsdb` and `scores()`.
+With one new checkpoint, `equal-time` takes the 12 matches shared by both
+tournaments. The same pass records `equal-updates` and prints this status line.
+
+```text
+eval equal-updates: 0 new, 12 running, 0 failed, recorded
+```
+
+- **Overlapping tournaments are recorded.** Archived reports include the
+  tournament schedule, shared results and failures. Stopped allocations leave
+  unplayed matches in the schedule and keep their `--retry-failed` guidance.
 - **Pooled multi-opponent seated points (value change).** A seated `Curve` point
   meeting more than one opponent now pools its matches against those opponents
   in the newest environment that has them, for both `value` and a 95%
@@ -45,9 +62,9 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
   with no interval. Points with unequal games per opponent report the
   match-pooled value, and a point whose matches span environments keeps only
   the newest environment's.
-- **Declared seating notes.** Report panels recognize any seating declared by a
-  tournament in `eval_jobs(state)` or recorded in storage even before matches or
-  gaps exist, eliminating false missing-seating notes on fresh reports.
+- **Declared seatings and tags.** Report panels recognize seatings and tags from
+  `eval_jobs(state)` or storage before matches or gaps exist. The Matches control
+  offers declared tags immediately.
   Undeclared seating names in a panel are joined into one note per panel. See
   [Reports](../docs/tracking.md#reports).
 

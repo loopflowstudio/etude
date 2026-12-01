@@ -285,7 +285,7 @@ def advance(
                 if match.key not in failed_matches or match.key in retryable
             ]
         # Only a live owner can still deliver its own hold.
-        matchless = (
+        records_here = (
             not quote
             and not pending
             and bool(found.delivered or found.failed or new_matches)
@@ -296,7 +296,7 @@ def advance(
                 )
             )
         )
-        if pending or matchless:
+        if pending or records_here:
             function = experiment.eval
             assert function is not None
             with (
@@ -304,21 +304,21 @@ def advance(
                 if experiment.file is not None
                 else nullcontext()
             ):
-                executable = evaluation.lower(state, pending, policy_lines)
-                if pending and target is not None:
-                    require_checkout(executable, function)
-            spec = evaluation_group(executable).evaluations[0]
-            if pending:
-                groups.setdefault(_group_key(executable, spec), []).append(
-                    _PendingEvaluation(job=executable, spec=spec, decision=done)
-                )
-                for match in pending:
-                    owners[match.key] = {name}
-            else:
-                assert stored is not None
-                done.recorded = stored.record_hold(
-                    spec.tournament, run=spec.address, directory=directory, source=source
-                )
+                if pending:
+                    executable = evaluation.lower(state, pending, policy_lines)
+                    if target is not None:
+                        require_checkout(executable, function)
+                    (spec,) = evaluation_group(executable).evaluations
+                    groups.setdefault(_group_key(executable, spec), []).append(
+                        _PendingEvaluation(job=executable, spec=spec, decision=done)
+                    )
+                    for match in pending:
+                        owners[match.key] = {name}
+                else:
+                    assert stored is not None
+                    done.recorded = stored.record_hold(
+                        evaluation.hold(state, policy_lines), directory=directory, source=source
+                    )
         decisions.append(done)
     for group in groups.values():
         members = [each.spec for each in group]

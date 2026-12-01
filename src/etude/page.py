@@ -733,7 +733,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 10
+_PAGE_CACHE_VERSION = 11
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -2197,13 +2197,17 @@ def _selections(
     """Each tournament, the matches outside one, each tag and each seating a panel names;
     and what is amiss."""
     tournaments = dict.fromkeys(each.name for each in held)
-    tags = sorted({(each.name, tag) for each in held for c in each.schedule for tag in c.tags})
-    seatings = {
-        (tournament, seating.name)
+    declared_seatings = [
+        (each.name, seating)
         for each in held
         if isinstance(each.tournament.definition, Benchmark)
         for seating in each.tournament.definition.seatings
-        for tournament in (each.name, None)
+    ]
+    tags = sorted({(name, tag) for name, seating in declared_seatings for tag in seating.tags})
+    seatings = {
+        (tournament, seating.name)
+        for name, seating in declared_seatings
+        for tournament in (name, None)
     }
     selections: dict[Selection, None] = dict.fromkeys(
         Matches(tournament=name) for name in tournaments

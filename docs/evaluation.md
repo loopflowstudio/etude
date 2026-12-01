@@ -129,18 +129,10 @@ and reports keep the original tournament and match identifiers. A group's
 any job omits it); the scheduler adds the machine's setup window on top of the
 hours.
 
-- **Overlapping tournaments.** Matches are reused across an experiment's
-  tournaments in the same environment. When every match a tournament schedules is
-  already delivered, failed or claimed elsewhere, Etude records the tournament
-  definition and schedule without launching a worker. Its status includes
-  `, recorded` on the pass that writes the record. Archived reports built without
-  `eval_jobs` show the tournament and any shared failures. The schedule
-  also remains available in `statsdb` and `scores()`. A tournament with its own
-  worker already queued or running gets its record from that worker. If the
-  spending limit refuses the claims or the allocation stops before play, the
-  report shows the schedule with matches left to play. The status still shows
-  `--retry-failed` guidance for stopped allocations. Repeat passes reuse the
-  record, and `--quote` leaves storage untouched.
+- **Overlapping tournaments.** Tournaments in the same experiment and
+  environment share matches. Etude records a tournament even when it
+  has nothing left to play and prints `recorded` on the pass that writes it.
+  `--quote` leaves storage untouched.
 
 ## Config and seeds
 

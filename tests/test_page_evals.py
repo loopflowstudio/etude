@@ -288,6 +288,7 @@ def report():
         Curve(matches=declared),
         Curve(matches=(declared[0], *typos)),
         Curve(matches=Matches(tournament="standing")),
+        Curve(matches=Matches(tag="anchor")),
     ))
 """
     jobs = """
@@ -301,7 +302,9 @@ def eval_jobs(state):
         name="standing",
         environment=environment("duel"),
         seatings=tuple(
-            Seating(name=name, players=(CheckpointSlot(), Code(name=name)), games=1)
+            Seating(
+                name=name, players=(CheckpointSlot(), Code(name=name)), games=1, tags=("anchor",)
+            )
             for name in NAMES
         ),
     )
@@ -314,6 +317,10 @@ def eval_jobs(state):
         "A Curve panel names seatings 'typo-0', 'typo-1' and 3 more, which no tournament declares.",
     ]
     assert page.panel_selections[0].selection is not None
+    assert Matches(tournament="standing", tag="anchor") in page.selections
+    assert page.panel_selections[3] == PanelSelection(
+        selection=page.selections.index(Matches(tag="anchor"))
+    )
 
     file.write_text(report)
     archived = build(runs, file)
@@ -321,6 +328,7 @@ def eval_jobs(state):
         "A Curve panel names seatings 'vs-0', 'vs-1' and 314 more, which no tournament declares.",
         "A Curve panel names seatings 'vs-0', 'typo-0' and 4 more, which no tournament declares.",
         "A Curve panel names tournament 'standing', which no eval job or stored run declares.",
+        "A Curve panel names tag 'anchor', which no seating has.",
     ]
 
 
