@@ -177,7 +177,11 @@ def test_a_shared_schedule_is_recorded_without_a_second_worker(
     if case in {"first_queued", "second_queued"}:
         (waiting_owner,) = [each for each in result.tournaments if each.tournament == owner]
         assert waiting_owner.running == 1 and not waiting_owner.recorded
-    assert f"eval {shared}: recorded, nothing to play" in capsys.readouterr().out
+    status = {
+        "delivered": "nothing to play",
+        "failed": "0 new, 0 running, 1 failed",
+    }.get(case, "0 new, 1 running, 0 failed")
+    assert f"eval {shared}: {status}, recorded" in capsys.readouterr().out.splitlines()
     members = {key.split("/")[1] for key in measured.uploaded if key.endswith("tournament.json")}
     assert len(members) == (2 if case == "local" else 1)
     (shared_run,) = [name for name in members if name.startswith(f"{shared}-")]
@@ -303,6 +307,57 @@ def report() -> Report:
         assert not any("Partial results" in note for note in included.notes)
     if launch:
         backend.store.close()
+
+
+def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend = bench(tmp_path / "home")
+    backend.scheduler.add_pool(Pool(name="waiting"))
+    monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
+    monkeypatch.setattr(client, "standing", backend.scheduler.standing)
+    first = job("first", workers=1)
+    assert first.tournament is not None
+    second = first.model_copy(
+        update={"tournament": first.tournament.model_copy(update={"name": "second"})}
+    )
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        return [first, second]
+
+    definition = ExperimentFile(name="grouped", eval=declare)
+    root = tmp_path / "source"
+    source = DirectoryStorage(root)
+    target = ConfiguredTarget(pool="waiting")
+    initial = advance(definition, source=source, directory=root, target=target, queued=True)
+    (allocation,) = initial.submitted
+    assert initial.tournaments[1].recorded
+    backend.scheduler.cancel(allocation)
+    capsys.readouterr()
+
+    measured = MeasuredStorage(source)
+    working = tmp_path / "working"
+    stopped = advance(definition, source=measured, directory=working, target=target, queued=True)
+    assert not stopped.submitted
+    assert [each.tournament for each in stopped.tournaments if each.recorded] == ["first"]
+    assert measured.uploads == 4
+    retry = f"; failed runs {allocation} (--retry-failed retries them)"
+    assert f"eval first: 1 new, 0 running, 0 failed, recorded{retry}" in (
+        capsys.readouterr().out.splitlines()
+    )
+    with statsdb("grouped", root) as db:
+        assert db.sql("select tournament from schedule order by tournament").fetchall() == [
+            ("first",),
+            ("second",),
+        ]
+        assert db.sql("select * from matches").fetchall() == []
+
+    measured = MeasuredStorage(source)
+    repeated = advance(definition, source=measured, directory=working, target=target, queued=True)
+    assert not repeated.submitted and all(not each.recorded for each in repeated.tournaments)
+    assert measured.uploads == 0
+    assert f"eval first: 1 new, 0 running, 0 failed{retry}" in capsys.readouterr().out.splitlines()
+    backend.store.close()
 
 
 def test_a_pass_groups_by_worker_override_and_keeps_group_limits(

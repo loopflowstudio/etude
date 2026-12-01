@@ -550,10 +550,10 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     with counts.record():
         assert main(args) == 1
     first_counts = counts.snapshot()
-    assert measured.listings == 1 and measured.requests == 0
+    assert (measured.listings, measured.requests, measured.uploads) == (2, 0, 4)
     first = capsys.readouterr()
     assert "two/fine@0  new, queued" in first.out
-    assert f"failed runs {held.id} (--retry-failed" in first.out
+    assert f"eval held: 1 new, 0 running, 0 failed, recorded; failed runs {held.id}" in first.out
     assert "eval free:" in first.out and ", queued two/evals-" in first.out
     assert "launched_pass_failed" in first.err
     assert len(b.scheduler.runs(done=True)) == 3
@@ -561,7 +561,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     with counts.record():
         assert main(args) == 1
     second_counts = counts.snapshot()
-    assert measured.listings == 1 and measured.requests == 0
+    assert (measured.listings, measured.requests, measured.uploads) == (1, 3, 4)
     second = capsys.readouterr()
     assert "two/fine@0  queued" in second.out
     assert re.search(r"eval free: 0 new, [1-9]\d* running", second.out)

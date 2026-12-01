@@ -284,11 +284,10 @@ def advance(
                 for match in pending
                 if match.key not in failed_matches or match.key in retryable
             ]
-        # A stopped allocation leaves matches to retry. A live owner will deliver its record.
+        # Only a live owner can still deliver its own hold.
         matchless = (
             not quote
             and not pending
-            and not done.stopped
             and bool(found.delivered or found.failed or new_matches)
             and all(
                 name not in owners.get(match.key, ())
@@ -423,13 +422,11 @@ def _play_here(
 
 
 def _show_tournament(done: TournamentDecision) -> None:
-    if done.recorded:
-        print(f"eval {done.tournament}: recorded, nothing to play")
-        return
-    if not (done.new or done.running or done.failed):
-        print(f"eval {done.tournament}: nothing to play")
-        return
-    line = f"eval {done.tournament}: {done.new} new, {done.running} running, {done.failed} failed"
+    line = f"eval {done.tournament}: "
+    if done.new or done.running or done.failed:
+        line += f"{done.new} new, {done.running} running, {done.failed} failed"
+    else:
+        line += "nothing to play"
     if done.launched:
         line += f", {done.state} {done.launched}"
     elif done.played:
@@ -438,6 +435,8 @@ def _show_tournament(done: TournamentDecision) -> None:
         line += f", {done.state}"
         if done.reason:
             line += f": {done.reason}"
+    if done.recorded:
+        line += ", recorded"
     if done.stopped:
         line += f"; failed runs {', '.join(done.stopped)} (--retry-failed retries them)"
     print(line, flush=True)

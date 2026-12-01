@@ -114,7 +114,7 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
 
 ```text
 eval equal-time: 12 new, 0 running, 0 failed, queued trial/evals-a1b2c3d4e5f6
-eval equal-updates: recorded, nothing to play
+eval equal-updates: 0 new, 12 running, 0 failed, recorded
 eval control: 8 new, 0 running, 0 failed, queued trial/evals-a1b2c3d4e5f6
 ```
 
@@ -132,14 +132,15 @@ hours.
 - **Overlapping tournaments.** Matches are reused across an experiment's
   tournaments in the same environment. When every match a tournament schedules is
   already delivered, failed or claimed elsewhere, Etude records the tournament
-  definition and schedule without launching a worker
-  (`eval equal-updates: recorded, nothing to play`). Archived reports built
-  without `eval_jobs` show the tournament and any shared failures. The schedule
+  definition and schedule without launching a worker. Its status includes
+  `, recorded` on the pass that writes the record. Archived reports built without
+  `eval_jobs` show the tournament and any shared failures. The schedule
   also remains available in `statsdb` and `scores()`. A tournament with its own
   worker already queued or running gets its record from that worker. If the
-  spending limit refuses the claims, the report shows the schedule with matches
-  left to play. Repeat passes reuse the record, and `--quote` leaves storage
-  untouched.
+  spending limit refuses the claims or the allocation stops before play, the
+  report shows the schedule with matches left to play. The status still shows
+  `--retry-failed` guidance for stopped allocations. Repeat passes reuse the
+  record, and `--quote` leaves storage untouched.
 
 ## Config and seeds
 
