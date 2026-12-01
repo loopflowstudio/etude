@@ -135,9 +135,11 @@ hours.
   definition and schedule without launching a worker
   (`eval equal-updates: recorded, nothing to play`). Archived reports built
   without `eval_jobs` show the tournament and any shared failures. The schedule
-  also remains available in `statsdb` and `scores()`. If the spending limit
-  refuses the claims, the report shows the schedule with matches left to play.
-  Repeat passes reuse the record, and `--quote` leaves storage untouched.
+  also remains available in `statsdb` and `scores()`. A tournament with its own
+  worker already queued or running gets its record from that worker. If the
+  spending limit refuses the claims, the report shows the schedule with matches
+  left to play. Repeat passes reuse the record, and `--quote` leaves storage
+  untouched.
 
 ## Config and seeds
 

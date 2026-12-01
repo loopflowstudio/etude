@@ -154,11 +154,10 @@ against that checkpoint can supply an anchor line. The `Anchor lines` control
 appears when a curve has a reference against its selected opponent. Top-of-page
 notes cover unplaced outside checkpoints drawn as anchors, drawn values played
 in more than one environment (each shown from the environment whose latest
-match is newest), and panel `Matches` referencing a tournament, tag or seating
-that nothing declares. Any seating declared by a tournament in `eval_jobs(state)` or recorded in
-storage counts as known even before checkpoints exist or matches are scheduled,
-so a fresh report emits no missing-seating note for it; undeclared seating names
-in one panel join into a single note (for example,
+match is newest), and panel `Matches` with unknown tournament, tag or seating
+names. Any seating declared by a tournament in `eval_jobs(state)` or recorded in
+storage counts as known even before checkpoints exist or matches are scheduled.
+Undeclared seating names in one panel join into a single note (for example,
 `A Curve panel names seatings 'vs-typo', 'vs-b' and 3 more, which no tournament declares.`).
 
 Use `perf` and `ml` to choose metric panels for your own learning system.
