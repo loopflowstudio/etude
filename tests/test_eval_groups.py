@@ -4,7 +4,7 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from decimal import Decimal
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from etude.call import Function
 from etude.carriage import put_back, restore_set
-from etude.controller.advance import advance
+from etude.controller.advance import Pass, advance
 from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import block, pool
@@ -49,7 +49,7 @@ from etude.train.read import read_all
 from etude.view_link import advertise
 from tests.eval.arithmetic import checkpoint
 from tests.launch.counting import Counting, job_text
-from tests.launch.fake import bench
+from tests.launch.fake import Bench, bench
 from tests.run.storage import MeasuredStorage
 from tests.test_jobs import checkout
 from tests.train.tracking import open_run
@@ -144,27 +144,12 @@ def test_a_later_lowering_error_leaves_shared_tournaments_unrecorded(tmp_path: P
 
 
 def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    shared_source: DirectoryStorage,
+    waiting_pool: Bench,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
-    backend = bench(tmp_path / "home")
-    backend.scheduler.add_pool(Pool(name="waiting"))
-    monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
-    monkeypatch.setattr(client, "standing", backend.scheduler.standing)
-    first = tournament("first")
-
-    def declare(state: ExperimentState) -> list[EvalJob]:
-        owner = EvalJob(
-            tournament=first,
-            enter=(Code(name="left"), Code(name="right")),
-            play=plain,
-            repo=None,
-            max_hours=0.1,
-            max_usd=Decimal(1),
-        )
-        shared = first.model_copy(update={"name": "shared"})
-        return [owner, owner.model_copy(update={"name": shared.name, "tournament": shared})]
 
     def fail_record(
         self: StoredRuns, added: TournamentRun, *, directory: Path | str | None, source: Storage
@@ -172,24 +157,20 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
         raise OSError("tournament storage unavailable")
 
     monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
-    source = DirectoryStorage(tmp_path / "source")
-    try:
-        with advertise("http://127.0.0.1:8765"):
-            with pytest.raises(OSError, match="tournament storage unavailable"):
-                advance(
-                    ExperimentFile(name="grouped", eval=declare),
-                    source=source,
-                    target=ConfiguredTarget(pool="waiting"),
-                    queued=True,
-                )
-        (allocation,) = backend.scheduler.runs()
-        assert capsys.readouterr().out.splitlines()[1:] == [
-            f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
-            "eval shared: 0 new, 1 running, 0 failed",
-            f"view: http://127.0.0.1:8765/runs/{allocation.id}",
-        ]
-    finally:
-        backend.store.close()
+    with advertise("http://127.0.0.1:8765"):
+        with pytest.raises(OSError, match="tournament storage unavailable"):
+            advance(
+                _shared_experiment(("first", "shared")),
+                source=shared_source,
+                target=ConfiguredTarget(pool="waiting"),
+                queued=True,
+            )
+    (allocation,) = waiting_pool.scheduler.runs()
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
+        "eval shared: 0 new, 1 running, 0 failed",
+        f"view: http://127.0.0.1:8765/runs/{allocation.id}",
+    ]
 
 
 def group(*jobs: EvalJob) -> EvalGroup:
@@ -204,43 +185,54 @@ def group(*jobs: EvalJob) -> EvalGroup:
     )
 
 
-@pytest.mark.parametrize(
-    "case", ["local", "delivered", "failed", "queued", "first_queued", "second_queued", "refused"]
-)
-def test_a_shared_schedule_is_recorded_without_a_second_worker(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    case: str,
-) -> None:
+@pytest.fixture
+def shared_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DirectoryStorage:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     root = tmp_path / "source"
-    source = DirectoryStorage(root)
     with open_run(experiment="grouped", run="train@0", directory=root, clocks=["updates"]) as train:
         weights = train.out / "weights.txt"
         weights.write_text("3")
         train.checkpoint(weights, updates=1)
+    return DirectoryStorage(root)
 
-    world = environment("shared")
+
+@pytest.fixture
+def waiting_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Bench]:
+    backend = bench(tmp_path / "home")
+    backend.scheduler.add_pool(Pool(name="waiting"))
+
+    def standing(experiment: str | None = None, *, local: bool = False) -> tuple[Standing, ...]:
+        return () if local else backend.scheduler.standing(experiment)
+
+    monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
+    monkeypatch.setattr(client, "standing", standing)
+    try:
+        yield backend
+    finally:
+        backend.store.close()
+
+
+def _shared_benchmark(name: str, *, alias: bool = False) -> Benchmark:
     seating = Seating[Config](
         name="vs control", players=(CheckpointSlot(), Code(name="control")), config={}, games=1
     )
-    added_later = case in {"delivered", "failed", "first_queued", "second_queued"}
-    launch = case in {"queued", "first_queued", "second_queued", "refused"}
-    owner, shared = ("second", "first") if case == "second_queued" else ("first", "second")
-    names = [owner] if added_later else ["first", "second"]
-    second_seatings: tuple[Seating[Config], ...] = (seating,)
+    seatings = (
+        (seating, seating.model_copy(update={"name": "same control, new seating"}))
+        if alias
+        else (seating,)
+    )
+    return Benchmark(name=name, environment=environment("shared"), seatings=seatings)
 
+
+def _shared_experiment(
+    names: Sequence[str] = ("first", "second"), *, failed: bool = False, alias: bool = False
+) -> ExperimentFile:
     def declare(state: ExperimentState) -> list[EvalJob]:
         return [
             EvalJob(
-                tournament=Benchmark(
-                    name=name,
-                    environment=world,
-                    seatings=(seating,) if name == "first" else second_seatings,
-                ),
+                tournament=_shared_benchmark(name, alias=alias and name == "second"),
                 checkpoints=state.runs[0].checkpoints,
-                play=fail_shared_match if case == "failed" else plain,
+                play=fail_shared_match if failed else plain,
                 workers=1,
                 repo=None,
                 max_hours=0.1,
@@ -249,63 +241,26 @@ def test_a_shared_schedule_is_recorded_without_a_second_worker(
             for name in names
         ]
 
-    definition = ExperimentFile(name="grouped", eval=declare)
-    target = None
-    if launch:
-        backend = bench(tmp_path / "home")
-        backend.scheduler.add_pool(Pool(name="waiting"))
+    return ExperimentFile(name="grouped", eval=declare)
 
-        def standing(experiment: str | None = None, *, local: bool = False) -> tuple[Standing, ...]:
-            return () if local else backend.scheduler.standing(experiment)
 
-        monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
-        monkeypatch.setattr(client, "standing", standing)
-        target = ConfiguredTarget(pool="waiting")
-        if case == "refused":
-            backend.scheduler.set_limit("grouped", Decimal("0.5"))
-            target = ConfiguredTarget(pool="waiting", rent="l4")
-    if case == "failed":
-        with pytest.raises(EtudeError, match="match_failed"):
-            advance(definition, source=source, directory=root)
-    elif added_later:
-        (previous,) = advance(
-            definition, source=source, directory=root, target=target, queued=True
-        ).tournaments
-        if case == "delivered":
-            assert previous.played == 1
-        else:
-            assert previous.state == "queued"
-    if added_later:
-        names[:] = ["first", "second"]
-    if added_later or case == "refused":
-        quote = MeasuredStorage(source)
-        result = advance(
-            definition, source=quote, directory=tmp_path / "quote", target=target, quote=True
-        )
-        assert all(not each.recorded for each in result.tournaments)
-        assert quote.uploads == 0
-        assert not (tmp_path / "quote").exists()
+def _assert_quote_preserves_storage(
+    definition: ExperimentFile, source: DirectoryStorage, target: ConfiguredTarget | None = None
+) -> None:
+    quote = MeasuredStorage(source)
+    directory = source.root.parent / "quote"
+    result = advance(definition, source=quote, directory=directory, target=target, quote=True)
+    assert all(not each.recorded for each in result.tournaments)
+    assert quote.uploads == 0 and not directory.exists()
 
-    measured = MeasuredStorage(source)
-    result = advance(
-        definition, source=measured, directory=tmp_path / "working", target=target, queued=True
-    )
-    shared_decision = next(each for each in result.tournaments if each.tournament == shared)
-    assert (
-        shared_decision.recorded
-        and shared_decision.launched is None
-        and shared_decision.played == 0
-    )
-    if case in {"first_queued", "second_queued"}:
-        (waiting_owner,) = [each for each in result.tournaments if each.tournament == owner]
-        assert waiting_owner.running == 1 and not waiting_owner.recorded
-    status = {
-        "delivered": "nothing to play",
-        "failed": "0 new, 0 running, 1 failed",
-    }.get(case, "0 new, 1 running, 0 failed")
-    assert f"eval {shared}: {status}, recorded" in capsys.readouterr().out.splitlines()
+
+def _assert_shared_record(
+    result: Pass, measured: MeasuredStorage, shared: str, *, records: int
+) -> str:
+    (decision,) = [each for each in result.tournaments if each.tournament == shared]
+    assert decision.recorded and decision.launched is None and decision.played == 0
     members = {key.split("/")[1] for key in measured.uploaded if key.endswith("tournament.json")}
-    assert len(members) == (2 if case == "local" else 1)
+    assert len(members) == records
     (shared_run,) = [name for name in members if name.startswith(f"{shared}-")]
     prefix = f"grouped/{shared_run}/"
     assert sorted(
@@ -316,145 +271,199 @@ def test_a_shared_schedule_is_recorded_without_a_second_worker(
         "run.json",
         "tournament.json",
     ]
+    return prefix
 
-    if launch:
-        assert len(result.submitted) == (case == "queued")
-        assert len(result.refused) == (case == "refused")
-        # Before delivery the shared match is visible on the matchless tournament's schedule.
-        with statsdb("grouped", root) as db:
-            assert db.sql("select tournament from schedule").fetchall() == [(shared,)]
-            assert db.sql("select * from matches").fetchall() == []
-        state = observe(root, "grouped")
-        plays = shared if case == "second_queued" else owner
-        selected = next(job for job in declare(state) if job.name == plays)
-        if case != "refused":
-            (allocation,) = backend.scheduler.runs()
-            assert [
-                spec.definition.name
-                for spec in evaluation_group(allocation.launch.spec).evaluations
-            ] == [owner]
-        waiting = MeasuredStorage(source)
-        repeated = advance(
-            definition, source=waiting, directory=tmp_path / "working", target=target, queued=True
-        )
-        assert all(not each.recorded for each in repeated.tournaments)
-        assert waiting.uploads == 0
-        with evaluating(
-            selected.declared("grouped").tournament,
-            experiment="grouped",
-            checkpoints=tuple(each.ref for each in selected.checkpoints),
-            directory=root,
-            lines=state.lines,
-        ) as active:
-            (match,) = active.matches
-            active.store(match, plain(match), seconds=0.01)
-        if case == "second_queued":
-            # Delivery by another tournament does not replace the queued worker's record.
-            delivered = MeasuredStorage(source)
-            repeated = advance(
-                definition,
-                source=delivered,
-                directory=tmp_path / "working",
-                target=target,
-                queued=True,
-            )
-            assert not repeated.submitted and all(
-                not each.recorded for each in repeated.tournaments
-            )
-            assert delivered.uploads == 0
-            backend.store.close()
-            return
-    with statsdb("grouped", root) as db:
+
+def _assert_shared_archive(
+    definition: ExperimentFile, source: DirectoryStorage, shared: str, *, failed: bool = False
+) -> None:
+    with statsdb("grouped", source.root) as db:
         assert db.sql("select tournament from schedule order by tournament").fetchall() == [
             ("first",),
             ("second",),
         ]
-        assert db.sql("select state from matches").fetchall() == [
-            ("failed" if case == "failed" else "done",)
-        ]
-        if case != "failed":
+        assert db.sql("select state from matches").fetchall() == [("failed" if failed else "done",)]
+        if not failed:
             (score,) = scores(db, shared, table="scores", value="score")
             assert [point.value for point in score.points] == [7]
-    archived = build_page(root, None, experiment="grouped")
+    archived = build_page(source.root, None, experiment="grouped")
     assert any(shared in selection.tournaments for selection in archived.drawn)
     assert [failure.tournament for failure in archived.failures] == (
-        ["first", "second"] if case == "failed" else []
+        ["first", "second"] if failed else []
     )
-    if case == "failed":
-        assert shared_decision.failed == 1
+    if failed:
         assert {failure.error for failure in archived.failures} == {
             "ValueError: shared match failed"
         }
     assert not any("Partial results" in note for note in archived.notes)
 
     again = MeasuredStorage(source)
-    repeated = advance(definition, source=again, directory=root, retained=())
+    repeated = advance(definition, source=again, directory=source.root, retained=())
     assert all(not (each.new or each.played or each.recorded) for each in repeated.tournaments)
     assert again.uploads == 0
     assert (again.listings, again.requests) == (1, 11)
-    assert all(again.got.count(key) == 1 for key in again.got)
+    assert len(again.got) == len(set(again.got))
     assert len([key for key in again.got if key.endswith("block.json")]) == 1
 
-    if case == "delivered":
-        source.delete(prefix + "outcome.json")
-        repaired = advance(definition, source=source, directory=tmp_path / "working", retained=())
-        assert repaired.tournaments[1].recorded
-        assert (root / prefix / "outcome.json").exists()
 
-        second_seatings += (seating.model_copy(update={"name": "same control, new seating"}),)
-        expanded = advance(definition, source=source, directory=root, retained=())
-        assert expanded.tournaments[1].recorded
-        with statsdb("grouped", root) as db:
-            assert db.sql("select count(*) from matches").fetchone() == (1,)
-            assert {
-                item.seating for item in scores(db, "second", table="scores", value="score")
-            } == {
-                "vs control",
-                "same control, new seating",
-            }
-        report = tmp_path / "archive.py"
-        with open_run(experiment="archive", run="trial@0", directory=root):
-            pass
-        report.write_text("""
+@pytest.mark.parametrize("case", ["local", "delivered", "failed"])
+def test_local_shared_matches_are_recorded_once(
+    shared_source: DirectoryStorage, tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    failed = case == "failed"
+    definition = _shared_experiment(failed=failed)
+    if case != "local":
+        first = _shared_experiment(("first",), failed=failed)
+        if failed:
+            with pytest.raises(EtudeError, match="match_failed"):
+                advance(first, source=shared_source, directory=shared_source.root)
+        else:
+            (owner,) = advance(
+                first, source=shared_source, directory=shared_source.root
+            ).tournaments
+            assert owner.played == 1
+        _assert_quote_preserves_storage(definition, shared_source)
+
+    measured = MeasuredStorage(shared_source)
+    result = advance(definition, source=measured, directory=tmp_path / "working")
+    _assert_shared_record(result, measured, "second", records=2 if case == "local" else 1)
+    status = {
+        "local": "0 new, 1 running, 0 failed",
+        "delivered": "nothing to play",
+        "failed": "0 new, 0 running, 1 failed",
+    }[case]
+    assert f"eval second: {status}, recorded" in capsys.readouterr().out.splitlines()
+    _assert_shared_archive(definition, shared_source, "second", failed=failed)
+
+
+@pytest.mark.parametrize("case", ["queued", "first_queued", "second_queued", "refused"])
+def test_shared_claims_keep_one_worker(
+    shared_source: DirectoryStorage,
+    waiting_pool: Bench,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    source = shared_source
+    working = tmp_path / "working"
+    definition = _shared_experiment()
+    owner, shared = ("second", "first") if case == "second_queued" else ("first", "second")
+    target = ConfiguredTarget(pool="waiting")
+    if case == "refused":
+        waiting_pool.scheduler.set_limit("grouped", Decimal("0.5"))
+        target = ConfiguredTarget(pool="waiting", rent="l4")
+    if case in {"first_queued", "second_queued"}:
+        (previous,) = advance(
+            _shared_experiment((owner,)),
+            source=source,
+            directory=working,
+            target=target,
+            queued=True,
+        ).tournaments
+        assert previous.state == "queued"
+    if case != "queued":
+        _assert_quote_preserves_storage(definition, source, target)
+    measured = MeasuredStorage(source)
+    result = advance(definition, source=measured, directory=working, target=target, queued=True)
+    _assert_shared_record(result, measured, shared, records=1)
+    if case in {"first_queued", "second_queued"}:
+        (waiting_owner,) = [each for each in result.tournaments if each.tournament == owner]
+        assert waiting_owner.running == 1 and not waiting_owner.recorded
+    assert (
+        f"eval {shared}: 0 new, 1 running, 0 failed, recorded"
+        in capsys.readouterr().out.splitlines()
+    )
+    assert len(result.submitted) == (case == "queued")
+    assert len(result.refused) == (case == "refused")
+    with statsdb("grouped", source.root) as db:
+        assert db.sql("select tournament from schedule").fetchall() == [(shared,)]
+        assert db.sql("select * from matches").fetchall() == []
+    if case != "refused":
+        (allocation,) = waiting_pool.scheduler.runs()
+        assert [
+            spec.definition.name for spec in evaluation_group(allocation.launch.spec).evaluations
+        ] == [owner]
+
+    waiting = MeasuredStorage(source)
+    repeated = advance(definition, source=waiting, directory=working, target=target, queued=True)
+    assert all(not each.recorded for each in repeated.tournaments)
+    assert waiting.uploads == 0
+
+    state = observe(source.root, "grouped")
+    plays = shared if case == "second_queued" else owner
+    with evaluating(
+        _shared_benchmark(plays),
+        experiment="grouped",
+        checkpoints=tuple(each.ref for each in state.runs[0].checkpoints),
+        directory=source.root,
+        lines=state.lines,
+    ) as active:
+        (match,) = active.matches
+        active.store(match, plain(match), seconds=0.01)
+    if case == "second_queued":
+        # The queued tournament still owns its record after another tournament delivers the match.
+        delivered = MeasuredStorage(source)
+        repeated = advance(
+            definition, source=delivered, directory=working, target=target, queued=True
+        )
+        assert not repeated.submitted and all(not each.recorded for each in repeated.tournaments)
+        assert delivered.uploads == 0
+    else:
+        _assert_shared_archive(definition, source, shared)
+
+
+def test_shared_records_can_be_repaired_expanded_and_included(
+    shared_source: DirectoryStorage, tmp_path: Path
+) -> None:
+    source = shared_source
+    definition = _shared_experiment()
+    measured = MeasuredStorage(source)
+    result = advance(definition, source=measured, directory=tmp_path / "working")
+    prefix = _assert_shared_record(result, measured, "second", records=2)
+    source.delete(prefix + "outcome.json")
+    repaired = advance(definition, source=source, directory=tmp_path / "working", retained=())
+    assert repaired.tournaments[1].recorded
+    assert (source.root / prefix / "outcome.json").exists()
+
+    expanded = advance(
+        _shared_experiment(alias=True), source=source, directory=source.root, retained=()
+    )
+    assert expanded.tournaments[1].recorded
+    with statsdb("grouped", source.root) as db:
+        assert db.sql("select count(*) from matches").fetchone() == (1,)
+        assert {item.seating for item in scores(db, "second", table="scores", value="score")} == {
+            "vs control",
+            "same control, new seating",
+        }
+    report = tmp_path / "archive.py"
+    with open_run(experiment="archive", run="trial@0", directory=source.root):
+        pass
+    report.write_text("""
 from etude.report import Include, Report, Score
 
 def report() -> Report:
     return Report(include=(Include(experiment="grouped", tournaments=("second",)),),
                   score=Score(table="scores", value="score"))
 """)
-        included = build_page(root, report)
-        assert {name for selection in included.drawn for name in selection.tournaments} == {
-            "second"
-        }
-        assert not any("Partial results" in note for note in included.notes)
-    if launch:
-        backend.store.close()
+    included = build_page(source.root, report)
+    assert {name for selection in included.drawn for name in selection.tournaments} == {"second"}
+    assert not any("Partial results" in note for note in included.notes)
 
 
 def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    shared_source: DirectoryStorage,
+    tmp_path: Path,
+    waiting_pool: Bench,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    backend = bench(tmp_path / "home")
-    backend.scheduler.add_pool(Pool(name="waiting"))
-    monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
-    monkeypatch.setattr(client, "standing", backend.scheduler.standing)
-    first = job("first", workers=1)
-    assert first.tournament is not None
-    second = first.model_copy(
-        update={"tournament": first.tournament.model_copy(update={"name": "second"})}
-    )
-
-    def declare(state: ExperimentState) -> list[EvalJob]:
-        return [first, second]
-
-    definition = ExperimentFile(name="grouped", eval=declare)
-    root = tmp_path / "source"
-    source = DirectoryStorage(root)
+    definition = _shared_experiment()
+    source = shared_source
+    root = source.root
     target = ConfiguredTarget(pool="waiting")
     initial = advance(definition, source=source, directory=root, target=target, queued=True)
     (allocation,) = initial.submitted
     assert initial.tournaments[1].recorded
-    backend.scheduler.cancel(allocation)
+    waiting_pool.scheduler.cancel(allocation)
     capsys.readouterr()
 
     measured = MeasuredStorage(source)
@@ -479,7 +488,6 @@ def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
     assert not repeated.submitted and all(not each.recorded for each in repeated.tournaments)
     assert measured.uploads == 0
     assert f"eval first: 1 new, 0 running, 0 failed{retry}" in capsys.readouterr().out.splitlines()
-    backend.store.close()
 
 
 def test_a_pass_groups_by_worker_override_and_keeps_group_limits(

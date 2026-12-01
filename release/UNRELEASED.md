@@ -25,21 +25,15 @@ def against_control(name: str) -> etude.Benchmark:
 
 
 def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
-    return (
+    return tuple(
         etude.EvalJob(
-            tournament=against_control("equal-time"),
+            tournament=against_control(name),
             play=play,
             checkpoints=state.checkpoints,
             max_hours=0.5,
             max_usd=Decimal("9.00"),
-        ),
-        etude.EvalJob(
-            tournament=against_control("equal-updates"),
-            play=play,
-            checkpoints=state.checkpoints,
-            max_hours=0.5,
-            max_usd=Decimal("9.00"),
-        ),
+        )
+        for name in ("equal-time", "equal-updates")
     )
 ```
 
@@ -54,20 +48,16 @@ eval equal-updates: 0 new, 12 running, 0 failed, recorded
 - **Overlapping tournaments are recorded.** Archived reports include the
   tournament record, shared results and failures. Stopped allocations leave
   matches unplayed and keep their `--retry-failed` guidance.
-- **Pooled multi-opponent seated points (value change).** A seated `Curve` point
-  meeting more than one opponent now pools its matches against those opponents
-  in the newest environment that has them, for both `value` and a 95%
-  match-resampled `interval` (matching `compare`, with no interval below two
-  matches; tooltip prefix `pooled over N`). Previously, multi-opponent seated
-  points took an unweighted mean of per-opponent values, across environments,
-  with no interval. Points with unequal games per opponent report the
-  match-pooled value, and a point whose matches span environments keeps only
-  the newest environment's.
-- **Declared seatings and tags.** Report panels recognize seatings and tags from
-  `eval_jobs(state)` or storage before matches or gaps exist. The Matches control
-  offers declared tags immediately.
-  Undeclared seating names in a panel are joined into one note per panel. See
-  [Reports](../docs/tracking.md#reports).
+- **Pooled multi-opponent seated points (value change).** A seated `Curve`
+  previously averaged per-opponent values across environments. Each point now
+  pools its matches in the newest environment that has results, so opponents
+  with unequal game counts can change the value. The value and 95% interval
+  match `compare` over those matches. The interval requires two matches, and
+  the tooltip shows `pooled over N` for multiple opponents.
+- **Declared seatings and tags.** Panels recognize seatings and tags from
+  `eval_jobs(state)` or storage before any matches are scheduled. The Matches
+  control offers those tags immediately. Each panel groups its undeclared
+  seating names into one note. [Reports](../docs/tracking.md#reports)
 
 ## One streaming command: `etude run`
 

@@ -1848,7 +1848,7 @@ class _HeldFor:
 @dataclass(frozen=True)
 class _SeatedCheckpoints:
     checkpoints: dict[str, Point]
-    scheduled: dict[tuple[str, str], _SeatedMatch]
+    scheduled: dict[_SeatedMatch, set[str]]
 
 
 def _seated_checkpoints(
@@ -1864,8 +1864,7 @@ def _seated_checkpoints(
     from etude.eval.records import player_checkpoint  # noqa: PLC0415
 
     refs = {str(ref.key): ref for each in held for ref in each.tournament.checkpoints}
-    scheduled: dict[_HeldFor, set[tuple[str, str]]] = {}
-    seats: dict[tuple[str, str], tuple[str, str]] = {}
+    scheduled: dict[_HeldFor, set[_SeatedMatch]] = {}
     failed_matches: dict[_HeldFor, set[str]] = {}
     unplayed_matches: dict[_HeldFor, set[str]] = {}
     for each in held:
@@ -1891,8 +1890,7 @@ def _seated_checkpoints(
                 unplayed_matches.setdefault(key, set()).add(match)
             if len(called.match.players) >= 2:
                 first, second = called.match.players[:2]
-                matches.add((environment, match))
-                seats[environment, match] = (first.key, second.key)
+                matches.add(_SeatedMatch(environment, match, first.key, second.key))
     gaps = {
         _HeldFor(each.name, gap.seating, str(gap.checkpoint)): gap
         for each in held
@@ -1912,14 +1910,13 @@ def _seated_checkpoints(
     for number, selection in enumerate(selections):
         if not _seated(selection):
             continue
-        parts = _parts(selection)
-        matched: set[_HeldFor] = set()
-        for part in parts:
-            if part.seating is None:
-                continue
-            for key in by_seating.get(part.seating, ()):
-                if _holds(part, key.tournament, key.seating):
-                    matched.add(key)
+        matched = {
+            key
+            for part in _parts(selection)
+            if part.seating is not None
+            for key in by_seating.get(part.seating, ())
+            if part.tournament in (None, key.tournament)
+        }
         chosen: dict[str, list[_HeldFor]] = {}
         for key in sorted(matched):
             chosen.setdefault(key.checkpoint, []).append(key)
@@ -1940,13 +1937,8 @@ def _seated_checkpoints(
                 unplayed=len({match for key in here for match in unplayed_matches.get(key, ())}),
             )
             for key in here:
-                for match_key in scheduled.get(key, ()):
-                    if match_key not in selected.scheduled:
-                        subject, opponent = seats[match_key]
-                        selected.scheduled[match_key] = _SeatedMatch(
-                            subject=(subject,), opponent=(opponent,)
-                        )
-                    selected.scheduled[match_key].checkpoints.add(checkpoint)
+                for seated_match in scheduled.get(key, ()):
+                    selected.scheduled.setdefault(seated_match, set()).add(checkpoint)
     return seated
 
 
@@ -1961,11 +1953,6 @@ def _seated(selection: Selection) -> bool:
     """Whether every part of a selection names a seating, so it is drawn as seated."""
     parts = _parts(selection)
     return bool(parts) and all(part.seating is not None for part in parts)
-
-
-def _holds(part: Matches, tournament: str, seating: str) -> bool:
-    """Whether a selection's part counts what `tournament` called for as `seating`."""
-    return part.seating == seating and part.tournament in (None, tournament)
 
 
 def _drawn(selection: Selection, held: Sequence[_HeldTournament]) -> Drawn:
@@ -2401,27 +2388,21 @@ def _score_evals(
                                 number,
                                 json.dumps(pooled.split, sort_keys=True),
                             )
-                            points.append(
-                                (
-                                    key,
-                                    point.model_copy(
-                                        update={
-                                            "commit": commit,
-                                            "environment": place[pooled.environment],
-                                            "score": number,
-                                            "split": pooled.split,
-                                            "value": pooled.estimate.value,
-                                            "interval": pooled.estimate.interval,
-                                            "rows": pooled.estimate.rows,
-                                            "matches": pooled.estimate.matches,
-                                            "opponents": tuple(
-                                                sorted(index[o] for o in pooled.opponents)
-                                            ),
-                                            "gap": None,
-                                        }
-                                    ),
-                                )
+                            scored = point.model_copy(
+                                update={
+                                    "commit": commit,
+                                    "environment": place[pooled.environment],
+                                    "score": number,
+                                    "split": pooled.split,
+                                    "value": pooled.estimate.value,
+                                    "interval": pooled.estimate.interval,
+                                    "rows": pooled.estimate.rows,
+                                    "matches": pooled.estimate.matches,
+                                    "opponents": tuple(sorted(index[o] for o in pooled.opponents)),
+                                    "gap": None,
+                                }
                             )
+                            points.append((key, scored))
                 # Only matches without a placed checkpoint contribute to anchor strength.
                 for fixed in (False, True) if unplaced_count > 1 else (False,):
                     pairs = (

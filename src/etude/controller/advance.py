@@ -4,9 +4,10 @@
 new runs. The scheduler's public records are the only memory of a hand-down.
 """
 
+from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import chain
 from pathlib import Path
@@ -28,7 +29,7 @@ from etude.errors import EtudeError, LauncherError
 from etude.eval.pool import Terminated
 from etude.eval.records import TournamentRun, digest, find_line_experiments
 from etude.eval.result import EvalResult
-from etude.eval.tournament import StoredRuns, played
+from etude.eval.tournament import Played, StoredRuns, played
 from etude.experiment import TrainingRuns, observe, read_tournament_lines
 from etude.jobs import (
     EvalGroup,
@@ -99,6 +100,23 @@ class _PendingEvaluation:
     job: Job
     spec: Evaluation
     decision: TournamentDecision
+
+
+@dataclass
+class _EnvironmentClaims:
+    """Live tournament owners and failed allocations, both keyed by match."""
+
+    owners: dict[str, set[str]] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
+
+    def needs_record(self, tournament: str, found: Played) -> bool:
+        # A live worker may still deliver its record after another run delivers its match.
+        if not (found.new or found.failed or found.delivered):
+            return False
+        matches = chain(found.new, found.failed, (each.match for each in found.delivered))
+        return not self.owners or all(
+            tournament not in self.owners.get(match.key, ()) for match in matches
+        )
 
 
 def advance(
@@ -231,20 +249,17 @@ def advance(
         new = before.stamp(new)
         smoke = Smoke(steps=before.rest)
     planned = list(new)
-    claimed: dict[str, dict[str, set[str]]] = {}
-    failed: dict[str, dict[str, str]] = {}
+    by_environment: dict[str, _EnvironmentClaims] = defaultdict(_EnvironmentClaims)
     for run in state.eval_runs:
         if run.state not in {"queued", "running", "failed"}:
             continue
         for schedule in run._tournament_matches:
+            claims = by_environment[schedule.environment]
             if run.state == "failed":
-                failed.setdefault(schedule.environment, {}).update(
-                    dict.fromkeys(schedule.matches, run.address)
-                )
+                claims.failed.update(dict.fromkeys(schedule.matches, run.address))
             else:
-                owners = claimed.setdefault(schedule.environment, {})
                 for key in schedule.matches:
-                    owners.setdefault(key, set()).add(schedule.tournament)
+                    claims.owners.setdefault(key, set()).add(schedule.tournament)
     taken = {run.address for run in state.eval_runs}
     decisions: list[TournamentDecision] = []
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
@@ -252,9 +267,7 @@ def advance(
     to_record: list[tuple[TournamentDecision, TournamentRun]] = []
     for evaluation, declared in zip(jobs, tournaments, strict=True):
         name = declared.tournament.name
-        environment = declared.tournament.environment.identity
-        owners = claimed.setdefault(environment, {})
-        failed_matches = failed.get(environment, {})
+        claims = by_environment[declared.tournament.environment.identity]
         found = played(
             declared.tournament,
             experiment=experiment.name,
@@ -264,7 +277,7 @@ def advance(
             lines=policy_lines,
         )
         new_matches = found.pending(retry_failed=retry_failed)
-        pending = [match for match in new_matches if match.key not in owners]
+        pending = [match for match in new_matches if match.key not in claims.owners]
         done = TournamentDecision(
             tournament=name,
             new=len(pending),
@@ -272,52 +285,38 @@ def advance(
             # Retryable failures are replayed with the new matches, not counted twice.
             failed=0 if retry_failed else len(found.failed) - len(found.retry),
         )
-        retryable = {m.key for m in found.retry}
-        stopped = {
-            failed_matches[m.key]
-            for m in pending
-            if m.key in failed_matches and m.key not in retryable
-        }
-        if stopped and not retry_failed:
-            done.stopped = tuple(sorted(stopped))
-            pending = [
-                match
-                for match in pending
-                if match.key not in failed_matches or match.key in retryable
-            ]
-        # Only a live owner can still deliver its own hold.
-        records_here = (
-            not quote
-            and not pending
-            and bool(found.delivered or found.failed or new_matches)
-            and all(
-                name not in owners.get(match.key, ())
-                for match in chain(
-                    new_matches, found.failed, (each.match for each in found.delivered)
-                )
-            )
-        )
-        if pending or records_here:
-            function = experiment.eval
-            assert function is not None
-            with (
-                declaration(experiment.file, function)
-                if experiment.file is not None
-                else nullcontext()
-            ):
-                if pending:
-                    executable = evaluation.lower(state, pending, policy_lines)
-                    if target is not None:
-                        require_checkout(executable, function)
-                    (spec,) = evaluation_group(executable).evaluations
-                    groups.setdefault(_group_key(executable, spec), []).append(
-                        _PendingEvaluation(job=executable, spec=spec, decision=done)
-                    )
-                    for match in pending:
-                        owners[match.key] = {name}
+        if claims.failed and not retry_failed:
+            retryable = {match.key for match in found.retry}
+            ready = []
+            stopped: set[str] = set()
+            for match in pending:
+                key = match.key
+                if key in claims.failed and key not in retryable:
+                    stopped.add(claims.failed[key])
                 else:
-                    to_record.append((done, evaluation.resolved(state, policy_lines)))
+                    ready.append(match)
+            done.stopped = tuple(sorted(stopped))
+            pending = ready
         decisions.append(done)
+        if not pending and (quote or not claims.needs_record(name, found)):
+            continue
+        function = experiment.eval
+        assert function is not None
+        with (
+            declaration(experiment.file, function) if experiment.file is not None else nullcontext()
+        ):
+            if not pending:
+                to_record.append((done, evaluation.resolved(state, policy_lines)))
+                continue
+            executable = evaluation.lower(state, pending, policy_lines)
+            if target is not None:
+                require_checkout(executable, function)
+            (spec,) = evaluation_group(executable).evaluations
+            groups.setdefault(_group_key(executable, spec), []).append(
+                _PendingEvaluation(job=executable, spec=spec, decision=done)
+            )
+            for match in pending:
+                claims.owners[match.key] = {name}
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]

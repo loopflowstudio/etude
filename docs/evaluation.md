@@ -87,28 +87,15 @@ import etude
 
 
 def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
-    return (
+    return tuple(
         etude.EvalJob(
-            tournament=EQUAL_TIME,
+            tournament=tournament,
             play=play,
             checkpoints=state.checkpoints,
             max_hours=0.5,
             max_usd=Decimal("9.00"),
-        ),
-        etude.EvalJob(
-            tournament=EQUAL_UPDATES,
-            play=play,
-            checkpoints=state.checkpoints,
-            max_hours=0.5,
-            max_usd=Decimal("9.00"),
-        ),
-        etude.EvalJob(
-            tournament=CONTROL,
-            play=play,
-            checkpoints=state.checkpoints,
-            max_hours=0.5,
-            max_usd=Decimal("9.00"),
-        ),
+        )
+        for tournament in (EQUAL_TIME, EQUAL_UPDATES, CONTROL)
     )
 ```
 
@@ -129,12 +116,12 @@ and reports keep the original tournament and match identifiers. A group's
 any job omits it); the scheduler adds the machine's setup window on top of the
 hours.
 
-- **Overlapping tournaments.** Tournaments in the same experiment and
-  environment share matches. Etude records a tournament even when it
-  has nothing left to play. The pass writes the tournament records after
-  submitting launches or finishing local play and prints `recorded` for each
-  new record. If writing a record fails, the command still prints the addresses
-  of submitted runs before reporting the error. `--quote` leaves storage untouched.
+Tournaments in the same experiment and environment share matches. A queued or
+running worker records its own tournament. When another tournament covers the
+whole schedule, the controller can record it after submitting launches or
+finishing local play. The controller prints `recorded` for each record it writes.
+If a write fails, the command still prints the submitted run addresses.
+`--quote` leaves storage untouched.
 
 ## Config and seeds
 

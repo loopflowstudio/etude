@@ -1852,13 +1852,13 @@ class _MatchTotal(NamedTuple):
     rows: int
 
 
-@dataclass
-class _SeatedMatch:
-    """The first two seats of a scheduled match and where to draw its score."""
+class _SeatedMatch(NamedTuple):
+    """A scheduled match and the direction in which its first two seats are scored."""
 
-    subject: tuple[str]
-    opponent: tuple[str]
-    checkpoints: set[str] = field(default_factory=set)
+    environment: str
+    match: str
+    subject: str
+    opponent: str
 
 
 class _SeatedGroup(NamedTuple):
@@ -1891,15 +1891,21 @@ class _MatchScores:
     by: Sequence[str]
     totals: dict[tuple[str, str], list[_MatchTotal]]
 
+    def _selected(
+        self, matches: Iterable[tuple[str, str]]
+    ) -> Iterator[tuple[tuple[str, str], _MatchTotal]]:
+        for pair in matches:
+            for total in self.totals.get(pair, ()):
+                yield pair, total
+
     def comparisons(
         self, matches: Iterable[tuple[str, str]], *, against_all: bool = False
     ) -> Iterator[Comparison]:
-        estimated = _summarize_matches(
-            (total.comparison, pair, total)
-            for pair in matches
-            for total in self.totals.get(pair, ())
-            if not against_all or total.comparison.opponent is None
-        )
+        groups: dict[_Compared, dict[tuple[str, str], _MatchTotal]] = defaultdict(dict)
+        for pair, total in self._selected(matches):
+            if not against_all or total.comparison.opponent is None:
+                groups[total.comparison][pair] = total
+        estimated = _estimate_groups(groups)
         for key in sorted(estimated, key=_Compared.order):
             result = estimated[key]
             yield Comparison(
@@ -1916,24 +1922,21 @@ class _MatchScores:
     def seated(
         self,
         matches: Iterable[tuple[str, str]],
-        scheduled: Mapping[tuple[str, str], _SeatedMatch],
+        scheduled: Mapping[_SeatedMatch, set[str]],
     ) -> Iterator[_SeatedComparison]:
         """Pool the scheduled pairs by their held checkpoint, within each environment and split."""
+        groups: dict[_SeatedGroup, dict[tuple[str, str], _MatchTotal]] = defaultdict(dict)
         opponents: dict[_SeatedGroup, set[str]] = defaultdict(set)
-
-        def groups() -> Iterator[tuple[_SeatedGroup, tuple[str, str], _MatchTotal]]:
-            for pair in matches:
-                for total in self.totals.get(pair, ()):
-                    key = total.comparison
-                    seat = scheduled.get((key.environment, pair[1]))
-                    if seat is None or (key.subject, key.opponent) != (seat.subject, seat.opponent):
-                        continue
-                    for checkpoint in seat.checkpoints:
-                        group = _SeatedGroup(checkpoint, key.environment, key.split)
-                        opponents[group].add(seat.opponent[0])
-                        yield group, pair, total
-
-        estimated = _summarize_matches(groups())
+        for pair, total in self._selected(matches):
+            key = total.comparison
+            if len(key.subject) != 1 or key.opponent is None or len(key.opponent) != 1:
+                continue
+            match = _SeatedMatch(key.environment, pair[1], key.subject[0], key.opponent[0])
+            for checkpoint in scheduled.get(match, ()):
+                group = _SeatedGroup(checkpoint, key.environment, key.split)
+                groups[group][pair] = total
+                opponents[group].add(match.opponent)
+        estimated = _estimate_groups(groups)
         for group in sorted(estimated, key=lambda g: (g.checkpoint, g.environment, repr(g.split))):
             yield _SeatedComparison(
                 checkpoint=group.checkpoint,
@@ -1942,22 +1945,6 @@ class _MatchScores:
                 opponents=opponents[group],
                 estimate=estimated[group],
             )
-
-
-def _summarize_matches[K](
-    grouped: Iterable[tuple[K, tuple[str, str], _MatchTotal]],
-) -> dict[K, _MatchEstimate]:
-    units: dict[K, dict[tuple[str, str], tuple[float, float]]] = {}
-    rows: dict[K, int] = defaultdict(int)
-    for key, pair, total in grouped:
-        units.setdefault(key, {})[pair] = (total.numerator, total.denominator)
-        rows[key] += total.rows
-    return {
-        key: _MatchEstimate(
-            value=result.value, interval=result.interval, rows=rows[key], matches=len(units[key])
-        )
-        for key, result in _estimate_groups(units).items()
-    }
 
 
 def _score_columns(table: str, value: str, per: str | None, by: Sequence[str] = ()) -> None:
@@ -2129,13 +2116,13 @@ def _match_scores(
 
 
 def _estimate_groups[K](
-    units: Mapping[K, Mapping[tuple[str, str], tuple[float, float]]],
-) -> dict[K, Estimate]:
+    units: Mapping[K, Mapping[tuple[str, str], _MatchTotal]],
+) -> dict[K, _MatchEstimate]:
     """Estimate every group's ratio and bootstrap interval, batching groups of equal unit count."""
     by_size: dict[int, list[K]] = defaultdict(list)
     for key, matches in units.items():
         by_size[len(matches)].append(key)
-    results: dict[K, Estimate] = {}
+    results: dict[K, _MatchEstimate] = {}
     for size, keys in by_size.items():
         # Bound temporary (REPLICATES x chunk) matrix size while vectorizing BLAS multiplies.
         for batch in itertools.batched(keys, 2048):
@@ -2144,14 +2131,21 @@ def _estimate_groups[K](
             for col, key in enumerate(batch):
                 matches = units[key]
                 for row, match_key in enumerate(sorted(matches)):
-                    numerators[row, col], denominators[row, col] = matches[match_key]
+                    total = matches[match_key]
+                    numerators[row, col] = total.numerator
+                    denominators[row, col] = total.denominator
             for key, result in zip(
                 batch,
                 _estimate_ordered(numerators, denominators, denominators.sum(axis=0)),
                 strict=True,
             ):
                 if result is not None:
-                    results[key] = result
+                    results[key] = _MatchEstimate(
+                        value=result.value,
+                        interval=result.interval,
+                        rows=sum(total.rows for total in units[key].values()),
+                        matches=size,
+                    )
     return results
 
 
