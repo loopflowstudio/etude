@@ -14,6 +14,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -53,6 +54,15 @@ class _Refused(ValueError):
 
 class _Superseded(ValueError):
     """A newer attempt owns the run, so this attempt has nothing left to publish."""
+
+
+@dataclass(frozen=True)
+class FilesSent:
+    """What one publishing pass over a run's files left undone."""
+
+    pending: bool  # A retry may still deliver a file, so keep retrying soon.
+    outcome_blocked: bool  # A refused eval block withheld outcome.json; retries cannot help.
+    failure: str | None
 
 
 class _JobConsole:
@@ -277,8 +287,8 @@ class EvidencePublisher:
         stopping: Callable[[], bool] | None = None,
         *,
         root_outcome: bytes | None = None,
-    ) -> tuple[bool, str | None]:
-        """Send each file once; return whether a retry may still deliver one, and any failure.
+    ) -> FilesSent:
+        """Send each file once.
 
         A refused evaluation block withholds this pass's outcome but is not retried:
         its version is remembered, so the run never closes without its scores.
@@ -308,8 +318,8 @@ class EvidencePublisher:
                 # One refused record must not starve later sealed blocks.
                 failure = explain(error)
             except (OSError, HTTPException) as error:
-                return pending, explain(error)
-        return pending, failure
+                return FilesSent(pending, blocked_outcome, explain(error))
+        return FilesSent(pending, blocked_outcome, failure)
 
 
 def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
@@ -566,17 +576,23 @@ class AttemptPublisher:
         delivery = self._delivery
         if not final and delivery is self._acknowledged:
             delivery = None
-        pending, file_failure = self.evidence.publish(
+        sent = self.evidence.publish(
             self._files(final=final, delivery=delivery),
             self._stopping,
             root_outcome=None if delivery is None else delivery.outcome,
         )
-        if delivery is not None and not (pending or file_failure or self._stopping()):
+        if delivery is not None and not (sent.pending or sent.failure or self._stopping()):
             self._acknowledged = delivery
-        failure = file_failure or failure
-        if succeeded and not awaiting_delivery and not (pending or failure or self._stopping()):
-            self._observe(progress)
-        return pending, failure
+        failure = sent.failure or failure
+        if (
+            succeeded
+            and not awaiting_delivery
+            and not (sent.pending or failure or self._stopping())
+        ):
+            # Without its outcome the view must not read the run as finished; the
+            # observation still closes the console.
+            self._observe(progress, awaiting_delivery=sent.outcome_blocked)
+        return sent.pending, failure
 
 
 @contextmanager

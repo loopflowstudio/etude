@@ -1365,6 +1365,59 @@ def test_a_run_with_refused_evidence_still_finishes(
     assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
 
 
+def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
+    postgres: str, tmp_path: Path
+) -> None:
+    secret = secrets.token_bytes()
+    run = "lab/games@0"
+    session = tmp_path / "host/sessions/s"
+    journal = session / "attempts/a"
+    journal.mkdir(parents=True)
+    root = session.parent.parent / "track" / run
+    (root / "blocks/00000000000000000001.ab").mkdir(parents=True)
+    (root / "run.json").write_text(
+        RunRecord(id=run, experiment="lab", kind="evaluation").model_dump_json()
+    )
+    (root / "blocks/00000000000000000001.ab/block.json").write_text("{}")
+    writer = RunWriter(writer="0123456789ab", started_ms=1, host="pod")
+    (root / "outcome.json").write_text(
+        RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer).model_dump_json()
+    )
+    started = datetime.now(UTC) - timedelta(seconds=5)
+    (journal / "claim").write_text(started.isoformat())
+    (journal / "log").write_text("Scored\n")
+    (journal / "finished.json").write_text(
+        Finished(
+            finished_at=datetime.now(UTC),
+            outcome="succeeded",
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=0,
+            writers=(writer,),
+        ).model_dump_json()
+    )
+    with _bucket_view(postgres, None, secret) as origin:
+        grant = ViewGrant(
+            origin=origin, run=run, attempt="a", attempt_number=1, exp=int(time.time()) + 60
+        )
+        ViewGrantTarget(
+            origin=origin,
+            token=grant.sign(secret),
+            context=ViewContext(
+                machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+            storage_root=(tmp_path / "bucket").as_uri(),
+        ).place(session, "a")
+        with publish_attempt(session, "a", run, threading.Event(), None):
+            pass
+        page = _get(f"{origin}/runs/{run}")
+        assert '<span class="pill">delivering</span>' in page and "Scored" in page
+        with psycopg.connect(postgres) as db:
+            row = db.execute("SELECT state FROM runs WHERE address=%s", (run,)).fetchone()
+        assert row is not None and row[0] != "finished"
+
+
 def test_evaluation_objects_share_one_client_across_run_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

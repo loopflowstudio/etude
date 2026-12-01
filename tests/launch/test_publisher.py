@@ -370,6 +370,7 @@ def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -
             pass
         final = receiver.observations[-1]
         assert final.phase == "done" and final.console and "Scored" in final.console.body
+        assert final.awaiting_delivery  # Never a finished run without its scores.
         assert "outcome.json" not in receiver.evidence
 
 
