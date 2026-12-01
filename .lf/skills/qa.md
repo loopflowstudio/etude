@@ -290,6 +290,21 @@ toward a break, or `not in these matches` drawn as a line end, is a defect.
 To compare with main, `git archive main | tar -x -C DIR`, copy the lab and point
 its `etude-sdk` path at `DIR`, then `etude report FILE --out OUT`.
 
+## Etude: overlapping tournaments
+
+Return three `EvalJob`s from one prototype lab: two `Benchmark`s with the same
+`vs-fair` seating (`equal-time`, `equal-updates`) and a `control` with a tagged
+seating per `Code` opponent and unequal `games`; checkpoint every other update.
+`etude eval` must print `eval equal-updates: 0 new, N running, 0 failed, recorded`
+and store `equal-updates-<12 hex>/` with four files; a repeat records nothing.
+On the local pool, `launch --quote` writes nothing and a relaunch while queued
+records nothing. Copy the file without `eval_jobs` and build its report with
+`--source file://HOME/track`: `equal-updates` must still draw. A seated union
+`Curve` over the control seatings shows `pooled over 3` with a 95% interval.
+For failures, raise in `play` on `match.index == 0` against `fair` (staged
+checkpoint paths are not their published names): the same failing pass still
+records `equal-updates`, and its report lists the failures under that tournament.
+
 ## Etude: evaluation recovery and routing
 
 Run `uv run python examples/vectorized.py` twice under a fresh `ETUDE_HOME`: the
