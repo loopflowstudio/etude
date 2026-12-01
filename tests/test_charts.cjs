@@ -425,13 +425,14 @@ test("a seating draws each point's score where its checkpoint stood, and says wh
 
 test("a seat not filled yet is a pending gap, and a point over several lines says so", () => {
   const data = seated([
-    {at: {updates: 400}, value: 0.6, opponents: [0, 1]},
+    {at: {updates: 400}, value: 0.6, interval: [0.25, 0.85], opponents: [0, 1]},
     {at: {updates: 200}, gap: {...NEVER, missing: "not_yet", value: 8000, seat: {...NEVER.seat, kind: "aligned", job: "small"}}},
     {at: {updates: 100}, gap: {...NEVER, seat: {...NEVER.seat, at_or_before: true, trained: true}}},
   ]);
   const m = context.model(data), at = Object.fromEntries(points(m, m.JOBS[0]).map(p => [p.x, p]));
   assert.equal(at[400].y, 0.6);
-  assert.match(at[400].meta, /mean of 2 · vs .*u100, .*u200/);
+  assert.deepEqual([at[400].lo, at[400].hi], [0.25, 0.85]);
+  assert.match(at[400].meta, /pooled over 2 · vs .*u100, .*u200/);
   assert.equal(at[200].gap, "pending");
   assert.equal(at[200].meta, "small has no checkpoint at updates 8,000 yet");
   assert.equal(at[100].meta, "its line has no trained checkpoint at or before updates 50");

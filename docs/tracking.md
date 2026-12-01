@@ -139,8 +139,8 @@ one chart. Each point draws a checkpoint's score at its clock position; when a
 seated point meets more than one opponent, its value and 95% interval pool its
 matches against those opponents in the newest environment that has them—matching
 `compare` over those matches, with no interval below two matches—and its tooltip
-labels the count `pooled over N`. Matches in older environments are counted in
-the panel's "also played in" note, as for cells.
+labels the opponent count `pooled over N`. Points played in older environments
+are counted in the panel's "also played in" note, as for cells.
 
 Players in eval matches take three roles. A **placed checkpoint** has a clock
 position (`at`, from its seat or a training run of the experiment) and draws on
