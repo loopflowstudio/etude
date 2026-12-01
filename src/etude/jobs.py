@@ -257,26 +257,22 @@ class TrainingRunSummary(_RunObservation):
 
 @dataclass(frozen=True)
 class _TournamentMatches:
-    """A launched tournament's match keys as seen from the observing experiment."""
+    """A tournament's slice of the run's match keys in launch order."""
 
     tournament: str
     environment: str
-    matches: tuple[str, ...]
+    span: slice
 
 
 @dataclass(frozen=True)
 class EvalRunSummary(_RunObservation):
     name: str
     state: RunState
+    matches: tuple[str, ...] = ()
     file_state: RunState | None = None
     _tournament_matches: tuple[_TournamentMatches, ...] = field(
-        default=(), repr=False, kw_only=True
+        default=(), repr=False, compare=False, kw_only=True
     )
-
-    @property
-    def matches(self) -> tuple[str, ...]:
-        """Match keys in launch order across the run's tournaments."""
-        return tuple(key for schedule in self._tournament_matches for key in schedule.matches)
 
     @property
     def address(self) -> str:

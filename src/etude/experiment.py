@@ -153,19 +153,23 @@ def state_of(
         committed += item.committed_usd
         name = record.id.removeprefix(experiment + "/")
         if (group := launches.get(record.id)) is not None:
-            schedules = tuple(
-                jobs._TournamentMatches(
-                    tournament=spec.definition.name,
-                    environment=spec.definition.environment.identity,
-                    matches=tuple(
-                        Match.model_validate(m.model_dump(), context={"experiment": experiment}).key
-                        for m in spec.matches
-                    ),
+            keys: list[str] = []
+            schedules: list[jobs._TournamentMatches] = []
+            for evaluation in group.evaluations:
+                start = len(keys)
+                keys.extend(
+                    Match.model_validate(m.model_dump(), context={"experiment": experiment}).key
+                    for m in evaluation.matches
                 )
-                for spec in group.evaluations
-            )
+                schedules.append(
+                    jobs._TournamentMatches(
+                        tournament=evaluation.definition.name,
+                        environment=evaluation.definition.environment.identity,
+                        span=slice(start, len(keys)),
+                    )
+                )
             summary = evals.get(record.id) or jobs.EvalRunSummary(name=name, state="queued")
-            summary = replace(summary, _tournament_matches=schedules)
+            summary = replace(summary, matches=tuple(keys), _tournament_matches=tuple(schedules))
             evals[record.id] = _join_allocation(summary, item)
             continue
         spec = record.launch.spec

@@ -255,10 +255,11 @@ def advance(
             continue
         for schedule in run._tournament_matches:
             claims = by_environment[schedule.environment]
+            matches = run.matches[schedule.span]
             if run.state == "failed":
-                claims.failed.update(dict.fromkeys(schedule.matches, run.address))
+                claims.failed.update(dict.fromkeys(matches, run.address))
             else:
-                for key in schedule.matches:
+                for key in matches:
                     claims.owners.setdefault(key, set()).add(schedule.tournament)
     taken = {run.address for run in state.eval_runs}
     decisions: list[TournamentDecision] = []
