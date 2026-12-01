@@ -6,13 +6,11 @@ holding that lock, then publishes only if its revision still names that evidence
 
 from __future__ import annotations
 
-import errno
 import os
-import stat
 import sys
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -21,7 +19,6 @@ from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 
 from alembic import command
@@ -42,6 +39,7 @@ from etude.errors import EtudeError, explain
 from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
 from etude.identity import run_address
+from etude.local_files import open_regular_file
 from etude.observations import (
     AttemptObservation,
     ObjectObservation,
@@ -115,36 +113,12 @@ def _open_bucket(bucket: str) -> Storage:
 
 
 class _LocalRunFiles(DirectoryStorage):
-    @contextmanager
-    def _open(self, key: str) -> Iterator[BinaryIO]:
-        path = self._path(key)
-        # The worker can change its run tree while the view is reading. Open
-        # each component relative to its parent, refusing links on the actual read.
-        directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        with ExitStack() as opened:
-            parent = os.open(path.anchor, directory)
-            opened.callback(os.close, parent)
-            try:
-                for part in path.parts[1:-1]:
-                    parent = os.open(part, directory, dir_fd=parent)
-                    opened.callback(os.close, parent)
-                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            except OSError as error:
-                if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise FileNotFoundError(key) from None
-                raise
-            opened.callback(os.close, fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise FileNotFoundError(key)
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                yield stream
-
     def get(self, key: str) -> bytes:
-        with self._open(key) as stream:
+        with open_regular_file(self._path(key)) as stream:
             return stream.read()
 
     def get_range(self, key: str, start: int, length: int) -> bytes:
-        with self._open(key) as stream:
+        with open_regular_file(self._path(key)) as stream:
             stream.seek(start)
             return stream.read(length)
 
@@ -1025,7 +999,8 @@ class PostgresSnapshot:
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
-                f"""SELECT published_rev AS revision,last_push_at AS received,last_progress_at,projection_error AS error,
+                f"""SELECT published_rev AS revision,accepted_rev AS evidence_revision,
+                           last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,coalesce(nullif(attempt_position,''),position) AS position,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,

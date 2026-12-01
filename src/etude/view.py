@@ -2529,6 +2529,7 @@ def run_view(server: ThreadingHTTPServer, origin: str) -> None:
 
 class RunDetail(Record):
     revision: int
+    evidence_revision: int
     received: datetime
     last_progress_at: datetime | None
     error: str | None
@@ -2685,6 +2686,8 @@ class _HostedPages:
         if chart.error:
             message += f" · {chart.error}"
         token = f"{chart.revision}-{sha256((chart.error or '').encode()).hexdigest()[:12]}"
+        if tab == "files":
+            token += f"-{chart.evidence_revision}"
         state = _hosted_state(chart.state, chart.received, chart.last_progress_at, now)
         token += f"-{chart.attempt_number}-{chart.sequence}-{int(chart.unverified_blocks)}-{state}"
         notice = _observation(

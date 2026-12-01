@@ -1358,6 +1358,54 @@ def test_local_evaluation_objects_require_regular_files_under_the_run(
         storage.get(key)
 
 
+def test_committing_an_eval_block_refreshes_files_independently_of_charts(
+    postgres: str, tmp_path: Path
+) -> None:
+    address = "lab/games@0"
+    root = tmp_path.resolve() / address
+    secret = secrets.token_bytes()
+    with _bucket_view(postgres, None, secret) as origin:
+        token = ViewGrant(
+            origin=origin,
+            run=address,
+            attempt="a",
+            attempt_number=1,
+            exp=int(time.time()) + 60,
+            storage_root=root.as_uri(),
+        ).sign(secret)
+        record = RunRecord(id=address, experiment="lab", kind="evaluation")
+        assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
+        block = Block(writer="ab", written_ns=1, matches=(), tables=("scores",))
+        key = f"blocks/{block.name}/scores.parquet"
+        table = root / key
+        table.parent.mkdir(parents=True)
+        table.write_bytes(b"scores")
+        assert _register(origin, token, key, table.read_bytes()) == (200, "")
+        # Another staged object keeps the unverified-block notice unchanged.
+        assert _register(
+            origin, token, "blocks/00000000000000000002.ab/scores.parquet", b"next"
+        ) == (
+            200,
+            "",
+        )
+        run = f"{origin}/runs/{address}"
+
+        def version(tab: str) -> str:
+            return _get(f"{run}?tab={tab}&observe=1").split('data-version="')[1].split('"')[0]
+
+        files, charts = version("files"), version("charts")
+        assert key not in _get(f"{run}?tab=files")
+        assert (
+            _post(
+                origin, token, f"blocks/{block.name}/block.json", block.model_dump_json().encode()
+            )
+            == 200
+        )
+        assert key in _get(f"{run}?tab=files")
+        assert version("files") != files
+        assert version("charts") == charts
+
+
 def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declarations(
     postgres: str, tmp_path: Path
 ) -> None:

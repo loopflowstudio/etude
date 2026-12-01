@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from etude.block_file import tail_key
 from etude.carriage import publication
 from etude.launch.schemas import Finished, read_progress
 from etude.launch.storage.files import RESULT
@@ -104,6 +105,51 @@ def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_p
             pass
         assert receiver.observations[-1].phase == "done"
         assert receiver.final_evidence == ("run.json", "outcome.json")
+
+
+def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Path) -> None:
+    host = tmp_path / "host"
+    host.mkdir()
+    alias = tmp_path / "host-alias"
+    alias.symlink_to(host, target_is_directory=True)
+    track = tmp_path / "data"
+    track.mkdir()
+    (host / "track").symlink_to(track, target_is_directory=True)
+    session = alias / "sessions" / "s"
+    session.mkdir(parents=True)
+    address = "lab/coin@0"
+    with _receiver() as receiver:
+        ViewGrantTarget(
+            origin=f"http://127.0.0.1:{receiver.server_port}",
+            token="t",
+            context=ViewContext(
+                machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+        ).place(session, "a")
+        evidence = EvidencePublisher.open(session, "a", address)
+        assert evidence is not None
+
+        journal = session / "attempts" / "a"
+        journal.mkdir(parents=True)
+        (journal / "claim").write_text(datetime.now(UTC).isoformat())
+        root = track / address
+        (root / "metrics").mkdir(parents=True)
+        (root / "run.json").write_text(
+            RunRecord(
+                id=address, experiment="lab", kind="evaluation", members=("group/member",)
+            ).model_dump_json()
+        )
+        block = tail_key(1, "0123456789ab")
+        (root / block).write_bytes(b"sealed block")
+
+        outside = tmp_path / "outside"
+        (outside / "member").mkdir(parents=True)
+        (outside / "member" / "run.json").write_text("must stay outside the view")
+        (root / "group").symlink_to(outside, target_is_directory=True)
+        (root / "environment.json").symlink_to(outside / "member" / "run.json")
+
+        assert AttemptPublisher(evidence)._publish(final=False) == (False, None)
+        assert receiver.evidence == ["run.json", block]
 
 
 def test_publisher_dates_progress_independently_of_heartbeats_and_retries(

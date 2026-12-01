@@ -178,8 +178,9 @@ training, block canonical bucket delivery, or delay machine cleanup.
      snapshot. The attempt journal identifies its writer. The courier
      remembers acknowledgements for the attempt and retries its last push
      for up to 5 seconds, within the remaining delivery allowance. Directory
-     sessions publish directly from the worker. With a loopback file root, the
-     view opens regular files without following symlinks. The server reads 1 byte of
+     sessions publish directly from the worker. Publishers resolve the host's
+     tracking directory. Publishers and the loopback view open regular files
+     without following symlinks inside a run. The server reads 1 byte of
      each registered object directly from storage before making the block
      visible. It returns 409 for missing objects and logs storage faults
      such as missing credentials or SDK support with a 503 response.

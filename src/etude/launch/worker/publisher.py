@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import re
-import stat
 import sys
 import threading
 import time
@@ -28,6 +27,7 @@ from etude.errors import explain
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.logs import ConsoleTail
 from etude.launch.schemas import Progress, read_progress
+from etude.local_files import open_directory, open_regular_file
 from etude.observations import (
     MAX_FILE_BYTES,
     AttemptObservation,
@@ -120,7 +120,13 @@ class EvidencePublisher:
         except (OSError, ValueError):
             print("hosted view: cannot read attempt grant", file=sys.stderr, flush=True)
             return None
-        return cls(session.parent.parent / "track" / run, target, session / "attempts" / attempt)
+        try:
+            # Host paths may be links. The run and its contents belong to the job.
+            track = (session.parent.parent / "track").resolve()
+        except (OSError, RuntimeError) as error:
+            print("hosted view: " + explain(error), file=sys.stderr, flush=True)
+            return None
+        return cls(track / run, target, session / "attempts" / attempt)
 
     def _diagnose(self, failure: str | None) -> None:
         if failure and not self._failed:
@@ -143,21 +149,10 @@ class EvidencePublisher:
                     )
                     self._missing_root = True
                 return
-        path = self.root / key
-        info = path.stat(follow_symlinks=False)
-        version = (info.st_ino, info.st_mtime_ns, info.st_size)
-        if not stat.S_ISREG(info.st_mode) or self._sent.get(key) == version:
-            return
-        if not is_object and info.st_size > MAX_FILE_BYTES:
-            raise ValueError("training evidence exceeds hosted view limit")
-        if path.resolve().parent != path.parent.absolute():
-            return
-        with os.fdopen(os.open(path, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or (opened.st_ino, opened.st_mtime_ns, opened.st_size) != version
-            ):
+        with open_regular_file(self.root / key) as stream:
+            info = os.fstat(stream.fileno())
+            version = (info.st_ino, info.st_mtime_ns, info.st_size)
+            if self._sent.get(key) == version:
                 return
             if is_object:
                 digest = sha256()
@@ -177,6 +172,8 @@ class EvidencePublisher:
                 )
                 self._sent[key] = version
                 return
+            if info.st_size > MAX_FILE_BYTES:
+                raise ValueError("training evidence exceeds hosted view limit")
             body = stream.read(MAX_FILE_BYTES + 1)
         if len(body) > MAX_FILE_BYTES:
             raise ValueError("training evidence exceeds hosted view limit")
@@ -290,6 +287,14 @@ def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -
     return keys + outcomes
 
 
+def _names(directory: Path) -> list[str]:
+    try:
+        with open_directory(directory) as fd, os.scandir(fd) as entries:
+            return [entry.name for entry in entries if not entry.is_symlink()]
+    except FileNotFoundError:
+        return []
+
+
 class AttemptPublisher:
     def __init__(
         self,
@@ -321,9 +326,7 @@ class AttemptPublisher:
         record = self.evidence.record
         root = self.evidence.root
         members = tuple(
-            member
-            for member in (record.members or () if record else ())
-            if member_folder(member) and (root / member).resolve() == (root / member).absolute()
+            member for member in (record.members or () if record else ()) if member_folder(member)
         )
         for member in members:
             yield member + "/run.json"
@@ -346,34 +349,32 @@ class AttemptPublisher:
     def _run_files(self, root: Path) -> Iterator[str]:
         yield "environment.json"
         yield "tournament.json"
-        metrics = root / "metrics"
-        if metrics.is_dir() and not metrics.is_symlink():
-            keys = ["metrics/" + p.name for p in metrics.iterdir() if not p.is_symlink()]
-            yield from sorted(key for key in keys if key.endswith(".json") and evidence_file(key))
-            if root == self.evidence.root:
-                for block in select(b for k in keys if evidence_file(k) and (b := parse(k))):
-                    yield block.key
+        keys = ["metrics/" + name for name in _names(root / "metrics")]
+        yield from sorted(key for key in keys if key.endswith(".json") and evidence_file(key))
         if root == self.evidence.root:
+            for block in select(b for k in keys if evidence_file(k) and (b := parse(k))):
+                yield block.key
             for folder in ("artifacts", "checkpoints"):
-                directory = root / folder
-                if directory.is_dir() and not directory.is_symlink():
-                    yield from sorted(
-                        key
-                        for path in directory.glob("*.json")
-                        if evidence_file(key := folder + "/" + path.name)
-                    )
+                yield from sorted(
+                    key
+                    for name in _names(root / folder)
+                    if evidence_file(key := folder + "/" + name)
+                )
 
     def _local_closing_files(self, root: Path) -> Iterator[str]:
         blocks = root / "blocks"
-        if blocks.is_dir() and not blocks.is_symlink():
-            # Prioritize the newest local seal in the final flush.
-            for index in sorted(blocks.glob("*/block.json"), reverse=True):
-                name = index.relative_to(root).as_posix()
-                if evidence_file(name) and not index.parent.is_symlink():
-                    for path in sorted(index.parent.iterdir()):
-                        if evaluation_object(key := path.relative_to(root).as_posix()):
-                            yield key
-                    yield name
+        # Prioritize the newest local seal in the final flush.
+        for folder in sorted(_names(blocks), reverse=True):
+            prefix = f"blocks/{folder}/"
+            index = prefix + "block.json"
+            if not evaluation_file(index):
+                continue
+            names = _names(blocks / folder)
+            if "block.json" in names:
+                yield from (
+                    key for name in sorted(names) if evaluation_object(key := prefix + name)
+                )
+                yield index
         yield "outcome.json"
 
     def _observe(self, progress: Progress, *, awaiting_delivery: bool = False) -> None:

@@ -848,7 +848,7 @@ def _serve(
         os.environ["ETUDE_LOG_SECONDS"] = (
             str(packet.log_seconds) if packet.log_seconds is not None else ""
         )
-        home = root / packet.session
+        home = root.resolve() / packet.session
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (home / "courier-claim").open("x"):
             pass  # a restarted container must not run the session again
