@@ -82,7 +82,8 @@ failure recovery requires.
   closing push for up to 5 seconds within its delivery allowance.
   A remote
   machine without a bucket pushing to an HTTPS view omits evaluation tables
-  while still publishing curves, console and attempt state. View outages never
+  and says so on the evaluation's pages, while still publishing curves,
+  console and attempt state. View outages never
   block training or bucket delivery, but a lost machine can leave a permanent
   gap on the hosted view while the bucket remains the portable scientific
   record. Because push mode never reads `launcher.sqlite`, machine inventory

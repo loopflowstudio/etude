@@ -14,6 +14,8 @@ def upgrade() -> None:
             kind text,
             job text,
             latest_attempt_number integer NOT NULL,
+            -- The latest attempt's signed bucket root; NULL when its pool has no shared storage.
+            storage_root text,
             accepted_rev bigint NOT NULL DEFAULT 0,
             projection_rev bigint NOT NULL DEFAULT 0,
             published_rev bigint NOT NULL DEFAULT 0,

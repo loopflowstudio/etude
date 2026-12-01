@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -64,7 +64,7 @@ from etude.observations import (
     ViewGrantTarget,
     evidence_file,
 )
-from etude.page import DEFAULT_REPORT, Page, RunCharts, run_chart_data
+from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter
 from etude.report import Report
 from etude.spec import Job, RunRequest, Until
@@ -535,7 +535,8 @@ def report() -> Report:
             report = f"{origin}/experiments/grouped/report"
             mark = sql_log.stat().st_size
             assert not _training(_get(report)).cells
-            assert sql_log.read_bytes()[mark:].decode().count(": SELECT ") == 8
+            # Eight report reads plus one index probe for sibling panels drawn from an older declaration.
+            assert sql_log.read_bytes()[mark:].decode().count(": SELECT ") == 9
 
             baseline = client.requests
             courier.carry_out()
@@ -2201,3 +2202,114 @@ with track(clocks=["steps"]) as run:
         assert restored.report.baseline == "second" and any(
             cell.value == 7 for cell in restored.cells
         )
+
+
+def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machine(
+    postgres: str, tmp_path: Path
+) -> None:
+    address = "lab/games@0"
+    secret = secrets.token_bytes()
+    record = RunRecord(id=address, experiment="lab", kind="evaluation")
+    notice = "No shared storage is configured for this attempt"
+    with _bucket_view(postgres, None, secret) as origin:
+
+        def attempt(number: int, storage_root: str | None) -> None:
+            token = ViewGrant(
+                origin=origin,
+                run=address,
+                attempt=f"a{number}",
+                attempt_number=number,
+                exp=int(time.time()) + 60,
+                storage_root=storage_root,
+            ).sign(secret)
+            assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
+
+        def pages() -> list[str]:
+            status = f"{origin}/experiments/lab?run={address}&tab="
+            return [
+                _get(f"{origin}/runs/{address}"),
+                _get(f"{origin}/runs/{address}?tab=files"),
+                _get(status + "console"),
+                _get(status + "curves"),
+            ]
+
+        attempt(1, None)
+        assert all(notice in page for page in pages())
+        assert "experiment report" not in pages()[0]
+
+        attempt(2, (tmp_path.resolve() / address).as_uri())
+        assert not any(notice in page for page in pages())
+        assert "experiment report" in pages()[0]
+        with psycopg.connect(postgres) as db:
+            row = db.execute("SELECT storage_root FROM runs WHERE address=%s", (address,))
+            assert row.fetchone() == ((tmp_path.resolve() / address).as_uri(),)
+
+
+def test_reading_a_report_redraws_sibling_panels_from_an_edited_declaration(
+    postgres: str, tmp_path: Path
+) -> None:
+    declaration = """from etude.report import Report, Series
+
+def report() -> Report:
+    return Report(ml=(Series(title=%r, keys=("loss",)),))
+"""
+    recipe = tmp_path / "lab.py"
+    recipe.write_text(declaration % "Original loss")
+    secret = secrets.token_bytes()
+    source = tmp_path / "tracking"
+    with _bucket_view(postgres, recipe, secret) as origin:
+        with open_run(
+            experiment="lab", run="coin@0", job="coin", seed=0, clocks=["steps"], directory=source
+        ) as run:
+            run.log({"loss": 1.0}, steps=1)
+        root = source / "lab/coin@0"
+        token = ViewGrant(
+            origin=origin,
+            run="lab/coin@0",
+            attempt="a",
+            attempt_number=1,
+            exp=int(time.time()) + 60,
+        ).sign(secret)
+        keys = ["run.json"]
+        keys.extend(
+            path.relative_to(root).as_posix()
+            for path in sorted((root / "metrics").iterdir())
+            if evidence_file(path.relative_to(root).as_posix())
+        )
+        for key in (*keys, "outcome.json"):
+            assert _post(origin, token, key, (root / key).read_bytes()) == 200
+        assert "Original loss" in _get(origin)
+
+        recipe.write_text(declaration % "Revised loss")
+        assert "Revised loss" in _get(f"{origin}/experiments/lab/report")
+        _wait_for(lambda: "Revised loss" in _get(origin))
+
+
+def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "experiments"
+    folder.mkdir()
+    declaration = (
+        "from etude.report import Report\n\ndef report() -> Report:\n    return Report()\n"
+    )
+    (folder / "exp1.py").write_text(declaration)
+    walks = 0
+
+    def counted(directory: Path, *, known: Collection[Path] = ()) -> list[Path]:
+        nonlocal walks
+        walks += 1
+        return experiment_files(directory, known=known)
+
+    monkeypatch.setattr("etude.view.experiment_files", counted)
+    with _bucket_view(postgres, folder, secrets.token_bytes()) as origin:
+        assert "exp1" in _get(f"{origin}/experiments/exp1")
+        (folder / "exp2.py").write_text(declaration)
+        started = walks
+        for _ in range(3):
+            with pytest.raises(HTTPError) as missing:
+                urlopen(f"{origin}/experiments/exp2?observe=1", timeout=5)
+            missing.value.close()
+        assert walks == started
+        assert "exp2" in _get(f"{origin}/experiments/exp2")
+        assert walks == started + 1

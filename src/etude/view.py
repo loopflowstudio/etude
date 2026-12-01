@@ -87,6 +87,7 @@ if TYPE_CHECKING:
 
 _REFRESH = 5
 _REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
+_EXPERIMENT_ROUTE = re.compile(r"/experiments/([^/]+)(/status/?|/)?")
 _RUN_TABS = ("overview", "charts", "console", "config", "checkpoints", "files")
 _DETAIL_TABS = ("console", "curves", "config", "checkpoints")
 _REMOTE_STANDING = 30
@@ -2206,7 +2207,7 @@ def _browse_page(
     elif route == "/reports":
         title, status = "Reports", reports()
         section = route
-    elif match := re.fullmatch(r"/experiments/([^/]+)(/status/?|/)?", path):
+    elif match := _EXPERIMENT_ROUTE.fullmatch(path):
         fragment = observe or match[2] == "/status"
         title = match[1]
         found = view.experiment_status(
@@ -2544,6 +2545,7 @@ class RunDetail(Record):
     experiment: str
     kind: str | None
     files: tuple[str, ...]
+    storage_root: str | None
     unverified_blocks: bool
 
 
@@ -2557,6 +2559,16 @@ def _unverified_blocks(chart: RunDetail) -> str:
     if chart.unverified_blocks:
         return '<p role="status">Some evaluation blocks are waiting for storage verification.</p>'
     return ""
+
+
+def _evaluation_storage(chart: RunDetail) -> str:
+    """Where an evaluation's tables can be read, or why the view cannot read them."""
+    if chart.storage_root is None:
+        return (
+            '<p role="status">No shared storage is configured for this attempt; '
+            "evaluation tables remain on its machine.</p>"
+        )
+    return _unverified_blocks(chart)
 
 
 def _attempt_panel(chart: RunDetail, tab: str) -> str:
@@ -2710,8 +2722,9 @@ class _HostedPages:
             + f"<p>{_hosted_run_summary(chart, state)}</p>"
         )
         if evaluation:
-            heading += _unverified_blocks(chart)
-            heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
+            heading += _evaluation_storage(chart)
+            if chart.storage_root is not None:
+                heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
@@ -2808,17 +2821,20 @@ class _HostedPages:
             if row.address == selected:
                 found = self.view.detail(selected, tab=tab, observe=observe, mounted=curves)
                 assert found is not None
-                if tab == "curves":
+                evaluation = found.kind == "evaluation"
+                if tab == "curves" and evaluation and found.storage_root is None:
+                    section = ""
+                elif tab == "curves":
                     generation = str(found.revision)
                     section = (
                         _curves_section(found.kind, generation, found.payload)
-                        if found.kind == "evaluation" or found.payload or curves == generation
+                        if evaluation or found.payload or curves == generation
                         else _WAITING_FOR_METRICS
                     )
                 else:
                     section = _attempt_panel(found, tab)
-                if found.kind == "evaluation":
-                    section += _unverified_blocks(found)
+                if evaluation:
+                    section += _evaluation_storage(found)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
                 detail = _run_detail(
@@ -2860,7 +2876,13 @@ class _PushHandler(_ViewHandler):
         rail: str | None = None
         report = _REPORT_ROUTE.fullmatch(path)
         try:
-            if not observe and (report or path == "/reports"):
+            # A new declaration in the watched folder opens at its URL without visiting /reports.
+            experiment_page = _EXPERIMENT_ROUTE.fullmatch(path)
+            if not observe and (
+                report
+                or path == "/reports"
+                or (experiment_page and experiment_page[1] not in store.files)
+            ):
                 store.refresh_files()
             if report:
                 experiment = report[1]

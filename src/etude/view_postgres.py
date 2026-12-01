@@ -253,7 +253,7 @@ def _report_evidence(
     if lines:
         entries.update(_report_files(db, lines, lines_only=True))
     for address, key, root, digest, size, at in db.execute(
-        """SELECT address,key,storage_root,sha256,size_bytes,modified_at
+        """SELECT address,key,run_objects.storage_root,sha256,size_bytes,modified_at
            FROM runs JOIN run_objects USING(address) WHERE experiment=ANY(%s) AND visible""",
         (sorted(full),),
     ):
@@ -285,9 +285,9 @@ class _LockedRun:
 def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
     """All evidence for an address is ordered by the same row lock."""
     db.execute(
-        """INSERT INTO runs(address,experiment,latest_attempt_number)
-           VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
-        (grant.run, grant.experiment, grant.attempt_number),
+        """INSERT INTO runs(address,experiment,latest_attempt_number,storage_root)
+           VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (grant.run, grant.experiment, grant.attempt_number, grant.storage_root),
     )
     row = db.execute(
         "SELECT latest_attempt_number,kind FROM runs WHERE address=%s FOR UPDATE", (grant.run,)
@@ -295,9 +295,10 @@ def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
     assert row is not None
     if grant.attempt_number > row[0]:
         db.execute(
-            """UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),last_progress_at=NULL,
-               attempt_state=NULL,machine=NULL,attempt_position=NULL WHERE address=%s""",
-            (grant.attempt_number, grant.run),
+            """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
+               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_position=NULL
+               WHERE address=%s""",
+            (grant.attempt_number, grant.storage_root, grant.run),
         )
     return _LockedRun(max(int(row[0]), grant.attempt_number), row[1])
 
@@ -869,6 +870,9 @@ class PostgresView:
         loaded = _ReportFile(file, ())
         if refresh:
             self._refresh_projections(experiment)
+        else:
+            # A declaration edited since the last build also redraws sibling panels, off this request.
+            self._queue_projections(experiment, panel_definition(loaded.report))
         full = {experiment, *(inc.experiment for inc in loaded.report.include)}
         lines: set[str] = set()
         while True:
@@ -1004,6 +1008,7 @@ class PostgresSnapshot:
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,coalesce(nullif(attempt_position,''),position) AS position,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
+                           runs.storage_root,
                            coalesce({unverified},false) AS unverified_blocks
                     FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address
                         AND attempts.number=runs.latest_attempt_number WHERE runs.address=%s""",
