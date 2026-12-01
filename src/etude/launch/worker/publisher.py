@@ -197,6 +197,8 @@ class EvidencePublisher:
         version = (info.st_ino, info.st_mtime_ns, info.st_size)
         try:
             if is_object:
+                if not info.st_size:
+                    raise _Refused("empty evaluation object")
                 digest = sha256()
                 while piece := stream.read(1024 * 1024):
                     remaining()
@@ -291,29 +293,42 @@ class EvidencePublisher:
         """Send each file once.
 
         A refused evaluation block withholds this pass's outcome but is not retried:
-        its version is remembered, so the run never closes without its scores.
+        its version is remembered, so the run never closes without its scores. An
+        index follows its objects, and is not sent while one is refused or missing.
         """
         pending = False
         blocked_outcome = False
         failure = None
+        refused: set[str] = set()  # Block folders with a refused object.
+        missing: set[str] = set()  # Block folders with an object not yet on disk.
         for key in keys:
             if stopping is not None and stopping():
                 break
-            if (pending or blocked_outcome or failure) and key.rsplit("/", 1)[-1] == "outcome.json":
+            folder, _, name = key.rpartition("/")
+            if (pending or blocked_outcome or failure) and name == "outcome.json":
                 continue  # Do not close a run before the evidence this pass selected.
+            is_block = key.endswith(("/block.json", ".parquet", "/blobs.zip"))
+            if name == "block.json" and folder in refused:
+                blocked_outcome = True
+                continue
+            if name == "block.json" and folder in missing:
+                pending = True
+                continue
             try:
                 self._send(key, root_outcome)
             except FileNotFoundError:
-                if key.endswith(("/block.json", ".parquet", "/blobs.zip")):
+                if is_block:
                     pending = True  # An eval outcome cannot overtake a missing seal.
+                    missing.add(folder)
                 continue  # A training file may have folded into a wider block.
             except _InTransit:
                 pending = True
             except _Superseded:
                 raise
             except _Refused:
-                if key.endswith(("/block.json", ".parquet", "/blobs.zip")):
+                if is_block:
                     blocked_outcome = True
+                    refused.add(folder)
             except ValueError as error:
                 # One refused record must not starve later sealed blocks.
                 failure = explain(error)

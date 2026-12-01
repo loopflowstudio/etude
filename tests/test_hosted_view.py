@@ -1365,8 +1365,9 @@ def test_a_run_with_refused_evidence_still_finishes(
     assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
 
 
+@pytest.mark.parametrize("empty_object", [False, True])
 def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
-    postgres: str, tmp_path: Path
+    postgres: str, tmp_path: Path, empty_object: bool
 ) -> None:
     secret = secrets.token_bytes()
     run = "lab/games@0"
@@ -1379,6 +1380,8 @@ def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
         RunRecord(id=run, experiment="lab", kind="evaluation").model_dump_json()
     )
     (root / "blocks/00000000000000000001.ab/block.json").write_text("{}")
+    if empty_object:
+        (root / "blocks/00000000000000000001.ab/scores.parquet").write_bytes(b"")
     writer = RunWriter(writer="0123456789ab", started_ms=1, host="pod")
     (root / "outcome.json").write_text(
         RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer).model_dump_json()
