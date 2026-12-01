@@ -4,10 +4,12 @@
 new runs. The scheduler's public records are the only memory of a hand-down.
 """
 
+from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -25,9 +27,9 @@ from etude.controller.experiment import ExperimentFile
 from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.pool import Terminated
-from etude.eval.records import digest, find_line_experiments
+from etude.eval.records import TournamentRun, digest, find_line_experiments
 from etude.eval.result import EvalResult
-from etude.eval.tournament import StoredRuns, played
+from etude.eval.tournament import Played, StoredRuns, played
 from etude.experiment import TrainingRuns, observe, read_tournament_lines
 from etude.jobs import (
     EvalGroup,
@@ -62,6 +64,7 @@ class TournamentDecision:
     running: int
     failed: int = 0
     played: int = 0
+    recorded: bool = False
     launched: str | None = None
     state: Literal["queued", "running", "would launch", "would queue", "not queued"] | None = None
     reason: str | None = None
@@ -98,6 +101,23 @@ class _PendingEvaluation:
     job: Job
     spec: Evaluation
     decision: TournamentDecision
+
+
+@dataclass
+class _EnvironmentClaims:
+    """Live tournament owners and failed allocations, both keyed by match."""
+
+    owners: dict[str, set[str]] = field(default_factory=dict)
+    failed: dict[str, str] = field(default_factory=dict)
+
+    def needs_record(self, tournament: str, found: Played) -> bool:
+        # A live worker may still deliver its record after another run delivers its match.
+        if not (found.new or found.failed or found.delivered):
+            return False
+        matches = chain(found.new, found.failed, (each.match for each in found.delivered))
+        return not self.owners or all(
+            tournament not in self.owners.get(match.key, ()) for match in matches
+        )
 
 
 def advance(
@@ -230,67 +250,88 @@ def advance(
         new = before.stamp(new)
         smoke = Smoke(steps=before.rest)
     planned = list(new)
-    running = {
-        key for run in state.eval_runs if run.state in {"queued", "running"} for key in run.matches
-    }
-    failed = {
-        key: run.address for run in state.eval_runs if run.state == "failed" for key in run.matches
-    }
+    by_environment: dict[str, _EnvironmentClaims] = defaultdict(_EnvironmentClaims)
+    for run in state.eval_runs:
+        if run.state not in {"queued", "running", "failed"}:
+            continue
+        for schedule in run._tournament_matches:
+            claims = by_environment[schedule.environment]
+            matches = run.matches[schedule.span]
+            if run.state == "failed":
+                claims.failed.update(dict.fromkeys(matches, run.address))
+            else:
+                for key in matches:
+                    claims.owners.setdefault(key, set()).add(schedule.tournament)
     taken = {run.address for run in state.eval_runs}
     decisions: list[TournamentDecision] = []
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
     groups: dict[str, list[_PendingEvaluation]] = {}
-    for evaluation, recorded in zip(jobs, tournaments, strict=True):
+    to_record: list[tuple[TournamentDecision, TournamentRun]] = []
+    for evaluation, declared in zip(jobs, tournaments, strict=True):
+        name = declared.tournament.name
+        claims = by_environment[declared.tournament.environment.identity]
         found = played(
-            recorded.tournament,
+            declared.tournament,
             experiment=experiment.name,
-            checkpoints=recorded.checkpoints,
-            enter=recorded.entrants,
+            checkpoints=declared.checkpoints,
+            enter=declared.entrants,
             runs=stored,
             lines=policy_lines,
         )
         new_matches = found.pending(retry_failed=retry_failed)
-        pending = [match for match in new_matches if match.key not in running]
+        pending = [match for match in new_matches if match.key not in claims.owners]
         done = TournamentDecision(
-            tournament=recorded.tournament.name,
+            tournament=name,
             new=len(pending),
             running=len(new_matches) - len(pending),
             # Retryable failures are replayed with the new matches, not counted twice.
             failed=0 if retry_failed else len(found.failed) - len(found.retry),
         )
-        retryable = {m.key for m in found.retry}
-        stopped = {failed[m.key] for m in pending if m.key in failed and m.key not in retryable}
-        if stopped and not retry_failed:
+        if claims.failed and not retry_failed:
+            retryable = {match.key for match in found.retry}
+            ready = []
+            stopped: set[str] = set()
+            for match in pending:
+                key = match.key
+                if key in claims.failed and key not in retryable:
+                    stopped.add(claims.failed[key])
+                else:
+                    ready.append(match)
             done.stopped = tuple(sorted(stopped))
-            pending = [
-                match for match in pending if match.key not in failed or match.key in retryable
-            ]
-        if pending:
-            function = experiment.eval
-            assert function is not None
-            with (
-                declaration(experiment.file, function)
-                if experiment.file is not None
-                else nullcontext()
-            ):
-                executable = evaluation.lower(state, pending, policy_lines)
-                if target is not None:
-                    require_checkout(executable, function)
-            spec = evaluation_group(executable).evaluations[0]
-            groups.setdefault(_group_key(executable, spec), []).append(
-                _PendingEvaluation(
-                    job=executable,
-                    spec=spec,
-                    decision=done,
-                )
-            )
-            running.update(m.key for m in pending)
+            pending = ready
         decisions.append(done)
+        if not pending and (quote or not claims.needs_record(name, found)):
+            continue
+        function = experiment.eval
+        assert function is not None
+        with (
+            declaration(experiment.file, function) if experiment.file is not None else nullcontext()
+        ):
+            if not pending:
+                to_record.append((done, evaluation.resolved(state, policy_lines)))
+                continue
+            executable = evaluation.lower(state, pending, policy_lines)
+            if target is not None:
+                require_checkout(executable, function)
+            (spec,) = evaluation_group(executable).evaluations
+            groups.setdefault(_group_key(executable, spec), []).append(
+                _PendingEvaluation(job=executable, spec=spec, decision=done)
+            )
+            for match in pending:
+                claims.owners[match.key] = {name}
+    failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]
         if target is None:
-            held = _play_here(members, executables[0], state, source, directory)
+            try:
+                held = _play_here(members, executables[0], state, source, directory)
+            except EtudeError as error:
+                if error.code != "match_failed":
+                    raise
+                # Failed outcomes are stored, so tournaments sharing them are recorded below.
+                failed_here = error
+                break
             for each, result in zip(group, held, strict=True):
                 each.decision.played = result.played
             continue
@@ -337,28 +378,39 @@ def advance(
             for decision in decisions:
                 if decision.launched:
                     decision.state = placed[decision.launched]
-    has_links = not quote and (
-        any(address is not None for _, address in lines.values())
-        or any(d.launched is not None for d in decisions)
-    )
-    origin = view_url() if target is not None and has_links else None
-    for line, address in lines.values():
-        print(line)
-        if not quote and address is not None:
-            print_view(address, origin=origin)
-    if quoted is not None:
-        show_quote(quoted)
-    for decision in decisions:
-        _show_tournament(decision)
-    if not quote:
-        for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
-            print_view(address, origin=origin)
+    try:
+        for decision, resolved in to_record:
+            assert stored is not None
+            decision.recorded = stored.record_tournament(
+                resolved, directory=directory, source=source
+            )
+    finally:
+        # A failed write must still leave the addresses of any submitted runs visible.
+        has_links = not quote and (
+            any(address is not None for _, address in lines.values())
+            or any(d.launched is not None for d in decisions)
+        )
+        origin = view_url() if target is not None and has_links else None
+        for line, address in lines.values():
+            print(line)
+            if not quote and address is not None:
+                print_view(address, origin=origin)
+        if quoted is not None:
+            show_quote(quoted)
+        for decision in decisions:
+            _show_tournament(decision)
+        if not quote:
+            for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
+                print_view(address, origin=origin)
+    if failed_here is not None:
+        raise failed_here
     return Pass(
         tuple(decisions),
         submitted,
         tuple(refused),
         tuple(failed_training),
-        any(run.file.experiment == experiment.name for run in listing.declarations),
+        any(done.recorded for done in decisions)
+        or any(run.file.experiment == experiment.name for run in listing.declarations),
     )
 
 
@@ -392,10 +444,11 @@ def _play_here(
 
 
 def _show_tournament(done: TournamentDecision) -> None:
-    if not (done.new or done.running or done.failed):
-        print(f"eval {done.tournament}: nothing to play")
-        return
-    line = f"eval {done.tournament}: {done.new} new, {done.running} running, {done.failed} failed"
+    line = f"eval {done.tournament}: "
+    if done.new or done.running or done.failed:
+        line += f"{done.new} new, {done.running} running, {done.failed} failed"
+    else:
+        line += "nothing to play"
     if done.launched:
         line += f", {done.state} {done.launched}"
     elif done.played:
@@ -404,6 +457,8 @@ def _show_tournament(done: TournamentDecision) -> None:
         line += f", {done.state}"
         if done.reason:
             line += f": {done.reason}"
+    if done.recorded:
+        line += ", recorded"
     if done.stopped:
         line += f"; failed runs {', '.join(done.stopped)} (--retry-failed retries them)"
     print(line, flush=True)

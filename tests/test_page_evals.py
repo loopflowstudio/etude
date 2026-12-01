@@ -33,6 +33,7 @@ from etude.eval.records import (
     checkpoint_player,
 )
 from etude.eval.result import Result
+from etude.eval.tournament import evaluating
 from etude.experiment import observe
 from etude.page import Drawn, OutsideTournaments, Page, PanelSelection, build
 from etude.records import ArtifactRef, Clock, Continuation, SourceKey
@@ -258,7 +259,7 @@ def test_panels_select_matches_by_tournament_seating_or_tag(page: Page) -> None:
         and page.players[c.subject].run is not None
     }
     assert opponents == {"outside"}
-    assert any("seating 'vs nobody'" in note for note in page.notes)
+    assert "A Curve panel names seating 'vs nobody', which no tournament declares." in page.notes
     # Each panel draws the selection the page made for it; one naming nothing held, none.
     assert page.panel_selections == (
         PanelSelection(control=True),
@@ -267,6 +268,68 @@ def test_panels_select_matches_by_tournament_seating_or_tag(page: Page) -> None:
         PanelSelection(control=True),
     )
     assert page.drawn[outside] == Drawn(seated=True, tournaments=("ladder",))
+
+
+def test_union_seating_notes_use_declarations_before_any_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    open_run(experiment="standing", run="a", directory=runs).finish(timeout=30)
+    report = """
+from etude.report import Curve, Matches, Report
+
+NAMES = tuple(f"vs-{n}" for n in range(316))
+
+def report():
+    declared = tuple(Matches(seating=name) for name in NAMES)
+    typos = tuple(Matches(seating=f"typo-{n}") for n in range(5))
+    return Report(evals=(
+        Curve(matches=declared),
+        Curve(matches=(declared[0], *typos)),
+        Curve(matches=Matches(tournament="standing")),
+        Curve(matches=Matches(tag="anchor")),
+    ))
+"""
+    jobs = """
+from etude.eval.match import environment
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating
+from etude.jobs import EvalJob
+from tests.eval.games import play
+
+def eval_jobs(state):
+    standing = Benchmark(
+        name="standing",
+        environment=environment("duel"),
+        seatings=tuple(
+            Seating(
+                name=name, players=(CheckpointSlot(), Code(name=name)), games=1, tags=("anchor",)
+            )
+            for name in NAMES
+        ),
+    )
+    return EvalJob(tournament=standing, play=play, checkpoints=state.checkpoints)
+"""
+    file = experiment_file(tmp_path, "standing", report + jobs)
+    page = build(runs, file)
+    assert not page.cells and not page.points
+    assert [note for note in page.notes if note.startswith("A Curve panel")] == [
+        "A Curve panel names seatings 'typo-0', 'typo-1' and 3 more, which no tournament declares.",
+    ]
+    assert page.panel_selections[0].selection is not None
+    assert Matches(tournament="standing", tag="anchor") in page.selections
+    assert page.panel_selections[3] == PanelSelection(
+        selection=page.selections.index(Matches(tag="anchor"))
+    )
+
+    file.write_text(report)
+    archived = build(runs, file)
+    assert [note for note in archived.notes if note.startswith("A Curve panel")] == [
+        "A Curve panel names seatings 'vs-0', 'vs-1' and 314 more, which no tournament declares.",
+        "A Curve panel names seatings 'vs-0', 'typo-0' and 4 more, which no tournament declares.",
+        "A Curve panel names tournament 'standing', which no tournament declares.",
+        "A Curve panel names tag 'anchor', which no tournament declares.",
+    ]
 
 
 def test_a_watched_page_reads_each_bucket_file_once_per_computer(
@@ -1337,7 +1400,58 @@ def test_environment_notes_count_selectable_placed_pairs(
     )
 
 
-def test_seated_notes_follow_the_pairs_plotted_at_each_held_checkpoint(tmp_path: Path) -> None:
+def test_seated_points_pool_matches_like_compare(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    file = experiment_file(
+        tmp_path,
+        "lab",
+        """
+from etude.report import Curve, Matches, Report, Score
+
+def report():
+    return Report(
+        score=Score(table="plays", value="hits", per="attacks"),
+        evals=(Curve(matches=tuple(Matches(seating=name) for name in ("a", "b", "c", "alias"))),),
+    )
+""",
+    )
+    subject = outside("u100", {"updates": 100})
+    seatings = tuple(
+        Seating(name=name, players=(subject, Code(name=name)), games=games)
+        for name, games in (("a", 1), ("b", 2), ("c", 4))
+    )
+    benchmark = Benchmark(
+        name="controls",
+        environment=DUEL,
+        seatings=(*seatings, seatings[0].model_copy(update={"name": "alias"})),
+    )
+    with evaluating(benchmark, experiment="lab", directory=runs) as run:
+        for match in run.matches:
+            hits, attacks = {"a": (1, 1), "b": (1, 2), "c": (0, 3)}[match.players[1].name]
+            run.store(match, {"plays": [{"seat": 0, "hits": hits, "attacks": attacks}]})
+    with statsdb("lab", runs) as db:
+        (pooled,) = [
+            comparison
+            for comparison in compare(db, table="plays", value="hits", per="attacks")
+            if comparison.subject == (subject.key,) and comparison.opponent is None
+        ]
+
+    page = build(runs, file)
+    (panel,) = page.panel_selections
+    (point,) = [p for p in page.points if p.selection == panel.selection]
+    (cell,) = [
+        c for c in page.cells if c.selection == selection(page, "controls") and c.opponent is None
+    ]
+    assert point.value == pooled.value == cell.value == 3 / 17
+    assert point.interval == pooled.interval == cell.interval
+    assert point.interval is not None and point.interval[0] < point.value < point.interval[1]
+    assert point.rows == pooled.rows == cell.rows == 7
+    assert point.matches == pooled.matches == cell.matches == 7
+    assert point.environment == cell.environment
+    assert {page.players[o].name for o in point.opponents} == {"a", "b", "c"}
+
+
+def test_seated_points_and_notes_follow_the_newest_environment(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     file = experiment_file(
         tmp_path,
@@ -1384,10 +1498,14 @@ def report():
         )
     page = build(runs, file)
     (note,) = [n for n in page.notes if "also played in" in n]
-    assert note.startswith("1 value was also played in ")
+    # Both the union and the reversed seating have an older result.
+    assert note.startswith("2 values were also played in first;")
     assert not any("Drawn as anchors" in n for n in page.notes)
     union, reversed_seats = (p.selection for p in page.panel_selections)
-    assert [(p.at["updates"], p.matches) for p in page.points if p.selection == union] == [(100, 2)]
+    (point,) = [p for p in page.points if p.selection == union]
+    assert (point.at["updates"], point.matches, point.interval) == (100, 1, None)
+    assert point.environment == 0 and page.environments[point.environment].name == "second"
+    assert [page.players[o].name for o in point.opponents] == ["baseline"]
     assert [
         (p.at["updates"], p.value, p.matches) for p in page.points if p.selection == reversed_seats
     ] == [(100, 1.0, 1)]

@@ -435,7 +435,7 @@ function model(D) {
     return m => {
       const p = scored.get(`${sel}|${score}|${splitKey(split)}|${m.key}`);
       if (p) {
-        const several = p.opponents.length > 1 ? `mean of ${p.opponents.length} · ` : "";
+        const several = p.opponents.length > 1 ? `pooled over ${p.opponents.length} · ` : "";
         const extra = matchStatus(p.failed, p.unplayed);
         const tail = extra ? ` · ${extra}` : "";
         return {

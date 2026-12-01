@@ -256,11 +256,23 @@ class TrainingRunSummary(_RunObservation):
 
 
 @dataclass(frozen=True)
+class _TournamentMatches:
+    """A tournament's slice of the run's match keys in launch order."""
+
+    tournament: str
+    environment: str
+    span: slice
+
+
+@dataclass(frozen=True)
 class EvalRunSummary(_RunObservation):
     name: str
     state: RunState
     matches: tuple[str, ...] = ()
     file_state: RunState | None = None
+    _tournament_matches: tuple[_TournamentMatches, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     @property
     def address(self) -> str:
@@ -787,6 +799,21 @@ class EvalJob(Job):
             )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
+    def resolved(self, state: ExperimentState, lines: Sequence[Line]) -> TournamentRun:
+        """Resolve the tournament's checkpoint references and pairings for storage."""
+        if state.experiment and any(not checkpoint.experiment for checkpoint in self.checkpoints):
+            raise EtudeError(
+                "checkpoint_names_no_experiment",
+                422,
+                detail="Use checkpoints from a named experiment",
+                fix='state.run("base@0").checkpoints',
+            )
+        declared = self.recorded(state.experiment)
+        experiment = state.experiment or None
+        bound = declared.bind(lines, experiment=experiment) if experiment is not None else declared
+        resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
+        return bound.model_copy(update={"seated": resolved.seated})
+
     def plain(self) -> Job:
         return self.lower(ExperimentState(experiment=self.experiment or ""))
 
@@ -797,27 +824,20 @@ class EvalJob(Job):
         lines: Sequence[Line] = (),
     ) -> Job:
         """Freeze selected matches and verified inputs once, before grouping."""
-        if state.experiment and any(not checkpoint.experiment for checkpoint in self.checkpoints):
-            raise EtudeError(
-                "checkpoint_names_no_experiment",
-                422,
-                detail="Use checkpoints from a named experiment",
-                fix='state.run("base@0").checkpoints',
-            )
+        resolved = self.resolved(state, lines)
         options = _options(self)
-        recorded = self.recorded(state.experiment)
-        options["name"] = recorded.tournament.name
+        options["name"] = resolved.tournament.name
         game = self._game()
         repo = _repo(game, options)
         experiment = state.experiment or None
-        bound = recorded.bind(lines, experiment=experiment) if experiment is not None else recorded
-        resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
         selected = (
-            tuple(each.match for each in resolved.schedule()) if matches is None else tuple(matches)
+            tuple(each.match for each in assemble([resolved]).schedule())
+            if matches is None
+            else tuple(matches)
         )
         given: dict[str, tuple[Input, ...]] = {}
         if self.checkpoint is not None:
-            ref = recorded.checkpoints[0]
+            ref = resolved.checkpoints[0]
             name = f"checkpoint-{digest(ref.key)[:16]}{PurePosixPath(checkpoint_file_name(ref.artifact.uri)).suffix}"
             given[ref.key] = (
                 checkpoint_inputs_for(self.checkpoint, name)
@@ -839,7 +859,7 @@ class EvalJob(Job):
                 inputs[item.name] = item
             files[key] = name
         spec = Evaluation(
-            tournament=bound.model_copy(update={"seated": resolved.seated}),
+            tournament=resolved,
             experiment=experiment,
             play=_locate_function(game, repo),
             batch=self.play_batch is not None,

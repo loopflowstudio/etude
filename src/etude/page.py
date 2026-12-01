@@ -76,7 +76,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cache, cached_property
@@ -90,7 +90,7 @@ from pydantic import JsonValue, ValidationError
 
 from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
-from etude.eval.records import Gap, Scheduled, Tournament, find_line_experiments
+from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
@@ -122,6 +122,7 @@ from etude.train.report import BUCKETS, Trace, Training, training
 if TYPE_CHECKING:
     import duckdb
 
+    from etude.eval.query import _SeatedMatch
     from etude.eval.tournament import Played
     from etude.jobs import ExperimentState
     from etude.launch.records import Standing
@@ -246,10 +247,11 @@ class Point(Record):
     `selection` indexes `Page.selections`: one of seatings. It is drawn where
     `run`'s checkpoint `ordinal` stood, or, for one no training run saved, at
     `at` in `line`. A scored point is the first seat's score against the
-    second, in one view (`commit`), `score` and `split` as a `Cell` is: the
-    mean over `opponents`, the players it met in the second seat, indexing
-    `Page.players`, with `interval` where it met one, and any `failed` or
-    `unplayed` matches still held for that checkpoint. A point with no `value`
+    second, in one view (`commit`), `score` and `split` as a `Cell` is.
+    It pools the matches in its newest `environment` against `opponents`,
+    the players it met in the second seat, indexing `Page.players`. It has an
+    `interval` with at least two matches and counts any `failed` or `unplayed`
+    matches still held for that checkpoint. A point with no `value`
     has `gap` (what its relative seat looked for), `failed` or `unplayed`
     match counts, in every view. `whole` marks a `seeds="one"` seating's
     point, which stands for its job though one seed's checkpoint was held for
@@ -263,6 +265,7 @@ class Point(Record):
     at: dict[str, float]
     whole: bool = False
     commit: str | None = None
+    environment: int | None = None
     score: int | None = None
     split: dict[str, JsonValue] = {}
     value: float | None = None
@@ -741,7 +744,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 8
+_PAGE_CACHE_VERSION = 12
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -989,9 +992,11 @@ def _build_page(
         )
         if (cached := _load_cached_page(cache_path, cache_key)) is not None:
             return _BuiltPage(cached, loaded.sources, referenced, versions, local_versions)
-    evals = (
-        _read_evals(runs, state, report, wanted, offsets=offsets) if state is not None else _Evals()
-    )
+    if state is None:
+        _, eval_notes = _selections((), report, outside=False)
+        evals = _Evals(notes=eval_notes)
+    else:
+        evals = _read_evals(runs, state, report, wanted, offsets=offsets)
     # Blocks arrive as they are sealed, so a run with no recorded end shows what it played so far.
     unended = [
         run.name
@@ -1481,11 +1486,14 @@ def _read_evals(
         commits = _commits(db)
         selections, notes = _selections(held, report, outside=outside)
         environments = _environments(db)
-        scores, comparisons, absent, team_notes = _cells(
-            db, selections, players, environments, commits, report
+        seated = _seated_checkpoints(held, selections, saved, offsets=offsets)
+        scores, comparisons, scored_points, absent, team_notes = _score_evals(
+            db, selections, players, environments, commits, report, seated
         )
-        cells, hidden = _newest_environment(comparisons)
-        points, seated_pairs = _points(held, selections, players, saved, cells, offsets=offsets)
+        cells, hidden_cells = _newest_environment(
+            (_without_environment(cell), cell) for cell in comparisons
+        )
+        points, hidden_points = _newest_environment(scored_points)
         latest = db.sql("select max(wall_ms) from matches").fetchone()
         evals = _Evals(
             scores=scores,
@@ -1495,14 +1503,22 @@ def _read_evals(
             environments=tuple(environments.values()),
             commits=commits,
             cells=tuple(c for c in cells if players[c.subject].placed or c.is_anchor(players)),
-            points=points,
+            points=(
+                *points,
+                *(
+                    point
+                    for selection in seated.values()
+                    for point in selection.checkpoints.values()
+                    if point.gap is not None or point.failed or point.unplayed
+                ),
+            ),
             coverage=_coverage(saved, held, _outside_played(db, players)),
             failures=_failures(db, held, players),
             latest_result_ms=None if latest is None else latest[0],
             absent=absent,
         )
-        cell_notes = _cell_notes(evals, report, unplaced_checkpoints, hidden, seated_pairs)
-        return replace(evals, notes=(*refused, *placement, *notes, *cell_notes, *team_notes))
+        score_notes = _score_notes(evals, report, unplaced_checkpoints, hidden_cells, hidden_points)
+        return replace(evals, notes=(*refused, *placement, *notes, *score_notes, *team_notes))
     finally:
         db.close()
 
@@ -1699,12 +1715,12 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
 
     wanted = []
     for job in asked(want, state, local=True):
-        recorded = job.recorded(state.experiment)
+        declared = job.recorded(state.experiment)
         wanted.append(
             Tournament(
-                definition=recorded.tournament,
-                checkpoints=recorded.checkpoints,
-                entrants=recorded.entrants,
+                definition=declared.tournament,
+                checkpoints=declared.checkpoints,
+                entrants=declared.entrants,
             )
         )
     return wanted
@@ -1844,36 +1860,32 @@ class _HeldFor:
     checkpoint: str
 
 
-def _points(
+@dataclass(frozen=True)
+class _SeatedCheckpoints:
+    checkpoints: dict[str, Point]
+    scheduled: dict[_SeatedMatch, set[str]]
+
+
+def _seated_checkpoints(
     held: Sequence[_HeldTournament],
     selections: Sequence[Selection],
-    players: Sequence[Placement],
     saved: dict[str, _Saved],
-    cells: Sequence[Cell],
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
-) -> tuple[tuple[Point, ...], set[tuple[int, int, int]]]:
-    """Each selection of seatings' points: per checkpoint a seating was held for, its first
-    seat's score over the matches held for it, or why its relative seat found no checkpoint.
-    A fixed seating is held for its first seat's checkpoint, so a fixed pair is drawn once,
-    where that seat stood; with code in that seat it is not drawn as seated.
-
-    A checkpoint's matches are those the selection's seatings call for it,
-    by their first two seats, each pair once whichever tournaments hold it;
-    their cells are the selection's own, so each view, score and split has
-    its point. Several pairs, such as each line of a job, are their mean.
-    """
+) -> dict[int, _SeatedCheckpoints]:
+    """Locate each selection's held checkpoints and the matches called for them."""
     # The optional `eval` extra, as in `_read_evals`.
-    from etude.eval.records import Benchmark, player_checkpoint  # noqa: PLC0415
+    from etude.eval.query import _SeatedMatch  # noqa: PLC0415
+    from etude.eval.records import player_checkpoint  # noqa: PLC0415
 
-    index = {each.key: i for i, each in enumerate(players)}
     refs = {str(ref.key): ref for each in held for ref in each.tournament.checkpoints}
-    pairs: dict[_HeldFor, set[tuple[int, int]]] = {}
+    scheduled: dict[_HeldFor, set[_SeatedMatch]] = {}
     failed_matches: dict[_HeldFor, set[str]] = {}
     unplayed_matches: dict[_HeldFor, set[str]] = {}
     for each in held:
         failed_keys = {match.key for match in each.played.failed}
         new_keys = {match.key for match in each.played.new}
+        environment = each.tournament.definition.environment.identity
         for called in each.schedule:
             if called.seating is None:
                 continue
@@ -1885,15 +1897,15 @@ def _points(
                 held_for = leaf.key
                 refs.setdefault(str(held_for), leaf)
             key = _HeldFor(each.name, called.seating, str(held_for))
-            seated = pairs.setdefault(key, set())
-            if called.match.key in failed_keys:
-                failed_matches.setdefault(key, set()).add(called.match.key)
-            if called.match.key in new_keys:
-                unplayed_matches.setdefault(key, set()).add(called.match.key)
-            # A player no eval run seated yet has played nothing to draw.
-            first, second = (index.get(p.key) for p in called.match.players[:2])
-            if first is not None and second is not None:
-                seated.add((first, second))
+            matches = scheduled.setdefault(key, set())
+            match = called.match.key
+            if match in failed_keys:
+                failed_matches.setdefault(key, set()).add(match)
+            if match in new_keys:
+                unplayed_matches.setdefault(key, set()).add(match)
+            if len(called.match.players) >= 2:
+                first, second = called.match.players[:2]
+                matches.add(_SeatedMatch(environment, match, first.key, second.key))
     gaps = {
         _HeldFor(each.name, gap.seating, str(gap.checkpoint)): gap
         for each in held
@@ -1906,82 +1918,43 @@ def _points(
         for seating in each.tournament.definition.seatings
         if seating.seeds == "one"
     }
-    scored: dict[tuple[int, int, int], list[tuple[Cell, str]]] = {}
-    for cell in cells:
-        if cell.opponent is not None and not cell.fixed:
-            scored.setdefault((cell.selection, cell.subject, cell.opponent), []).append(
-                (cell, json.dumps(cell.split, sort_keys=True))
-            )
     by_seating: dict[str, list[_HeldFor]] = {}
-    for key in pairs.keys() | gaps.keys():
+    for key in scheduled.keys() | gaps.keys():
         by_seating.setdefault(key.seating, []).append(key)
-    points: list[Point] = []
-    seated_pairs: set[tuple[int, int, int]] = set()
+    seated: dict[int, _SeatedCheckpoints] = {}
     for number, selection in enumerate(selections):
         if not _seated(selection):
             continue
-        parts = _parts(selection)
-        matched: set[_HeldFor] = set()
-        for part in parts:
-            if part.seating is None:
-                continue
-            for key in by_seating.get(part.seating, ()):
-                if _holds(part, key.tournament, key.seating):
-                    matched.add(key)
+        matched = {
+            key
+            for part in _parts(selection)
+            if part.seating is not None
+            for key in by_seating.get(part.seating, ())
+            if part.tournament in (None, key.tournament)
+        }
         chosen: dict[str, list[_HeldFor]] = {}
         for key in sorted(matched):
             chosen.setdefault(key.checkpoint, []).append(key)
+        selected = seated[number] = _SeatedCheckpoints(checkpoints={}, scheduled={})
         for checkpoint, here in chosen.items():
             ref, place = refs[checkpoint], saved.get(checkpoint)
             offset = offsets.get(place.run) if place is not None else None
             at = _shift_at(ref.at, offset) if ref.at else ({} if place is None else place.at)
-            stood = Point(
+            selected.checkpoints[checkpoint] = Point(
                 selection=number,
                 run=None if place is None else place.run,
                 ordinal=None if place is None else place.ordinal,
                 line=ref.line,
                 at=at,
                 whole=any((key.tournament, key.seating) in one_seed for key in here),
+                gap=next((gaps[key] for key in here if key in gaps), None),
+                failed=len({match for key in here for match in failed_matches.get(key, ())}),
+                unplayed=len({match for key in here for match in unplayed_matches.get(key, ())}),
             )
-            # By view, score and split: the cells of this checkpoint's pairs.
-            met: dict[tuple[str | None, int, str], list[Cell]] = {}
-            for subject, opponent in sorted({pair for key in here for pair in pairs.get(key, ())}):
-                pair = (number, subject, opponent)
-                if stood.at or stood.run is not None:
-                    seated_pairs.add(pair)
-                for cell, split_key in scored.get(pair, ()):
-                    met.setdefault((cell.commit, cell.score, split_key), []).append(cell)
-            failed_count = len({match for key in here for match in failed_matches.get(key, ())})
-            unplayed_count = len({match for key in here for match in unplayed_matches.get(key, ())})
-            for counted in met.values():
-                points.append(
-                    stood.model_copy(
-                        update={
-                            "commit": counted[0].commit,
-                            "score": counted[0].score,
-                            "split": counted[0].split,
-                            "value": sum(cell.value for cell in counted) / len(counted),
-                            "interval": counted[0].interval if len(counted) == 1 else None,
-                            "rows": sum(cell.rows for cell in counted),
-                            "matches": sum(cell.matches for cell in counted),
-                            "opponents": tuple(cell.opponent for cell in counted),
-                            "failed": failed_count,
-                            "unplayed": unplayed_count,
-                        }
-                    )
-                )
-            gap = next((gaps[key] for key in here if key in gaps), None)
-            if gap is not None or failed_count or unplayed_count:
-                points.append(
-                    stood.model_copy(
-                        update={
-                            "gap": gap,
-                            "failed": failed_count,
-                            "unplayed": unplayed_count,
-                        }
-                    )
-                )
-    return tuple(points), seated_pairs
+            for key in here:
+                for seated_match in scheduled.get(key, ()):
+                    selected.scheduled.setdefault(seated_match, set()).add(checkpoint)
+    return seated
 
 
 def _parts(selection: Selection) -> tuple[Matches, ...]:
@@ -1995,11 +1968,6 @@ def _seated(selection: Selection) -> bool:
     """Whether every part of a selection names a seating, so it is drawn as seated."""
     parts = _parts(selection)
     return bool(parts) and all(part.seating is not None for part in parts)
-
-
-def _holds(part: Matches, tournament: str, seating: str) -> bool:
-    """Whether a selection's part counts what `tournament` called for as `seating`."""
-    return part.seating == seating and part.tournament in (None, tournament)
 
 
 def _drawn(selection: Selection, held: Sequence[_HeldTournament]) -> Drawn:
@@ -2230,44 +2198,63 @@ def _selections(
 ) -> tuple[list[Selection], tuple[str, ...]]:
     """Each tournament, the matches outside one, each tag and each seating a panel names;
     and what is amiss."""
-    tournaments = [each.name for each in held]
-    tags = sorted({(each.name, tag) for each in held for c in each.schedule for tag in c.tags})
-    seatings = sorted(
-        {(each.name, c.seating) for each in held for c in each.schedule if c.seating}
-        | {(each.name, gap.seating) for each in held for gap in each.gaps}
-    )
-    selections: list[Selection] = [Matches(tournament=name) for name in tournaments]
-    selections += [OutsideTournaments()] if outside else []
-    selections += [Matches(tournament=t, tag=tag) for t, tag in tags]
-    notes: list[str] = []
-    requested = [
-        (chosen, f"{type(panel).__name__} panel")
-        for panel in report.evals
-        if panel.matches is not None
-        for chosen in (panel.matches if isinstance(panel.matches, tuple) else (panel.matches,))
+    tournaments = dict.fromkeys(each.name for each in held)
+    declared_seatings = [
+        (each.name, seating)
+        for each in held
+        if isinstance(each.tournament.definition, Benchmark)
+        for seating in each.tournament.definition.seatings
     ]
-    for chosen, title in requested:
-        if chosen.tournament is not None and chosen.tournament not in tournaments:
-            notes.append(f"A {title} names tournament {chosen.tournament!r}, which nothing holds.")
-        if chosen.tag is not None and not any(
-            tag == chosen.tag and chosen.tournament in (None, t) for t, tag in tags
-        ):
-            notes.append(f"A {title} names tag {chosen.tag!r}, which no seating has.")
+    tags = sorted({(name, tag) for name, seating in declared_seatings for tag in seating.tags})
+    seatings = {
+        (tournament, seating.name)
+        for name, seating in declared_seatings
+        for tournament in (name, None)
+    }
+    selections: dict[Selection, None] = dict.fromkeys(
+        Matches(tournament=name) for name in tournaments
+    )
+    if outside:
+        selections[OutsideTournaments()] = None
+    selections.update(dict.fromkeys(Matches(tournament=t, tag=tag) for t, tag in tags))
+    notes: list[str] = []
+    undeclared = "which no tournament declares."
+    for panel in report.evals:
+        if panel.matches is None:
             continue
-        if chosen.seating is not None and not any(
-            m == chosen.seating and chosen.tournament in (None, t) for t, m in seatings
-        ):
-            notes.append(f"A {title} names seating {chosen.seating!r}, which nothing holds.")
-            continue
-        # A seating or tag named without a tournament covers every tournament holding it.
-        if (chosen.seating, chosen.tag) != (None, None) and chosen not in selections:
-            selections.append(chosen)
+        title = f"{type(panel).__name__} panel"
+        unknown: list[str] = []
+        for chosen in dict.fromkeys(_parts(panel.matches)):
+            if chosen.seating is not None and (chosen.tournament, chosen.seating) not in seatings:
+                name = repr(chosen.seating)
+                if chosen.tournament is not None:
+                    name += f" in {chosen.tournament!r}"
+                unknown.append(name)
+                continue
+            if chosen.tournament is not None and chosen.tournament not in tournaments:
+                notes.append(f"A {title} names tournament {chosen.tournament!r}, {undeclared}")
+            if chosen.tag is not None and not any(
+                tag == chosen.tag and chosen.tournament in (None, t) for t, tag in tags
+            ):
+                notes.append(f"A {title} names tag {chosen.tag!r}, {undeclared}")
+                continue
+            # A seating or tag named without a tournament covers every tournament holding it.
+            if chosen.seating is not None or chosen.tag is not None:
+                selections[chosen] = None
+        if unknown:
+            noun = "seating" if len(unknown) == 1 else "seatings"
+            shown = (
+                " and ".join(unknown)
+                if len(unknown) <= 2
+                else f"{', '.join(unknown[:2])} and {len(unknown) - 2} more"
+            )
+            notes.append(f"A {title} names {noun} {shown}, {undeclared}")
     # Union selections follow their components so result-aware resolution can use
     # the component cells. SQL unions rows before compare computes any statistic.
-    selections += list(
+    selections.update(
         dict.fromkeys(panel.matches for panel in report.evals if isinstance(panel.matches, tuple))
     )
-    return selections, tuple(notes)
+    return list(selections), tuple(notes)
 
 
 def _resolve_matches(
@@ -2303,14 +2290,21 @@ def _environments(db: duckdb.DuckDBPyConnection) -> dict[str, EnvironmentLabel]:
     }
 
 
-def _cells(
+def _score_evals(
     db: duckdb.DuckDBPyConnection,
     selections: Sequence[Selection],
     players: Sequence[Placement],
     environments: dict[str, EnvironmentLabel],
     commits: Sequence[Commit],
     report: Report,
-) -> tuple[tuple[Score, ...], list[Cell], tuple[Absent, ...], tuple[str, ...]]:
+    seated: Mapping[int, _SeatedCheckpoints],
+) -> tuple[
+    tuple[Score, ...],
+    list[Cell],
+    list[tuple[tuple[object, ...], Point]],
+    tuple[Absent, ...],
+    tuple[str, ...],
+]:
     """Compute comparisons for the page's cells and first-seat points.
 
     `environments` are by identity, the newest latest match first.
@@ -2352,6 +2346,7 @@ def _cells(
         if not isinstance(selection, tuple)
     }
     cells: list[Cell] = []
+    points: list[tuple[tuple[object, ...], Point]] = []
     absent: list[Absent] = []
     teams: set[str] = set()
     held_where = "(run, match) in (select distinct run, match from _page_held)"
@@ -2395,6 +2390,34 @@ def _cells(
                     active_matches = selection_sets[(view, chosen)]
                 if not active_matches:
                     continue
+                if checkpoint_selection := seated.get(chosen):
+                    for score_rows in split_rows.values():
+                        for pooled in score_rows.seated(
+                            active_matches, checkpoint_selection.scheduled
+                        ):
+                            point = checkpoint_selection.checkpoints[pooled.checkpoint]
+                            key = (
+                                chosen,
+                                pooled.checkpoint,
+                                commit,
+                                number,
+                                json.dumps(pooled.split, sort_keys=True),
+                            )
+                            scored = point.model_copy(
+                                update={
+                                    "commit": commit,
+                                    "environment": place[pooled.environment],
+                                    "score": number,
+                                    "split": pooled.split,
+                                    "value": pooled.estimate.value,
+                                    "interval": pooled.estimate.interval,
+                                    "rows": pooled.estimate.rows,
+                                    "matches": pooled.estimate.matches,
+                                    "opponents": tuple(sorted(index[o] for o in pooled.opponents)),
+                                    "gap": None,
+                                }
+                            )
+                            points.append((key, scored))
                 # Only matches without a placed checkpoint contribute to anchor strength.
                 for fixed in (False, True) if unplaced_count > 1 else (False,):
                     pairs = (
@@ -2447,18 +2470,21 @@ def _cells(
         if teams
         else ()
     )
-    return scores, kept, tuple(dict.fromkeys(absent)), notes
+    return scores, kept, points, tuple(dict.fromkeys(absent)), notes
 
 
-def _newest_environment(cells: Sequence[Cell]) -> tuple[list[Cell], list[Cell]]:
+def _newest_environment[T: (Cell, Point)](
+    values: Iterable[tuple[tuple[object, ...], T]],
+) -> tuple[list[T], list[T]]:
     """Separate each value's newest environment from the others, without pooling."""
     # A lower index is a newer environment.
-    keyed = [(_without_environment(cell), cell) for cell in cells]
+    keyed = list(values)
     newest: dict[tuple[object, ...], int] = {}
-    for key, cell in keyed:
-        newest[key] = min(cell.environment, newest.get(key, cell.environment))
-    kept = [cell for key, cell in keyed if cell.environment == newest[key]]
-    hidden = [cell for key, cell in keyed if cell.environment != newest[key]]
+    for key, value in keyed:
+        if value.environment is not None:
+            newest[key] = min(value.environment, newest.get(key, value.environment))
+    kept = [value for key, value in keyed if value.environment == newest.get(key)]
+    hidden = [value for key, value in keyed if value.environment != newest.get(key)]
     return kept, hidden
 
 
@@ -2479,15 +2505,15 @@ def _panel_kinds(evals: _Evals, report: Report) -> dict[tuple[int, int], set[str
     return kinds
 
 
-def _cell_notes(
+def _score_notes(
     evals: _Evals,
     report: Report,
     unplaced_checkpoints: Sequence[int],
-    hidden: Sequence[Cell],
-    seated_pairs: set[tuple[int, int, int]],
+    hidden_cells: Sequence[Cell],
+    hidden_points: Sequence[Point],
 ) -> tuple[str, ...]:
     """Explain missing anchor positions and environment choices for reachable panels."""
-    if not unplaced_checkpoints and not hidden:
+    if not unplaced_checkpoints and not hidden_cells and not hidden_points:
         return ()
     players = evals.players
     panels = _panel_kinds(evals, report)
@@ -2542,7 +2568,7 @@ def _cell_notes(
         if kinds.isdisjoint(("curve", "matrix", "ranking")):
             return False
         if evals.drawn[c.selection].seated:
-            return c.opponent is not None and (c.selection, c.subject, c.opponent) in seated_pairs
+            return False
         if not players[c.subject].placed:
             return False
         if c.opponent is None or not players[c.opponent].placed:
@@ -2550,14 +2576,21 @@ def _cell_notes(
         choices = opponents.get((c.selection, c.commit, c.score), ())
         return _met(c) not in has_aggregate and (not choices or None in choices)
 
-    if hidden:
-        counts = Counter(c.environment for c in hidden if visible(c))
-        for number, count in sorted(counts.items()):
-            noun = "value was" if count == 1 else "values were"
-            notes.append(
-                f"{count} {noun} also played in {_environment_name(evals.environments[number])};"
-                " the page shows each from the environment whose latest match is newest."
-            )
+    counts = Counter(c.environment for c in hidden_cells if visible(c))
+    counts.update(
+        p.environment
+        for p in hidden_points
+        if p.score is not None
+        and p.environment is not None
+        and (p.at or p.run is not None)
+        and not panels.get((p.selection, p.score), set()).isdisjoint(("curve", "matrix", "ranking"))
+    )
+    for number, count in sorted(counts.items()):
+        noun = "value was" if count == 1 else "values were"
+        notes.append(
+            f"{count} {noun} also played in {_environment_name(evals.environments[number])};"
+            " the page shows each from the environment whose latest match is newest."
+        )
     return tuple(notes)
 
 

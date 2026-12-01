@@ -1852,6 +1852,38 @@ class _MatchTotal(NamedTuple):
     rows: int
 
 
+class _SeatedMatch(NamedTuple):
+    """A scheduled match and the direction in which its first two seats are scored."""
+
+    environment: str
+    match: str
+    subject: str
+    opponent: str
+
+
+class _SeatedGroup(NamedTuple):
+    checkpoint: str
+    environment: str
+    split: tuple[JsonValue, ...]
+
+
+@dataclass(frozen=True)
+class _MatchEstimate:
+    value: float
+    interval: tuple[float, float] | None
+    rows: int
+    matches: int
+
+
+@dataclass(frozen=True)
+class _SeatedComparison:
+    checkpoint: str
+    environment: str
+    split: dict[str, JsonValue]
+    opponents: set[str]
+    estimate: _MatchEstimate
+
+
 @dataclass
 class _MatchScores:
     """Per-match totals from one query, reusable across overlapping report selections."""
@@ -1859,18 +1891,21 @@ class _MatchScores:
     by: Sequence[str]
     totals: dict[tuple[str, str], list[_MatchTotal]]
 
+    def _selected(
+        self, matches: Iterable[tuple[str, str]]
+    ) -> Iterator[tuple[tuple[str, str], _MatchTotal]]:
+        for pair in matches:
+            for total in self.totals.get(pair, ()):
+                yield pair, total
+
     def comparisons(
         self, matches: Iterable[tuple[str, str]], *, against_all: bool = False
     ) -> Iterator[Comparison]:
-        units: dict[_Compared, dict[tuple[str, str], tuple[float, float]]] = {}
-        rows: dict[_Compared, int] = defaultdict(int)
-        for pair in matches:
-            for key, numerator, denominator, count in self.totals.get(pair, ()):
-                if against_all and key.opponent is not None:
-                    continue
-                units.setdefault(key, {})[pair] = (numerator, denominator)
-                rows[key] += count
-        estimated = _estimate_groups(units)
+        groups: dict[_Compared, dict[tuple[str, str], _MatchTotal]] = defaultdict(dict)
+        for pair, total in self._selected(matches):
+            if not against_all or total.comparison.opponent is None:
+                groups[total.comparison][pair] = total
+        estimated = _estimate_groups(groups)
         for key in sorted(estimated, key=_Compared.order):
             result = estimated[key]
             yield Comparison(
@@ -1880,8 +1915,35 @@ class _MatchScores:
                 split=dict(zip(self.by, key.split, strict=True)),
                 value=result.value,
                 interval=result.interval,
-                rows=rows[key],
-                matches=len(units[key]),
+                rows=result.rows,
+                matches=result.matches,
+            )
+
+    def seated(
+        self,
+        matches: Iterable[tuple[str, str]],
+        scheduled: Mapping[_SeatedMatch, set[str]],
+    ) -> Iterator[_SeatedComparison]:
+        """Pool the scheduled pairs by their held checkpoint, within each environment and split."""
+        groups: dict[_SeatedGroup, dict[tuple[str, str], _MatchTotal]] = defaultdict(dict)
+        opponents: dict[_SeatedGroup, set[str]] = defaultdict(set)
+        for pair, total in self._selected(matches):
+            key = total.comparison
+            if len(key.subject) != 1 or key.opponent is None or len(key.opponent) != 1:
+                continue
+            match = _SeatedMatch(key.environment, pair[1], key.subject[0], key.opponent[0])
+            for checkpoint in scheduled.get(match, ()):
+                group = _SeatedGroup(checkpoint, key.environment, key.split)
+                groups[group][pair] = total
+                opponents[group].add(match.opponent)
+        estimated = _estimate_groups(groups)
+        for group in sorted(estimated, key=lambda g: (g.checkpoint, g.environment, repr(g.split))):
+            yield _SeatedComparison(
+                checkpoint=group.checkpoint,
+                environment=group.environment,
+                split=dict(zip(self.by, group.split, strict=True)),
+                opponents=opponents[group],
+                estimate=estimated[group],
             )
 
 
@@ -2054,13 +2116,13 @@ def _match_scores(
 
 
 def _estimate_groups[K](
-    units: Mapping[K, Mapping[tuple[str, str], tuple[float, float]]],
-) -> dict[K, Estimate]:
+    units: Mapping[K, Mapping[tuple[str, str], _MatchTotal]],
+) -> dict[K, _MatchEstimate]:
     """Estimate every group's ratio and bootstrap interval, batching groups of equal unit count."""
     by_size: dict[int, list[K]] = defaultdict(list)
     for key, matches in units.items():
         by_size[len(matches)].append(key)
-    results: dict[K, Estimate] = {}
+    results: dict[K, _MatchEstimate] = {}
     for size, keys in by_size.items():
         # Bound temporary (REPLICATES x chunk) matrix size while vectorizing BLAS multiplies.
         for batch in itertools.batched(keys, 2048):
@@ -2069,14 +2131,21 @@ def _estimate_groups[K](
             for col, key in enumerate(batch):
                 matches = units[key]
                 for row, match_key in enumerate(sorted(matches)):
-                    numerators[row, col], denominators[row, col] = matches[match_key]
+                    total = matches[match_key]
+                    numerators[row, col] = total.numerator
+                    denominators[row, col] = total.denominator
             for key, result in zip(
                 batch,
                 _estimate_ordered(numerators, denominators, denominators.sum(axis=0)),
                 strict=True,
             ):
                 if result is not None:
-                    results[key] = result
+                    results[key] = _MatchEstimate(
+                        value=result.value,
+                        interval=result.interval,
+                        rows=sum(total.rows for total in units[key].values()),
+                        matches=size,
+                    )
     return results
 
 

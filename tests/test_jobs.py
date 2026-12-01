@@ -25,6 +25,7 @@ from etude.eval.result import Tables
 from etude.experiment import observe
 from etude.jobs import (
     EvalJob,
+    EvalRunSummary,
     ExperimentState,
     JobOptions,
     TrainingJob,
@@ -44,6 +45,15 @@ from tests.launch.tasks import Command, train_command
 from tests.launch.test_runpod_machines import cloud
 from tests.launch.test_worker_attempts import local
 from tests.train.tracking import open_run
+
+
+def test_eval_run_summary_keeps_its_published_match_field() -> None:
+    summary = EvalRunSummary("trial", "running", ("one", "two"), "running")
+    assert summary.matches == ("one", "two")
+    assert summary.file_state == "running"
+    assert summary == EvalRunSummary(
+        name="trial", state="running", matches=("one", "two"), file_state="running"
+    )
 
 
 def test_short_eval_job_names_the_benchmark_when_it_knows_the_experiment() -> None:
