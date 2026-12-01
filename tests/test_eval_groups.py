@@ -336,6 +336,17 @@ def test_local_shared_matches_are_recorded_once(
     _assert_shared_archive(definition, shared_source, "second", failed=failed)
 
 
+def test_a_shared_match_failing_in_local_play_still_records_its_other_tournament(
+    shared_source: DirectoryStorage, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    definition = _shared_experiment(failed=True)
+    measured = MeasuredStorage(shared_source)
+    with pytest.raises(EtudeError, match="match_failed"):
+        advance(definition, source=measured, directory=tmp_path / "working")
+    assert "eval second: 0 new, 1 running, 0 failed, recorded" in capsys.readouterr().out
+    _assert_shared_archive(definition, shared_source, "second", failed=True)
+
+
 @pytest.mark.parametrize("case", ["queued", "first_queued", "second_queued", "refused"])
 def test_shared_claims_keep_one_worker(
     shared_source: DirectoryStorage,

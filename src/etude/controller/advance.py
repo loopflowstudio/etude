@@ -317,11 +317,19 @@ def advance(
             )
             for match in pending:
                 claims.owners[match.key] = {name}
+    failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]
         if target is None:
-            held = _play_here(members, executables[0], state, source, directory)
+            try:
+                held = _play_here(members, executables[0], state, source, directory)
+            except EtudeError as error:
+                if error.code != "match_failed":
+                    raise
+                # Failed outcomes are stored, so tournaments sharing them are recorded below.
+                failed_here = error
+                break
             for each, result in zip(group, held, strict=True):
                 each.decision.played = result.played
             continue
@@ -387,6 +395,8 @@ def advance(
         if not quote:
             for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
                 print_view(address)
+    if failed_here is not None:
+        raise failed_here
     return Pass(
         tuple(decisions),
         submitted,
