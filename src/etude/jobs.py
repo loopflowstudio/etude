@@ -84,7 +84,7 @@ from etude.eval.run import (
     _terminable,
     play_together,
 )
-from etude.eval.tournament import _open_play
+from etude.eval.tournament import _open_play, _resumed
 from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type, game_config
 from etude.experiment_file import git_checkout
 from etude.identity import SAFE_NAME, run_address, stored_owner
@@ -256,11 +256,23 @@ class TrainingRunSummary(_RunObservation):
 
 
 @dataclass(frozen=True)
+class _TournamentMatches:
+    """A launched tournament's match keys as seen from the observing experiment."""
+
+    tournament: str
+    environment: str
+    matches: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class EvalRunSummary(_RunObservation):
     name: str
     state: RunState
     matches: tuple[str, ...] = ()
     file_state: RunState | None = None
+    _tournament_matches: tuple[_TournamentMatches, ...] = field(
+        default=(), repr=False, compare=False, kw_only=True
+    )
 
     @property
     def address(self) -> str:
@@ -536,7 +548,12 @@ class Evaluation(Record):
             raise EtudeError("evaluation_names_no_experiment", 422)
         if self.run:
             return run_address(self.run, self.experiment)
-        identity = digest(sorted(match.key for match in self.matches))
+        # A matchless hold can add to its tournament without adding any matches.
+        identity = digest(
+            sorted(match.key for match in self.matches)
+            if self.matches
+            else _resumed(self.tournament)
+        )
         return f"{self.experiment}/{folder_name(self.definition.name)}-{identity[:12]}"
 
     def relocate(self, files: Mapping[str, str]) -> Evaluation:

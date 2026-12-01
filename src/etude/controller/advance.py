@@ -61,6 +61,7 @@ class TournamentDecision:
     running: int
     failed: int = 0
     played: int = 0
+    recorded: bool = False
     launched: str | None = None
     state: Literal["queued", "running", "would launch", "would queue", "not queued"] | None = None
     reason: str | None = None
@@ -229,17 +230,29 @@ def advance(
         new = before.stamp(new)
         smoke = Smoke(steps=before.rest)
     planned = list(new)
-    running = {
-        key for run in state.eval_runs if run.state in {"queued", "running"} for key in run.matches
-    }
-    failed = {
-        key: run.address for run in state.eval_runs if run.state == "failed" for key in run.matches
-    }
+    claimed: dict[str, dict[str, set[str]]] = {}
+    failed: dict[str, dict[str, str]] = {}
+    for run in state.eval_runs:
+        if run.state not in {"queued", "running", "failed"}:
+            continue
+        for schedule in run._tournament_matches:
+            if run.state == "failed":
+                failed.setdefault(schedule.environment, {}).update(
+                    dict.fromkeys(schedule.matches, run.address)
+                )
+            else:
+                owners = claimed.setdefault(schedule.environment, {})
+                for key in schedule.matches:
+                    owners.setdefault(key, set()).add(schedule.tournament)
     taken = {run.address for run in state.eval_runs}
     decisions: list[TournamentDecision] = []
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
     groups: dict[str, list[_PendingEvaluation]] = {}
     for evaluation, recorded in zip(jobs, tournaments, strict=True):
+        name = recorded.tournament.name
+        environment = recorded.tournament.environment.identity
+        owners = claimed.setdefault(environment, {})
+        failed_matches = failed.get(environment, {})
         found = played(
             recorded.tournament,
             experiment=experiment.name,
@@ -249,22 +262,37 @@ def advance(
             lines=policy_lines,
         )
         new_matches = found.pending(retry_failed=retry_failed)
-        pending = [match for match in new_matches if match.key not in running]
+        pending = [match for match in new_matches if match.key not in owners]
         done = TournamentDecision(
-            tournament=recorded.tournament.name,
+            tournament=name,
             new=len(pending),
             running=len(new_matches) - len(pending),
             # Retryable failures are replayed with the new matches, not counted twice.
             failed=0 if retry_failed else len(found.failed) - len(found.retry),
         )
         retryable = {m.key for m in found.retry}
-        stopped = {failed[m.key] for m in pending if m.key in failed and m.key not in retryable}
+        stopped = {
+            failed_matches[m.key]
+            for m in pending
+            if m.key in failed_matches and m.key not in retryable
+        }
         if stopped and not retry_failed:
             done.stopped = tuple(sorted(stopped))
             pending = [
-                match for match in pending if match.key not in failed or match.key in retryable
+                match
+                for match in pending
+                if match.key not in failed_matches or match.key in retryable
             ]
-        if pending:
+        # A tournament with a worker already assigned will arrive with that worker's results.
+        matchless = (
+            not quote
+            and not pending
+            and not done.failed
+            and not stopped
+            and bool(found.delivered or new_matches)
+            and all(name not in owners[match.key] for match in new_matches)
+        )
+        if pending or matchless:
             function = experiment.eval
             assert function is not None
             with (
@@ -273,17 +301,20 @@ def advance(
                 else nullcontext()
             ):
                 executable = evaluation.lower(state, pending, policy_lines)
-                if target is not None:
+                if pending and target is not None:
                     require_checkout(executable, function)
             spec = evaluation_group(executable).evaluations[0]
-            groups.setdefault(_group_key(executable, spec), []).append(
-                _PendingEvaluation(
-                    job=executable,
-                    spec=spec,
-                    decision=done,
+            if pending:
+                groups.setdefault(_group_key(executable, spec), []).append(
+                    _PendingEvaluation(job=executable, spec=spec, decision=done)
                 )
-            )
-            running.update(m.key for m in pending)
+                for match in pending:
+                    owners[match.key] = {name}
+            else:
+                assert stored is not None
+                done.recorded = stored.record_hold(
+                    spec.tournament, run=spec.address, directory=directory, source=source
+                )
         decisions.append(done)
     for group in groups.values():
         members = [each.spec for each in group]
@@ -352,7 +383,8 @@ def advance(
         submitted,
         tuple(refused),
         tuple(failed_training),
-        any(run.file.experiment == experiment.name for run in listing.declarations),
+        any(done.recorded for done in decisions)
+        or any(run.file.experiment == experiment.name for run in listing.declarations),
     )
 
 
@@ -386,6 +418,9 @@ def _play_here(
 
 
 def _show_tournament(done: TournamentDecision) -> None:
+    if done.recorded:
+        print(f"eval {done.tournament}: recorded, nothing to play")
+        return
     if not (done.new or done.running or done.failed):
         print(f"eval {done.tournament}: nothing to play")
         return

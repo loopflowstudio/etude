@@ -502,6 +502,13 @@ class StoredRuns:
                 found.setdefault(each.held.tournament.name, {}).setdefault(each.run, each.held)
         return {name: [runs[run] for run in sorted(runs)] for name, runs in sorted(found.items())}
 
+    @cached_property
+    def _run_ends(self) -> dict[str, bool]:
+        ended: dict[str, bool] = {}
+        for each in self.folders:
+            ended[each.run] = ended.get(each.run, False) or "outcome.json" in each.names
+        return ended
+
     def records(self, each: _Folder) -> list[MatchRecord]:
         """The match records of a folder's blocks, read the first time they are asked for."""
         key = (store_identity(each.place), each.folder)
@@ -534,6 +541,36 @@ class StoredRuns:
             cached.include(run, held_records)
         self._by_environment[environment] = cached
         return cached
+
+    def record_hold(
+        self, added: TournamentRun, *, run: str, directory: Path | str | None, source: Storage
+    ) -> bool:
+        """Deliver a hold with no matches to play if it adds to the stored tournament."""
+        name = added.tournament.name
+        held = self.tournaments.get(name, [])
+        local = run.removeprefix(self.experiment + "/")
+        ended = self._run_ends.get(local)
+        if ended:
+            return False
+        changes = not held or _resumed(assemble(held)) != _resumed(assemble([*held, added]))
+        # Storage may have received the definition before an interrupted delivery of the end.
+        if ended is None and not changes:
+            return False
+        with _open_evaluation(
+            added,
+            experiment=self.experiment,
+            run=run,
+            matches=(),
+            directory=directory,
+            storages=[source],
+            resume=True,
+            assigned=False,
+        ):
+            pass
+        self._run_ends[local] = True
+        if changes:
+            self.tournaments.setdefault(name, []).append(added)
+        return True
 
     def add_standalone(self, listing: RunListing) -> None:
         """Include a newly written standalone run without revisiting any stored outcomes."""

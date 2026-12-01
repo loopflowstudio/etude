@@ -40,7 +40,7 @@ def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
   seconds on top). See
   [Grouping and shared matches](../docs/evaluation.md#grouping-and-shared-matches).
 - **100%-overlapped tournaments are recorded.** When every match a tournament
-  schedules is already played or claimed by another tournament in the pass,
+  schedules is already played or claimed by another tournament,
   Etude records its tournament definition and schedule without launching a
   worker (`eval NAME: recorded, nothing to play`), so archived reports without
   `eval_jobs`, `statsdb` and `scores()` include it alongside its shared matches.

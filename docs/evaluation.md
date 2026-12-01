@@ -145,12 +145,13 @@ and reports keep the original tournament and match identifiers.
   change scientific job identity.
 - **Overlapping tournaments.** Matches are reused across an experiment's
   tournaments in the same environment. When every match a tournament schedules is
-  already delivered or claimed by an earlier tournament in the pass—such as
+  already delivered or claimed by another tournament—such as
   `equal-updates` above—Etude records the tournament definition and schedule
   without launching a worker (`eval equal-updates: recorded, nothing to play`).
   Archived reports built without `eval_jobs`, `statsdb` and `scores()` still
-  show that tournament and its shared matches. Once recorded, repeat passes
-  print `nothing to play` and write nothing; `--quote` also writes nothing.
+  show that tournament and its shared matches. If the spending limit refuses
+  the claims, the report still shows the schedule with matches left to play.
+  Repeat passes reuse the record, and `--quote` leaves storage untouched.
 
 ## Config and seeds
 

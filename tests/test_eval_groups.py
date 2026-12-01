@@ -21,10 +21,10 @@ from etude.eval import block, pool
 from etude.eval.match import environment
 from etude.eval.pool import Terminated
 from etude.eval.query import _kept_path, statsdb
-from etude.eval.records import Code, Match, RoundRobin
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Config, Match, RoundRobin, Seating
 from etude.eval.resources import available_cpus, memory_bytes
 from etude.eval.result import Emit, Tables
-from etude.eval.tournament import evaluating, played
+from etude.eval.tournament import evaluating, played, scores
 from etude.experiment import observe, state_of
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
@@ -76,6 +76,187 @@ def group(*jobs: EvalJob) -> EvalGroup:
             ).evaluations
         )
     )
+
+
+@pytest.mark.parametrize("case", ["local", "delivered", "queued", "already_queued", "refused"])
+def test_a_shared_schedule_is_recorded_without_a_second_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    root = tmp_path / "source"
+    source = DirectoryStorage(root)
+    with open_run(experiment="grouped", run="train@0", directory=root, clocks=["updates"]) as train:
+        weights = train.out / "weights.txt"
+        weights.write_text("3")
+        train.checkpoint(weights, updates=1)
+
+    world = environment("shared")
+    seating = Seating[Config](
+        name="vs control", players=(CheckpointSlot(), Code(name="control")), config={}, games=1
+    )
+    added_later = case in {"delivered", "already_queued"}
+    launch = case in {"queued", "already_queued", "refused"}
+    names = ["first"] if added_later else ["first", "second"]
+    second_seatings: tuple[Seating[Config], ...] = (seating,)
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        return [
+            EvalJob(
+                tournament=Benchmark(
+                    name=name,
+                    environment=world,
+                    seatings=(seating,) if name == "first" else second_seatings,
+                ),
+                checkpoints=state.runs[0].checkpoints,
+                play=plain,
+                workers=1,
+                repo=None,
+                max_hours=0.1,
+                max_usd=Decimal(1),
+            )
+            for name in names
+        ]
+
+    definition = ExperimentFile(name="grouped", eval=declare)
+    target = None
+    if launch:
+        backend = bench(tmp_path / "home")
+        backend.scheduler.add_pool(Pool(name="waiting"))
+
+        def standing(experiment: str | None = None, *, local: bool = False) -> tuple[Standing, ...]:
+            return () if local else backend.scheduler.standing(experiment)
+
+        monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
+        monkeypatch.setattr(client, "standing", standing)
+        target = ConfiguredTarget(pool="waiting")
+        if case == "refused":
+            backend.scheduler.set_limit("grouped", Decimal("0.5"))
+            target = ConfiguredTarget(pool="waiting", rent="l4")
+    if added_later:
+        (first,) = advance(
+            definition, source=source, directory=root, target=target, queued=True
+        ).tournaments
+        if case == "delivered":
+            assert first.played == 1
+        else:
+            assert first.state == "queued"
+        names.append("second")
+    if added_later or case == "refused":
+        quote = MeasuredStorage(source)
+        result = advance(
+            definition, source=quote, directory=tmp_path / "quote", target=target, quote=True
+        )
+        assert not result.tournaments[1].recorded
+        assert quote.uploads == 0
+        assert not (tmp_path / "quote").exists()
+
+    measured = MeasuredStorage(source)
+    result = advance(
+        definition, source=measured, directory=tmp_path / "working", target=target, queued=True
+    )
+    _, second = result.tournaments
+    assert second.recorded and second.launched is None and second.played == 0
+    assert "eval second: recorded, nothing to play" in capsys.readouterr().out
+    members = {key.split("/")[1] for key in measured.uploaded if key.endswith("tournament.json")}
+    assert len(members) == (2 if case == "local" else 1)
+    (second_run,) = [name for name in members if name.startswith("second-")]
+    prefix = f"grouped/{second_run}/"
+    assert sorted(
+        key.removeprefix(prefix) for key in measured.uploaded if key.startswith(prefix)
+    ) == [
+        "environment.json",
+        "outcome.json",
+        "run.json",
+        "tournament.json",
+    ]
+
+    if launch:
+        assert len(result.submitted) == (case == "queued")
+        assert len(result.refused) == (case == "refused")
+        # Before delivery the shared match is visible on the second tournament's schedule.
+        with statsdb("grouped", root) as db:
+            assert db.sql("select tournament from schedule").fetchall() == [("second",)]
+            assert db.sql("select * from matches").fetchall() == []
+        state = observe(root, "grouped")
+        selected = declare(state)[0]
+        if case != "refused":
+            (allocation,) = backend.scheduler.runs()
+            assert [
+                spec.definition.name
+                for spec in evaluation_group(allocation.launch.spec).evaluations
+            ] == ["first"]
+        waiting = MeasuredStorage(source)
+        repeated = advance(
+            definition, source=waiting, directory=tmp_path / "working", target=target, queued=True
+        )
+        assert not repeated.tournaments[1].recorded
+        assert waiting.uploads == 0
+        with evaluating(
+            selected.recorded("grouped").tournament,
+            experiment="grouped",
+            checkpoints=tuple(each.ref for each in selected.checkpoints),
+            directory=root,
+            lines=state.lines,
+        ) as active:
+            (match,) = active.matches
+            active.store(match, plain(match), seconds=0.01)
+    with statsdb("grouped", root) as db:
+        assert db.sql("select tournament from schedule order by tournament").fetchall() == [
+            ("first",),
+            ("second",),
+        ]
+        assert db.sql("select count(*) from matches").fetchone() == (1,)
+        (shared,) = scores(db, "second", table="scores", value="score")
+        assert [point.value for point in shared.points] == [7]
+    archived = build_page(root, None, experiment="grouped")
+    assert any("second" in selection.tournaments for selection in archived.drawn)
+    assert not any("Partial results" in note for note in archived.notes)
+
+    again = MeasuredStorage(source)
+    repeated = advance(definition, source=again, directory=root, retained=())
+    assert all(not (each.new or each.played or each.recorded) for each in repeated.tournaments)
+    assert again.uploads == 0
+    assert (again.listings, again.requests) == (1, 11)
+    assert all(again.got.count(key) == 1 for key in again.got)
+    assert len([key for key in again.got if key.endswith("block.json")]) == 1
+
+    if case == "delivered":
+        source.delete(prefix + "outcome.json")
+        repaired = advance(definition, source=source, directory=tmp_path / "working", retained=())
+        assert repaired.tournaments[1].recorded
+        assert (root / prefix / "outcome.json").exists()
+
+        second_seatings += (seating.model_copy(update={"name": "same control, new seating"}),)
+        expanded = advance(definition, source=source, directory=root, retained=())
+        assert expanded.tournaments[1].recorded
+        with statsdb("grouped", root) as db:
+            assert db.sql("select count(*) from matches").fetchone() == (1,)
+            assert {
+                item.seating for item in scores(db, "second", table="scores", value="score")
+            } == {
+                "vs control",
+                "same control, new seating",
+            }
+        report = tmp_path / "archive.py"
+        with open_run(experiment="archive", run="trial@0", directory=root):
+            pass
+        report.write_text("""
+from etude.report import Include, Report, Score
+
+def report() -> Report:
+    return Report(include=(Include(experiment="grouped", tournaments=("second",)),),
+                  score=Score(table="scores", value="score"))
+""")
+        included = build_page(root, report)
+        assert {name for selection in included.drawn for name in selection.tournaments} == {
+            "second"
+        }
+        assert not any("Partial results" in note for note in included.notes)
+    if launch:
+        backend.store.close()
 
 
 def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
