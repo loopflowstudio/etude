@@ -287,11 +287,13 @@ cohorts, which sat between, are removed.
   Owned-pool launches ask for `$0`, and `--max-usd 0` freezes new paid
   commitments. `--max-usd` is removed from `etude launch FILE` and
   `etude queue FILE` and is refused with a hint to run `etude limit set`.
-- **The SSH launcher host stays `etude controller`.** `etude controller set HOST`
-  stores the selection in `~/.etude/controller` (override with
+- **The SSH launcher host moves to `etude controller`.** `etude controller set HOST`
+  stores the selection in the existing `~/.etude/server` file (override with
   `ETUDE_CONTROLLER_LOCAL=1`). The experiment reconcile pass lives under
   `etude.reconciler`.
-- **Launcher upgrades move under `etude controller`.** `etude database status`
+- **Launcher upgrades move under `etude controller`.** Stop a standing
+  `etude server run` loop from an earlier release and start the upgraded loop
+  with `etude controller run` after the upgrade. `etude database status`
   and `etude database upgrade` are removed: inspect schema status with
   `etude controller` and apply migrations with `etude controller upgrade`
   (forwarded automatically when a remote SSH controller is selected). Ordinary

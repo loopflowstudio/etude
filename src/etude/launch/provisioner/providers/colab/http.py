@@ -16,8 +16,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic import AliasChoices, Field
-from websockets.exceptions import WebSocketException
-from websockets.sync.client import connect
 
 from etude.deadline import call, remaining
 from etude.errors import LauncherError
@@ -310,6 +308,10 @@ class KernelChannel:
         self._stop.set()
 
     def _run(self) -> None:
+        # Only Colab controllers need WebSockets.
+        from websockets.exceptions import WebSocketException  # noqa: PLC0415
+        from websockets.sync.client import connect  # noqa: PLC0415
+
         while not self._stop.is_set():
             with self._lock:
                 base_url, token, kernel_id = self._base_url, self._token, self._kernel_id
@@ -342,6 +344,13 @@ class KernelChannel:
 
 def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str) -> None:
     """Submit code to a Colab Jupyter kernel and wait until execution enters `busy`."""
+    # The base package runs local jobs without a Colab controller environment.
+    try:
+        from websockets.exceptions import WebSocketException  # noqa: PLC0415
+        from websockets.sync.client import connect  # noqa: PLC0415
+    except ImportError as error:
+        raise LauncherError("install etude-sdk[controller] to launch on Colab") from error
+
     ws_session = uuid4().hex
     url = _kernel_channel_url(base_url, proxy_token, kernel_id, ws_session)
     msg_id = uuid4().hex

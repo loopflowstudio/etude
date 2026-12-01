@@ -173,7 +173,7 @@ uv run etude sync --directory /data/retained-runs --to s3://my-bucket/runs
 
 This delivers retained files and is safe to repeat. Use the runs directory
 containing the `RUN/` folders. It needs the same bucket credentials and
-`etude-sdk[s3]` installation as other bucket operations; it cannot recover files
+`etude-sdk[controller]` installation as other bucket operations; it cannot recover files
 from a machine whose disk is gone.
 
 Failed delivery leaves local files available for a later pass; background

@@ -72,7 +72,7 @@ def convert(
     converted in place; the old files stay until `delete_files`. The blocks
     keep `rollups`' partial totals, as `evaluate` resuming the run with them would.
     """
-    # Imported here: DuckDB is the optional `eval` extra.
+    # Load DuckDB only when converting evaluations.
     import duckdb  # noqa: PLC0415
 
     storage = as_storage(source)

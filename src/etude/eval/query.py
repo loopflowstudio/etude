@@ -200,7 +200,7 @@ def _open_statsdb(
         else RunListing.read(as_storage(default_root() if store is None else store))
     )
     path = _kept_path(experiment, listing.storage, suffix=cache_suffix)
-    # DuckDB is the optional eval dependency.
+    # Load DuckDB only when opening an evaluation database.
     import duckdb  # noqa: PLC0415
 
     def current() -> duckdb.DuckDBPyConnection | None:
@@ -260,7 +260,7 @@ def _write_catch_up(
     rebuild: bool,
 ) -> None:
     """Catch `path` up in place when uncontested, or publish a new generation when readers hold it."""
-    # Imported here: DuckDB is the optional `eval` extra.
+    # Load DuckDB when opening the evaluation query database.
     import duckdb  # noqa: PLC0415
 
     current = path.resolve() if path.exists() else None
@@ -1964,7 +1964,7 @@ def _score_matches(
     per: str | None,
 ) -> Estimate:
     """Seat zero's estimate for the exact rows chosen by environment discovery."""
-    # DuckDB is optional for training and imported only on the query path.
+    # Load DuckDB only on the query path.
     from duckdb import CatalogException  # noqa: PLC0415
 
     _score_columns(table, value, per)

@@ -17,13 +17,13 @@ from typing import cast
 import typer
 from typer.main import get_command
 
-from etude.controller.diagnostics import declaration
-from etude.controller.experiment import EvalFunction, ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
 from etude.experiment import observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import EvalJob, ExperimentState, TrainingJob, TrainingRunSummary, evaluation_group
+from etude.reconciler.diagnostics import declaration
+from etude.reconciler.experiment import EvalFunction, ExperimentFile, read_experiment
 from etude.spec import Job, RunRequest, declared_address, expand_runs
 from etude.storage import default_root
 

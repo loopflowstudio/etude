@@ -19,8 +19,8 @@ from etude.launch.worker.publisher import AttemptPublisher, EvidencePublisher, p
 from etude.observations import (
     AttemptObservation,
     BlockObservation,
-    ViewContext,
-    ViewGrantTarget,
+    ServerContext,
+    ServerGrantTarget,
 )
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
 
@@ -115,10 +115,10 @@ def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_p
         ).model_dump_json()
     )
     with _receiver() as receiver:
-        ViewGrantTarget(
+        ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
-            context=ViewContext(
+            context=ServerContext(
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -140,10 +140,10 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
     session.mkdir(parents=True)
     address = "lab/coin@0"
     with _receiver() as receiver:
-        ViewGrantTarget(
+        ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
-            context=ViewContext(
+            context=ServerContext(
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -186,11 +186,11 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
     outputs = journal / "outputs"
     outputs.mkdir(parents=True)
     result = outputs / RESULT
-    context = ViewContext(
+    context = ServerContext(
         machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
     )
     with _receiver() as receiver:
-        target = ViewGrantTarget(
+        target = ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
         )
         attempt = AttemptPublisher(
@@ -267,10 +267,10 @@ def test_bucketless_publisher_skips_evaluation_blocks(
     (block / "scores.parquet").write_bytes(b"scores")
     with _receiver() as receiver:
         origin = f"http://127.0.0.1:{receiver.server_port}"
-        ViewGrantTarget(
+        ServerGrantTarget(
             origin=origin,
             token="t",
-            context=ViewContext(
+            context=ServerContext(
                 machine="ssh", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -301,10 +301,10 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
     )
     after = publication(root, tail_seconds=0)
     with _receiver() as receiver:
-        target = ViewGrantTarget(
+        target = ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
-            context=ViewContext(
+            context=ServerContext(
                 machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
@@ -322,7 +322,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
         assert receiver.evidence == ["run.json", "outcome.json"]
 
 
-def _evaluation(tmp_path: Path) -> tuple[Path, Path, ViewGrantTarget]:
+def _evaluation(tmp_path: Path) -> tuple[Path, Path, ServerGrantTarget]:
     """A finished evaluation with one local block, published to a receiver with storage."""
     address = "lab/games@0"
     session = tmp_path / "sessions" / "s"
@@ -354,10 +354,10 @@ def _evaluation(tmp_path: Path) -> tuple[Path, Path, ViewGrantTarget]:
             writers=(writer,),
         ).model_dump_json()
     )
-    target = ViewGrantTarget(
+    target = ServerGrantTarget(
         origin="http://127.0.0.1:1",
         token="t",
-        context=ViewContext(
+        context=ServerContext(
             machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
         ),
         storage_root=(tmp_path / "bucket").as_uri(),
@@ -369,7 +369,7 @@ def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -
     session, root, target = _evaluation(tmp_path)
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
-        receiver.replies[index] = [(409, "view_block_pack_mismatch")]
+        receiver.replies[index] = [(409, "server_block_pack_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         evidence = EvidencePublisher(root, target, session / "attempts" / "a")
@@ -397,7 +397,7 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
     (second / "blobs.zip").write_bytes(b"pack")
     with _receiver() as receiver:
         if bad == "refused":
-            receiver.replies[folder + "/block.json"] = [(422, "view_block_objects_mismatch")]
+            receiver.replies[folder + "/block.json"] = [(422, "server_block_objects_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))
@@ -433,7 +433,7 @@ def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Pa
     session, root, target = _evaluation(tmp_path)
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
-        receiver.replies[index] = [(409, "view_block_objects_undelivered"), (200, "")]
+        receiver.replies[index] = [(409, "server_block_objects_undelivered"), (200, "")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))

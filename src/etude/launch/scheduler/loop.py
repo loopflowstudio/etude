@@ -125,10 +125,10 @@ from etude.launch.storage.s3 import longest_grant
 from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
 from etude.observations import (
-    ViewContext,
-    ViewGrant,
-    ViewGrantTarget,
-    ViewSigner,
+    ServerContext,
+    ServerGrant,
+    ServerGrantTarget,
+    ServerSigner,
     loopback,
     validate_storage_root,
 )
@@ -858,7 +858,7 @@ class Scheduler:
         require_ceiling: bool = False,
     ) -> Launch:
         """Retain valid intent before the submitting client publishes source."""
-        ViewSigner.configured()  # Validate before retaining intent or acquiring a machine.
+        ServerSigner.configured()  # Validate before retaining intent or acquiring a machine.
         target = self._target(pool, rent)
         requested = self._address_requests(runs, target)
         experiment = None
@@ -2554,7 +2554,7 @@ class Scheduler:
 
     def _work(
         self, attempt: RunAttempt, session: Session
-    ) -> tuple[Work, ViewGrantTarget | None] | None:
+    ) -> tuple[Work, ServerGrantTarget | None] | None:
         """What the attempt's machine is sent; None when the attempt ended undelivered."""
         run = self._store.run(attempt.run)
         spec = run.launch.spec
@@ -2588,16 +2588,16 @@ class Scheduler:
         )
         if not self._relay(attempt, work):
             return None
-        return work, self._view_grant(attempt, session, spec)
+        return work, self._server_grant(attempt, session, spec)
 
-    def _view_grant(
+    def _server_grant(
         self, attempt: RunAttempt, session: Session, spec: Job
-    ) -> ViewGrantTarget | None:
+    ) -> ServerGrantTarget | None:
         try:
-            signer = ViewSigner.configured()
+            signer = ServerSigner.configured()
         except LauncherError as error:
             self._diagnose(
-                "hosted view", "attempt will run without publication", error, attempt=attempt.id
+                "Etude Server", "attempt will run without publication", error, attempt=attempt.id
             )
             return None
         if signer is None:
@@ -2617,7 +2617,10 @@ class Scheduler:
                 root = validate_storage_root(f"{place.uri}/{attempt.run}")
             except ValueError as error:
                 self._diagnose(
-                    "hosted view", "attempt will skip evaluation objects", error, attempt=attempt.id
+                    "Etude Server",
+                    "attempt will skip evaluation objects",
+                    error,
+                    attempt=attempt.id,
                 )
         elif (
             loopback(signer.origin)
@@ -2626,7 +2629,7 @@ class Scheduler:
             and (directory := execution.track_directory) is not None
         ):
             root = (directory.resolve() / attempt.run).as_uri()
-        grant = ViewGrant(
+        grant = ServerGrant(
             origin=signer.origin,
             run=attempt.run,
             attempt=attempt.id,
@@ -2634,11 +2637,11 @@ class Scheduler:
             exp=int(expires.timestamp()),
             storage_root=root,
         )
-        return ViewGrantTarget(
+        return ServerGrantTarget(
             origin=signer.origin,
             token=grant.sign(signer.secret),
             storage_root=root,
-            context=ViewContext(
+            context=ServerContext(
                 machine=session.machine,
                 hardware=session.hardware,
                 max_attempts=spec.max_attempts,
@@ -2684,7 +2687,7 @@ class Scheduler:
             "waiting for the machine or storage holding a run's folder"
         )
 
-    def _packet(self, session: Session) -> tuple[Packet, dict[str, ViewGrantTarget]]:
+    def _packet(self, session: Session) -> tuple[Packet, dict[str, ServerGrantTarget]]:
         """What one session is sent: its deadline, its work and where its records go."""
         rental = self._store.rental_for(session)
         attempts = self._store.attempts(session=session.id)

@@ -1,8 +1,8 @@
-"""Optional SSH server: command transport, frozen inputs and a standing loop.
+"""Optional SSH controller: command transport, frozen inputs and a standing loop.
 
 SSH streams ordinary CLI commands. Python submissions and file transfers use
 a small wire envelope. Provider/storage keys stay in the
-server's environment. The local setting never opens the launcher database.
+controller's environment. The local setting never opens the launcher database.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from pydantic import Field, RootModel, TypeAdapter, field_validator
 
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, explain, sanitize
-from etude.home import SERVER_FILE, home
+from etude.home import CONTROLLER_FILE, home
 from etude.launch.database import launcher_file, open_home
 from etude.launch.errors import LaunchError, SchemaAdvanced
 from etude.launch.logs import ConsoleTail
@@ -56,7 +56,7 @@ from etude.launch.ssh import (
 )
 from etude.launch.storage.files import write
 from etude.launch.usage import Usage
-from etude.observations import ViewOrigin, configured_origin
+from etude.observations import ServerOrigin, configured_origin
 from etude.records import RunRecord
 from etude.spec import Job, Record, RunRequest, expand_runs
 from etude.view_link import local_origin
@@ -135,8 +135,8 @@ class RunOperation(Record):
     run: str
 
 
-class ViewURLRequest(Record):
-    operation: Literal["view_url"] = "view_url"
+class ServerURLRequest(Record):
+    operation: Literal["server_url"] = "server_url"
 
 
 class StandingRequest(Record):
@@ -274,7 +274,7 @@ type Request = Annotated[
     | OutputRequest
     | RunOperation
     | StandingRequest
-    | ViewURLRequest
+    | ServerURLRequest
     | RunObservationRequest
     | StorageRequest
     | LimitsRequest
@@ -310,32 +310,32 @@ type Response = (
 )
 
 
-class ServerReply(RootModel[Response]):
+class ControllerReply(RootModel[Response]):
     model_config = {"frozen": True}
 
 
 def selected() -> str | None:
-    if os.environ.get("ETUDE_SERVER_LOCAL"):
+    if os.environ.get("ETUDE_CONTROLLER_LOCAL"):
         return None
-    path = home() / SERVER_FILE
+    path = home() / CONTROLLER_FILE
     return path.read_text().strip() if path.exists() else None
 
 
 def set_address(address: str, *, startup_seconds: float | None = None) -> None:
     if not address or address.startswith("-") or any(c.isspace() for c in address):
-        raise LauncherError("server needs an SSH address, such as user@host or an SSH alias")
+        raise LauncherError("controller needs an SSH address, such as user@host or an SSH alias")
     install(
         address, startup_seconds=startup_seconds
-    )  # fails here, with a reason, if the machine cannot be a server
+    )  # fails here, with a reason, if the machine cannot be a controller
     home().mkdir(parents=True, exist_ok=True, mode=0o700)
-    write(home() / SERVER_FILE, address)
+    write(home() / CONTROLLER_FILE, address)
 
 
 def unset() -> None:
-    (home() / SERVER_FILE).unlink(missing_ok=True)
+    (home() / CONTROLLER_FILE).unlink(missing_ok=True)
 
 
-# The server runs the client's own code, sent over SSH and kept by digest
+# The controller runs the client's own code, sent over SSH and kept by digest
 # beside its database, installed with uv in its own environment. The two sides
 # always use the same source and dependency lock.
 
@@ -348,23 +348,23 @@ def _program() -> tuple[str, bytes]:
 
 def _command(address: str, argv: Sequence[str]) -> list[str]:
     # A remote setting cannot forward again. No local environment/keys are serialized.
-    root = '"${ETUDE_HOME:-$HOME/.etude}/programs/' + _program()[0] + '"'
+    root = '"${ETUDE_HOME:-$HOME/.etude}/programs/controller-' + _program()[0] + '"'
     run = root + "/.venv/bin/python -m etude"
     # The remote CLI resolves the full run address. Give it the reader's local
-    # fallback when it will print a link, even if the server has its own local view.
+    # fallback when it will print a link, even if the controller has its own local view.
     fallback = local_origin() if argv and argv[0] in ("status", "continue") else None
     client_view = "ETUDE_CLIENT_VIEW_URL=" + shlex.quote(fallback or "")
     return ssh_command(
         address,
         login_shell(
             f"test -f {root}/ready || exit {_MISSING}; "
-            f"ETUDE_SERVER_LOCAL=1 {client_view} exec {run} {shlex.join(argv)}"
+            f"ETUDE_CONTROLLER_LOCAL=1 {client_view} exec {run} {shlex.join(argv)}"
         ),
     )
 
 
 def install(address: str, *, startup_seconds: float | None = None) -> None:
-    """Send this client's code to the server. Safe to repeat."""
+    """Send this client's code to the controller. Safe to repeat."""
     if startup_seconds is not None and (not math.isfinite(startup_seconds) or startup_seconds <= 0):
         raise ValueError("startup_seconds must be positive and finite, or None")
     allowance = remaining(startup_seconds)
@@ -378,7 +378,9 @@ def install(address: str, *, startup_seconds: float | None = None) -> None:
             ssh_command(
                 address,
                 login_shell(
-                    shlex.join([remote_python(), "-c", boot_script(), "--install", deadline])
+                    shlex.join(
+                        [remote_python(), "-c", boot_script(), "--install-controller", deadline]
+                    )
                 ),
             ),
             input=_program()[1],
@@ -386,19 +388,19 @@ def install(address: str, *, startup_seconds: float | None = None) -> None:
             timeout=allowance,
         )
     except (OSError, subprocess.TimeoutExpired):
-        raise LauncherError(f"server {address!r} did not answer over SSH") from None
+        raise LauncherError(f"controller {address!r} did not answer over SSH") from None
     if done.returncode:
         said = done.stderr.decode(errors="replace").strip().splitlines()
         detail = sanitize(said[-1]) if said else ""
         raise LauncherError(
-            f"server {address!r} could not take the program"
+            f"controller {address!r} could not take the program"
             + (f": {detail}" if detail else "")
             + f". It needs {remote_python()} and uv on its login shell's PATH and working SSH keys"
         )
 
 
 def _ssh(address: str, argv: Sequence[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
-    """Run one command on the server, sending the program first if it is not there.
+    """Run one command on the controller, sending the program first if it is not there.
 
     Exit status 97 means the command did not start, so running it again is safe.
     """
@@ -412,10 +414,10 @@ def _ssh(address: str, argv: Sequence[str], **options: Any) -> subprocess.Comple
     return done
 
 
-def view_url() -> str | None:
+def server_url() -> str | None:
     if address := selected():
-        reply = PythonClient(address)._request(ViewURLRequest())
-        return TypeAdapter(ViewOrigin | None).validate_json(reply)
+        reply = PythonClient(address)._request(ServerURLRequest())
+        return TypeAdapter(ServerOrigin | None).validate_json(reply)
     return configured_origin()
 
 
@@ -450,14 +452,14 @@ class PythonClient:
     def _request(self, request: Request) -> bytes:
         done = _ssh(
             self.address,
-            ["--server-request"],
+            ["--controller-request"],
             input=_REQUEST.dump_json(request),
             capture_output=True,
             **({"timeout": remaining(request.timeout)} if isinstance(request, LogsRequest) else {}),
         )
         if done.returncode:
             detail = sanitize(done.stderr.decode(errors="replace").strip())
-            raise LauncherError(detail or "server request failed; outcome unknown")
+            raise LauncherError(detail or "controller request failed; outcome unknown")
         return done.stdout
 
     def _prepare_sources(self, launch: Launch, submission: LaunchInput) -> LaunchInput:
@@ -489,7 +491,7 @@ class PythonClient:
             try:
                 self._request(FailLaunchRequest(launch=launch.id, message=message))
             except Exception:
-                message += "; server evidence update unconfirmed"
+                message += "; controller evidence update unconfirmed"
             if not isinstance(error, Exception):
                 raise
             raise LaunchError(launch.id, ids, message) from error
@@ -596,7 +598,7 @@ class PythonClient:
                 return LogSnapshot.model_validate_json(self._request(request))
         except (subprocess.TimeoutExpired, TimeoutError):
             raise LauncherError(
-                "server log retrieval time limit reached; evidence remains on server"
+                "controller log retrieval time limit reached; evidence remains on the controller"
             ) from None
 
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
@@ -614,13 +616,13 @@ def receive(open_scheduler: Callable[[], Scheduler]) -> int:
     response: Response
     if isinstance(request, ObservationRequest):
         response = LauncherObservation.read(request.consoles)
-    elif isinstance(request, ViewURLRequest):
+    elif isinstance(request, ServerURLRequest):
         response = configured_origin()
     elif isinstance(request, (LimitsRequest, StorageRequest)):
         response = request.read_local()
     else:
         response = _answer(open_scheduler(), request)
-    print(ServerReply(response).model_dump_json())
+    print(ControllerReply(response).model_dump_json())
     return 0
 
 
@@ -696,20 +698,20 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
         case RunOperation(operation="read"):
             response = scheduler.read(request.run)
         case _:
-            raise LauncherError(f"unknown server operation {request.operation!r}")
+            raise LauncherError(f"unknown controller operation {request.operation!r}")
     return response
 
 
-_SERVER_IDLE_MAX = 4.0
+_CONTROLLER_IDLE_MAX = 4.0
 
 
 def loop(scheduler: Scheduler, every: float | None = None) -> None:
     """Keep matching even when the queue empties; heartbeat means a completed tick.
 
     When a newer etude migrates the database, this loop replaces itself with that
-    program's loop, so running rentals keep a server through an upgrade.
+    program's loop, so running rentals keep a controller through an upgrade.
     """
-    pacer = Pacer(every, idle_max=_SERVER_IDLE_MAX)
+    pacer = Pacer(every, idle_max=_CONTROLLER_IDLE_MAX)
     while True:
         try:
             scheduler.tick()
@@ -721,11 +723,13 @@ def loop(scheduler: Scheduler, every: float | None = None) -> None:
 
 def _hand_over(program: str | None) -> NoReturn:
     if program is None:
-        raise LauncherError("database upgraded; restart etude server run with the upgraded client")
+        raise LauncherError(
+            "database upgraded; restart etude controller run with the upgraded client"
+        )
     python = Path(program) / ".venv" / "bin" / "python"
     if not python.is_file():
         raise LauncherError(
-            "upgrade program unavailable; restart etude server run with the upgraded client"
+            "upgrade program unavailable; restart etude controller run with the upgraded client"
         )
     checked = subprocess.run(
         [
@@ -738,14 +742,14 @@ def _hand_over(program: str | None) -> NoReturn:
     )
     if checked.returncode:
         raise LauncherError(
-            "installed program cannot open the upgraded database; restart etude server run with a compatible client"
+            "installed program cannot open the upgraded database; restart etude controller run with a compatible client"
         )
     print(f"etude was upgraded; the loop continues in {python}", file=sys.stderr, flush=True)
-    os.execv(str(python), [str(python), "-m", "etude", "server", "run"])
+    os.execv(str(python), [str(python), "-m", "etude", "controller", "run"])
 
 
 def last_loop() -> datetime | None:
-    """UTC timestamp written on this server after a completed scheduler tick."""
+    """UTC timestamp written on this controller after a completed scheduler tick."""
     try:
         at = datetime.fromisoformat((home() / "server-heartbeat").read_text().strip())
         return at.astimezone(UTC) if at.tzinfo is not None else None
@@ -757,12 +761,12 @@ def warning(scheduler: Scheduler) -> str | None:
     at = last_loop()
     recent = at is not None and 0 <= (datetime.now(UTC) - at).total_seconds() < 30
     if not recent and any(scheduler.read(run.id).phase == "queued" for run in scheduler.runs()):
-        return "work is waiting; no server loop has run recently (etude server run)"
+        return "work is waiting; no controller loop has run recently (etude controller run)"
     return None
 
 
-def show_freshness(scheduler: Scheduler) -> None:
-    """Print when the server loop last passed: how fresh the database's answers are."""
+def show_freshness(scheduler: Scheduler | None = None) -> None:
+    """Print when the controller loop last passed: how fresh the database's answers are."""
     at = last_loop()
     if at is not None:
         age = int((datetime.now(UTC) - at).total_seconds())
@@ -770,11 +774,5 @@ def show_freshness(scheduler: Scheduler) -> None:
     else:
         said = "never"
     print("last loop: " + said)
-    if problem := warning(scheduler):
+    if scheduler is not None and (problem := warning(scheduler)):
         print("warning: " + problem, file=sys.stderr)
-
-
-def show(scheduler: Scheduler) -> None:
-    if not os.environ.get("ETUDE_SERVER_LOCAL"):
-        print("server: this machine")  # a client has already named the server
-    show_freshness(scheduler)

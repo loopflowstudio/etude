@@ -10,8 +10,8 @@ from etude.launch import client
 from etude.launch.database import launcher_file
 from etude.launch.records import ExperimentLimit, OnDemand, Quote
 from etude.launch.records import Storage as BucketLocation
+from etude.launch.remote_controller import read_limit, retained_scheduler, selected
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.server import read_limit, retained_scheduler, selected
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import require_grant_credentials
 from etude.spec import RunRequest

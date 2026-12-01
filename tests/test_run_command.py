@@ -14,7 +14,7 @@ import pytest
 
 from etude.cli import main
 from etude.jobs import evaluation_group, hold_group
-from etude.launch import client, server
+from etude.launch import client, remote_controller
 from etude.launch.database import Database, launcher_file
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer
@@ -95,7 +95,7 @@ def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, lis
     b.service.seconds = 2
     b.service.finish_seconds = 5
     clock = SimpleNamespace(monotonic=lambda: b.clock().timestamp(), sleep=b.clock.advance)
-    monkeypatch.setattr("etude.controller.complete.time", clock)
+    monkeypatch.setattr("etude.reconciler.complete.time", clock)
     monkeypatch.setattr("etude.deadline.time", clock)
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "default", lambda: b.scheduler)
@@ -757,7 +757,7 @@ def test_run_reports_an_underfunded_eval_after_training_cleanup(
     if during_training:
         text = text.replace('run.state == "finished"', 'run.state in {"running", "finished"}')
         b.service.seconds = 15
-        monkeypatch.setattr("etude.controller.complete._PASS_SECONDS", 2)
+        monkeypatch.setattr("etude.reconciler.complete._PASS_SECONDS", 2)
     file.write_text(text)
     assert main(["run", *args, "--timeout", "90"]) == 1
     output = capsys.readouterr()
@@ -891,7 +891,7 @@ def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
     def interrupt(seconds: float) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("etude.controller.complete.time.sleep", interrupt)
+    monkeypatch.setattr("etude.reconciler.complete.time.sleep", interrupt)
     assert main(["run", *args, "--seeds", "2"]) == 75
     assert "etude cancel --experiment attached" in capsys.readouterr().out
     assert all(item.record.launch.cancel_requested_at is None for item in b.scheduler.standing())
@@ -910,7 +910,7 @@ def test_run_interrupt_cancels_only_its_own_admissions(
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr("etude.controller.complete.time.sleep", interrupt)
+        patch.setattr("etude.reconciler.complete.time.sleep", interrupt)
         assert main(["run", *args, "--seeds", "2"]) == 75
     rows = {item.record.id: item for item in b.scheduler.standing()}
     assert rows["attached/base@0"].record.launch.cancel_requested_at is None
@@ -1090,7 +1090,7 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
     clock = Clock()
     service = FakeService(clock, "0.39", seconds=2)
     timer = SimpleNamespace(monotonic=lambda: clock().timestamp(), sleep=clock.advance)
-    monkeypatch.setattr("etude.controller.complete.time", timer)
+    monkeypatch.setattr("etude.reconciler.complete.time", timer)
     monkeypatch.setattr("etude.deadline.time", timer)
     monkeypatch.setattr(client, "Executor", lambda machines, control, journal: service)
 
@@ -1241,7 +1241,7 @@ def test_local_source_paths_stay_offline_with_a_selected_server(
     home.mkdir()
     (home / "server").write_text("unreachable.invalid")
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
@@ -1280,7 +1280,7 @@ def training_jobs() -> list[TrainingJob[Config]]:
         exchanges += 1
         return subprocess.CompletedProcess(argv, 255, stderr=b"server unreachable")
 
-    monkeypatch.setattr(server, "_ssh", unreachable)
+    monkeypatch.setattr(remote_controller, "_ssh", unreachable)
     source_args = [] if source is None else ["--source", source]
     status = main([command, str(file), *source_args])
     assert exchanges == 0

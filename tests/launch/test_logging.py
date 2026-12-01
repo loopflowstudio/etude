@@ -35,6 +35,7 @@ from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.records import Diagnostic, LogSnapshot, LogStream, Pool
 from etude.launch.records import Storage as StorageRecord
+from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     WORKER_LOG,
@@ -47,7 +48,6 @@ from etude.launch.schemas import (
     attempt_log,
     log_piece,
 )
-from etude.launch.server import PythonClient
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
@@ -56,7 +56,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.main import work
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 from etude.spec import RunRequest
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock, FakeService, bench, open_database
@@ -150,12 +150,14 @@ def test_partial_cohort_retains_shared_failure_without_admitting_members(
     create = b.service.create
     calls = 0
 
-    def fail_second(packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
+    def fail_second(
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         nonlocal calls
         calls += 1
         if calls == 2:
             b.service.refuse = 1
-        return create(packet, view_grants)
+        return create(packet, server_grants)
 
     monkeypatch.setattr(b.service, "create", fail_second)
     ids = b.scheduler.launch(
@@ -693,12 +695,12 @@ def test_remote_preparation_failure_keeps_server_evidence(
             assert expired.state == "failed"
         raise OSError("source publication failed: denied")
 
-    monkeypatch.setattr("etude.launch.server._ssh", exchange)
+    monkeypatch.setattr("etude.launch.remote_controller._ssh", exchange)
     with monkeypatch.context() as scope:
-        scope.setattr("etude.launch.server.freeze", publication_failed)
+        scope.setattr("etude.launch.remote_controller.freeze", publication_failed)
         with pytest.raises(LaunchError, match="source publication failed: denied") as caught:
             PythonClient("fixture").queue(requested, rent="l4")
-    assert "server evidence update unconfirmed" not in str(caught.value)
+    assert "controller evidence update unconfirmed" not in str(caught.value)
     evidence = render(b.scheduler.logs(run="remote-id"))
     assert f"launch {caught.value.launch}: failed" in evidence
     assert "source preparation: OSError: source publication failed: denied" in evidence

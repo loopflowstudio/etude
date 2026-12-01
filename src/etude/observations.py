@@ -69,7 +69,7 @@ def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
         folder, name = "/".join(parts[:count]), "/".join(parts[count:])
         if member_folder(folder) and member_file(name):
             return folder, name
-    raise ValueError("invalid view evidence key")
+    raise ValueError("invalid server evidence key")
 
 
 def loopback(origin: str) -> bool:
@@ -89,11 +89,11 @@ def _origin(value: str) -> str:
         or url.path not in ("", "/")
         or not (url.scheme == "https" or loopback(value) and url.scheme == "http")
     ):
-        raise ValueError("view URL must be an HTTPS origin or loopback HTTP origin")
+        raise ValueError("server URL must be an HTTPS origin or loopback HTTP origin")
     return value.rstrip("/")
 
 
-ViewOrigin = Annotated[str, AfterValidator(_origin)]
+ServerOrigin = Annotated[str, AfterValidator(_origin)]
 
 
 def validate_storage_root(value: str) -> str:
@@ -112,15 +112,15 @@ def validate_storage_root(value: str) -> str:
             and within(path[1:])
         ):
             return value
-    raise ValueError("invalid view storage root")
+    raise ValueError("invalid server storage root")
 
 
 StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 
 
-class ViewGrant(Record):
+class ServerGrant(Record):
     v: Literal[1] = 1
-    origin: ViewOrigin
+    origin: ServerOrigin
     run: str
     attempt: str
     attempt_number: int = Field(ge=1)
@@ -137,7 +137,7 @@ class ViewGrant(Record):
         return payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
 
     @classmethod
-    def verify(cls, token: str, secret: bytes, origin: str | None) -> "ViewGrant":
+    def verify(cls, token: str, secret: bytes, origin: str | None) -> "ServerGrant":
         try:
             payload, signature = token.split(".")
             expected = hmac.digest(secret, payload.encode("ascii"), "sha256").hex()
@@ -145,50 +145,44 @@ class ViewGrant(Record):
                 raise ValueError
             grant = cls.model_validate_json(base64.urlsafe_b64decode(payload))
         except ValueError:
-            raise EtudeError("invalid_view_grant", 401) from None
+            raise EtudeError("invalid_server_grant", 401) from None
         if grant.exp <= time.time() or origin is not None and grant.origin != origin.rstrip("/"):
-            raise EtudeError("view_grant_refused", 403)
+            raise EtudeError("server_grant_refused", 403)
         if (
             grant.storage_root
             and grant.storage_root.startswith("file://")
             and not loopback(grant.origin)
         ):
-            raise EtudeError("view_file_root_refused", 403)
+            raise EtudeError("server_file_root_refused", 403)
         return grant
 
 
 def configured_origin() -> str | None:
-    return _configured_origin("ETUDE_VIEW_URL")
-
-
-def configured_audience() -> str | None:
-    return _configured_origin("ETUDE_VIEW_AUDIENCE")
-
-
-def _configured_origin(name: str) -> str | None:
-    origin = os.environ.get(name)
+    origin = os.environ.get("ETUDE_SERVER_URL")
     try:
         return _origin(origin) if origin else None
     except ValueError:
-        raise LauncherError(f"{name} must be an HTTPS origin or loopback HTTP origin") from None
+        raise LauncherError(
+            "ETUDE_SERVER_URL must be an HTTPS origin or loopback HTTP origin"
+        ) from None
 
 
-class ViewSigner(Record):
-    origin: ViewOrigin
+class ServerSigner(Record):
+    origin: ServerOrigin
     secret: bytes = Field(repr=False, exclude=True)
 
     @classmethod
     def configured(cls) -> Self | None:
         origin = configured_origin()
-        secret = os.environ.get("ETUDE_VIEW_SECRET")
+        secret = os.environ.get("ETUDE_SERVER_SECRET")
         if origin and secret:
             return cls(origin=origin, secret=secret.encode())
         if origin or secret:
-            raise LauncherError("set ETUDE_VIEW_URL and ETUDE_VIEW_SECRET together")
+            raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET together")
         return None
 
 
-class ViewContext(Record):
+class ServerContext(Record):
     machine: str
     hardware: Hardware | None
     max_attempts: int
@@ -232,7 +226,7 @@ class AttemptObservation(Record):
     exit_code: int | None
     clocks: dict[str, float]
     tally: Tally | None
-    context: ViewContext
+    context: ServerContext
     console: ConsoleObservation | None
     progress_idle_seconds: float | None = Field(default=None, ge=0, le=2**31 - 1)
     awaiting_delivery: bool = False
@@ -251,14 +245,14 @@ class AttemptObservation(Record):
         return self
 
 
-class ViewGrantTarget(Record):
-    origin: ViewOrigin
+class ServerGrantTarget(Record):
+    origin: ServerOrigin
     token: str = Field(repr=False)
-    context: ViewContext
+    context: ServerContext
     storage_root: StorageRoot | None = None
 
     def place(self, session: Path, attempt: str) -> None:
-        folder = session / ".view"
+        folder = session / ".server"
         folder.mkdir(mode=0o700, exist_ok=True)
         # NamedTemporaryFile creates the grant with mode 0600 before writing any bytes.
         with NamedTemporaryFile(dir=folder, delete=False) as staged:

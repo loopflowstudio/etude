@@ -28,7 +28,6 @@ from etude.block_file import block_key, tail_key
 from etude.cache import Content
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
-from etude.controller.experiment import ExperimentFile
 from etude.errors import LauncherError, SourceLocation
 from etude.eval.records import Code, Match
 from etude.eval.result import Tables
@@ -37,8 +36,9 @@ from etude.jobs import ExperimentState, group_evaluations
 from etude.launch.database import Database
 from etude.launch.logs import snapshot_stream
 from etude.launch.records import GPU
-from etude.launch.server import LauncherObservation, PythonClient
+from etude.launch.remote_controller import LauncherObservation, PythonClient
 from etude.page import Headline, Page, Pages, _run_file
+from etude.reconciler.experiment import ExperimentFile
 from etude.records import ArtifactRef, Clock, RunCounters, RunOutcome, RunRecord, RunWriter, Tally
 from etude.run import sync
 from etude.spec import RunRequest, Until
@@ -46,7 +46,7 @@ from etude.storage import DirectoryStorage, ListedStorage, S3Storage, storage_fr
 from etude.train.block import Builder
 from etude.train.tracking import write_block
 from etude.view import Server, _Handler, _machines_table
-from etude.view_link import print_view
+from etude.view_link import print_server
 from tests.eval.games import play
 from tests.eval.playing import play_matches
 from tests.experiments import experiment_file
@@ -740,16 +740,16 @@ def test_view_links_follow_only_the_live_owner(
 ) -> None:
     address = home() / "view"
     address.write_text("http://stale.invalid")
-    print_view("lab/base@0")
+    print_server("lab/base@0")
     assert capsys.readouterr().out == ""
     with Server(tmp_path, None, ("127.0.0.1", 0)) as first:
         with Server(tmp_path, None, ("127.0.0.1", 0)) as second:
             _ingest(first)
-            print_view("lab/base@0")
-            assert capsys.readouterr().out.strip() == f"view: {second.origin}/runs/lab/base@0"
+            print_server("lab/base@0")
+            assert capsys.readouterr().out.strip() == f"server: {second.origin}/runs/lab/base@0"
         _ingest(first)
-        print_view("lab/base@0")
-        assert capsys.readouterr().out.strip() == f"view: {first.origin}/runs/lab/base@0"
+        print_server("lab/base@0")
+        assert capsys.readouterr().out.strip() == f"server: {first.origin}/runs/lab/base@0"
     assert not address.exists()
 
 
@@ -1295,7 +1295,7 @@ def test_experiment_spending_refreshes_with_the_selected_launcher(
 
         # A different endpoint has supplied no launcher facts for this view yet.
         (home() / "server").write_text("team@fixture")
-        monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+        monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
         file_only = _get(server, route + "/status")
         assert ">$0.00 committed</p>" in file_only and "$5.10" not in file_only
     backend.store.close()
@@ -1550,10 +1550,10 @@ def test_continuation_link_from_queue_to_delivery_survives_view_restart(
         output = capsys.readouterr().out.splitlines()
         child = output[0].split()[0]
         child_page = "/runs/" + child
-        assert child != parent and output[-1] == f"view: {view.origin}{child_page}"
+        assert child != parent and output[-1] == f"server: {view.origin}{child_page}"
         _ingest(view)
         assert main(["status", child]) == 0
-        assert f"view: {view.origin}{child_page}" in capsys.readouterr().out.splitlines()
+        assert f"server: {view.origin}{child_page}" in capsys.readouterr().out.splitlines()
         assert "no files yet" in check(view, "queued")
         backend.scheduler.tick()
         (attempt,) = backend.scheduler.attempts(child)
@@ -2463,19 +2463,19 @@ def test_failed_launcher_read_after_restart_preserves_queue_while_files_advance(
         assert ("last loop" if heartbeat else "No server loop") in _get(server, "/reports")
 
     def incompatible(path: Path) -> Database:
-        raise LauncherError("fixture needs etude database upgrade")
+        raise LauncherError("fixture needs etude controller upgrade")
 
     _advance_view_clock(monkeypatch, minutes=2)
-    monkeypatch.setattr("etude.launch.server.open_home", incompatible)
+    monkeypatch.setattr("etude.launch.remote_controller.open_home", incompatible)
     _seal(source.root / "local", 1, 3)
     with Server(source, None, ("127.0.0.1", 0)) as restarted:
         _ingest(restarted)
         listing = restarted.page("/machines/status") or ""
         assert ">studio</th>" in listing and "launcher observed 2 min ago" in listing
-        assert "etude database upgrade" in listing
+        assert "etude controller upgrade" in listing
         for path in ("/reports", "/reports/status"):
             reports = _get(restarted, path)
-            assert '<p role="status">Launcher:' in reports and "etude database upgrade" in reports
+            assert '<p role="status">Launcher:' in reports and "etude controller upgrade" in reports
             loop = "Launcher unavailable" + (" · last loop 2 min ago" if heartbeat else "")
             assert f'<div class="rail-loop">{loop}</div>' in reports
             assert f'href="/machines#machine-{idle}">{idle} ' in reports
@@ -2485,13 +2485,13 @@ def test_failed_launcher_read_after_restart_preserves_queue_while_files_advance(
         assert "steps 2" in (restarted.page("/experiments/local/status") or "")
         # An endpoint with no launcher database returns a successful, empty observation.
         monkeypatch.setattr(
-            "etude.launch.server.LauncherObservation.read",
+            "etude.launch.remote_controller.LauncherObservation.read",
             lambda consoles, *, machines: LauncherObservation(),
         )
         _ingest(restarted)
         assert restarted.page("/runs/" + queued) is None
         assert ">studio</th>" not in (restarted.page("/machines/status") or "")
-        assert "etude database upgrade" not in (restarted.page("/status") or "")
+        assert "etude controller upgrade" not in (restarted.page("/status") or "")
         assert "Launcher unavailable" not in _get(restarted, "/reports/status")
 
 
@@ -2511,7 +2511,7 @@ def test_outstanding_ssh_keeps_files_moving_and_never_crosses_endpoints(
     measured = MeasuredStorage(source)
     endpoint = home() / "server"
     endpoint.write_text("first")
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     started, release, ended = threading.Event(), threading.Event(), threading.Event()
     exchanges = 0
     elapsed = 0
@@ -2650,7 +2650,7 @@ def test_machines_without_a_launcher_or_with_a_selected_server(
         assert "<span>No launcher</span>" in absent and '<div class="rail-loop">' not in absent
         assert "No launcher is used here." in absent and 'data-refresh="5000"' in absent
         (home() / "server").write_text("team@fixture")
-        monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+        monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
         html = server.page("/machines") or ""
         assert "team@fixture" in html and "<code>etude machines</code>" in html
         assert (
@@ -2749,7 +2749,7 @@ def test_run_page_serves_the_selected_launchers_retained_console_and_stored_deta
     (remote / "server-heartbeat").write_text((datetime.now(UTC) - timedelta(hours=2)).isoformat())
     endpoint = home() / "server"
     endpoint.write_text("fixture")
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     exchanges = 0
     elapsed = 0
     monkeypatch.setattr("etude.view.time", SimpleNamespace(monotonic=lambda: elapsed))
@@ -2763,11 +2763,11 @@ def test_run_page_serves_the_selected_launchers_retained_console_and_stored_deta
             [sys.executable, "-m", "etude", *argv],
             input=input,
             capture_output=capture_output,
-            env={**os.environ, "ETUDE_HOME": str(remote), "ETUDE_SERVER_LOCAL": "1"},
+            env={**os.environ, "ETUDE_HOME": str(remote), "ETUDE_CONTROLLER_LOCAL": "1"},
             check=True,
         )
 
-    monkeypatch.setattr("etude.launch.server._ssh", exchange)
+    monkeypatch.setattr("etude.launch.remote_controller._ssh", exchange)
     with Server(source, None, ("127.0.0.1", 0)) as server:
         _ingest(server)
         _publish_ssh(server)

@@ -3,6 +3,10 @@
 This guide takes an author from a local training/eval prototype to the same
 experiment on rented GPUs.
 
+In Etude's three roles, your laptop or SSH host is the controller, local or
+rented compute runs jobs as workers with the base install, and the shared
+Postgres server shows live results locally or in the cloud.
+
 From this repository checkout, run:
 
 ```text

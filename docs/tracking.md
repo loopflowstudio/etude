@@ -173,9 +173,11 @@ Etude itself.
 
 ## Etude Server
 
-Run one Postgres-backed server locally or shared across a team to watch live
-curves, consoles, checkpoints and reports. Local development and shared team
-deployments run the exact same server binary and schema.
+Etude's three roles share the same workflow locally and in a team. The
+controller on your laptop or SSH host launches jobs. Workers on local or
+rented compute run jobs with the base install and push live observations.
+The shared server serves curves, consoles, checkpoints and reports from
+Postgres in the cloud or locally.
 
 ```text
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)

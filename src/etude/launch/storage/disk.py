@@ -28,7 +28,7 @@ from etude.launch.storage.files import (
     write_bytes,
 )
 from etude.launch.usage import Transfer
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 from etude.out import MEMBERSHIP, OutFiles
 
 
@@ -45,7 +45,7 @@ class DirectoryJournal:
         packet: Packet,
         *,
         expires_at: datetime | None = None,
-        view_grants: dict[str, ViewGrantTarget] | None = None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> BootstrapLinks | None:
         return None
 
@@ -71,7 +71,7 @@ class DirectoryJournal:
         self,
         session_id: str,
         work: Work,
-        view_grant: ViewGrantTarget | None = None,
+        server_grant: ServerGrantTarget | None = None,
         *,
         finish: bool = False,
     ) -> None:
@@ -81,7 +81,7 @@ class DirectoryJournal:
             added.mkdir(exist_ok=True)
             if not (added / f"{work.attempt}.json").exists():
                 self._place_source(home, work)
-                work.place(home, view_grant)
+                work.place(home, server_grant)
             if finish and home.is_dir():
                 (home / "finish").touch()
         except OSError as error:

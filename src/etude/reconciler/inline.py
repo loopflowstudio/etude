@@ -24,7 +24,6 @@ from pydantic import BaseModel
 
 from etude.call import Function, _locate_function
 from etude.checkpoints import CheckpointRecord, CheckpointRef
-from etude.controller.local import _place_inputs, _prepare, _Training, _training_attempt
 from etude.errors import EtudeError, RetryRequested
 from etude.eval.match import environment as game_environment
 from etude.eval.pool import Terminated
@@ -57,6 +56,7 @@ from etude.jobs import (
     fetch_checkpoints,
     parent_checkpoints,
 )
+from etude.reconciler.local import _place_inputs, _prepare, _Training, _training_attempt
 from etude.records import Clock, Record
 from etude.report import Score
 from etude.run import DeclarationCache, RunListing

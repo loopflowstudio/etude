@@ -1,4 +1,4 @@
-"""Print runs the way every command and the server lists them."""
+"""Print runs the way every command and the controller lists them."""
 
 import os
 from collections.abc import Sequence
@@ -14,8 +14,8 @@ from etude.launch.records import (
     Spend,
     Status,
 )
+from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.server import PythonClient
 from etude.launch.source import line
 from etude.records import RunRecord
 
@@ -73,7 +73,7 @@ def resolve_runs(
 
 def _here() -> str:
     """What to call the machine that holds the database, as its owner would read it."""
-    return "the server" if os.environ.get("ETUDE_SERVER_LOCAL") else "this computer"
+    return "the controller" if os.environ.get("ETUDE_CONTROLLER_LOCAL") else "this computer"
 
 
 def _machine_name(machine: Machine) -> str:

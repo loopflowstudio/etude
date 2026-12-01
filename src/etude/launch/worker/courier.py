@@ -464,7 +464,7 @@ class Courier:
                     self._inbox = before  # the same inbox still contains un-applied work
                     _diagnose("source fetch", error, attempt)
                     raise
-                entry.work.place(self._home, entry.view_grant)
+                entry.work.place(self._home, entry.server_grant)
                 self.start_view(attempt, entry.work.run)
         if inbox.finish:
             (self._home / "finish").touch()  # after any work, so the session runs it first
@@ -870,7 +870,7 @@ def _serve(
             for work in packet.work:
                 courier.initialize_out(work)
         write_log("source fetch", "completed")
-        packet.place(home, bootstrap.view_grants)
+        packet.place(home, bootstrap.server_grants)
         # Persist start intent before user code can run. A lost write reply must not
         # leave running code with no durable evidence that it might have started.
         startup_timeout()

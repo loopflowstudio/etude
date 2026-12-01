@@ -25,14 +25,6 @@ from typer import BadParameter
 
 from etude.cache import Artifact, Content, ContentMismatch, Corrupt
 from etude.call import changed_config, config_type
-from etude.controller.declarations import (
-    format_known_run,
-    read_training_jobs,
-    require_training_options,
-    select_runs,
-)
-from etude.controller.experiment import ExperimentFile, read_experiment, show_resume
-from etude.controller.source import open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
@@ -40,13 +32,21 @@ from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import TrainingRunSummary, load_job_function
 from etude.launch import client
+from etude.reconciler.declarations import (
+    format_known_run,
+    read_training_jobs,
+    require_training_options,
+    select_runs,
+)
+from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
+from etude.reconciler.source import open_directory
 from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
 from etude.train.read import RunData, read, read_located
 from etude.train.state import saved_states
-from etude.view_link import print_view
+from etude.view_link import print_server
 
 
 def training_source(source: str | None) -> DirectoryStorage:
@@ -143,7 +143,7 @@ def train(
                                 else format_known_run(request, prior),
                                 file=sys.stderr if json_output else sys.stdout,
                             )
-                            print_view(
+                            print_server(
                                 prior.address, file=sys.stderr if json_output else sys.stdout
                             )
                             if reattach is not None:
@@ -452,7 +452,7 @@ def _train_each(
                     "run_already_finished", detail=f"{finished}; give --until with a later target"
                 )
             print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
-            print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
+            print_server(attempt.address, file=sys.stderr if json_output else sys.stdout)
             if json_output:
                 _print_outcome(attempt.address, attempt.experiment, stopped=False)
             continue
@@ -488,7 +488,7 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     with _training_attempt(attempt):
         if not json_output:
             print(attempt.address, flush=True)
-        print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
+        print_server(attempt.address, file=sys.stderr if json_output else sys.stdout)
         try:
             with redirect_stdout(sys.stderr) if json_output else nullcontext():
                 attempt.recipe(attempt.settings)

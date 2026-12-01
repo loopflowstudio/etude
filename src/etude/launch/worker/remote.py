@@ -106,7 +106,7 @@ def _start(root: Path, request: StartRequest) -> RemoteReply:
         write(home / "courier-pid", str(process.pid))
         return RemoteReply(pid=process.pid)
     # Sources were staged above; this start uses the same process implementation.
-    request.packet.place(home, request.view_grants)
+    request.packet.place(home, request.server_grants)
     return RemoteReply(pid=ProcessStart(root).spawn(request.packet))
 
 

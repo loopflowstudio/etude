@@ -102,7 +102,7 @@ def test_folder_rules() -> None:
             pending.extend(edges.get(name, ()))
         return seen
 
-    forbidden = {"scheduler", "database", "client", "cli", "server"}
+    forbidden = {"scheduler", "database", "client", "cli", "remote_controller"}
     for module in modules:
         if module.startswith("etude.launch.worker."):
             assert not any(
@@ -140,7 +140,7 @@ def test_folder_rules() -> None:
 def test_launch_levels_import_only_downward() -> None:
     root = Path(__file__).resolve().parents[2] / "src/etude"
     controller = {
-        "controller",
+        "reconciler",
         "experiment",
         "jobs",
         "eval",
@@ -153,7 +153,7 @@ def test_launch_levels_import_only_downward() -> None:
         "executor",
         "database",
         "client",
-        "server",
+        "remote_controller",
         "cli",
         "listing",
         "source",
@@ -182,7 +182,7 @@ def test_launch_levels_import_only_downward() -> None:
                     )
                 if scheduler:
                     assert module.split(".")[:3] not in [
-                        ["etude", "launch", name] for name in ("client", "server", "cli")
+                        ["etude", "launch", name] for name in ("client", "remote_controller", "cli")
                     ], path
                     assert not module.startswith("etude.launch.provisioner.providers"), path
                     if path.stem in {"costs", "placement"}:

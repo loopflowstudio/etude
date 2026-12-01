@@ -17,7 +17,6 @@ from pydantic import BaseModel, ValidationError
 
 from etude.call import Function
 from etude.checkpoints import CheckpointRef
-from etude.controller.check import check_file
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import pool
 from etude.eval.block import Block
@@ -36,6 +35,7 @@ from etude.eval.run import Playing, play_together
 from etude.eval.schedule import Router, Scheduled, bucket_matches
 from etude.eval.tournament import evaluating
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, evaluation_group, hold_group
+from etude.reconciler.check import check_file
 from etude.records import ArtifactRef
 from etude.storage import DirectoryStorage
 from tests.run.storage import MeasuredStorage

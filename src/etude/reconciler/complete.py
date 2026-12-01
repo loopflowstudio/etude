@@ -23,17 +23,6 @@ from types import FrameType
 
 from typer import BadParameter
 
-from etude.controller.advance import FailedTraining, Pass, advance
-from etude.controller.declarations import require_training_options
-from etude.controller.experiment import (
-    ExperimentCommand,
-    ExperimentFile,
-    read_experiment,
-    require_jobs,
-    show_resume,
-)
-from etude.controller.local import train, training_source
-from etude.controller.source import open_source
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, explain, sanitize
 from etude.experiment import find_eval_groups
@@ -43,11 +32,22 @@ from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import RunObservation, Standing
+from etude.launch.remote_controller import selected
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, pace_state
-from etude.launch.server import selected
 from etude.launch.target import ConfiguredTarget
 from etude.page import Page, Pages, render, target, write
+from etude.reconciler.advance import FailedTraining, Pass, advance
+from etude.reconciler.declarations import require_training_options
+from etude.reconciler.experiment import (
+    ExperimentCommand,
+    ExperimentFile,
+    read_experiment,
+    require_jobs,
+    show_resume,
+)
+from etude.reconciler.local import train, training_source
+from etude.reconciler.source import open_source
 from etude.spec import Until
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, Storage

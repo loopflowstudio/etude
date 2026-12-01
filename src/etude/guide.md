@@ -33,6 +33,8 @@ uv run etude run experiment.py --open
 - `etude launch` starts what fits and queues the rest (`--quote` prices the
   pass without submitting or renting); `etude queue` records intent without
   waiting for a provider. Running either again submits only missing work.
+- Etude's three roles are controller, server and worker. Workers run jobs on
+  local or rented compute with the base install.
 - `etude server upgrade` and `etude server run [--experiments PATH]` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
   and reports. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` where you train

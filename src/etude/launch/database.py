@@ -435,7 +435,7 @@ class Database:
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("database timeout must be nonnegative and finite")
         if not path.is_file():
-            raise LauncherError(f"{path} is not initialized; run etude database upgrade")
+            raise LauncherError(f"{path} is not initialized; run etude controller upgrade")
         self._locks: dict[str, tuple[str, Callable[[], datetime]]] = {}
         self._path = path
         self._db = sqlite3.connect(
@@ -451,7 +451,7 @@ class Database:
                 raise LauncherError(f"{path}: {state.problem}")
             if state.pending:
                 raise LauncherError(
-                    f"{path} needs etude database upgrade (missing: {', '.join(state.pending)})"
+                    f"{path} needs etude controller upgrade (missing: {', '.join(state.pending)})"
                 )
             self._generation = len(state.applied)
         except BaseException:

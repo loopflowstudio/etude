@@ -97,7 +97,7 @@ class EvalRun(Run):
         assigned: bool,
         progress: _Report | None = None,
     ) -> None:
-        # Imported here: DuckDB is the optional `eval` extra.
+        # Load DuckDB when converting evaluation records.
         import duckdb  # noqa: PLC0415
 
         super().__init__(experiment=experiment, name=name, root=root, targets=targets)

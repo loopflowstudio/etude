@@ -418,7 +418,7 @@ def test_tracking_commands_use_local_files_with_a_selected_server(
     home.mkdir()
     (home / "server").write_text("unreachable.invalid")
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     local = tmp_path / "local"
     destination = tmp_path / "copy"
     with open_run(experiment="pilot", run="one", clocks=CLOCKS, directory=local) as run:

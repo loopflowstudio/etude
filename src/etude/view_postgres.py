@@ -1,4 +1,4 @@
-"""Postgres owns accepted evidence and independently versioned charts for the hosted view.
+"""Postgres owns accepted evidence and independently versioned charts for the Etude Server.
 
 Ingest serializes on a run row. Projection reads a committed run snapshot without
 holding that lock, then publishes only if its revision still names that evidence.
@@ -44,7 +44,7 @@ from etude.observations import (
     AttemptObservation,
     BlockObservation,
     ObjectObservation,
-    ViewGrant,
+    ServerGrant,
     evidence_member,
     member_folder,
 )
@@ -159,7 +159,7 @@ class EvidenceSnapshot:
         self._entries: Mapping[str, _Evidence] = MappingProxyType(entries)
         info = db.info
         location = sha256(f"{info.host}/{info.port}/{info.dbname}".encode()).hexdigest()[:20]
-        self._uri = f"etude-view://{location}/{scope}/"
+        self._uri = f"etude-server://{location}/{scope}/"
 
     def versions(self, prefix: str) -> dict[str, str]:
         return {
@@ -283,7 +283,7 @@ class _LockedRun:
     kind: str | None
 
 
-def _lock_run(db: Connection, grant: ViewGrant) -> _LockedRun:
+def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
     """All evidence for an address is ordered by the same row lock."""
     db.execute(
         """INSERT INTO runs(address,experiment,latest_attempt_number,storage_root)
@@ -318,9 +318,9 @@ def _check_member(
         (address,),
     ).fetchone()
     if not root or member not in (root[0].get("members") or ()):
-        raise EtudeError("undeclared_view_member", 409)
+        raise EtudeError("undeclared_server_member", 409)
     if record and record.experiment != root[0]["experiment"]:
-        raise EtudeError("view_member_experiment_mismatch", 422)
+        raise EtudeError("server_member_experiment_mismatch", 422)
 
 
 @dataclass(frozen=True)
@@ -333,7 +333,7 @@ class _RunFile:
     objects: dict[str, Content | None]
 
     @classmethod
-    def read(cls, grant: ViewGrant, key: str, digest: str, body: bytes) -> _RunFile:
+    def read(cls, grant: ServerGrant, key: str, digest: str, body: bytes) -> _RunFile:
         member, name = evidence_member(key)
         block = parse(name)
         objects: dict[str, Content | None] = {}
@@ -364,7 +364,7 @@ class _RunFile:
             RunOutcome.model_validate_json(body)
         elif name.startswith("artifacts/"):
             if name != f"artifacts/{digest}.json":
-                raise EtudeError("view_artifact_digest_mismatch", 422)
+                raise EtudeError("server_artifact_digest_mismatch", 422)
             RowTable.model_validate_json(body)
         elif name == "environment.json":
             Environment.model_validate_json(body)
@@ -373,12 +373,12 @@ class _RunFile:
         elif name.endswith("/block.json"):
             index = Block.model_validate_json(body, context={"experiment": grant.experiment})
             if name != f"blocks/{index.name}/block.json":
-                raise EtudeError("view_block_name_mismatch", 422)
+                raise EtudeError("server_block_name_mismatch", 422)
             folder = key.rsplit("/", 1)[0]
             for file in index.files:
                 object_key = f"{folder}/{file}"
                 if evidence_member(object_key, object_key=True)[0] != member:
-                    raise EtudeError("invalid_view_object", 422)
+                    raise EtudeError("invalid_server_object", 422)
                 objects[object_key] = index.pack if file == EVAL_BLOCK_PACK else None
         else:
             writer = RunWriter.model_validate_json(body)
@@ -387,14 +387,16 @@ class _RunFile:
         return cls(member, record, block, objects)
 
 
-class PostgresView:
+class ServerStore:
     def __init__(self, url: str, path: Path | None) -> None:
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             url, min_size=0, max_size=8, open=True
         )
         self._projecting = Lock()
         self._queued: set[str] = set()
-        self._projector = ThreadPoolExecutor(max_workers=1, thread_name_prefix="etude-view-panels")
+        self._projector = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="etude-server-panels"
+        )
         self._closed = False
         try:
             with self.pool.connection() as db:
@@ -405,7 +407,7 @@ class PostgresView:
                     and db.execute("SELECT version_num FROM alembic_version").fetchone()
                 )
                 if current != (ScriptDirectory.from_config(_migrations()).get_current_head(),):
-                    raise ValueError("hosted view schema needs etude view-upgrade")
+                    raise ValueError("Etude Server schema needs etude server upgrade")
             self.path = path.absolute() if path else None
             self.files: dict[str, Path] = {}
             self.refresh_files()
@@ -430,7 +432,7 @@ class PostgresView:
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
-    def accept_observation(self, grant: ViewGrant, observation: AttemptObservation) -> None:
+    def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
         number = grant.attempt_number
         position = observation.console.position if observation.console else -1
         finished = observation.phase == "done"
@@ -481,7 +483,7 @@ class PostgresView:
                 ).fetchone()
                 if replay:
                     return
-                raise EtudeError("view_attempt_conflict", 409)
+                raise EtudeError("server_attempt_conflict", 409)
             state = (
                 ("delivering" if observation.awaiting_delivery else "finished")
                 if observation.outcome == "succeeded"
@@ -502,13 +504,13 @@ class PostgresView:
             )
 
     def accept_file(
-        self, grant: ViewGrant, key: str, digest: str, modified: datetime, body: bytes
+        self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
         if key.endswith("/block.json"):
-            raise EtudeError("view_block_needs_objects", 422)
+            raise EtudeError("server_block_needs_objects", 422)
         self._accept(grant, _RunFile.read(grant, key, digest, body), key, digest, modified, body)
 
-    def accept_block(self, grant: ViewGrant, observation: BlockObservation) -> None:
+    def accept_block(self, grant: ServerGrant, observation: BlockObservation) -> None:
         """Commit a sealed evaluation block once storage holds every object it names.
 
         Validation refuses before any write. Storage is probed outside the run lock;
@@ -516,20 +518,20 @@ class PostgresView:
         """
         key, body = observation.key, observation.body.encode()
         if not key.endswith("/block.json") or sha256(body).hexdigest() != observation.sha256:
-            raise EtudeError("invalid_view_block", 422)
+            raise EtudeError("invalid_server_block", 422)
         file = _RunFile.read(grant, key, observation.sha256, body)
         objects = {o.key: o for o in observation.objects}
         if len(objects) != len(observation.objects) or objects.keys() != file.objects.keys():
-            raise EtudeError("view_block_objects_mismatch", 422)
+            raise EtudeError("server_block_objects_mismatch", 422)
         for object_key, pack in file.objects.items():
             found = objects[object_key]
             if pack is not None and pack != Content(
                 sha256=found.sha256, size_bytes=found.size_bytes
             ):
-                raise EtudeError("view_block_pack_mismatch", 422)
+                raise EtudeError("server_block_pack_mismatch", 422)
         root = grant.storage_root
         if objects and root is None:
-            raise EtudeError("view_objects_need_storage", 422)
+            raise EtudeError("server_objects_need_storage", 422)
         for o in observation.objects:
             assert root is not None
             try:
@@ -537,11 +539,11 @@ class PostgresView:
                 if not probe_artifact(storage, object_key):
                     raise FileNotFoundError(o.key)
             except FileNotFoundError:
-                raise EtudeError("view_block_objects_undelivered", 409) from None
+                raise EtudeError("server_block_objects_undelivered", 409) from None
             except Exception as error:
                 reason = " ".join(explain(error).splitlines())
                 print(
-                    f"hosted view: evaluation storage probe failed: {reason}",
+                    f"Etude Server: evaluation storage probe failed: {reason}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -552,14 +554,14 @@ class PostgresView:
                            WHERE address=%s AND latest_attempt_number=%s""",
                         (reason, grant.run, grant.attempt_number),
                     )
-                raise EtudeError("view_block_storage_unavailable", 503) from None
+                raise EtudeError("server_block_storage_unavailable", 503) from None
         self._accept(
             grant, file, key, observation.sha256, observation.modified_at, body, observation.objects
         )
 
     def _accept(
         self,
-        grant: ViewGrant,
+        grant: ServerGrant,
         file: _RunFile,
         key: str,
         digest: str,
@@ -583,7 +585,7 @@ class PostgresView:
                 if old[0] == digest and (key != "outcome.json" or old[1] == grant.attempt_number):
                     return
                 if immutable(key):
-                    raise EtudeError("view_evidence_conflict", 409)
+                    raise EtudeError("server_evidence_conflict", 409)
             if objects:
                 db.execute(
                     """INSERT INTO run_objects(address,key,storage_root,sha256,size_bytes,
@@ -719,7 +721,7 @@ class PostgresView:
         try:
             self._refresh_projections(experiment)
         except (Exception, SystemExit) as error:
-            print("hosted view: " + explain(error), file=sys.stderr, flush=True)
+            print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
 
     def _refresh_projections(self, experiment: str | None = None) -> None:
         # Find changed definitions from small summaries before reading any metric blocks.

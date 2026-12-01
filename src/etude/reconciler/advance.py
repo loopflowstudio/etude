@@ -14,17 +14,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from etude.controller.declarations import (
-    asked,
-    format_known_run,
-    read_training_jobs,
-    require_checkout,
-    select_runs,
-    with_queued_runs,
-)
-from etude.controller.diagnostics import declaration
-from etude.controller.experiment import ExperimentFile
-from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.pool import Terminated
 from etude.eval.records import TournamentRun, digest, find_line_experiments
@@ -46,13 +35,24 @@ from etude.jobs import (
 from etude.launch import client
 from etude.launch.listing import show_quote
 from etude.launch.records import Standing
-from etude.launch.server import view_url
+from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
+from etude.reconciler.declarations import (
+    asked,
+    format_known_run,
+    read_training_jobs,
+    require_checkout,
+    select_runs,
+    with_queued_runs,
+)
+from etude.reconciler.diagnostics import declaration
+from etude.reconciler.experiment import ExperimentFile
+from etude.reconciler.smoke import smoke_file
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, Smoke, Until
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import Storage
-from etude.view_link import print_view
+from etude.view_link import print_server
 
 
 @dataclass
@@ -390,18 +390,18 @@ def advance(
             any(address is not None for _, address in lines.values())
             or any(d.launched is not None for d in decisions)
         )
-        origin = view_url() if target is not None and has_links else None
+        origin = server_url() if target is not None and has_links else None
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:
-                print_view(address, origin=origin)
+                print_server(address, origin=origin)
         if quoted is not None:
             show_quote(quoted)
         for decision in decisions:
             _show_tournament(decision)
         if not quote:
             for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
-                print_view(address, origin=origin)
+                print_server(address, origin=origin)
     if failed_here is not None:
         raise failed_here
     return Pass(

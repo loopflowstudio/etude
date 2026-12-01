@@ -13,12 +13,12 @@ from typer.main import get_command_name
 
 from etude.checkpoints import CheckpointRecord
 from etude.cli import app, main
-from etude.controller import check
 from etude.eval.match import environment
 from etude.eval.records import Code, RoundRobin
 from etude.eval.tournament import evaluating
-from etude.launch import client, server
+from etude.launch import client, remote_controller
 from etude.launch.database import launcher_file
+from etude.reconciler import check
 from etude.records import ArtifactRef, Clock, RunRecord
 from etude.storage import DirectoryStorage, default_root
 from tests.run.storage import MeasuredStorage
@@ -54,7 +54,7 @@ def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> 
         guide,
     )
     assert set(references) <= set(expected)
-    assert "`etude server` (read) Show which machine holds the database" in commands
+    assert "`etude controller` (read) Show which machine holds the database" in commands
 
 
 def test_guide_example_checks_at_first_launch(
@@ -972,14 +972,14 @@ def test_check_source_resolves_stored_aliases_and_cross_experiment_seats_offline
 ) -> None:
     home = tmp_path / "home"
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     home.mkdir()
     (home / "server").write_text("unreachable.invalid")
 
     def unreachable(*args: object, **kwargs: object) -> None:
         pytest.fail("offline check reached the launcher")
 
-    monkeypatch.setattr(server, "forward", unreachable)
+    monkeypatch.setattr(remote_controller, "forward", unreachable)
     monkeypatch.setattr(client, "standing", unreachable)
     file = _planned_experiment(tmp_path)
     directory = tmp_path / "runs"

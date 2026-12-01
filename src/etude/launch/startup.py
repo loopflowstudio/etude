@@ -18,7 +18,7 @@ from etude.launch.records import BootstrapLinks
 from etude.launch.schemas import Packet
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 
 
 class ProcessStart:
@@ -31,13 +31,13 @@ class ProcessStart:
         machine: Allocation,
         packet: Packet,
         bootstrap: BootstrapLinks | None,
-        view_grants: dict[str, ViewGrantTarget] | None = None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> None:
         home = self.root / packet.session
         home.mkdir(parents=True, mode=0o700)
         for work in packet.work:
             DirectoryJournal._place_source(home, work)
-        packet.place(home, view_grants or {})
+        packet.place(home, server_grants or {})
         with log_to(home / "bootstrap.log"):
             write_log("bootstrap", "local source preparation completed")
             write_log("bootstrap", CLOSED)
@@ -55,7 +55,7 @@ class ProcessStart:
                 [sys.executable, "-m", "etude", "worker", str(home)],
                 cwd=home,
                 env={
-                    **{k: v for k, v in os.environ.items() if not k.startswith("ETUDE_VIEW_")},
+                    **{k: v for k, v in os.environ.items() if not k.startswith("ETUDE_SERVER_")},
                     "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
                 },
                 stdin=subprocess.DEVNULL,

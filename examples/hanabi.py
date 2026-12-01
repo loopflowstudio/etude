@@ -1,6 +1,6 @@
 """Tiny cooperative Hanabi: a shared PyTorch policy, resumable episodes and team evaluation.
 
-Install the optional example with `uv sync --extra train --extra eval --extra hanabi`.
+Run the example with `uv run --with torch --with 'open-spiel==2.0.2' etude train examples/hanabi.py`.
 See docs/hanabi.md. The SDK and its offline tests never import OpenSpiel.
 """
 

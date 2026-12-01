@@ -16,8 +16,6 @@ from moto import mock_aws
 from etude.block_file import parse
 from etude.carriage import EVAL_BLOCK_PACK, checkpoint_file
 from etude.checkpoints import CheckpointRef
-from etude.controller.advance import advance
-from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError
 from etude.eval.match import environment
 from etude.eval.query import _kept_path, compare, statsdb
@@ -36,6 +34,8 @@ from etude.eval.result import Result
 from etude.eval.tournament import evaluating
 from etude.experiment import observe
 from etude.page import Drawn, OutsideTournaments, Page, PanelSelection, build
+from etude.reconciler.advance import advance
+from etude.reconciler.experiment import read_experiment
 from etude.records import ArtifactRef, Clock, Continuation, SourceKey
 from etude.report import Matches, Score
 from etude.storage import DirectoryStorage, S3Storage, Storage

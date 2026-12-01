@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.controller.smoke import smoke_file
 from etude.launch.client import default
+from etude.reconciler.smoke import smoke_file
 from etude.records import Clock
 from etude.spec import Runtime
 from etude.storage import DirectoryStorage, default_root

@@ -660,7 +660,7 @@ def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
         from botocore.utils import parse_timestamp  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
     except ImportError:
         raise EtudeError(
-            f"{provider}_requires_boto3", 422, fix="uv add 'etude-sdk[eval,s3]'"
+            f"{provider}_requires_boto3", 422, fix="uv add 'etude-sdk[controller]'"
         ) from None
     timeout = socket_timeout()
     config = Config(connect_timeout=timeout, read_timeout=timeout, max_pool_connections=64)

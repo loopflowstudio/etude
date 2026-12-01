@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.jobs import continue_from, continued_config
 from etude.out import MEMBERSHIP, OutFiles
+from etude.reconciler.declarations import read_training_jobs
 from etude.records import Clock, RunRecord, RunWriter
 from etude.run import sync
 from etude.spec import Input, Job

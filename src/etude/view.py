@@ -2,7 +2,7 @@
 
 ChartIndex joins discovered metadata and launcher standing through state_of.
 Chart readers publish sealed measurements independently, one experiment at a
-time. PushServer accepts worker updates and renders committed Postgres
+time. EtudeServer accepts worker updates and renders committed Postgres
 snapshots. Both modes build reports on demand.
 """
 
@@ -49,7 +49,7 @@ from etude.jobs import EvalRunSummary, RunState, TrainingRunSummary
 from etude.launch.listing import describe_machine, launcher_facts, machine_warning
 from etude.launch.logs import ConsoleTail
 from etude.launch.records import ExperimentLimit, MachineStatus, Standing, Status, group_standing
-from etude.launch.server import LauncherObservation, PythonClient, selected
+from etude.launch.remote_controller import LauncherObservation, PythonClient, selected
 from etude.launch.source import line
 from etude.observations import (
     MAX_BLOCK_REQUEST_BYTES,
@@ -58,7 +58,7 @@ from etude.observations import (
     AttemptObservation,
     BlockObservation,
     ConsoleObservation,
-    ViewGrant,
+    ServerGrant,
     evidence_member,
 )
 from etude.page import (
@@ -84,7 +84,7 @@ from etude.train.read import RunData, RunSources, read_located, read_run_metadat
 from etude.view_link import advertise, run_path
 
 if TYPE_CHECKING:
-    from etude.view_postgres import PostgresSnapshot, PostgresView
+    from etude.view_postgres import PostgresSnapshot, ServerStore
 
 _REFRESH = 5
 _REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
@@ -2702,7 +2702,7 @@ def _hosted_run_summary(chart: RunDetail, state: str) -> str:
     )
 
 
-class _HostedPages:
+class _ServerPages:
     """Render a single committed push snapshot with the same routes as the pull view."""
 
     def __init__(self, view: PostgresSnapshot) -> None:
@@ -2876,21 +2876,21 @@ class _HostedPages:
         return _live_status(_experiment_table(body, detail, "Waiting for the first push."))
 
 
-class PushServer(_ViewServer):
+class EtudeServer(_ViewServer):
     def __init__(
         self,
         address: tuple[str, int],
-        store: PostgresView,
+        store: ServerStore,
         secret: bytes,
         audience: str | None,
     ) -> None:
         self.store = store
         self.secret, self.audience = secret, audience
-        super().__init__(address, _PushHandler)
+        super().__init__(address, _ServerHandler)
 
 
-class _PushHandler(_ViewHandler):
-    server: PushServer
+class _ServerHandler(_ViewHandler):
+    server: EtudeServer
 
     def _respond(self, *, refresh: bool) -> None:
         # The local view runs without the optional Postgres driver.
@@ -2920,7 +2920,7 @@ class _PushHandler(_ViewHandler):
                 with store.snapshot() as view:
                     ready = view.report_ready(experiment, declared=experiment in store.files)
                     rail = (
-                        "" if query.get("embed") == ["1"] else _HostedPages(view).rail("/reports")
+                        "" if query.get("embed") == ["1"] else _ServerPages(view).rail("/reports")
                     )
                 if ready is None:
                     return self._reply(404)
@@ -2938,7 +2938,7 @@ class _PushHandler(_ViewHandler):
                 code = 200
             else:
                 with store.snapshot() as view:
-                    pages = _HostedPages(view)
+                    pages = _ServerPages(view)
 
                     html = _browse_page(
                         pages,
@@ -2975,8 +2975,8 @@ class _PushHandler(_ViewHandler):
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
-                raise EtudeError("missing_view_grant", 401)
-            grant = ViewGrant.verify(token, self.server.secret, self.server.audience)
+                raise EtudeError("missing_server_grant", 401)
+            grant = ServerGrant.verify(token, self.server.secret, self.server.audience)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes
@@ -2995,7 +2995,7 @@ class _PushHandler(_ViewHandler):
                 else MAX_OBSERVATION_BYTES
             )
             if size > limit:
-                raise EtudeError("view_file_too_large", 413)
+                raise EtudeError("server_file_too_large", 413)
             if not is_file:
                 if self.headers.get_content_type() != "application/json":
                     raise EtudeError("expected_json", 415)
@@ -3018,18 +3018,18 @@ class _PushHandler(_ViewHandler):
             modified = datetime.fromisoformat(self.headers.get("X-Etude-Modified-At", ""))
             evidence_member(key)
             if modified.utcoffset() is None:
-                raise EtudeError("invalid_view_file", 422)
+                raise EtudeError("invalid_server_file", 422)
             body = self.rfile.read(size)
             if len(body) != size or sha256(body).hexdigest() != digest:
-                raise EtudeError("view_file_digest_mismatch", 422)
+                raise EtudeError("server_file_digest_mismatch", 422)
             self.server.store.accept_file(grant, key, digest, modified, body)
         except EtudeError as error:
             return self._reply(error.status, error.code)
         except (ValueError, LauncherError):
-            return self._reply(422, "invalid_view_file" if is_file else "invalid_observation")
+            return self._reply(422, "invalid_server_file" if is_file else "invalid_observation")
         except _DISCONNECTED:
             raise
         except Exception as error:
             print(explain(error), file=sys.stderr, flush=True)
-            return self._reply(503, "Hosted view unavailable.")
+            return self._reply(503, "Etude Server unavailable.")
         self._reply(200)

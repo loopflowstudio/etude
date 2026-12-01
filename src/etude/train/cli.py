@@ -47,8 +47,8 @@ def checkpoints(
     experiment: Annotated[str | None, typer.Option(help="only this experiment")] = None,
 ) -> None:
     """List recorded checkpoints."""
-    from etude.controller.source import open_source
     from etude.identity import run_address
+    from etude.reconciler.source import open_source
     from etude.run import runs
     from etude.storage import default_root
     from etude.train.read import read

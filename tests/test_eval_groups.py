@@ -15,8 +15,6 @@ from pydantic import BaseModel
 
 from etude.call import Function
 from etude.carriage import put_back, restore_set
-from etude.controller.advance import Pass, advance
-from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import block, pool
 from etude.eval.match import environment
@@ -41,6 +39,8 @@ from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.page import build as build_page
+from etude.reconciler.advance import Pass, advance
+from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
@@ -149,7 +149,7 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
 
     def fail_record(
         self: StoredRuns, added: TournamentRun, *, directory: Path | str | None, source: Storage
@@ -169,7 +169,7 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
     assert capsys.readouterr().out.splitlines()[1:] == [
         f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
         "eval shared: 0 new, 1 running, 0 failed",
-        f"view: http://127.0.0.1:8765/runs/{allocation.id}",
+        f"server: http://127.0.0.1:8765/runs/{allocation.id}",
     ]
 
 

@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs, select_runs
 from etude.jobs import checkpoint_inputs_for
 from etude.launch.database import upgrade
+from etude.reconciler.declarations import read_training_jobs, select_runs
 from etude.records import Clock, Continuation, RunRecord, SourceKey
 from etude.run import RunFiles, declare, run_directories, runs, sync
 from etude.spec import Job, expand_runs

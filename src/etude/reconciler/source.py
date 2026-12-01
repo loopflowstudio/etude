@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import etude.storage
 from etude.errors import LauncherError
-from etude.home import LAUNCHER_DATABASE, SERVER_FILE, home
+from etude.home import CONTROLLER_FILE, LAUNCHER_DATABASE, home
 from etude.storage import DirectoryStorage, Storage, default_root
 
 if TYPE_CHECKING:
@@ -22,9 +22,9 @@ def _resolve_source(source: Source, *, launching: bool) -> Source:
     if not isinstance(source, str) or "/" in source or source in (".", ".."):
         return source
     root = home()
-    if (root / SERVER_FILE).is_file() or (root / LAUNCHER_DATABASE).is_file():
+    if (root / CONTROLLER_FILE).is_file() or (root / LAUNCHER_DATABASE).is_file():
         # The launcher is optional for tracking commands; only a name needs its records.
-        from etude.launch.server import StorageRequest  # noqa: PLC0415
+        from etude.launch.remote_controller import StorageRequest  # noqa: PLC0415
 
         if (named := StorageRequest(name=source).read()) is not None:
             named.require_unambiguous_source()

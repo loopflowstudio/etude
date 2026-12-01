@@ -36,7 +36,7 @@ from etude.observations import (
     BlockObservation,
     ConsoleObservation,
     ObjectObservation,
-    ViewGrantTarget,
+    ServerGrantTarget,
     evaluation_file,
     evaluation_object,
     evidence_file,
@@ -123,7 +123,7 @@ class _JobConsole:
 class EvidencePublisher:
     """Send one attempt's sealed evidence, remembering each acknowledged version."""
 
-    def __init__(self, root: Path, target: ViewGrantTarget, journal: Path) -> None:
+    def __init__(self, root: Path, target: ServerGrantTarget, journal: Path) -> None:
         self.root = root
         self.journal = journal
         self.target = target
@@ -137,25 +137,25 @@ class EvidencePublisher:
 
     @classmethod
     def open(cls, session: Path, attempt: str, run: str) -> EvidencePublisher | None:
-        private = session / ".view" / (attempt + ".json")
+        private = session / ".server" / (attempt + ".json")
         try:
-            target = ViewGrantTarget.model_validate_json(private.read_bytes())
+            target = ServerGrantTarget.model_validate_json(private.read_bytes())
         except FileNotFoundError:
             return None
         except (OSError, ValueError):
-            print("hosted view: cannot read attempt grant", file=sys.stderr, flush=True)
+            print("Etude Server: cannot read attempt grant", file=sys.stderr, flush=True)
             return None
         try:
             # Host paths may be links. The run and its contents belong to the job.
             track = (session.parent.parent / "track").resolve()
         except (OSError, RuntimeError) as error:
-            print("hosted view: " + explain(error), file=sys.stderr, flush=True)
+            print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
             return None
         return cls(track / run, target, session / "attempts" / attempt)
 
     def _diagnose(self, failure: str | None) -> None:
         if failure and not self._failed:
-            print("hosted view: " + failure, file=sys.stderr, flush=True)
+            print("Etude Server: " + failure, file=sys.stderr, flush=True)
         self._failed = failure is not None
 
     def _send(self, key: str, root_outcome: bytes | None) -> None:
@@ -187,7 +187,7 @@ class EvidencePublisher:
         if self.target.storage_root is None:
             if not self._missing_root:
                 print(
-                    "hosted view: no storage root for evaluation blocks",
+                    "Etude Server: no storage root for evaluation blocks",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -211,7 +211,7 @@ class EvidencePublisher:
                 index, *objects = opened
                 body = index[1].read(MAX_FILE_BYTES + 1)
                 if len(body) > MAX_FILE_BYTES:
-                    raise _Refused("evaluation block index exceeds hosted view limit")
+                    raise _Refused("evaluation block index exceeds Etude Server limit")
                 sent = []
                 for (object_key, stream), stat in zip(objects, stats[1:], strict=True):
                     if not stat.st_size:
@@ -247,7 +247,7 @@ class EvidencePublisher:
     def _refuse(self, key: str, version: tuple[_Version, ...], error: _Refused) -> NoReturn:
         """Remember a refused version so it is reported once and never retried."""
         self._refused[key] = version
-        print(f"hosted view: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
+        print(f"Etude Server: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
         raise error
 
     def _send_open(
@@ -256,7 +256,7 @@ class EvidencePublisher:
         """Post the open file; False when this version is not the attempt's to send."""
         body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
         if info.st_size > MAX_FILE_BYTES or len(body) > MAX_FILE_BYTES:
-            raise _Refused("training evidence exceeds hosted view limit")
+            raise _Refused("training evidence exceeds Etude Server limit")
         modified = datetime.fromtimestamp(info.st_mtime, UTC)
         if key == "outcome.json":
             if root_outcome is not None and body != root_outcome:
@@ -302,16 +302,16 @@ class EvidencePublisher:
             with client.getresponse() as response:
                 if response.status != 200:
                     code = response.read(128).decode("ascii", errors="replace")
-                    if response.status == 409 and code == "view_block_objects_undelivered":
+                    if response.status == 409 and code == "server_block_objects_undelivered":
                         raise _InTransit(code)
                     if response.status == 409 and code == "superseded_attempt":
                         raise _Superseded(code)
                     if response.status in (409, 413, 422):
                         suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
                         raise _Refused(
-                            f"hosted view refused observation (HTTP {response.status}{suffix})"
+                            f"Etude Server refused observation (HTTP {response.status}{suffix})"
                         )
-                    raise HTTPException(f"hosted view returned HTTP {response.status}")
+                    raise HTTPException(f"Etude Server returned HTTP {response.status}")
         finally:
             client.close()
 
@@ -402,7 +402,7 @@ class AttemptPublisher:
         self._finish_by: float | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
-        self._thread = threading.Thread(target=self.run, daemon=True, name="etude-view-publish")
+        self._thread = threading.Thread(target=self.run, daemon=True, name="etude-server-publish")
         self._clocks: dict[str, float] = {}
         self._tally: Tally | None = None
         self._progress_at: float | None = None
@@ -568,7 +568,7 @@ class AttemptPublisher:
                 with limit_time(None if until is None else until - time.monotonic()):
                     pending, failure = self._publish(final)
             except _Superseded:
-                print("hosted view: a newer attempt owns this run", file=sys.stderr, flush=True)
+                print("Etude Server: a newer attempt owns this run", file=sys.stderr, flush=True)
                 return
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)

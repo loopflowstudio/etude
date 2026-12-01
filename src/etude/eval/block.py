@@ -377,7 +377,7 @@ def partial_totals(
     evaluate here, `rollup_sum_not_numeric` for a sum of text, and
     `rollup_needs_seat` for `player` or `opponents` over rows naming no seat.
     """
-    # Imported here: DuckDB is the optional `eval` extra.
+    # Load DuckDB only when reading an evaluation block.
     import duckdb  # noqa: PLC0415
 
     if not all(tables.get(table) for table in (rollup.table, *rollup.join)):

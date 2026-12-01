@@ -45,11 +45,14 @@ identity, checkpoints, deterministic match seeds and storage. Your code
 supplies models and games. When you want to own `main()` for a curriculum,
 a self-play loop or a notebook, use `etude.Experiment` and `Arena` from Python.
 
-For live curves, consoles and reports in the browser—locally or shared across a
-team—install `etude-sdk[server]` and run `etude server upgrade` and
-`etude server run` against Postgres, then set `ETUDE_SERVER_URL` and
-`ETUDE_SERVER_SECRET` where you train or launch. Each run prints a `server:`
-link to its curves, config, checkpoints and report.
+Etude has three roles. The **controller** launches jobs from your laptop or an
+SSH host with `etude-sdk[controller]`. **Workers** run those jobs on local or
+rented compute with the base install. The **server** uses `etude-sdk[server]`
+and Postgres to share live curves, consoles and reports, in the cloud or locally.
+
+Run `etude server upgrade` and `etude server run` against Postgres, then set
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` where you train or launch. Each run
+prints a `server:` link to its curves, config, checkpoints and report.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),

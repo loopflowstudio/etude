@@ -5,20 +5,21 @@ and DuckDB/Parquet digestion layer, and its protocols with controllers, workers,
 evaluation runners and standalone SDK runs. Authors start with
 [tracking](../tracking.md) and [launcher](../launcher.md).
 
-## North star: two roles, one server
+## Three roles
 
-Etude centers on the **team setup as the primary architecture** — two roles
-instead of separate local-scanner, hosted-view, per-laptop `statsdb` and cloud
-app stacks:
+The same three roles serve a team deployment or a local setup.
 
-1. **Controller (your machine or SSH host).** Holds provider keys, bucket write
+1. **Controller (your laptop or SSH host).** Holds provider keys, bucket write
    credentials, spending limits and launch authority (`launcher.sqlite`,
    `etude run`, `etude launch`, `etude controller`). Provider credentials never
    reach the shared server.
-2. **Etude Server (one shared Postgres-backed service).** Unifies live
+2. **Server (a shared Postgres web service in the cloud or locally).** Unifies live
    experiment tracking, evaluation digestion, reports and the research
    knowledge layer (spaces, Inquiries, Control Cohorts / `etude gate`, Curated
    Findings and community submissions) in one service and one database.
+3. **Worker (local or rented compute).** Runs training and evaluation on the
+   base install, delivers bulk artifacts to the bucket, and pushes observations
+   and object locators to the server.
 
 The Etude Server runs via `etude server run` (with schema migrations via
 `etude server upgrade`) and receives pushes at `ETUDE_SERVER_URL`. The SSH

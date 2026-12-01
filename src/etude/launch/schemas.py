@@ -19,7 +19,7 @@ from etude.launch.storage.download import Download
 from etude.launch.storage.files import read_result, write
 from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 from etude.records import RunProgress, RunWriter, Tally
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 
@@ -55,7 +55,7 @@ class Work(Record):
     inputs: tuple[Input, ...] = ()  # delivered to SESSION/inputs/SHA256
     environment: tuple[Variable, ...] = ()
 
-    def place(self, session: Path, grant: ViewGrantTarget | None) -> None:
+    def place(self, session: Path, grant: ServerGrantTarget | None) -> None:
         """Publish kept work only after its private grant is in place."""
         if grant:
             grant.place(session, self.attempt)
@@ -85,7 +85,7 @@ class Packet(Record):
     max_units_per_hour: Decimal | None = None
     slots: int = Field(default=1, ge=1)  # attempts the worker runs at once
 
-    def place(self, session: Path, grants: dict[str, ViewGrantTarget]) -> None:
+    def place(self, session: Path, grants: dict[str, ServerGrantTarget]) -> None:
         """Make the packet executable after installing its grants outside the packet."""
         for attempt, grant in grants.items():
             grant.place(session, attempt)
@@ -227,7 +227,7 @@ class Fetch(Record):
 # `bootstrap.json` and `inbox.json` are read only by the program version that
 # wrote them, so their shape may change with it.
 class Bootstrap(Record):
-    view_grants: dict[str, ViewGrantTarget] = Field(default_factory=dict, repr=False)
+    server_grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
     packet: Packet
     out: Grant  # the session's own folder: its receipt, usage and end note
     runs: dict[str, Grant] = Field(default_factory=dict)  # each run's folder, for the packet's work
@@ -237,7 +237,7 @@ class Bootstrap(Record):
 
 
 class Delivery(Record):
-    view_grant: ViewGrantTarget | None = Field(default=None, repr=False)
+    server_grant: ServerGrantTarget | None = Field(default=None, repr=False)
     work: Work
     access: Grant  # the run's folder
     fetch: Fetch = Field(default_factory=Fetch)

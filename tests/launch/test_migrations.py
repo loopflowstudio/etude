@@ -9,7 +9,9 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import zipfile
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +21,7 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch import database
+from etude.launch import database, remote_controller
 from etude.launch.database import (
     Migration,
     additive,
@@ -33,9 +35,9 @@ from etude.launch.errors import SchemaAdvanced
 from etude.launch.provenance import frontier
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.records import Pool
+from etude.launch.remote_controller import _hand_over
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Finished
-from etude.launch.server import _hand_over
 from tests.launch.fake import bench
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -56,7 +58,7 @@ def test_inspect_and_open_missing_leave_home_absent(tmp_path: Path) -> None:
     home = tmp_path / "absent"
     state = inspect(home)
     assert state.applied == () and state.pending
-    with pytest.raises(LauncherError, match="database upgrade"):
+    with pytest.raises(LauncherError, match="controller upgrade"):
         open_home(home)
     assert not home.exists()
 
@@ -91,7 +93,7 @@ def test_inspection_preserves_records_and_reads_wal(
             "restore the newest launcher.sqlite.backup-* or move the file away"
         )
         monkeypatch.setenv("ETUDE_HOME", str(home))
-        assert main(["database", "status"]) == 0
+        assert main(["controller"]) == 0
         assert (state.problem or "compatible") in capsys.readouterr().out
         assert inspected.read_bytes() == before
         if state.problem:
@@ -151,11 +153,10 @@ def test_cli_uses_python_outcome_locally(
 ) -> None:
     home = tmp_path / "cli"
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.setenv("ETUDE_SERVER", "unreachable-host")
-    assert main(["database", "status"]) == 0
-    assert "run etude database upgrade" in capsys.readouterr().out
+    assert main(["controller"]) == 0
+    assert "run etude controller upgrade" in capsys.readouterr().out
     assert not home.exists()
-    assert main(["database", "upgrade", "--development"]) == 0
+    assert main(["controller", "upgrade", "--development"]) == 0
     output = capsys.readouterr().out
     assert str(inspect(home).path) in output
     assert ", ".join(inspect(home).applied) in output
@@ -171,7 +172,7 @@ def test_open_pending_migration_changes_nothing(
     monkeypatch.setattr(
         database, "migrations", lambda: (*known, _migration("CREATE TABLE extra(value TEXT);"))
     )
-    with pytest.raises(LauncherError, match="database upgrade"):
+    with pytest.raises(LauncherError, match="controller upgrade"):
         open_home(tmp_path)
     assert path.read_bytes() == before
     assert not list(tmp_path.glob("*.backup-*"))
@@ -504,8 +505,63 @@ def test_embedded_main_frontier_upgrades_without_git(
 def test_handover_without_usable_program_exits_with_restart_instruction(
     program: str | None,
 ) -> None:
-    with pytest.raises(LauncherError, match="restart etude server run"):
+    with pytest.raises(LauncherError, match="restart etude controller run"):
         _hand_over(program)
+
+
+def test_forwarded_controller_upgrade_hands_over_running_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, client = tmp_path / "remote", tmp_path / "client"
+    client.mkdir()
+    (client / "server").write_text("fixture")
+    upgrade(remote, development=True)
+    prefix = remote / "programs" / "controller-fixture" / ".venv"
+    python = prefix / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o700)
+    known = migrations()
+    change = _migration("CREATE TABLE extra(value TEXT);", floor="999.0.0")
+    upgraded = False
+
+    def forward(address: str, argv: Sequence[str]) -> int:
+        with monkeypatch.context() as new:
+            new.setenv("ETUDE_HOME", str(remote))
+            new.setenv("ETUDE_CONTROLLER_LOCAL", "1")
+            new.setattr(sys, "prefix", str(prefix))
+            new.setattr(database, "migrations", lambda: (*known, change))
+            new.setattr(database, "_merged", lambda: {change.name: change.sha256})
+            return main(argv)
+
+    def after_first_tick(seconds: float) -> None:
+        nonlocal upgraded
+        assert not upgraded, "controller loop did not hand over after the upgrade"
+        upgraded = True
+        with monkeypatch.context() as local:
+            local.setenv("ETUDE_HOME", str(client))
+            local.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
+            assert main(["controller", "upgrade"]) == 0
+        assert not launcher_file(client).exists()
+        assert (remote / "server-heartbeat").exists()
+
+    class Replaced(Exception):
+        pass
+
+    def replace(executable: str, argv: list[str]) -> None:
+        assert executable == str(python)
+        assert argv[1:] == ["-m", "etude", "controller", "run"]
+        raise Replaced
+
+    monkeypatch.setenv("ETUDE_HOME", str(remote))
+    monkeypatch.setattr(remote_controller, "forward", forward)
+    monkeypatch.setattr("etude.launch.remote_controller.time.sleep", after_first_tick)
+    monkeypatch.setattr("etude.launch.remote_controller.os.execv", replace)
+    with closing(open_home(remote)) as store, pytest.raises(Replaced):
+        remote_controller.loop(Scheduler(store, {}))
+    monkeypatch.setattr(database, "migrations", lambda: (*known, change))
+    assert inspect(remote).applied[-1] == change.name
+    assert inspect(remote).problem is None
 
 
 def test_refusal_lookup_upgrade_from_the_preceding_schema_preserves_facts(

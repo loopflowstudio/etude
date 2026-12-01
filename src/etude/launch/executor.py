@@ -33,7 +33,7 @@ from etude.launch.records import (
 from etude.launch.schemas import Observation, Packet, Work
 from etude.launch.startup import ProcessStart
 from etude.launch.storage.disk import DirectoryJournal
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
 
@@ -52,7 +52,9 @@ class Execution(Protocol):
         """What a rented machine created now would be, its US dollars per hour, and whether one can be had."""
         ...
 
-    def create(self, packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
+    def create(
+        self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         """Get the machine for this packet's working session and return the provider's name for it.
 
         Called at most once per packet. Raise Refused only when no machine was supplied.
@@ -63,7 +65,7 @@ class Execution(Protocol):
         self,
         session_id: str,
         work: Work,
-        view_grant: ViewGrantTarget | None = None,
+        server_grant: ServerGrantTarget | None = None,
         *,
         finish: bool = False,
     ) -> None:
@@ -127,7 +129,7 @@ class Journal(Protocol):
         self,
         session_id: str,
         work: Work,
-        view_grant: ViewGrantTarget | None = None,
+        server_grant: ServerGrantTarget | None = None,
         *,
         finish: bool = False,
     ) -> None: ...
@@ -151,7 +153,7 @@ class Journal(Protocol):
         packet: Packet,
         *,
         expires_at: datetime | None = None,
-        view_grants: dict[str, ViewGrantTarget] | None = None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> BootstrapLinks | None: ...
     def end(self, session_id: str) -> datetime | None: ...
     def finish(self, session_id: str) -> datetime | None: ...
@@ -163,7 +165,7 @@ class Starter(Protocol):
         machine: Allocation,
         packet: Packet,
         bootstrap: BootstrapLinks | None,
-        view_grants: dict[str, ViewGrantTarget] | None = None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> None: ...
 
 
@@ -188,7 +190,9 @@ class Executor:
     def offer(self) -> Offer:
         return self.machines.offer()
 
-    def create(self, packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
+    def create(
+        self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         deadline = packet.deadline
         # Storage needs time to deliver its final evidence before the machine ends.
         if not self.machines.owned and packet.delivery_seconds is not None:
@@ -200,7 +204,9 @@ class Executor:
                 }
             )
         try:
-            bootstrap = self.journal.prepare(packet, expires_at=deadline, view_grants=view_grants)
+            bootstrap = self.journal.prepare(
+                packet, expires_at=deadline, server_grants=server_grants
+            )
         except StorageUnavailable as error:
             # Nothing has been asked of the provider: no machine can exist. An R2
             # storage whose keys cannot be granted fails here, before any rental.
@@ -220,7 +226,7 @@ class Executor:
         )
         if self.machines.owned:
             assert self.starter is not None
-            self.starter.start(machine, packet, bootstrap, None if bootstrap else view_grants)
+            self.starter.start(machine, packet, bootstrap, None if bootstrap else server_grants)
 
         return machine.id
 
@@ -270,11 +276,11 @@ class Executor:
         self,
         session_id: str,
         work: Work,
-        view_grant: ViewGrantTarget | None = None,
+        server_grant: ServerGrantTarget | None = None,
         *,
         finish: bool = False,
     ) -> None:
-        self.journal.add(session_id, work, view_grant, finish=finish)
+        self.journal.add(session_id, work, server_grant, finish=finish)
 
     def stage(self, repo: str, commit: str) -> None:
         self.journal.stage(repo, commit)

@@ -88,12 +88,12 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue, ValidationError
 
-from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
 from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
+from etude.reconciler.experiment import ExperimentFile, declared_report, read_experiment
 from etude.records import BUILT_IN_NAMES, Record
 from etude.report import (
     Counters,
@@ -966,7 +966,7 @@ def _build_page(
         or len(trained) < len(data) + len(included_trained)
         or has_included_evals
     ):
-        # Only reports with evaluations need the optional eval dependency.
+        # Load the evaluation query code only for reports with evaluations.
         from etude.experiment import state_of  # noqa: PLC0415
 
         state = state_of(data, experiment, retained=retained if runs.local_evidence else ())
@@ -1460,8 +1460,7 @@ def _read_evals(
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> _Evals:
-    # The optional `eval` extra (DuckDB, and the etude.eval modules over it), imported where
-    # it is used: only an experiment with evaluations reads it, so a report without loads none.
+    # Only reports with evaluations load the evaluation query code.
     from etude.eval.query import _open_statsdb  # noqa: PLC0415
 
     held, refused = _held_tournaments(wanted, state, runs, includes=report.include)
@@ -1590,10 +1589,10 @@ def _held_tournaments(
     digest, the page draws what they recorded: reading needs no agreement,
     only scheduling new games (`etude eval`) does.
     """
-    # The optional `eval` extra, imported where it is used (`_read_evals`).
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.records import TournamentRun, assemble  # noqa: PLC0415
     from etude.eval.tournament import StoredRuns, played  # noqa: PLC0415
-    from etude.experiment import read_tournament_lines  # noqa: PLC0415 - optional eval dependency
+    from etude.experiment import read_tournament_lines  # noqa: PLC0415
 
     wanted: dict[str, Tournament] = {}
     for tournament in asked:
@@ -1710,8 +1709,8 @@ def _held_tournaments(
 
 def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournament]:
     """The tournaments `eval_jobs(state)` returns, each with the checkpoints or entrants it holds."""
-    # Only reports with authored evaluations need the optional evaluation stack.
-    from etude.controller.declarations import asked  # noqa: PLC0415
+    # Only reports with authored evaluations need the evaluation stack.
+    from etude.reconciler.declarations import asked  # noqa: PLC0415
 
     wanted = []
     for job in asked(want, state, local=True):
@@ -1874,7 +1873,7 @@ def _seated_checkpoints(
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> dict[int, _SeatedCheckpoints]:
     """Locate each selection's held checkpoints and the matches called for them."""
-    # The optional `eval` extra, as in `_read_evals`.
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.query import _SeatedMatch  # noqa: PLC0415
     from etude.eval.records import player_checkpoint  # noqa: PLC0415
 
@@ -2031,7 +2030,7 @@ def _load(
     `_page_scheduled` (tournament, match, seating, tag): what each match was
     called for as. `_page_checkpoints` (player): the placed models.
     """
-    # The optional `eval` extra, imported where it is used (`_read_evals`).
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.block import stage  # noqa: PLC0415
 
     stage(
@@ -2309,7 +2308,7 @@ def _score_evals(
 
     `environments` are by identity, the newest latest match first.
     """
-    # The optional `eval` extra, imported where it is used (`_read_evals`).
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.query import (  # noqa: PLC0415
         KEYS,
         NUMERIC,

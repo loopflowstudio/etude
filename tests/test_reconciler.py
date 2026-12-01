@@ -11,9 +11,6 @@ import pytest
 from etude.call import Function
 from etude.checkpoints import CheckpointRecord, PolicyKey
 from etude.cli import main
-from etude.controller.advance import advance
-from etude.controller.experiment import read_experiment
-from etude.controller.local import _place_inputs
 from etude.errors import EtudeError, LauncherError
 from etude.eval.match import environment
 from etude.eval.records import Benchmark, CheckpointPlayer
@@ -26,6 +23,9 @@ from etude.launch.records import Pool
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.page import build
+from etude.reconciler.advance import advance
+from etude.reconciler.experiment import read_experiment
+from etude.reconciler.local import _place_inputs
 from etude.records import ArtifactRef, RunRecord
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, job_id

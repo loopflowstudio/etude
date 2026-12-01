@@ -17,7 +17,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
         "Until checkpoint_player compare compose continue_from environment restore statsdb track".split()
     ),
-    "etude.controller.inline": ("Experiment", "Arena", "MatchScore"),
+    "etude.reconciler.inline": ("Experiment", "Arena", "MatchScore"),
     "etude.jobs": tuple(
         "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()

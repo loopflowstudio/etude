@@ -74,12 +74,12 @@ def local_origin() -> str | None:
     return _live_origin(home() / "view")
 
 
-def print_view(run: str, *, origin: str | None = None, file: TextIO | None = None) -> None:
+def print_server(run: str, *, origin: str | None = None, file: TextIO | None = None) -> None:
     if not origin:
         origin = (
             os.environ.get("ETUDE_CLIENT_VIEW_URL")
-            if os.environ.get("ETUDE_SERVER_LOCAL")
+            if os.environ.get("ETUDE_CONTROLLER_LOCAL")
             else local_origin()
         )
     if origin:
-        print(f"view: {origin}{run_path(run)}", file=file, flush=True)
+        print(f"server: {origin}{run_path(run)}", file=file, flush=True)

@@ -13,10 +13,15 @@ from etude.launch.client import limit, limits, queue
 from etude.launch.database import launcher_file
 from etude.launch.provisioner.machines import check_creation
 from etude.launch.records import Launch, Offer, OnDemand, Pool
+from etude.launch.remote_controller import (
+    FailLaunchRequest,
+    LaunchInput,
+    SubmissionRequest,
+    _answer,
+)
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet
-from etude.launch.server import FailLaunchRequest, LaunchInput, SubmissionRequest, _answer
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 from etude.records import RunRecord
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts, query_plan
@@ -154,7 +159,7 @@ def test_limits_requires_an_initialized_database(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     assert main(["limits"]) == 1
-    assert "is not initialized; run etude database upgrade" in capsys.readouterr().err
+    assert "is not initialized; run etude controller upgrade" in capsys.readouterr().err
     assert not launcher_file(tmp_path).exists()
 
 
@@ -178,7 +183,7 @@ def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
     assert captured.out == (
         "ppo  $0.001 of $0.005 committed ($0.0000001 in flight)\nlast loop: never\n"
     )
-    assert "work is waiting; no server loop has run recently" in captured.err
+    assert "work is waiting; no controller loop has run recently" in captured.err
     with pytest.raises(LauncherError, match=r"limited to \$0.005: .* asks \$0.0041"):
         b.scheduler.queue(_request("above", usd="0.0041"), rent="l4")
     with pytest.raises(LauncherError) as refused:
@@ -493,10 +498,12 @@ def test_unsettled_acquisition_keeps_admission_live_after_lease_expiry(
     other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
     create = b.service.create
 
-    def slow_create(packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
+    def slow_create(
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         b.clock.advance(299)
         check_creation()  # the supplying lock is renewed immediately before the provider call
-        provider_id = create(packet, view_grants)
+        provider_id = create(packet, server_grants)
         b.clock.advance(2)
         other.tick()
         assert other.limits()[0].reserved_usd == 1
@@ -549,11 +556,11 @@ def test_unknown_create_holds_reservation_until_the_rental_is_reconciled(
     create = b.service.create
 
     def lose_last_reply(
-        packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
     ) -> str:
         if b.service.creates == first_wave:
             b.service.lose_reply = 1
-        return create(packet, view_grants)
+        return create(packet, server_grants)
 
     monkeypatch.setattr(b.service, "create", lose_last_reply)
     runs = tuple(_request(f"run{i}") for i in range(first_wave + 1))
@@ -600,8 +607,10 @@ def test_two_launches_racing_for_the_last_dollars_create_one_machine(
     b.scheduler.set_limit("ppo", Decimal(1))
     create = b.service.create
 
-    def interleave(packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
-        provider_id = create(packet, view_grants)
+    def interleave(
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
+        provider_id = create(packet, server_grants)
         assert other.limits()[0].committed_usd == 1
         with pytest.raises(LauncherError, match="limited to"):
             other.launch(_request("second"), rent="other")
@@ -628,8 +637,10 @@ def test_a_limit_set_or_bill_revised_during_create_holds_for_the_next_launch(
         assert other.set_limit("ppo", Decimal("1.15")).estimated
     create = b.service.create
 
-    def interleave(packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
-        provider_id = create(packet, view_grants)
+    def interleave(
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
+        provider_id = create(packet, server_grants)
         if change == "set":
             limit = other.set_limit("ppo", Decimal(0))
             assert limit.committed_usd > 1

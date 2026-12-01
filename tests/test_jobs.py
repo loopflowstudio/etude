@@ -16,7 +16,6 @@ import pytest
 from etude.cache import Content
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.eval.match import environment
 from etude.eval.query import statsdb
@@ -33,6 +32,7 @@ from etude.jobs import (
     evaluation_group,
 )
 from etude.launch.smoke import tiny
+from etude.reconciler.declarations import read_training_jobs
 from etude.records import ArtifactRef
 from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, Variable, job_id
 from etude.storage import DirectoryStorage

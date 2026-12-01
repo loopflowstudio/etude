@@ -645,11 +645,14 @@ uv run etude controller
 uv run etude controller upgrade
 ```
 
+The launcher belongs to the controller role. Workers run jobs with the base
+install, and the shared Postgres server displays live results.
+
 The optional SSH controller keeps the scheduler running independently of this
 terminal (start its standing loop on that host with `etude controller run`).
 `etude controller set ADDRESS [--startup-seconds SECONDS]` installs
-`etude-sdk[controller]` on the host and writes the selection to
-`~/.etude/controller`. `etude controller` reports the selected controller, its
+`etude-sdk[controller]` on the host and saves the selection in the existing
+`~/.etude/server` file. `etude controller` reports the selected controller, its
 `launcher.sqlite` schema status and its last loop time. `etude controller unset`
 returns to this computer, and `ETUDE_CONTROLLER_LOCAL=1` bypasses the selection
 for one command.
@@ -683,7 +686,8 @@ The live machine inventory adds indexes to the launcher database, and stored
 experiment limits add a breaking migration that raises the reader floor so
 older clients sharing `launcher.sqlite` cannot admit runs past a stored limit.
 Upgrade the controller holding that database and every client that reads or
-writes it.
+writes it. For the upgrade from `etude server run` to `etude controller run`,
+stop the old loop before upgrading and start the new loop afterward.
 Reads never create, migrate or silently select a backup of `launcher.sqlite`,
 and ordinary opens never migrate an existing database. Mixed client/worker
 releases must meet the release's reader floor. Keep the running controller's

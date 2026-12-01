@@ -28,9 +28,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from etude.controller.declarations import asked, read_training_jobs, require_training_options
-from etude.controller.diagnostics import causes, declaration
-from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import Benchmark, RoundRobin
 from etude.eval.tournament import played
@@ -44,6 +41,9 @@ from etude.jobs import (
 )
 from etude.launch.smoke import Smoked, show, smoke_home, smoke_train
 from etude.page import build, render, write
+from etude.reconciler.declarations import asked, read_training_jobs, require_training_options
+from etude.reconciler.diagnostics import causes, declaration
+from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, SmokeStep
 from etude.storage import DirectoryStorage, Storage, default_root

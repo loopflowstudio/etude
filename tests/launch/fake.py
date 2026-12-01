@@ -35,7 +35,7 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation, Packet, Progress, Work
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 
 L4 = MachineTemplate(
     provider="fake",
@@ -118,7 +118,9 @@ class FakeService:
         hardware = GPU(id="NVIDIA L4", min_vcpus=6, min_memory_gb=48)
         return Offer(hardware=hardware, usd_per_hour=self.usd_per_hour, available=True)
 
-    def create(self, packet: Packet, view_grants: dict[str, ViewGrantTarget] | None = None) -> str:
+    def create(
+        self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         self._call("provider")
         self.creates += 1
         if self.refuse:
@@ -139,7 +141,7 @@ class FakeService:
         self,
         session_id: str,
         work: Work,
-        view_grant: ViewGrantTarget | None = None,
+        server_grant: ServerGrantTarget | None = None,
         *,
         finish: bool = False,
     ) -> None:

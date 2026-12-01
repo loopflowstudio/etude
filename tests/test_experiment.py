@@ -18,9 +18,6 @@ from pydantic import BaseModel
 
 import etude.launch.client as client
 from etude.checkpoints import CheckpointRecord
-from etude.controller.advance import advance
-from etude.controller.experiment import ExperimentFile, read_experiment, require_jobs
-from etude.controller.local import _place_inputs
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval.match import environment
 from etude.eval.query import statsdb
@@ -31,6 +28,9 @@ from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_g
 from etude.launch.records import Outcome, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
+from etude.reconciler.advance import advance
+from etude.reconciler.experiment import ExperimentFile, read_experiment, require_jobs
+from etude.reconciler.local import _place_inputs
 from etude.records import (
     Clock,
     Continuation,

@@ -54,14 +54,14 @@ def test_only_evaluation_composers_import_evaluation() -> None:
     composers = {
         SOURCE / "etude/__init__.py",
         SOURCE / "etude/cli.py",
-        SOURCE / "etude/controller/advance.py",
-        SOURCE / "etude/controller/check.py",
-        SOURCE / "etude/controller/declarations.py",
-        SOURCE / "etude/controller/inline.py",
+        SOURCE / "etude/reconciler/advance.py",
+        SOURCE / "etude/reconciler/check.py",
+        SOURCE / "etude/reconciler/declarations.py",
+        SOURCE / "etude/reconciler/inline.py",
         SOURCE / "etude/jobs.py",
         SOURCE / "etude/experiment.py",
         SOURCE / "etude/page.py",
-        SOURCE / "etude/controller/smoke.py",
+        SOURCE / "etude/reconciler/smoke.py",
         SOURCE / "etude/view_postgres.py",
     }
     for path, names in _imports("etude").items():

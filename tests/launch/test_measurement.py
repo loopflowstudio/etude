@@ -17,9 +17,9 @@ from typing import Any
 
 import pytest
 
-from etude.cli import main
+from etude.cli import main, server_app
 from etude.errors import LauncherError
-from etude.launch import cli, client, server
+from etude.launch import cli, client, remote_controller
 from etude.launch.aws import Keys
 from etude.launch.commands import Kind
 from etude.launch.database import launcher_file, upgrade
@@ -103,13 +103,13 @@ def test_command_kinds() -> None:
         cli.machine_app,
         cli.provider_app,
         cli.storage_app,
-        cli.server_app,
-        cli.database_app,
+        cli.controller_app,
+        server_app,
     ):
         for command in app.registered_commands:
             assert command.callback is not None
             assert isinstance(getattr(command.callback, "command_kind", None), Kind)
-    assert getattr(cli.server_show, "command_kind") == Kind.read
+    assert getattr(cli.controller_show, "command_kind") == Kind.read
 
 
 def test_ask_wait_counts(tmp_path: Path) -> None:
@@ -218,14 +218,18 @@ def test_several_run_git_and_database_counts(
             8,
             ("numpy", "pydantic", "etude.launch.worker", "etude.launch.scheduler"),
         ),
-        (["guide"], 8, ("numpy", "pydantic", "etude.launch.server", "etude.launch.database")),
+        (
+            ["guide"],
+            8,
+            ("numpy", "pydantic", "etude.launch.remote_controller", "etude.launch.database"),
+        ),
         # Client composition includes four modules each for Vast, Lium and Colab,
         # three each for EC2 and Lambda, the VM host script they share, the AWS
         # signer, the request every provider shares, the storage socket policy
         # it forwards to workers, and shared run-identity validation.
         # The layout adds provisioner/scheduler packages, two scheduler leaves, shared openssh argv,
-        # and hosted view link and observation records.
-        (["pools"], 77, ("numpy", "boto3", "etude.launch.worker")),
+        # and Etude Server link and observation records.
+        (["pools"], 77, ("numpy", "boto3", "websockets", "etude.launch.worker")),
         (
             ["worker", "{directory}"],
             42,  # includes attempt publication, observations, its console reader
@@ -233,9 +237,11 @@ def test_several_run_git_and_database_counts(
             (
                 "numpy",
                 "boto3",
+                "duckdb",
+                "websockets",
                 "etude.launch.scheduler",
                 "etude.launch.client",
-                "etude.launch.server",
+                "etude.launch.remote_controller",
             ),
         ),
     ],
@@ -316,7 +322,7 @@ def test_reads_need_no_provider_key(
         "machines": ["machines", "--all"],
         "providers": ["providers"],
         "storages": ["storages"],
-        "server_show": ["server"],
+        "controller_show": ["controller"],
         "usage": ["usage", "--machine", machine],
         "limits": ["limits"],
         "logs": ["logs", "--run", ids[0]],
@@ -329,7 +335,7 @@ def test_reads_need_no_provider_key(
         for command in app.registered_commands
         if command.callback is not None
         and getattr(command.callback, "command_kind", None) == Kind.read
-    } | {"server_show"}
+    } | {"controller_show"}
     assert set(reads) | set(offline) == declared
     with counting.record():
         for argv in reads.values():
@@ -345,12 +351,12 @@ def test_reads_need_no_provider_key(
     home.mkdir()
     (home / "server").write_text("unreachable.invalid")
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
 
     def unreachable(*args: object, **kwargs: object) -> None:
         pytest.fail("offline command contacted the selected server")
 
-    monkeypatch.setattr(server, "forward", unreachable)
+    monkeypatch.setattr(remote_controller, "forward", unreachable)
     for argv in offline.values():
         with counting.record():
             assert main(argv) == 0, argv
@@ -442,10 +448,10 @@ def test_idle_pace_query_count_ignores_finished_run_history(
     def stop_on_sleep(seconds: float) -> None:
         raise _Stop
 
-    monkeypatch.setattr("etude.launch.server.time.sleep", stop_on_sleep)
+    monkeypatch.setattr("etude.launch.remote_controller.time.sleep", stop_on_sleep)
     with counting.record():
         with pytest.raises(_Stop):
-            server.loop(b.scheduler)
+            remote_controller.loop(b.scheduler)
         idle_tick = counting.snapshot()
     assert idle_tick == Counts(database=42), idle_tick.model_dump()
     plan = query_plan(b.store, lambda: b.store.runs(unfinished=True))

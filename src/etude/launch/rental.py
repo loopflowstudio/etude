@@ -30,8 +30,8 @@ from etude.launch.records import (
     refusal,
     require_spending_limit,
 )
+from etude.launch.remote_controller import retained_scheduler
 from etude.launch.scheduler.placement import quote_new_rental
-from etude.launch.server import retained_scheduler
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
 from etude.spec import RunRequest

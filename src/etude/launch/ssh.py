@@ -31,7 +31,7 @@ from etude.launch.records import BootstrapLinks, LogProducer, LogStream
 from etude.launch.schemas import Finished, Observation, Packet, Progress, Work
 from etude.launch.source import source_archive
 from etude.launch.storage.files import parse_result, parse_transfers
-from etude.observations import ViewGrantTarget
+from etude.observations import ServerGrantTarget
 from etude.spec import Record
 from etude.storage_timeout import storage_environment
 
@@ -40,7 +40,7 @@ from etude.storage_timeout import storage_environment
 
 
 class StartRequest(Record):
-    view_grants: dict[str, ViewGrantTarget] = Field(default_factory=dict, repr=False)
+    server_grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
     action: Literal["start"] = "start"
     session: str
     packet: Packet
@@ -50,7 +50,7 @@ class StartRequest(Record):
 
 
 class AddRequest(Record):
-    view_grant: ViewGrantTarget | None = Field(default=None, repr=False)
+    server_grant: ServerGrantTarget | None = Field(default=None, repr=False)
     action: Literal["add"] = "add"
     session: str
     work: Work
@@ -320,7 +320,7 @@ class SSHStart:
         machine: Allocation,
         packet: Packet,
         bootstrap: BootstrapLinks | None,
-        view_grants: dict[str, ViewGrantTarget] | None = None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> None:
         ssh = self.ssh
         files = {path: body for work in packet.work for path, body in ssh.files(work).items()}
@@ -329,7 +329,7 @@ class SSHStart:
                 session=packet.session,
                 packet=packet,
                 files=files,
-                view_grants=view_grants or {},
+                server_grants=server_grants or {},
                 bootstrap=bootstrap,
                 cleanup=machine.cleanup,
             )
@@ -347,7 +347,7 @@ class SSHJournal:
         packet: Packet,
         *,
         expires_at: datetime | None = None,
-        view_grants: dict[str, ViewGrantTarget] | None = None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> BootstrapLinks | None:
         return None
 
@@ -373,7 +373,7 @@ class SSHJournal:
         self,
         session_id: str,
         work: Work,
-        view_grant: ViewGrantTarget | None = None,
+        server_grant: ServerGrantTarget | None = None,
         *,
         finish: bool = False,
     ) -> None:
@@ -381,7 +381,7 @@ class SSHJournal:
             AddRequest(
                 session=session_id,
                 work=work,
-                view_grant=view_grant,
+                server_grant=server_grant,
                 files=self.ssh.files(work),
                 finish=finish,
             )
