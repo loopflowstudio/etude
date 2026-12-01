@@ -661,14 +661,14 @@ def report() -> Report:
                 statements = sql_log.read_bytes()[mark:].decode()
                 # The snapshot commits before parallel bucket fetches or DuckDB read it.
                 assert statements.splitlines()[-1].endswith(": COMMIT")
-                assert statements.count(": SELECT ") == 8
+                assert statements.count(": SELECT ") == 9  # Includes the sibling-panel probe.
                 return read_artifact(storage, key, content)
 
             with monkeypatch.context() as reading:
                 reading.setattr(view_postgres, "read_artifact", read_table)
                 assert any(cell.value == 3 for cell in _training(_get(report)).cells)
             statements = sql_log.read_bytes()[mark:].decode()
-            assert statements.count(": SELECT ") == 8
+            assert statements.count(": SELECT ") == 9
             assert statements.count("INSERT INTO reports") == 1
             assert client.requests == baseline + len(objects) + len(tables)
             assert all(client.read[prefix + key] == 1 + len(body) for key, body in tables.items())
