@@ -52,8 +52,8 @@ eval equal-updates: 0 new, 12 running, 0 failed, recorded
 ```
 
 - **Overlapping tournaments are recorded.** Archived reports include the
-  tournament schedule, shared results and failures. Stopped allocations leave
-  unplayed matches in the schedule and keep their `--retry-failed` guidance.
+  tournament record, shared results and failures. Stopped allocations leave
+  matches unplayed and keep their `--retry-failed` guidance.
 - **Pooled multi-opponent seated points (value change).** A seated `Curve` point
   meeting more than one opponent now pools its matches against those opponents
   in the newest environment that has them, for both `value` and a 95%

@@ -22,10 +22,19 @@ from etude.eval import block, pool
 from etude.eval.match import environment
 from etude.eval.pool import Terminated
 from etude.eval.query import _kept_path, statsdb
-from etude.eval.records import Benchmark, CheckpointSlot, Code, Config, Match, RoundRobin, Seating
+from etude.eval.records import (
+    Benchmark,
+    CheckpointSlot,
+    Code,
+    Config,
+    Match,
+    RoundRobin,
+    Seating,
+    TournamentRun,
+)
 from etude.eval.resources import available_cpus, memory_bytes
 from etude.eval.result import Emit, Tables
-from etude.eval.tournament import evaluating, played, scores
+from etude.eval.tournament import StoredRuns, evaluating, played, scores
 from etude.experiment import observe, state_of
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
@@ -35,8 +44,9 @@ from etude.page import build as build_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
-from etude.storage import DirectoryStorage, default_root
+from etude.storage import DirectoryStorage, Storage, default_root
 from etude.train.read import read_all
+from etude.view_link import advertise
 from tests.eval.arithmetic import checkpoint
 from tests.launch.counting import Counting, job_text
 from tests.launch.fake import bench
@@ -131,6 +141,55 @@ def test_a_later_lowering_error_leaves_shared_tournaments_unrecorded(tmp_path: P
     assert measured.uploads == 0
     assert not source.keys("grouped/")
     assert not working.exists()
+
+
+def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    backend = bench(tmp_path / "home")
+    backend.scheduler.add_pool(Pool(name="waiting"))
+    monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
+    monkeypatch.setattr(client, "standing", backend.scheduler.standing)
+    first = tournament("first")
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        owner = EvalJob(
+            tournament=first,
+            enter=(Code(name="left"), Code(name="right")),
+            play=plain,
+            repo=None,
+            max_hours=0.1,
+            max_usd=Decimal(1),
+        )
+        shared = first.model_copy(update={"name": "shared"})
+        return [owner, owner.model_copy(update={"name": shared.name, "tournament": shared})]
+
+    def fail_record(
+        self: StoredRuns, added: TournamentRun, *, directory: Path | str | None, source: Storage
+    ) -> bool:
+        raise OSError("tournament storage unavailable")
+
+    monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
+    source = DirectoryStorage(tmp_path / "source")
+    try:
+        with advertise("http://127.0.0.1:8765"):
+            with pytest.raises(OSError, match="tournament storage unavailable"):
+                advance(
+                    ExperimentFile(name="grouped", eval=declare),
+                    source=source,
+                    target=ConfiguredTarget(pool="waiting"),
+                    queued=True,
+                )
+        (allocation,) = backend.scheduler.runs()
+        assert capsys.readouterr().out.splitlines()[1:] == [
+            f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
+            "eval shared: 0 new, 1 running, 0 failed",
+            f"view: http://127.0.0.1:8765/runs/{allocation.id}",
+        ]
+    finally:
+        backend.store.close()
 
 
 def group(*jobs: EvalJob) -> EvalGroup:
@@ -281,7 +340,7 @@ def test_a_shared_schedule_is_recorded_without_a_second_worker(
         assert all(not each.recorded for each in repeated.tournaments)
         assert waiting.uploads == 0
         with evaluating(
-            selected.recorded("grouped").tournament,
+            selected.declared("grouped").tournament,
             experiment="grouped",
             checkpoints=tuple(each.ref for each in selected.checkpoints),
             directory=root,
@@ -595,7 +654,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     for selected in jobs:
         # Retain a partial delivery, then resume the remaining match and fail it.
         with evaluating(
-            selected.recorded().tournament,
+            selected.declared().tournament,
             experiment="grouped",
             enter=selected.enter,
             directory=source.root,
@@ -608,7 +667,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
         with (
             pytest.raises(RetryRequested if transient else EtudeError),
             evaluating(
-                selected.recorded().tournament,
+                selected.declared().tournament,
                 experiment="grouped",
                 enter=selected.enter,
                 directory=source.root,
@@ -854,7 +913,7 @@ def test_a_deadline_before_play_stops_the_tournament_with_retryable_matches(
     with pytest.raises(Terminated, match="execution deadline"):
         hold_group(group(active), directory=tmp_path)
     result = played(
-        active.recorded().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
+        active.declared().tournament, experiment="grouped", enter=active.enter, directory=tmp_path
     )
     assert len(result.new) == len(result.failed) == len(result.retry) == 1
     db = statsdb("grouped", tmp_path)

@@ -193,18 +193,18 @@ def _plan_evaluations(
     with declaration(file, evaluate):
         pending: Iterable[Sequence[Match] | None]
         if listing is not None:
-            tournaments = [job.recorded(state.experiment) for job in jobs]
+            tournaments = [job.declared(state.experiment) for job in jobs]
             lines = read_tournament_lines(listing, state, tournaments, include_standing=False)
             pending = (
                 played(
-                    recorded.tournament,
+                    declared.tournament,
                     experiment=state.experiment,
-                    checkpoints=recorded.checkpoints,
-                    enter=recorded.entrants,
+                    checkpoints=declared.checkpoints,
+                    enter=declared.entrants,
                     lines=lines,
                     runs=stored,
                 ).new
-                for recorded in tournaments
+                for declared in tournaments
             )
         else:
             lines = state.lines

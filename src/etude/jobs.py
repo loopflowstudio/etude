@@ -786,7 +786,7 @@ class EvalJob(Job):
     def _game(self) -> Play | PlayBatch:
         return _game_function(self.play, self.play_batch)
 
-    def recorded(self, experiment: str = "") -> TournamentRun:
+    def declared(self, experiment: str = "") -> TournamentRun:
         """The selection before scheduling. An unnamed job defaults to the experiment or game name."""
         refs = tuple(each.ref for each in self.checkpoints)
         if isinstance(self.checkpoint, CheckpointRecord):
@@ -812,9 +812,9 @@ class EvalJob(Job):
                 detail="Use checkpoints from a named experiment",
                 fix='state.run("base@0").checkpoints',
             )
-        recorded = self.recorded(state.experiment)
+        declared = self.declared(state.experiment)
         experiment = state.experiment or None
-        bound = recorded.bind(lines, experiment=experiment) if experiment is not None else recorded
+        bound = declared.bind(lines, experiment=experiment) if experiment is not None else declared
         resolved, _ = assemble([bound]).resolve(lines, experiment=experiment)
         return bound.model_copy(update={"seated": resolved.seated})
 

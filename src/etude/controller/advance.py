@@ -212,7 +212,7 @@ def advance(
             for line, _ in lines.values():
                 print(line)
             raise
-    tournaments = [job.recorded(experiment.name) for job in jobs]
+    tournaments = [job.declared(experiment.name) for job in jobs]
     others = find_line_experiments(tournaments) - {experiment.name}
     policy_lines = read_tournament_lines(
         RunListing.read(source, experiments=others) if scoped and others else listing,
@@ -250,16 +250,16 @@ def advance(
     stored = StoredRuns.read(experiment.name, listing) if jobs else None
     groups: dict[str, list[_PendingEvaluation]] = {}
     to_record: list[tuple[TournamentDecision, TournamentRun]] = []
-    for evaluation, recorded in zip(jobs, tournaments, strict=True):
-        name = recorded.tournament.name
-        environment = recorded.tournament.environment.identity
+    for evaluation, declared in zip(jobs, tournaments, strict=True):
+        name = declared.tournament.name
+        environment = declared.tournament.environment.identity
         owners = claimed.setdefault(environment, {})
         failed_matches = failed.get(environment, {})
         found = played(
-            recorded.tournament,
+            declared.tournament,
             experiment=experiment.name,
-            checkpoints=recorded.checkpoints,
-            enter=recorded.entrants,
+            checkpoints=declared.checkpoints,
+            enter=declared.entrants,
             runs=stored,
             lines=policy_lines,
         )
@@ -369,20 +369,25 @@ def advance(
             for decision in decisions:
                 if decision.launched:
                     decision.state = placed[decision.launched]
-    for decision, resolved in to_record:
-        assert stored is not None
-        decision.recorded = stored.record_tournament(resolved, directory=directory, source=source)
-    for line, address in lines.values():
-        print(line)
-        if not quote and address is not None:
-            print_view(address)
-    if quoted is not None:
-        show_quote(quoted)
-    for decision in decisions:
-        _show_tournament(decision)
-    if not quote:
-        for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
-            print_view(address)
+    try:
+        for decision, resolved in to_record:
+            assert stored is not None
+            decision.recorded = stored.record_tournament(
+                resolved, directory=directory, source=source
+            )
+    finally:
+        # A failed write must still leave the addresses of any submitted runs visible.
+        for line, address in lines.values():
+            print(line)
+            if not quote and address is not None:
+                print_view(address)
+        if quoted is not None:
+            show_quote(quoted)
+        for decision in decisions:
+            _show_tournament(decision)
+        if not quote:
+            for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
+                print_view(address)
     return Pass(
         tuple(decisions),
         submitted,
