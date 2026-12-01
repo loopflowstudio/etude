@@ -1,3 +1,4 @@
+import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,6 +30,8 @@ class _Receiver(ThreadingHTTPServer):
         self.observations: list[AttemptObservation] = []
         self.evidence: list[str] = []
         self.final_evidence: tuple[str, ...] = ()
+        # Replies queued for a file or object key before it is accepted.
+        self.replies: dict[str, list[tuple[int, str]]] = {}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -47,7 +50,15 @@ class _Handler(BaseHTTPRequestHandler):
             if observation.phase == "done":
                 self.server.final_evidence = tuple(self.server.evidence)
         else:
-            self.server.evidence.append(self.headers["X-Etude-Key"])
+            key = self.headers["X-Etude-Key"] or json.loads(body)["key"]
+            if queued := self.server.replies.get(key):
+                status, code = queued.pop(0) if len(queued) > 1 else queued[0]
+                if status != 200:
+                    self.send_response(status)
+                    self.end_headers()
+                    self.wfile.write(code.encode())
+                    return
+            self.server.evidence.append(key)
         self.send_response(200)
         self.end_headers()
 
@@ -299,3 +310,78 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
         attempt.delivered(after)
         assert attempt._publish(final=True) == (False, None)
         assert receiver.evidence == ["run.json", "outcome.json"]
+
+
+def _evaluation(tmp_path: Path) -> tuple[Path, Path, ViewGrantTarget]:
+    """A finished evaluation with one local block, published to a receiver with storage."""
+    address = "lab/games@0"
+    session = tmp_path / "sessions" / "s"
+    journal = session / "attempts" / "a"
+    journal.mkdir(parents=True)
+    started = datetime.now(UTC)
+    (journal / "claim").write_text(started.isoformat())
+    (journal / "log").write_text("Scored\n")
+    root = tmp_path / "track" / address
+    block = root / "blocks" / "00000000000000000001.ab"
+    block.mkdir(parents=True)
+    (root / "run.json").write_text(
+        RunRecord(id=address, experiment="lab", kind="evaluation").model_dump_json()
+    )
+    (block / "block.json").write_text("{}")
+    (block / "scores.parquet").write_bytes(b"scores")
+    writer = RunWriter(writer="0123456789ab", started_ms=1, host="local")
+    (root / "outcome.json").write_text(
+        RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer).model_dump_json()
+    )
+    (journal / "finished.json").write_text(
+        Finished(
+            finished_at=started,
+            outcome="succeeded",
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=0,
+            writers=(writer,),
+        ).model_dump_json()
+    )
+    target = ViewGrantTarget(
+        origin="http://127.0.0.1:1",
+        token="t",
+        context=ViewContext(
+            machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
+        ),
+        storage_root=(tmp_path / "bucket").as_uri(),
+    )
+    return session, root, target
+
+
+def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -> None:
+    session, root, target = _evaluation(tmp_path)
+    index = "blocks/00000000000000000001.ab/block.json"
+    with _receiver() as receiver:
+        receiver.replies[index] = [(409, "view_block_pack_mismatch")]
+        receiver.refused = 2  # The view is not restarting.
+        target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
+        evidence = EvidencePublisher(root, target, session / "attempts" / "a")
+        # Nothing is left in flight, so the publisher keeps its ordinary cadence.
+        assert AttemptPublisher(evidence)._publish(final=False) == (False, None)
+        target.place(session, "a")
+        with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
+            pass
+        final = receiver.observations[-1]
+        assert final.phase == "done" and final.console and "Scored" in final.console.body
+        assert "outcome.json" not in receiver.evidence
+
+
+def test_an_evaluation_block_commits_once_its_objects_are_registered(tmp_path: Path) -> None:
+    session, root, target = _evaluation(tmp_path)
+    index = "blocks/00000000000000000001.ab/block.json"
+    with _receiver() as receiver:
+        receiver.replies[index] = [(409, "view_block_objects_missing"), (200, "")]
+        receiver.refused = 2  # The view is not restarting.
+        target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
+        attempt = AttemptPublisher(EvidencePublisher(root, target, session / "attempts" / "a"))
+        assert attempt._publish(final=False) == (True, None)
+        assert index not in receiver.evidence
+        assert attempt._publish(final=False) == (False, None)
+        assert index in receiver.evidence

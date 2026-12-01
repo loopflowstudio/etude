@@ -218,8 +218,7 @@ class EvidencePublisher:
                         return False
                 elif progress.started_at is None or modified <= progress.started_at:
                     return False
-            if key == "run.json":
-                self.record = RunRecord.model_validate_json(body)
+            record = RunRecord.model_validate_json(body) if key == "run.json" else None
             self.post(
                 "/api/observations/file",
                 body,
@@ -230,6 +229,8 @@ class EvidencePublisher:
                     "X-Etude-Modified-At": modified.isoformat(),
                 },
             )
+            if record is not None:
+                self.record = record
             return True
         except _Refused as error:
             self._refused[key] = version
@@ -254,7 +255,10 @@ class EvidencePublisher:
             with client.getresponse() as response:
                 if response.status != 200:
                     code = response.read(128).decode("ascii", errors="replace")
-                    if response.status == 409 and code == "view_block_objects_undelivered":
+                    if response.status == 409 and code in (
+                        "view_block_objects_missing",
+                        "view_block_objects_undelivered",
+                    ):
                         raise _InTransit(code)
                     if response.status == 409 and code == "superseded_attempt":
                         raise _Superseded(code)
@@ -274,12 +278,18 @@ class EvidencePublisher:
         *,
         root_outcome: bytes | None = None,
     ) -> tuple[bool, str | None]:
+        """Send each file once; return whether a retry may still deliver one, and any failure.
+
+        A refused evaluation block withholds this pass's outcome but is not retried:
+        its version is remembered, so the run never closes without its scores.
+        """
         pending = False
+        blocked_outcome = False
         failure = None
         for key in keys:
             if stopping is not None and stopping():
                 break
-            if (pending or failure) and key.rsplit("/", 1)[-1] == "outcome.json":
+            if (pending or blocked_outcome or failure) and key.rsplit("/", 1)[-1] == "outcome.json":
                 continue  # Do not close a run before the evidence this pass selected.
             try:
                 self._send(key, root_outcome)
@@ -293,7 +303,7 @@ class EvidencePublisher:
                 raise
             except _Refused:
                 if key.endswith(("/block.json", ".parquet", "/blobs.zip")):
-                    pending = True  # An evaluation never closes without its scores.
+                    blocked_outcome = True
             except ValueError as error:
                 # One refused record must not starve later sealed blocks.
                 failure = explain(error)
