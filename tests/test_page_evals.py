@@ -258,7 +258,7 @@ def test_panels_select_matches_by_tournament_seating_or_tag(page: Page) -> None:
         and page.players[c.subject].run is not None
     }
     assert opponents == {"outside"}
-    assert any("seating 'vs nobody'" in note for note in page.notes)
+    assert "A Curve panel names seating 'vs nobody', which no tournament declares." in page.notes
     # Each panel draws the selection the page made for it; one naming nothing held, none.
     assert page.panel_selections == (
         PanelSelection(control=True),
@@ -267,6 +267,55 @@ def test_panels_select_matches_by_tournament_seating_or_tag(page: Page) -> None:
         PanelSelection(control=True),
     )
     assert page.drawn[outside] == Drawn(seated=True, tournaments=("ladder",))
+
+
+def test_union_seating_notes_use_declarations_before_any_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    open_run(experiment="standing", run="a", directory=runs).finish(timeout=30)
+    report = """
+from etude.report import Curve, Matches, Report
+
+NAMES = tuple(f"vs-{n}" for n in range(316))
+
+def report():
+    declared = tuple(Matches(seating=name) for name in NAMES)
+    typos = tuple(Matches(seating=f"typo-{n}") for n in range(5))
+    return Report(evals=(Curve(matches=declared), Curve(matches=(declared[0], *typos))))
+"""
+    jobs = """
+from etude.eval.match import environment
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating
+from etude.jobs import EvalJob
+from tests.eval.games import play
+
+def eval_jobs(state):
+    standing = Benchmark(
+        name="standing",
+        environment=environment("duel"),
+        seatings=tuple(
+            Seating(name=name, players=(CheckpointSlot(), Code(name=name)), games=1)
+            for name in NAMES
+        ),
+    )
+    return EvalJob(tournament=standing, play=play, checkpoints=state.checkpoints)
+"""
+    file = experiment_file(tmp_path, "standing", report + jobs)
+    page = build(runs, file)
+    assert not page.cells and not page.points
+    assert [note for note in page.notes if note.startswith("A Curve panel")] == [
+        "A Curve panel names seatings 'typo-0', 'typo-1' and 3 more, which no tournament declares.",
+    ]
+    assert page.panel_selections[0].selection is not None
+
+    file.write_text(report)
+    archived = build(runs, file)
+    assert [note for note in archived.notes if note.startswith("A Curve panel")] == [
+        "A Curve panel names seatings 'vs-0', 'vs-1' and 314 more, which no tournament declares.",
+        "A Curve panel names seatings 'vs-0', 'typo-0' and 4 more, which no tournament declares.",
+    ]
 
 
 def test_a_watched_page_reads_each_bucket_file_once_per_computer(

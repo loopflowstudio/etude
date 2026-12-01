@@ -90,7 +90,7 @@ from pydantic import JsonValue, ValidationError
 
 from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
-from etude.eval.records import Gap, Scheduled, Tournament, find_line_experiments
+from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
@@ -730,7 +730,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 8
+_PAGE_CACHE_VERSION = 9
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -975,9 +975,11 @@ def _build_page(
     )
     if (cached := _load_cached_page(cache_path, cache_key)) is not None:
         return _BuiltPage(cached, loaded.sources, referenced, versions, local_versions)
-    evals = (
-        _read_evals(runs, state, report, wanted, offsets=offsets) if state is not None else _Evals()
-    )
+    if state is None:
+        _, eval_notes = _selections((), report, outside=False)
+        evals = _Evals(notes=eval_notes)
+    else:
+        evals = _read_evals(runs, state, report, wanted, offsets=offsets)
     # Blocks arrive as they are sealed, so a run with no recorded end shows what it played so far.
     unended = [
         run.name
@@ -1849,7 +1851,7 @@ def _points(
     its point. Several pairs, such as each line of a job, are their mean.
     """
     # The optional `eval` extra, as in `_read_evals`.
-    from etude.eval.records import Benchmark, player_checkpoint  # noqa: PLC0415
+    from etude.eval.records import player_checkpoint  # noqa: PLC0415
 
     index = {each.key: i for i, each in enumerate(players)}
     refs = {str(ref.key): ref for each in held for ref in each.tournament.checkpoints}
@@ -2215,44 +2217,60 @@ def _selections(
 ) -> tuple[list[Selection], tuple[str, ...]]:
     """Each tournament, the matches outside one, each tag and each seating a panel names;
     and what is amiss."""
-    tournaments = [each.name for each in held]
+    tournaments = dict.fromkeys(each.name for each in held)
     tags = sorted({(each.name, tag) for each in held for c in each.schedule for tag in c.tags})
-    seatings = sorted(
-        {(each.name, c.seating) for each in held for c in each.schedule if c.seating}
-        | {(each.name, gap.seating) for each in held for gap in each.gaps}
+    seatings = {
+        (tournament, seating.name)
+        for each in held
+        if isinstance(each.tournament.definition, Benchmark)
+        for seating in each.tournament.definition.seatings
+        for tournament in (each.name, None)
+    }
+    selections: dict[Selection, None] = dict.fromkeys(
+        Matches(tournament=name) for name in tournaments
     )
-    selections: list[Selection] = [Matches(tournament=name) for name in tournaments]
-    selections += [OutsideTournaments()] if outside else []
-    selections += [Matches(tournament=t, tag=tag) for t, tag in tags]
+    if outside:
+        selections[OutsideTournaments()] = None
+    selections.update(dict.fromkeys(Matches(tournament=t, tag=tag) for t, tag in tags))
     notes: list[str] = []
-    requested = [
-        (chosen, f"{type(panel).__name__} panel")
-        for panel in report.evals
-        if panel.matches is not None
-        for chosen in (panel.matches if isinstance(panel.matches, tuple) else (panel.matches,))
-    ]
-    for chosen, title in requested:
-        if chosen.tournament is not None and chosen.tournament not in tournaments:
-            notes.append(f"A {title} names tournament {chosen.tournament!r}, which nothing holds.")
-        if chosen.tag is not None and not any(
-            tag == chosen.tag and chosen.tournament in (None, t) for t, tag in tags
-        ):
-            notes.append(f"A {title} names tag {chosen.tag!r}, which no seating has.")
+    for panel in report.evals:
+        if panel.matches is None:
             continue
-        if chosen.seating is not None and not any(
-            m == chosen.seating and chosen.tournament in (None, t) for t, m in seatings
-        ):
-            notes.append(f"A {title} names seating {chosen.seating!r}, which nothing holds.")
-            continue
-        # A seating or tag named without a tournament covers every tournament holding it.
-        if (chosen.seating, chosen.tag) != (None, None) and chosen not in selections:
-            selections.append(chosen)
+        title = f"{type(panel).__name__} panel"
+        unknown: list[str] = []
+        for chosen in dict.fromkeys(_parts(panel.matches)):
+            if chosen.seating is not None and (chosen.tournament, chosen.seating) not in seatings:
+                name = repr(chosen.seating)
+                if chosen.tournament is not None:
+                    name += f" in {chosen.tournament!r}"
+                unknown.append(name)
+                continue
+            if chosen.tournament is not None and chosen.tournament not in tournaments:
+                notes.append(
+                    f"A {title} names tournament {chosen.tournament!r}, which nothing holds."
+                )
+            if chosen.tag is not None and not any(
+                tag == chosen.tag and chosen.tournament in (None, t) for t, tag in tags
+            ):
+                notes.append(f"A {title} names tag {chosen.tag!r}, which no seating has.")
+                continue
+            # A seating or tag named without a tournament covers every tournament holding it.
+            if chosen.seating is not None or chosen.tag is not None:
+                selections[chosen] = None
+        if unknown:
+            noun = "seating" if len(unknown) == 1 else "seatings"
+            shown = (
+                " and ".join(unknown)
+                if len(unknown) <= 2
+                else f"{', '.join(unknown[:2])} and {len(unknown) - 2} more"
+            )
+            notes.append(f"A {title} names {noun} {shown}, which no tournament declares.")
     # Union selections follow their components so result-aware resolution can use
     # the component cells. SQL unions rows before compare computes any statistic.
-    selections += list(
+    selections.update(
         dict.fromkeys(panel.matches for panel in report.evals if isinstance(panel.matches, tuple))
     )
-    return selections, tuple(notes)
+    return list(selections), tuple(notes)
 
 
 def _resolve_matches(
