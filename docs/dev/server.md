@@ -20,8 +20,12 @@ app stacks:
    knowledge layer (spaces, Inquiries, Control Cohorts / `etude gate`, Curated
    Findings and community submissions) in one service and one database.
 
+Today the Etude Server is the hosted view, `etude view --push`, which
+controllers reach through `ETUDE_VIEW_URL`. It is distinct from
+`etude server`, the SSH host that runs the controller.
+
 Solo development runs the same server binary against a local Postgres instance
-(`ETUDE_SERVER_URL=http://localhost:8765`), removing the split between a local
+(`ETUDE_VIEW_URL=http://localhost:8765`), removing the split between a local
 SQLite bucket-scanning view and a hosted push server. A team deploys the same
 server to a shared host (for example Fly.io + Neon Postgres) and points every
 controller at its HTTPS origin.
