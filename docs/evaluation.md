@@ -72,16 +72,56 @@ vectorized engine `def play_batch(matches, emit) -> None`. Both are plain
 synchronous functions and mutually exclusive. Optional `workers=N` overrides the
 worker pool size. Local `etude eval` can run with `max_hours` omitted. Set a
 positive, finite `max_hours` for `etude check`, `etude launch`, `etude queue`
-and `etude smoke`. Compatible jobs share compute automatically. `workers=` is
-part of that grouping: jobs that leave `workers=None` share one machine-wide
-pool, while a job that sets `workers=N` only shares a machine with jobs setting
-the same value. The launcher prints one run address for the group. Its directory
-holds the launch declaration, writer and outcome, with the tournaments’ result
-directories beneath it. A retry can reuse their sealed matches on a fresh
-machine. Queries and reports keep the original tournament and match identifiers.
+and `etude smoke`. Compatible jobs share compute automatically; see
+[Grouping and shared matches](#grouping-and-shared-matches).
 
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
 Re-run the same command to play the remaining matches.
+
+## Grouping and shared matches
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
+    return tuple(
+        etude.EvalJob(
+            tournament=tournament,
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+        )
+        for tournament in (EQUAL_TIME, EQUAL_UPDATES, CONTROL)
+    )
+```
+
+```text
+eval equal-time: 12 new, 0 running, 0 failed, queued trial/evals-a1b2c3d4e5f6
+eval equal-updates: 0 new, 12 running, 0 failed, recorded
+eval control: 8 new, 0 running, 0 failed, queued trial/evals-a1b2c3d4e5f6
+```
+
+Compatible `EvalJob`s share one machine automatically. `workers=` is part of
+that grouping: jobs that leave `workers=None` share one machine-wide pool, while
+a job that sets `workers=N` groups only with jobs setting the same value. The
+launcher prints one run address for the group. Its directory holds the launch
+declaration, writer and outcome, with the tournaments’ result directories
+beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
+and reports keep the original tournament and match identifiers. A group's
+`max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
+any job omits it); the scheduler adds the machine's setup window on top of the
+hours.
+
+Tournaments in the same experiment and environment share matches. A queued or
+running worker records its own tournament. When another tournament covers the
+whole schedule, the controller can record it after submitting launches or
+finishing local play. The controller prints `recorded` for each record it writes.
+If a write fails, the command still prints the submitted run addresses.
+`--quote` leaves storage untouched.
 
 ## Config and seeds
 

@@ -2,6 +2,63 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Overlapping tournaments and report pooling
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def against_control(name: str) -> etude.Benchmark:
+    return etude.Benchmark(
+        name=name,
+        environment=etude.environment(play),
+        seatings=(
+            etude.Seating(
+                name="vs-control",
+                players=(etude.CheckpointSlot(), etude.Code(name="control")),
+                games=12,
+            ),
+        ),
+    )
+
+
+def eval_jobs(state: etude.ExperimentState) -> tuple[etude.EvalJob, ...]:
+    return tuple(
+        etude.EvalJob(
+            tournament=against_control(name),
+            play=play,
+            checkpoints=state.checkpoints,
+            max_hours=0.5,
+            max_usd=Decimal("9.00"),
+        )
+        for name in ("equal-time", "equal-updates")
+    )
+```
+
+With one new checkpoint, `equal-time` takes the 12 matches shared by both
+tournaments. After submitting the launch, the same pass records
+`equal-updates` and prints this status line.
+
+```text
+eval equal-updates: 0 new, 12 running, 0 failed, recorded
+```
+
+- **Overlapping tournaments are recorded.** Archived reports include the
+  tournament record, shared results and failures. Stopped allocations leave
+  matches unplayed and keep their `--retry-failed` guidance.
+- **Pooled multi-opponent seated points (value change).** A seated `Curve`
+  previously averaged per-opponent values across environments. Each point now
+  pools its matches in the newest environment that has results, so opponents
+  with unequal game counts can change the value. The value and 95% interval
+  match `compare` over those matches. The interval requires two matches, and
+  the tooltip shows `pooled over N` for multiple opponents.
+- **Declared seatings and tags.** Panels recognize seatings and tags from
+  `eval_jobs(state)` or storage before any matches are scheduled. The Matches
+  control offers those tags immediately. Each panel groups its undeclared
+  seating names into one note. [Reports](../docs/tracking.md#reports)
+
 ## One streaming command: `etude run`
 
 ```sh

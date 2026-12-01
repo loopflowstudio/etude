@@ -122,6 +122,26 @@ matches; `tag=` selects tagged seatings. Omit seating to show scores for any
 player chosen in the report. A composed player remains a whole player, even if
 its leaves share models with another composition.
 
+```python
+from etude.report import Curve, Matches
+
+Curve(
+    title="Standing control",
+    matches=(
+        Matches(tournament="equal-time", seating="vs-seed-0"),
+        Matches(tournament="equal-time", seating="vs-seed-1"),
+    ),
+)
+```
+
+Passing a tuple of `Matches(seating=...)` to `Curve` unions those seatings on
+one chart. Each point draws a checkpoint's score at its clock position; when a
+seated point meets more than one opponent, its value and 95% interval pool its
+matches against those opponents in the newest environment that has them—matching
+`compare` over those matches, with no interval below two matches—and its tooltip
+labels the opponent count `pooled over N`. Points played in older environments
+are counted in the panel's "also played in" note, as for cells.
+
 Players in eval matches take three roles. A **placed checkpoint** has a clock
 position (`at`, from its seat or a training run of the experiment) and draws on
 curves and crosstables. An unplaced player — code, or an outside checkpoint
@@ -132,9 +152,14 @@ panel shows its strength or a matchup it played, or when a curve without
 For example, on a curve against a frozen checkpoint, a heuristic's score
 against that checkpoint can supply an anchor line. The `Anchor lines` control
 appears when a curve has a reference against its selected opponent. Top-of-page
-notes cover unplaced outside checkpoints drawn as anchors, and drawn values
-played in more than one environment (each shown from the environment whose
-latest match is newest).
+notes cover unplaced outside checkpoints drawn as anchors, drawn values played
+in more than one environment (each shown from the environment whose latest
+match is newest), and panel `Matches` with unknown tournament, tag or seating
+names. Seatings and their tags are known as soon as a tournament declares them
+in `eval_jobs(state)` or in storage. The Matches control offers those tags even
+before matches are scheduled.
+Undeclared seating names in one panel join into a single note (for example,
+`A Curve panel names seatings 'vs-typo', 'vs-b' and 3 more, which no tournament declares.`).
 
 Use `perf` and `ml` to choose metric panels for your own learning system.
 `Report()` defaults assume RL metric names; absent data leaves gaps, not invented
