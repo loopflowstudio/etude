@@ -228,7 +228,8 @@ def test_several_run_git_and_database_counts(
         (["pools"], 77, ("numpy", "boto3", "etude.launch.worker")),
         (
             ["worker", "{directory}"],
-            41,  # includes attempt publication, observations and its console reader
+            42,  # includes attempt publication, observations, its console reader
+            # and the link-refusing local file reader it shares with the view
             (
                 "numpy",
                 "boto3",
