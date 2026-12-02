@@ -228,12 +228,12 @@ def test_several_run_git_and_database_counts(
         # signer, the request every provider shares, the storage socket policy
         # it forwards to workers, and shared run-identity validation.
         # The layout adds provisioner/scheduler packages, two scheduler leaves, shared openssh argv,
-        # and Etude Server observation records.
+        # and Etude Server push records.
         (["pools"], 76, ("numpy", "boto3", "websockets", "etude.launch.worker", "etude.server")),
         (
             ["worker", "{directory}"],
-            41,  # includes attempt publication, observations, its console reader
-            # and the link-refusing local file reader it shares with the server
+            40,  # includes attempt publication, push records and its console reader
+            # and uses the carriage module to read local files without following links
             (
                 "numpy",
                 "boto3",
