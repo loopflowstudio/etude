@@ -277,7 +277,8 @@ records the revisions of its inputs. The next visit after any input changes
 builds again and retains the last successful page if that build fails.
 Only the current allocation's outcome can close a run in the report. Each
 evaluation outcome records the allocation that produced it; a group member's
-outcome carries its group's allocation. Registering a replacement clears the
+outcome carries its group's allocation, and a training outcome's allocation
+is that of the writer it names. Registering a replacement clears the
 previous outcome while preserving its sealed results, and an earlier
 allocation's outcome republished by a retry never closes the replacement.
 Chart projections have their own revisions, so a panel refresh leaves saved
