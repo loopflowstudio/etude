@@ -331,8 +331,8 @@ default allows startup through the rental deadline. The machine timer runs
 independently once armed. RunPod cannot run that timer while an image is pulling;
 EC2 and Lambda arm theirs on the host, before the image is pulled.
 
-The charged hourly price replaces the quote after creation. Machine acquisition and rental records
-hold billed dollars and the end of their last contiguous billed clock hour.
+The charged hourly price replaces the quote after creation. Rental records
+hold billed dollars and the end of the time covered by provider charges.
 Spend combines those bills with an estimate for uncovered time. `~` marks a
 figure containing an estimate. `machines` shows the billed and estimated
 parts, and warns if a bill exceeds the rental cap. Run shares split each
@@ -340,8 +340,17 @@ occupied moment among the runs holding a place on the machine; idle time when
 no run is active belongs to the rental.
 
 Limits use estimates because bills arrive after each hour. Late bills correct
-evidence without changing admission decisions. Commands fetch missing bills;
-a provider request times out after fifteen seconds and leaves estimates intact.
+costs while preserving admission decisions. `server.loop` and `Scheduler.wait`
+call `Scheduler.bill()` after `tick()`. Each scheduler sweeps unsettled rentals
+at most once an hour. A provider timeout, or a host without that provider's
+credentials, leaves the estimate in place. Unexpected billing errors are
+recorded as diagnostics.
+
+RunPod counts consecutive hours from the first charge, so an image pull can
+span an hour boundary. A deleted rental with uncovered time settles on the
+first sweep at least six hours after both its recorded end and the end of its
+last published hour. For an empty ledger, only the recorded end matters. The
+closing sweep sums all rows and stores `billed_through = now`, ending polling.
 Storage charges are excluded.
 
 ## The run promise
@@ -795,9 +804,11 @@ provisioning and execution, while provisioners and workers remain independent.
   machines, supply stock-image boot, read prices/bills and terminate exact
   identities. `Machines.find` answers with the provider's id alone;
   `Machines.allocation` reads the facts and may fail without hiding the
-  machine. `OwnedMachine` represents an existing address. Provisioning knows
-  nothing of jobs or runs. Rented machines start themselves; owned hosts use
-  their configured connection.
+  machine. `Machines.bill(session, now)` returns the amount and time covered
+  when a provider can establish both. RunPod reads the pod ID and timestamps
+  from the retained session, saving a bucket read. `OwnedMachine` represents
+  an existing address. Provisioning knows nothing of jobs or runs. Rented
+  machines start themselves. Owned hosts use their configured connection.
 - **Worker.** `worker/attempts.py` executes packets; `worker/courier.py` moves
   inboxes and evidence. Neither places runs nor acquires machines. The
   standard-library guardian enforces the rental deadline independently of
@@ -828,7 +839,14 @@ the reason from its latest attempt's session, never from diagnostics, so it
 survives scheduler restarts and the retry pause. Queued work does not ask that
 on-demand again within 60 seconds of a provider's refusal; an explicit `launch`
 is not paused, and releasing a claim that never reached the provider pauses
-nothing. For queued work, an owned pool skips a machine for 60 seconds after it
+nothing. Background planning reuses offers for 60 seconds across templates
+that differ only by image. Explicit `availability`, `quote`, `rent` and
+`launch` fetch fresh offers. Background offers and bills share one backoff per
+provider account. Each HTTP 429 records a `provider rate limit` diagnostic and
+pauses polling for one minute, doubling on successive refusals up to 30 minutes.
+A successful request resets the delay.
+
+For queued work, an owned pool skips a machine for 60 seconds after it
 refuses a start, immediately re-planning onto healthy siblings in the same tick
 before any on-demand supply rents. An explicit `launch` or `quote` places work
 in order: open sessions, then unrefused owned hosts, then on-demand rentals,

@@ -665,6 +665,7 @@ def loop(scheduler: Scheduler, every: float | None = None) -> None:
     while True:
         try:
             scheduler.tick()
+            scheduler.bill()
         except SchemaAdvanced as error:
             _hand_over(error.program)
         write(home() / "server-heartbeat", datetime.now(UTC).isoformat())

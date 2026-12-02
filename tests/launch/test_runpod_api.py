@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import urllib.error
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.message import Message
@@ -18,6 +19,7 @@ from etude.errors import LauncherError
 from etude.launch.aws import Keys
 from etude.launch.database import launcher_file
 from etude.launch.errors import ProviderUnavailable, Refused
+from etude.launch.listing import describe_machine
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
 from etude.launch.provisioner.providers.program import boot_source
@@ -28,7 +30,7 @@ from etude.launch.records import Provider as Account
 from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import open_database
+from tests.launch.fake import bench, claimed_session, open_database
 from tests.launch.test_runpod_machines import RunPod, Storage
 
 POD = {
@@ -228,27 +230,115 @@ def test_delete_checks_retained_creation_time_and_dates_confirmed_absence() -> N
     assert all(method == "GET" for method, _, _ in reused.asked + gone.asked)
 
 
-def test_bills_are_whole_hours_for_this_pod_only() -> None:
-    fact = RunPodAPI._pod(POD)
-    now = datetime(2026, 10, 11, 14, 30, tzinfo=UTC)
-    hour = {
-        "podId": "abc123",
-        "startTime": "2026-10-11T12:00:00+00:00",
-        "endTime": "2026-10-11T13:00:00+00:00",
-        "totalAmount": 0.49,
-    }
-    later = {**hour, "startTime": hour["endTime"], "endTime": "2026-10-11T14:00:00+00:00"}
-    api = RunPodAPI(
-        "key", Provider(replies={"GET billing/pods": (200, {"records": [later, hour]})})
+def _ledger(pod_id: str, *hours: datetime) -> Provider:
+    rows = [
+        {
+            "podId": pod_id,
+            "startTime": hour.isoformat(),
+            "endTime": (hour + timedelta(hours=1)).isoformat(),
+            "totalAmount": 0.49,
+        }
+        for hour in hours
+    ]
+    return Provider(replies={"GET billing/pods": (200, {"records": rows})})
+
+
+def _billing_machines(counted: Counting, ledger: Provider) -> RunPodMachines:
+    return RunPodMachines(
+        Account(name="runpod", kind="runpod", registry="", storage="test"),
+        MachineTemplate(provider="runpod"),
+        RunPodAPI("key", counted.transport("provider", ledger)),
+        Bucket(
+            "journal",
+            "us-west-2",
+            Keys(access_key="fixture", secret_key="fixture"),
+            counted.transport("bucket", Storage()),
+        ),
+        "test",
     )
-    assert [(b.hour.hour, b.usd) for b in api.bills(fact, now)] == [
+
+
+def test_bills_are_whole_hours_for_this_pod_only() -> None:
+    first = datetime(2026, 10, 11, 12, tzinfo=UTC)
+    start = first.replace(minute=10)
+    now = first.replace(hour=14, minute=30)
+    api = RunPodAPI("key", _ledger("abc123", first.replace(hour=13), first))
+    assert [(b.hour.hour, b.usd) for b in api.bills("abc123", start, now)] == [
         (12, Decimal("0.49")),
         (13, Decimal("0.49")),
     ]
-    wrong = {"records": [{**hour, "podId": "someone-else"}]}
     with pytest.raises(ProviderUnavailable, match="incomplete"):
-        RunPodAPI("key", Provider(replies={"GET billing/pods": (200, wrong)})).bills(fact, now)
-    assert api.bills(fact, datetime(2026, 10, 11, 12, 50, tzinfo=UTC)) == ()
+        api.bills("someone-else", start, now)
+    assert api.bills("abc123", start, first.replace(minute=50)) == ()
+
+
+def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: Path) -> None:
+    at = datetime(2026, 10, 11, 12, 59, tzinfo=UTC)
+    retained = claimed_session("session", "abc123", at)
+    first = at.replace(hour=13, minute=0)
+    now = first + timedelta(hours=12)  # An old gap is still open without a recorded end.
+    with closing(open_database(launcher_file(tmp_path))) as store:
+        counted = Counting(store)
+        machines = _billing_machines(counted, _ledger("abc123", first, first + timedelta(hours=2)))
+        bill = machines.bill(retained, now)
+        assert bill is not None
+        assert (bill.usd, bill.through) == (Decimal("0.49"), first + timedelta(hours=1))
+        assert counted.snapshot() == Counts(provider=1)
+
+
+@pytest.mark.parametrize(
+    ("ended_hour", "billed_hours", "poll_hours", "through_hour"),
+    [
+        pytest.param(12, (), (17, 18), 18, id="never-charged"),
+        pytest.param(12, (10, 18), (24, 25), 25, id="ledger-outlasts-worker"),
+        pytest.param(20, (10, 11), (25, 26), 26, id="recorded-end-outlasts-ledger"),
+        pytest.param(12, (10, 11), (13,), 12, id="hours-cover-self-deletion"),
+    ],
+)
+def test_deleted_runpod_bill_settles_and_stops_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ended_hour: int,
+    billed_hours: tuple[int, ...],
+    poll_hours: tuple[int, ...],
+    through_hour: int,
+) -> None:
+    b = bench(tmp_path)
+    with closing(b.store):
+        day = b.clock().replace(hour=0)
+        b.clock.now = day.replace(hour=10, minute=30)
+        name = b.scheduler.rent("l4", hours=2)
+        session = b.store.rented_session(name)
+        b.store.confirm_ended(session, day + timedelta(hours=ended_hour))
+        assert session.provider_id is not None
+        ledger = _ledger(session.provider_id, *(day + timedelta(hours=h) for h in billed_hours))
+        counted = Counting(b.store)
+        machines = _billing_machines(counted, ledger)
+        monkeypatch.setattr(b.service, "bill", machines.bill)
+
+        for hour in poll_hours[:-1]:
+            b.clock.now = day + timedelta(hours=hour)
+            b.scheduler.bill()
+            (status,) = b.scheduler.machine_statuses(ended=True)
+            assert "~" in describe_machine(status)
+            assert counted.snapshot() == Counts(provider=1)
+            counted.reset()
+
+        b.clock.now = day + timedelta(hours=poll_hours[-1])
+        b.scheduler.bill()
+        usd = Decimal("0.49") * len(billed_hours)
+        (cost,) = b.scheduler.rentals()
+        assert cost.usd == cost.rental.billed_usd == usd
+        assert cost.rental.billed_through == day + timedelta(hours=through_hour)
+        assert not cost.estimated
+        (status,) = b.scheduler.machine_statuses(ended=True)
+        assert describe_machine(status).endswith(f"${usd:.4f} billed")
+        assert counted.snapshot() == Counts(provider=1)
+
+        counted.reset()
+        b.clock.advance(3600)
+        b.scheduler.bill()
+        assert counted.snapshot() == Counts()
 
 
 def test_stock_create_counts_package_reuse_without_waiting_for_ssh(

@@ -19,6 +19,7 @@ from etude.launch.errors import Refused
 from etude.launch.listing import show_machines, show_ondemands, show_runs
 from etude.launch.records import (
     GPU,
+    Image,
     LogStream,
     Machine,
     MachineTemplate,
@@ -715,11 +716,40 @@ def test_an_ondemand_rents_nothing_above_its_price_ceiling(tmp_path: Path) -> No
     b.scheduler.tick()
     assert b.scheduler.read(one).phase == "queued" and b.service.creates == 0
     b.service.usd_per_hour = Decimal("0.49")
-    b.run(1)
+    b.run(60)
     held = b.store.session(b.scheduler.attempts(one)[0].session)
     assert next(r for r in b.store.rentals() if r.machine == held.machine).usd_per_hour == Decimal(
         "0.49"
     )
+
+
+def test_queued_ondemands_share_offers_for_a_minute_and_explicit_requests_are_fresh(
+    tmp_path: Path,
+) -> None:
+    b = bench(tmp_path)
+    other_image = Image(requested="test:other", resolved="test@sha256:" + "b" * 64)
+    templates = (
+        L4,
+        L4.model_copy(update={"image": other_image}),
+        L4.model_copy(update={"data_center": "another"}),
+    )
+    for i, template in enumerate(templates):
+        name = f"capped-{i}"
+        b.scheduler.add_ondemand(
+            OnDemand(name=name, template=template, max_usd_per_hour=Decimal("0.50"))
+        )
+        b.scheduler.queue(job(), rent=name)
+    b.scheduler.tick()
+    assert b.service.offers == 2 and b.service.creates == 0
+    b.run(59)
+    assert b.service.offers == 2 and b.service.creates == 0
+    b.service.usd_per_hour = Decimal("0.49")
+    assert b.scheduler.availability("capped-0").rentable
+    assert b.service.offers == 3
+    b.scheduler.launch(job(), rent="capped-1")
+    assert b.service.offers == 4 and b.service.creates == 1
+    b.run(1)
+    assert b.service.offers == 6
 
 
 def test_a_rental_made_by_hand_takes_several_launches_and_one_setup(tmp_path: Path) -> None:

@@ -216,9 +216,9 @@ class RunPodAPI(PodHTTP):
             self._ask("DELETE", f"pods/{pod.id}")
         return datetime.now(UTC)
 
-    def bills(self, pod: PodFact, now: datetime) -> tuple[HourBill, ...]:
+    def bills(self, pod_id: str, start: datetime, now: datetime) -> tuple[HourBill, ...]:
         """Whole clock hours RunPod has billed for one pod, oldest first."""
-        first = pod.created_at.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+        first = start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
         end = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
         if end <= first:
             return ()
@@ -226,7 +226,7 @@ class RunPodAPI(PodHTTP):
             "GET",
             "billing/pods",
             params={
-                "podId": pod.id,
+                "podId": pod_id,
                 "bucketSize": "hour",
                 "startTime": first.isoformat(),
                 "endTime": end.isoformat(),
@@ -238,7 +238,7 @@ class RunPodAPI(PodHTTP):
                 hour = datetime.fromisoformat(str(row["startTime"]))
                 ends = datetime.fromisoformat(str(row["endTime"]))
                 if (
-                    str(row["podId"]) != pod.id
+                    str(row["podId"]) != pod_id
                     or hour in bills
                     or not first <= hour < end
                     or ends != hour + timedelta(hours=1)

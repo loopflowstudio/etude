@@ -1,37 +1,38 @@
-# v0.5.1
+# v0.5.2
 
 <!-- loopflow:release-notes=narrative;gate=safe -->
 
-Check an experiment locally before committing to a launch, and set a spending ceiling that holds across launches under the same experiment label. Evaluation now runs synchronous game functions in persistent workers, giving experiment authors control over batching and inference while Etude retains completed matches for resume. If you share a launcher database or maintain an evaluation, follow the upgrade steps below. [#156](https://github.com/loopflowstudio/etude/pull/156), [#155](https://github.com/loopflowstudio/etude/pull/155), [#161](https://github.com/loopflowstudio/etude/pull/161)
+Run an experiment from training through evaluation and reporting with `etude run FILE.py`, locally or on a rented GPU. Repeat the command to pick up where it stopped, or use the Python API when a script needs to pass a checkpoint from one training stage to the next and score it against a baseline. Reports retain tournaments that share matches, and the launcher follows rented work through deletion while refreshing provider bills on a separate schedule. [#160](https://github.com/loopflowstudio/etude/pull/160), [#159](https://github.com/loopflowstudio/etude/pull/159), [#163](https://github.com/loopflowstudio/etude/pull/163), [#164](https://github.com/loopflowstudio/etude/pull/164)
 
-## Check what an experiment will run before launching
+## Run an experiment from training to report
 
-Run `uv run etude check examples/prototype.py` to see the planned training runs, evaluation matches and declared budget caps. Check runs authored Python declarations and imports locally. Etude makes no provider, bucket, database, Git or SSH calls during the check. [#156](https://github.com/loopflowstudio/etude/pull/156)
+Try `uv run etude run examples/prototype.py`. Etude trains the declared stages, evaluates saved checkpoints and writes the report. The local path needs only a records directory. [#160](https://github.com/loopflowstudio/etude/pull/160)
 
-- Check starts from empty stored state by default. Pass `--source DIR` to count work remaining after local results, or `--format json` to consume the result from a script. Exit codes distinguish a clean check (0), declaration errors (1) and an invocation that could not check its input (2). [#156](https://github.com/loopflowstudio/etude/pull/156)
-- Declaration errors in `check`, `launch`, `queue`, `eval` and `smoke` point to the source and suggest edits where Etude has a fix. Run `etude guide` for a runnable example and the check-to-launch workflow. [#156](https://github.com/loopflowstudio/etude/pull/156), [#161](https://github.com/loopflowstudio/etude/pull/161)
+- Add `--gpu NAME` to rent the cheapest available offer among providers with credentials in the environment. Set an experiment ceiling with `etude limit set` before renting. Quotes need no ceiling. Choose the delivery bucket with `--source` or `ETUDE_STORAGE`, or let Etude use the only configured bucket. Use `--rent` or `--pool` to select an existing target. [#160](https://github.com/loopflowstudio/etude/pull/160)
+- An attached run follows its rentals through confirmed deletion. On a launched target, Ctrl-C cancels the runs submitted by that invocation and waits for cleanup. Both `--detach` and `--timeout` leave active work running and print the command to reattach. [#160](https://github.com/loopflowstudio/etude/pull/160)
+- Use `--resume` to retry failed or interrupted training. With `--resume`, narrow the retry with `--job` and `--seed`, or extend one run to an absolute training step with `--until`. [#160](https://github.com/loopflowstudio/etude/pull/160)
 
-## Keep one spending ceiling across launches
+## Compare checkpoints and carry results forward
 
-Set a ceiling with `etude limit set EXPERIMENT --max-usd D`. Subsequent launches under that label share the ceiling if they use the same launcher database, including through a selected SSH server. This replaces the experiment-wide `--max-usd` flag on `launch FILE` and `queue FILE`. [#155](https://github.com/loopflowstudio/etude/pull/155)
+A local Python script can use the author API exposed by `import etude` to train a stage, pass its saved checkpoint to the next stage and score it against a baseline. Rerunning the script resumes stopped stages and reuses completed stages and matches. [#159](https://github.com/loopflowstudio/etude/pull/159)
 
-- The scheduler reserves dollars before source preparation or rental. Unfinished runs with a rental target commit the larger of attributed spend and the job cap. Finished runs contribute their attributed spend, including runs recorded before the ceiling was set. Late bills can revise the total, and a lost paid-create reply holds the reservation until the provider confirms refusal or deletion. [#155](https://github.com/loopflowstudio/etude/pull/155)
-- Declaration launches skip runs that would exceed the ceiling. Preview the selection with `etude launch FILE --quote`. Continuations, explicit resumes and labelled Python submissions refuse the whole request if it exceeds the remaining budget. Python submissions join a label with `experiment="LABEL"`. [#155](https://github.com/loopflowstudio/etude/pull/155)
-- Use `etude limits` for commitments, in-flight reservations and the last scheduler loop time. The experiment’s Status tab in `etude view` shows its ceiling and commitments. Set the ceiling to zero to freeze new paid commitments, or remove it with `etude limit unset EXPERIMENT`. The total excludes storage, transfers and idle time on manually rented machines. [#155](https://github.com/loopflowstudio/etude/pull/155)
+- `Experiment.train()` returns the stage summary. `Arena.score()` returns the checkpoint’s score, interval and counts of matches played and reused. New matches are stored locally in a standalone eval run and appear in reports under “outside a tournament.” [#159](https://github.com/loopflowstudio/etude/pull/159)
+- Declare a checkpoint benchmark with `EvalJob` using `state.checkpoints`, `vs=` and `games=`. Expanding the declaration preserves its match history. Archived reports now retain fully overlapping tournaments and their shared results, including failed matches. [#159](https://github.com/loopflowstudio/etude/pull/159), [#163](https://github.com/loopflowstudio/etude/pull/163)
+- Seated report points pool matches across opponents in the newest environment with results. They use the same score and 95% interval as `compare` over those matches, with at least two matches required for an interval. Reports pick up declared seatings and tags before matches are scheduled. [#163](https://github.com/loopflowstudio/etude/pull/163)
 
-## Run and resume evaluations with your own inference code
+## Settle deleted rentals and reduce provider polling
 
-Define a synchronous `play(match)` that returns an outcome, or `play_batch(matches, emit)` that emits each outcome with its match. Persistent workers group matches by function, environment and checkpoint set. Your game code owns model loading, caching and inference. [#161](https://github.com/loopflowstudio/etude/pull/161)
+RunPod billing uses the pod ID and timestamps retained in SQLite and counts consecutive hours from the first charged hour, including when an image pull delays that first charge. For a deleted rental with uncovered time, the first billing sweep at least six hours after both the recorded session end and the end of the last published billing hour settles the rental at the sum of the published rows. Etude stops polling that rental at settlement, so later rows are excluded. [#164](https://github.com/loopflowstudio/etude/pull/164)
 
-- Etude sizes the pool from pending matches, hardware and host memory. Override the count with `workers=N` or `ETUDE_EVAL_WORKERS`. Workers receive their device, scratch directory and thread limits before importing author code. [#161](https://github.com/loopflowstudio/etude/pull/161)
-- The parent stores outcomes as they arrive. If a worker crashes, emitted outcomes stay stored, surviving workers continue with unassigned work, and unfinished assignments can retry on the next pass. Stored v0.5.0 results remain readable and count toward resume. [#161](https://github.com/loopflowstudio/etude/pull/161)
+- `etude wait` and `etude server run` refresh bills at most hourly per scheduler process. `status`, `cancel` and the attached `etude run` observation loop use retained bills. Missing provider access leaves estimates in place, and unexpected billing errors appear in diagnostics. [#164](https://github.com/loopflowstudio/etude/pull/164)
+- Queued work reuses offers for 60 seconds. Explicit offer requests fetch fresh offers. A background HTTP 429 records a diagnostic and pauses offer and billing polls for that provider account. The pause starts at one minute, doubles on further refusals up to 30 minutes and resets after a successful background poll. [#164](https://github.com/loopflowstudio/etude/pull/164)
 
 ## Operational notes
 
-- Upgrade every client sharing a launcher database. Run `etude database status` and `etude database upgrade` on the machine that holds it, including the server for a remote launcher. The upgrade blocks older clients from using that database. [#114](https://github.com/loopflowstudio/etude/pull/114), [#155](https://github.com/loopflowstudio/etude/pull/155)
-- Migrate async eval callbacks and `play_many` to the synchronous signatures. The shared agent process, forward transports, `Agents`, `Forward`, `ModelForward`, `ForwardError` and `MatchStream` have been removed. Run `etude check FILE` for migration diagnostics. Use a positive, finite `max_hours` for check, launch, queue and smoke. Direct local training and evaluation can omit it. [#156](https://github.com/loopflowstudio/etude/pull/156), [#161](https://github.com/loopflowstudio/etude/pull/161)
+- Use `etude run` to follow a declared experiment. The `--watch` flags on `etude launch` and `etude queue` have been removed. [#160](https://github.com/loopflowstudio/etude/pull/160)
+- `run.checkpoint()` returns a `CheckpointRecord` on success. Replace `ref.uri` with `ref.artifact.uri`. Give a `Code(fn=...)` baseline a new name when its behavior changes, since the old name can reuse previously played matches. Script-driven scoring stores its results locally. Arena results created inside rented training are lost when the rental ends. [#159](https://github.com/loopflowstudio/etude/pull/159)
 
 ## Small changes
 
-- Direct evals started with `python -m` preserve the qualified module name in workers so relative imports resolve. [#161](https://github.com/loopflowstudio/etude/pull/161)
-- Attempt records are delivered when their contents change even if the file timestamp stays the same. This fixes a race that could leave an uploaded RunPod refusal log unlisted. [#155](https://github.com/loopflowstudio/etude/pull/155)
+- A saved stop during `etude eval` exits with code 75 and retains delivered matches for the next run. [#159](https://github.com/loopflowstudio/etude/pull/159)
+- Run, machine and limit output show sub-cent costs. The prototype’s per-job ceiling is now $0.50 to cover setup on a rented L4. [#160](https://github.com/loopflowstudio/etude/pull/160)

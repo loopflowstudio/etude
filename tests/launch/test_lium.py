@@ -37,7 +37,7 @@ from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import run as run_courier
 from etude.spec import Job
-from tests.launch.fake import open_database
+from tests.launch.fake import claimed_session, open_database
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
 NODE = "89044090-3d31-4c5a-a388-0d0a30aef107"
@@ -424,13 +424,14 @@ def test_ledger_survives_deletion_without_inventing_settlement() -> None:
         "days": [{"amount": 0.03, "billed_until": now.replace(tzinfo=None).isoformat()}],
     }
     machine.end("session")
-    bill = machine.bill("session", now)
+    session = claimed_session("session", POD, now)
+    bill = machine.bill(session, now)
     assert bill is not None and bill.usd == Decimal("0.03") and bill.through == now
     market.statement["total"] = 0.04
     with pytest.raises(ProviderUnavailable, match="coverage"):
-        machine.bill("session", now)
+        machine.bill(session, now)
     market.statement["billed_until"] = None
-    assert machine.bill("session", now) is None
+    assert machine.bill(session, now) is None
 
 
 def test_provider_ssh_command_cannot_add_options() -> None:
@@ -842,7 +843,8 @@ def test_terminate_reads_only_status_after_deleting_unreadable_pod() -> None:
     with pytest.raises(ProviderUnavailable, match="valid required fields"):
         machine.create(request())
     assert machine.find("session") == POD
-    assert machine.bill("session", datetime.now(UTC)) is None
+    now = datetime.now(UTC)
+    assert machine.bill(claimed_session("session", POD, now), now) is None
     market.delete_pending = True
     assert machine.end("session") is None
     assert market.pod is not None

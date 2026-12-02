@@ -27,7 +27,7 @@ from etude.launch.provisioner.machines import (
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
 from etude.launch.provisioner.providers.program import Program, boot_source
-from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer
+from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
 
@@ -263,8 +263,8 @@ class LiumMachines:
         self._api.delete(receipt.id)
         return datetime.now(UTC) if self._api.status(receipt.id) is None else None
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
-        receipt = self._read(session_id, "receipt", Receipt)
+    def bill(self, session: Session, now: datetime) -> Bill | None:
+        receipt = self._read(session.id, "receipt", Receipt)
         if receipt is None or receipt.pod is None:
             return None
         statement = self._api.statement(receipt.id)
@@ -284,7 +284,7 @@ class LiumMachines:
             raise ProviderUnavailable("Lium statement does not establish settled coverage")
         # This endpoint promises the entire ledger, including paused/free time;
         # billed_until is its explicit contiguous settlement watermark.
-        self._bucket.put(self._key(session_id, "statement"), statement.model_dump_json().encode())
+        self._bucket.put(self._key(session.id, "statement"), statement.model_dump_json().encode())
         # A final settled removal proves zero compute charges after removal,
         # including the gap before the server observed absence.
         through = now if statement.removed else statement.billed_until

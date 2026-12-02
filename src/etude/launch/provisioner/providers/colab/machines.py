@@ -18,8 +18,8 @@ from etude.deadline import limit_time, remaining
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
-    Bill,
     MachineRequest,
+    Machines,
     Safeguards,
     check_creation,
 )
@@ -106,7 +106,7 @@ while True:
 """
 
 
-class ColabMachines:
+class ColabMachines(Machines):
     safeguards = Safeguards()
     owned = False
 
@@ -374,6 +374,3 @@ class ColabMachines:
     def _unassign(self, endpoint: str) -> bool:
         self._api.unassign(endpoint)
         return self._proxy_for(endpoint) is None
-
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
-        return None

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
 
-from etude.launch.records import BootstrapLinks, Hardware, Offer
+from etude.launch.records import BootstrapLinks, Hardware, Offer, Session
 from etude.spec import Record
 
 _creation_check: ContextVar[Callable[[], None] | None] = ContextVar("creation_check", default=None)
@@ -55,7 +55,7 @@ class Allocation(Record):
 
 class Bill(Record):
     usd: Decimal
-    through: datetime  # end of the contiguous interval covered by provider charges
+    through: datetime  # Billed coverage ends here. A final bill returns through=now.
 
 
 class MachineRequest(Record):
@@ -85,10 +85,12 @@ class Machines(Protocol):
 
     def alive(self, session_id: str) -> bool: ...
     def end(self, session_id: str) -> datetime | None: ...
-    def bill(self, session_id: str, now: datetime) -> Bill | None: ...
+    def bill(self, session: Session, now: datetime) -> Bill | None:
+        """Keep the estimate unless the provider can establish billed coverage."""
+        return None
 
 
-class OwnedMachine:
+class OwnedMachine(Machines):
     """An address already supplied by its owner. Ending work never deletes it."""
 
     safeguards = Safeguards()
@@ -118,7 +120,4 @@ class OwnedMachine:
         return True
 
     def end(self, session_id: str) -> datetime | None:
-        return None
-
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
         return None

@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
@@ -791,6 +792,30 @@ def test_server_loop_backs_off_while_steady_and_resets_on_change(
     assert sleeps[:5] == [1.0, 2.0, 4.0, 4.0, 4.0]
     # Active steady passes reset to 1 s on change, then back off to 10 s.
     assert sleeps[5:10] == [1.0, 2.0, 4.0, 8.0, 10.0]
+
+
+def test_server_loop_bills_at_most_once_an_hour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+    b = bench(tmp_path)
+    b.scheduler.rent("l4", hours=4)
+    start = b.clock()
+    gaps = iter((3599, 1))
+
+    class _Stop(BaseException):
+        pass
+
+    def sleep(seconds: float) -> None:
+        gap = next(gaps, None)
+        if gap is None:
+            raise _Stop
+        b.clock.advance(gap)
+
+    monkeypatch.setattr("etude.launch.server.time.sleep", sleep)
+    with pytest.raises(_Stop):
+        loop(b.scheduler)
+    assert b.service.billing_requests == [start, start + timedelta(hours=1)]
 
 
 def test_server_rejects_traversal_commits_and_sanitizes_remote_stderr(

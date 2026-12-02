@@ -29,6 +29,7 @@ from etude.launch.records import (
     MachineTemplate,
     Offer,
     OnDemand,
+    Session,
 )
 from etude.launch.schemas import Observation, Packet, Work
 from etude.launch.startup import ProcessStart
@@ -46,7 +47,7 @@ class Execution(Protocol):
         """
         ...
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None: ...
+    def bill(self, session: Session, now: datetime) -> Bill | None: ...
 
     def offer(self) -> Offer:
         """What a rented machine created now would be, its US dollars per hour, and whether one can be had."""
@@ -250,8 +251,8 @@ class Executor:
     def allocation(self, session_id: str) -> Allocation | None:
         return None if self.machines.owned else self.machines.allocation(session_id)
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
-        return self.machines.bill(session_id, now)
+    def bill(self, session: Session, now: datetime) -> Bill | None:
+        return self.machines.bill(session, now)
 
     def end(self, session_id: str) -> datetime | None:
         if self.machines.owned:
