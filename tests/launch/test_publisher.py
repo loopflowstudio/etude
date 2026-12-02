@@ -368,7 +368,7 @@ def _evaluation(tmp_path: Path) -> tuple[Path, Path, ServerGrantTarget]:
     return session, root, target
 
 
-def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -> None:
+def test_a_refused_evaluation_block_keeps_the_successful_exit_visible(tmp_path: Path) -> None:
     session, root, target = _evaluation(tmp_path)
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
@@ -385,8 +385,9 @@ def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -
             pass
         final = receiver.observations[-1]
         assert final.phase == "done" and final.console and "Scored" in final.console.body
-        assert final.awaiting_delivery  # Never a finished run without its scores.
-        assert "outcome.json" not in receiver.evidence
+        assert final.outcome == "succeeded" and final.delivery and final.delivery.selected
+        assert [(gap.key, gap.refused) for gap in final.delivery.missing] == [(index, True)]
+        assert "outcome.json" in receiver.evidence
 
 
 @pytest.mark.parametrize("bad", ["refused", "empty"])
@@ -420,9 +421,12 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
                 "blocks/00000000000000000002.cd/scores.parquet",
             ]
         ]
-        assert "outcome.json" not in receiver.evidence
+        assert "outcome.json" in receiver.evidence
         final = receiver.observations[-1]
-        assert final.phase == "done" and final.awaiting_delivery
+        assert final.phase == "done" and final.delivery and final.delivery.selected
+        assert [(gap.key, gap.refused) for gap in final.delivery.missing] == [
+            (folder + "/block.json", True)
+        ]
         assert final.console and final.console.complete and "Scored" in final.console.body
         # A refused block is not sent again until its files change.
         posted = len(receiver.posted)
@@ -433,8 +437,9 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
         (root / folder / "scores.parquet").write_bytes(b"replacement scores")
         receiver.replies.clear()
         assert attempt._publish(final=True) == (False, None)
-        assert receiver.evidence[-2:] == [folder + "/block.json", "outcome.json"]
-        assert not receiver.observations[-1].awaiting_delivery
+        assert receiver.evidence[-1] == folder + "/block.json"
+        repaired = receiver.observations[-1].delivery
+        assert repaired and repaired.selected and not repaired.missing
 
 
 def test_superseded_attempt_finishes_sending_its_sealed_blocks(tmp_path: Path) -> None:
@@ -450,7 +455,11 @@ def test_superseded_attempt_finishes_sending_its_sealed_blocks(tmp_path: Path) -
             pass
         assert receiver.evidence == [index]
         assert "outcome.json" not in receiver.posted
-        assert not receiver.observations
+        # The retryable gap is published even though the attempt cannot send live state.
+        confirmation = receiver.observations[-1].delivery
+        assert confirmation and [(gap.key, gap.refused) for gap in confirmation.missing] == [
+            (index, False)
+        ]
 
 
 def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Path) -> None:

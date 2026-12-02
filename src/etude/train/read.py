@@ -1080,12 +1080,12 @@ class _Selected:
 
 
 def _selected(
-    storage: Storage, keys: Iterable[tuple[str, str]], *, indexes: bool
+    storage: Storage, keys: Iterable[tuple[str, str]], *, indexes: bool, partial: bool
 ) -> list[_Selected]:
     """The blocks that hold the run's rows, each with its folder and any index description.
 
-    Raises FileNotFoundError for a gap in a writer's sequence, which a fresh
-    listing may close.
+    A fresh canonical listing may close a gap. A partial receipt snapshot
+    can already contain later rows, which remain readable at their coordinates.
     """
     descriptions: dict[str, BlockDescription] = {}
     # Copies and manifests can name the same block. Read it in the first folder
@@ -1104,7 +1104,8 @@ def _selected(
     expected: dict[str, int] = {}
     selected = []
     for file in select(locations):
-        if file.first != expected.get(file.writer, 0):
+        next_seq = expected.get(file.writer, 0)
+        if file.first != next_seq and (not partial or file.first < next_seq):
             raise FileNotFoundError("block sequence gap")
         expected[file.writer] = file.last + 1
         selected.append(_Selected(locations[file], file, descriptions.get(file.key)))
@@ -1197,7 +1198,14 @@ def _read(
         writers=writers,
     )
     data._read_blocks = lambda: _blocks(
-        storage, folders, keys, writers, metrics, prefixes, whole_blocks
+        storage,
+        folders,
+        keys,
+        writers,
+        metrics,
+        prefixes,
+        whole_blocks,
+        partial=declaration is not None and declaration.partial,
     )
     data._read_out = lambda: _read_out(storage, experiment, run, folders, keys)
     return data
@@ -1231,11 +1239,15 @@ def _blocks(
     metrics: frozenset[str] | None,
     prefixes: tuple[str, ...],
     whole_blocks: bool,
+    *,
+    partial: bool,
 ) -> tuple[StoredBlock, ...]:
     """The run's metric blocks in write order, listing again when compaction removed one."""
     for retry in range(3):
         try:
-            selected = _selected(storage, keys, indexes=metrics is None and not whole_blocks)
+            selected = _selected(
+                storage, keys, indexes=metrics is None and not whole_blocks, partial=partial
+            )
             blocks = [
                 block.read(storage, metrics, prefixes, whole=whole_blocks) for block in selected
             ]

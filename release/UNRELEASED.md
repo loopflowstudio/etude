@@ -636,10 +636,13 @@ and print `server:` links.
   Training curves follow the original writer's allocation across host clock
   changes and delivery by another attempt. A bucket courier publishes live
   curves, run metadata, attempt state and console during uploads. Evaluation
-  blocks and outcomes follow bucket delivery. A successful
-  exit shows **delivering** while uploads finish, **finished** once closing
-  evidence commits, and **delivery unconfirmed** after 10 silent minutes. A
-  failed or stopped outcome refines an exit-0 finish from the same attempt.
+  blocks, metric blocks above 32 MiB and outcomes follow bucket delivery.
+  The server receives large metric blocks by exact key with length and SHA256
+  verification. A successful exit reads **finished**, alongside **Evidence
+  incomplete** if a required seal was refused. The original seal or a covering
+  metric block clears the notice. Outstanding delivery becomes unconfirmed
+  after 10 silent minutes. A failed or stopped outcome refines an exit-0
+  finish from the same attempt.
   Once tracking or evaluation reports progress, 10 minutes with unchanged clocks
   or tally while heartbeats continue reads **stalled**; 10 silent minutes with
   no exit reads **no end recorded**.

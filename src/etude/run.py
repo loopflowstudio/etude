@@ -644,6 +644,8 @@ class LocatedRun(Record):
     file: RunRecord
     folders: tuple[str, ...]
     last_write: datetime | None = None
+    # A push snapshot can have later seals while an earlier sequence is still missing.
+    partial: bool = False
 
     @property
     def key(self) -> str:
@@ -744,6 +746,7 @@ class RunListing:
         known: DeclarationCache | None = None,
         executor: Executor | None = None,
         folders: dict[str, list[str]] | None = None,
+        partial: bool = False,
     ) -> None:
         self.storage = storage
         self.objects = objects
@@ -754,6 +757,7 @@ class RunListing:
         if run is not None:
             self.folders = {run: self.folders[run]} if run in self.folders else {}
         self._executor = executor
+        self._partial = partial
         self._missing = missing
         self._known = {} if known is None else known
         if known is not None:
@@ -820,6 +824,7 @@ class RunListing:
                 else file,
                 folders=tuple(folders),
                 last_write=self._last_write(folders),
+                partial=self._partial,
             )
             for file, folders in sorted(found.values(), key=lambda item: item[0].name)
         ]
@@ -865,7 +870,9 @@ class RunListing:
                 for name, copies in self._catalog.items()
                 if (selected := [folder for folder in copies if folder + "run.json" in objects])
             }
-        return RunListing(self.storage, objects, known=dict(self._known), folders=folders)
+        return RunListing(
+            self.storage, objects, known=dict(self._known), folders=folders, partial=self._partial
+        )
 
     @cached_property
     def _members(self) -> dict[str, list[str]]:

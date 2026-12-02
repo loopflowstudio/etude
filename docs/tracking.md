@@ -323,31 +323,34 @@ updating timestamps in place and reloading only when run details or chart
 inputs change. The run page waits for the first push. Its live status follows
 the greatest accepted attempt number.
 
-- **Finished and delivering.** A worker sends sealed evidence before reporting
-  a successful exit. A run reads **finished** once the server has its
-  successful outcome file or a successful exit with no delivery pending; a
-  failed or stopped outcome from the same attempt refines an exit-0 finish. A
-  bucket-backed run reads **delivering** after a successful exit while its
-  courier uploads files and keeps sending heartbeats and the final console,
-  then **finished** once closing evidence commits.
+- **Finished and evidence delivery.** A successful exit reads **finished**.
+  A failed or stopped outcome from the same attempt refines an exit-0 finish.
+  The run page shows **Evidence delivery pending** beside the exit while the
+  publisher confirms delivery. After 10 minutes without a push it reads
+  **Evidence delivery unconfirmed**. If a sealed metric block or evaluation seal was
+  refused, the run page and experiment report show **Evidence incomplete**
+  beside the results received so far. The notice clears when that seal arrives,
+  including when a compacted metric block covers the missing sequences.
 - **Stalled and silent runs.** Once a training writer registers or evaluation
   reports its initial match tally, a running attempt reads **stalled** after 10
   minutes with unchanged clocks or tally while heartbeats keep arriving
   (showing **Last progress** beside **Last push**) and keeps its experiment
   Open; setup, non-tracking scripts and console output alone do not trigger or
   clear `stalled`. After 10 minutes without any push, an unfinished attempt
-  reads **no end recorded** (or **delivery unconfirmed** while awaiting bucket
-  delivery) and stops holding its experiment Open.
-- **Bring-your-own-bucket evals.** Each pushed file can be up to 32 MiB; model
+  reads **no end recorded** and stops holding its experiment Open.
+- **Bring your own bucket.** Each inline file can be up to 32 MiB. Model
   weights and `out/` stay in canonical storage. Evaluation `*.parquet` tables
   and `blobs.zip` stay in the run's bucket (or local run directory on a
   loopback server) without a 32 MiB cap and are registered by exact key, byte
-  length and SHA256. The server reads 1 byte of each object directly from
-  storage before committing the block; if storage cannot be read, the run notes
+  length and SHA256. Metric blocks above 32 MiB are also registered by exact
+  key. The server verifies their length and SHA256 before adding them to the
+  charts. It reads 1 byte of each evaluation object directly from storage
+  before committing the seal. If storage cannot be read, the run notes
   the error until the current attempt publishes a block whose objects pass
   the storage probe or a newer attempt starts. A run without a shared bucket
   pushing to an HTTPS server publishes curves, console and state and notes
-  that its evaluation tables remain on its machine.
+  that its evaluation tables remain on its machine. Large metric blocks
+  without shared storage remain available in the offline report.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for

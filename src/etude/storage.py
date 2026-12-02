@@ -786,13 +786,29 @@ def verify_artifact(storage: Storage, key: str, content: Content) -> None:
         raise ContentMismatch("download length or SHA256 mismatch")
 
 
-def read_artifact(storage: Storage, key: str, content: Content) -> bytes:
+def read_artifact(
+    storage: Storage,
+    key: str,
+    content: Content,
+    *,
+    start: int = 0,
+    length: int | None = None,
+    verify_location: bool = False,
+) -> bytes:
     """Read a known object through the cache, verifying both digest and length."""
     if isinstance(storage, S3Storage):
-        return storage.cache.read(*storage._object(key, content=content))
+        return storage.cache.read(
+            *storage._object(key, content=content),
+            start=start,
+            length=length,
+            verify_location=verify_location,
+        )
     return Cache().read(
         Artifact(location=storage.uri(key), sha256=content.sha256, size_bytes=content.size_bytes),
         _StoredFile(storage, key),
+        start=start,
+        length=length,
+        verify_location=verify_location,
     )
 
 

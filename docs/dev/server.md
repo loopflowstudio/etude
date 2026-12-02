@@ -176,17 +176,22 @@ queue, placement and spend. Later phases add users, provenance and spaces.
     tracking report in `etude-result.json` or the latest clock or tally change.
     Postgres derives `last_progress_at` on its own clock and uses it with the last
     push to distinguish `stalled` from `no end recorded`. A replacement attempt
-    starts with no progress timestamp. A successful attempt appears as
-    `finished` when its outcome file arrives or its final attempt observation
-    confirms there is no delivery pending. After a successful exit on a
-    bucket-backed machine, the courier reports `delivering` and heartbeats
-    while uploading. Ten minutes without a push changes its
-    displayed state to `delivery unconfirmed` and closes its Open listing.
+    starts with no progress timestamp. A successful exit reads `finished`.
+    The publisher's closing observation carries its evidence selection and
+    any retryable or refused seals. Postgres retains that delivery fact on
+    the signed attempt and resolves it against admitted seals, including a
+    metric block that covers the same writer and sequences. The run page and
+    report show a refusal as **Evidence incomplete**. Selection still in
+    progress is unconfirmed after ten minutes of silence.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
     checkpoint *descriptors* with URI and SHA256; never model weights or
     Parquet bytes).
-  - `POST /api/observations/block` — one sealed eval block as a
+  - `POST /api/observations/block` — a metric block above the inline limit
+    carries its exact key, byte length and SHA256 under the signed storage root.
+    The server reads and verifies it through the shared cache outside the run
+    lock. Postgres retains only its locator and coverage metadata. The same
+    endpoint accepts a sealed eval block as a
     `BlockObservation`: the exact `block.json` text with its `key`, `sha256`
     and `modified_at`, and each `blocks/NAME/*.parquet` and
     `blocks/NAME/blobs.zip` it names (`key`, `sha256`, `size_bytes`,
@@ -236,9 +241,9 @@ queue, placement and spend. Later phases add users, provenance and spaces.
 
 - Read-only and strictly key-addressed via Postgres metadata (zero `LIST`
   operations), using credentials from the server's environment.
-- Touched only for: (1) 1-byte range probes when committing `block.json`, (2)
-  verified, locally cached reads of registered `*.parquet` tables for on-demand
-  reports (baseline) and `ROLLUP.parquet` digestion (Phase 1), (3)
+- Touched only for: (1) one-byte range probes when committing `block.json`, (2)
+  verified, locally cached reads of oversized metric blocks and registered
+  `*.parquet` tables for reports, plus `ROLLUP.parquet` digestion (Phase 1), (3)
   single-replay HTTP Range reads from `blobs.zip`, and (4) ad-hoc DuckDB SQL
   queries over raw `TABLE.parquet` and optional post-run Parquet compaction.
 
@@ -294,10 +299,11 @@ directory and SSH work. In bucket sessions the courier starts bootstrap
 publishers after storing the start receipt and spawning the worker. Each
 session publisher waits for its attempt to start, including for work placed
 through the inbox. It then streams state, console, metadata and sealed training
-metrics from disk. Evaluation blocks and outcomes follow successful bucket
-delivery. Local CLI commands use the same publisher, with progress from the
-job's output directory and a short-lived grant signed in the parent process.
-The final flush sends the root outcome after the files it closes.
+metrics from disk. Evaluation blocks, oversized training blocks and outcomes
+follow successful bucket delivery. Local CLI commands use the same publisher,
+with progress from the job's output directory and a short-lived grant signed
+in the parent process.
+The final flush sends the root outcome and confirms which required seals arrived.
 
 The publisher signs the allocation number. The server registers it under the
 run's row lock and uses the greatest number it has accepted. An older attempt

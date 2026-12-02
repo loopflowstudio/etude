@@ -291,7 +291,13 @@ class Cache:
         self._stamps_lock = threading.Lock()
 
     def read(
-        self, artifact: Artifact, source: Source, *, start: int = 0, length: int | None = None
+        self,
+        artifact: Artifact,
+        source: Source,
+        *,
+        start: int = 0,
+        length: int | None = None,
+        verify_location: bool = False,
     ) -> bytes:
         """The artifact's bytes, or `length` of them from `start`, asking storage only as needed.
 
@@ -299,21 +305,27 @@ class Cache:
         Other mutable artifacts require storage to confirm freshness.
         A recorded digest requires verifying the whole artifact before exposing
         a range. Location-only immutable objects can fetch and keep ranges alone.
+        Verify a proposed locator by reading it even when the digest is held.
         """
         if length is not None:
+            if verify_location:
+                raise ValueError("location verification reads the whole artifact")
             return self._read_range(artifact, source, start, length)
         if start:
             raise ValueError("a read from an offset names its length")
         content = artifact.content
         if content is None:
+            if verify_location:
+                raise ValueError("location verification requires a digest and byte length")
             return self._read_located(artifact, source)
         with lock_file(self._locked(content.name)):
             path = self.root / content.name
-            if self._verified(path, content):
+            held = self._verified(path, content)
+            if held and not verify_location:
                 source.reused(content.size_bytes, None, None)
                 self._locate(artifact.location, content, None)
                 return path.read_bytes()
-            if path.exists():
+            if not held and path.exists():
                 with lock_file(self.root / "capacity.lock"):
                     path.unlink()
             # A known-size range could accept the matching prefix of a longer object.
@@ -322,7 +334,7 @@ class Cache:
             remaining()
             if received != content:
                 raise ContentMismatch("download length or SHA256 mismatch")
-            if self._retain_body(content, fetched.body):
+            if held or self._retain_body(content, fetched.body):
                 self._locate(artifact.location, content, fetched.etag)
             return fetched.body
 

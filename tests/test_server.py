@@ -40,7 +40,7 @@ from moto import mock_aws
 from psycopg_pool import ConnectionPool
 
 from etude import publisher
-from etude.block_file import parse, tail_key
+from etude.block_file import block_key, parse, tail_key
 from etude.cache import Cache, Content
 from etude.carriage import Publication
 from etude.checkpoints import CheckpointRecord
@@ -97,7 +97,7 @@ from etude.server.store import ServerStore, _open_bucket, _report_evidence, _Run
 from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage, probe_artifact, read_artifact
 from etude.storage_timeout import StorageUnavailable
-from etude.train.block import Builder, encode
+from etude.train.block import Builder, concat, encode
 from etude.train.read import RunData, read, read_all
 from etude.train.records import RowTable, TablePoint
 from tests.eval.games import play_with_evidence, play_with_large_pack
@@ -272,6 +272,12 @@ def _post_block(
             for name, data in objects.items()
         ),
     )
+    return _receipt(origin, token, observation)
+
+
+def _receipt(
+    origin: str, token: str, observation: BlockObservation | ObjectObservation
+) -> tuple[int, str]:
     request = Request(
         origin + "/api/observations/block",
         data=observation.model_dump_json().encode(),
@@ -614,7 +620,8 @@ def report() -> Report:
                 if unavailable:
                     unavailable = False
                     page = _get(f"{origin}/runs/fixture?tab=files")
-                    assert '<span class="pill">delivering</span>' in page
+                    assert '<span class="pill">finished</span>' in page
+                    assert "Evidence delivery pending" in page
                     assert "<code>outcome.json</code>" not in page
                     raise StorageUnavailable("temporary bucket outage")
                 return storage
@@ -679,11 +686,12 @@ def report() -> Report:
             _wait_for(lambda: "Finished playing." in _get(landing_url))
             landing = _get(landing_url)
             assert (
-                '<span class="pill">delivering</span>' in landing and "Finished playing." in landing
+                '<span class="pill">finished</span>' in landing and "Finished playing." in landing
             )
-            assert "No open experiments" not in _get(origin + "/status")
+            assert "Evidence delivery pending" in landing
+            assert "No open experiments" in _get(origin + "/status")
             assert "<code>outcome.json</code>" not in _get(files_url)
-            # A stale delivery observation stops holding the experiment open.
+            # A silent publisher leaves its evidence unconfirmed beside the exit.
             with receiving:
                 paused.set()
             with psycopg.connect(postgres) as db:
@@ -691,9 +699,9 @@ def report() -> Report:
                     "UPDATE runs SET last_push_at=now()-interval '11 minutes' WHERE address=%s",
                     (address,),
                 )
-            assert '<span class="pill">delivery unconfirmed</span>' in _get(files_url)
-            assert "delivery unconfirmed" in _get(f"{origin}/runs/fixture?observe=1")
-            assert "1 delivery unconfirmed" in _get(origin + "/status")
+            assert "Evidence delivery unconfirmed" in _get(files_url)
+            assert "Evidence delivery unconfirmed" in _get(f"{origin}/runs/fixture?observe=1")
+            assert "1 finished" in _get(origin + "/status")
             assert "No open experiments" in _get(origin + "/status")
             paused.clear()
             unavailable = not extra_bytes
@@ -703,8 +711,8 @@ def report() -> Report:
                 try:
                     assert uploading.wait(5)
                     clock_offset += 11 * 60
-                    _wait_for(lambda: '<span class="pill">delivering</span>' in _get(files_url))
-                    assert "No open experiments" not in _get(origin + "/status")
+                    _wait_for(lambda: "Evidence delivery pending" in _get(files_url))
+                    assert "No open experiments" in _get(origin + "/status")
                     assert "<code>outcome.json</code>" not in _get(files_url)
                 finally:
                     finish_upload.set()
@@ -713,6 +721,7 @@ def report() -> Report:
             assert all(key in files for key in blocks)
             assert notice not in files
             assert '<span class="pill">finished</span>' in files
+            assert "Evidence delivery" not in files
             assert "<code>outcome.json</code>" in files
             assert "<code>grouped/cached/outcome.json</code>" in files
             assert "<code>grouped/blocks/outcome.json</code>" in files
@@ -935,7 +944,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
                 assert uploading.wait(5)
                 _attempt(session, Packet(session="s", deadline=None, work=(), slots=2), second)
                 second_url = origin + "/runs/second-fixture"
-                _wait_for(lambda: "delivering" in _get(second_url + "?observe=1"))
+                _wait_for(lambda: "Evidence delivery pending" in _get(second_url + "?observe=1"))
                 assert "Second slot is live" in _get(second_url + "?tab=console")
                 assert f"runs/{second.run}/attempts/b.json" not in transport.objects
                 run.log({"loss": 7}, steps=1)
@@ -1464,7 +1473,7 @@ def test_hosted_retry_closes_only_with_its_own_outcome(
         assert "<code>outcome.json</code>" in _get(url + "?tab=files")
 
 
-def test_a_run_with_refused_evidence_still_finishes(
+def test_refused_optional_files_leave_the_result_complete(
     postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     secret = secrets.token_bytes()
@@ -1515,7 +1524,10 @@ def test_a_run_with_refused_evidence_still_finishes(
         with publish_attempt(session, "a", run, threading.Event(), None):
             pass
         url = f"{origin}/runs/{grant.run_uid}"
-        assert '<span class="pill">finished</span>' in _get(url)
+        finished = _get(url)
+        assert '<span class="pill">finished</span>' in finished
+        assert "Evidence incomplete" not in finished and "Evidence delivery" not in finished
+        assert "Evidence incomplete" not in _get(origin + "/experiments/lab/report")
         assert "Last words" in _get(url + "?tab=console")
         files = _get(url + "?tab=files")
         assert "<code>outcome.json</code>" in files and "artifacts/" not in files
@@ -1523,8 +1535,230 @@ def test_a_run_with_refused_evidence_still_finishes(
     assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
 
 
+@pytest.mark.parametrize(
+    ("missing", "compacted", "superseded"), [(2, False, False), (1, True, False), (1, True, True)]
+)
+def test_missing_training_evidence_repairs_after_restart_without_reopening_the_attempt(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: int,
+    compacted: bool,
+    superseded: bool,
+) -> None:
+    secret = secrets.token_bytes()
+    uid, address = "evidence", "lab/coin@0"
+    source = tmp_path / "track"
+    root = source / address
+    (root / "metrics").mkdir(parents=True)
+    record = RunRecord(
+        uid=uid, id=address, experiment="lab", kind="training", attempt_number=1,
+        clocks=(Clock(name="steps", kind="step", meaning="Steps"),),
+    )  # fmt: skip
+    (root / "run.json").write_text(record.model_dump_json())
+    now = datetime.now(UTC)
+    writer = RunWriter(
+        writer="0123456789ab", started_ms=1, host="first", attempt="a", attempt_number=1
+    )
+    (root / f"metrics/{writer.writer}.json").write_text(writer.model_dump_json())
+    (root / "outcome.json").write_text(
+        RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer).model_dump_json()
+    )
+    pieces = []
+    keys = []
+    for seq, loss in enumerate((7.0, 8.0, 9.0)):
+        rows = Builder(("steps",))
+        values: dict[str, object] = {"loss": loss}
+        if seq == missing:
+            values["notes"] = "x" * 5000
+        rows.add(seq + 2, {"steps": seq + 1}, values)
+        pieces.append(rows.columns(writer.writer, seq))
+        key = tail_key(seq, writer.writer)
+        keys.append(key)
+        (root / key).write_bytes(encode(pieces[-1]))
+    context = AttemptContext(
+        machine="first", hardware=None, max_attempts=2, until=None, source=None, config=None
+    )
+    state = publisher.AttemptState(
+        now, RunProgress(writers=(writer,), clocks={"steps": 3}), now, "succeeded", exit_code=0
+    )
+
+    def issue(origin: str, number: int = 1) -> ServerGrant:
+        return ServerGrant(
+            origin=origin, run=address, run_uid=uid, attempt="ab"[number - 1],
+            attempt_number=number, exp=int(time.time()) + 60,
+        )  # fmt: skip
+
+    def losses(html: str) -> list[float | None]:
+        return list(_training(html).training.series["steps"]["loss"][0].mean)
+
+    def replace_attempt(origin: str) -> None:
+        active = AttemptObservation(
+            producer_seq=1, phase="running", started_at=now, finished_at=None, outcome=None,
+            cause=None, exit_code=None, clocks={}, tally=None,
+            context=context.model_copy(update={"machine": "replacement"}), console=None,
+        )  # fmt: skip
+        assert (
+            _post(origin, issue(origin, 2).sign(secret), None, active.model_dump_json().encode())
+            == 200
+        )
+
+    report_path = "/experiments/lab/report"
+    run_path = f"/runs/{uid}"
+    notice = "Evidence incomplete"
+    with _live_server(postgres, None, secret) as origin:
+        if superseded:
+            replace_attempt(origin)
+        target = ServerGrantTarget(origin=origin, token=issue(origin).sign(secret), context=context)
+        attempt = publisher.AttemptPublisher(
+            publisher.EvidencePublisher(root, lambda: target), lambda: state
+        )
+        with monkeypatch.context() as limit:
+            limit.setattr(publisher, "MAX_FILE_BYTES", 2048)
+            assert attempt._publish(final=True) == (False, None)
+        page, report = _get(origin + run_path), _get(origin + report_path)
+        shown = "running" if superseded else "finished"
+        assert f'<span class="pill">{shown}</span>' in page and notice in page
+        assert f"{shown} · Evidence incomplete" in report
+        observed = [loss for seq, loss in enumerate((7.0, 8.0, 9.0)) if seq != missing]
+        assert losses(report) == observed
+        assert losses(_get(origin + run_path + "?tab=charts")) == observed
+        assert attempt.last
+        heartbeat = attempt.last.model_copy(update={"producer_seq": attempt.sequence + 1,
+                                                   "delivery": None})  # fmt: skip
+        assert _post(origin, target.token, None, heartbeat.model_dump_json().encode()) == (
+            409 if superseded else 200
+        )
+        assert _post(origin, target.token, keys[0], (root / keys[0]).read_bytes()) == 200
+        assert notice in _get(origin + run_path + "?observe=1")
+
+    with _live_server(postgres, None, secret) as origin:
+        assert notice in _get(origin + report_path)
+        if compacted:
+            if not superseded:
+                replace_attempt(origin)
+            key = block_key(1, 0, 2, writer.writer)
+            body = encode(concat(pieces))
+            (root / key).write_bytes(body)
+            for name in keys:
+                (root / name).unlink()
+        else:
+            key = keys[missing]
+            body = (root / key).read_bytes()
+        with psycopg.connect(postgres) as db:
+            query = """SELECT accepted_rev,published_rev,latest_attempt_number,machine,state,last_push_at
+                       FROM runs WHERE uid=%s"""
+            before = db.execute(query, (uid,)).fetchone()
+            assert before
+            assert _post(origin, issue(origin).sign(secret), key, body) == 200
+            after = db.execute(query, (uid,)).fetchone()
+            assert after and after[0] > before[0] and after[1] > before[1]
+            if compacted:
+                assert after[2:] == before[2:] and after[2:5] == (2, "replacement", "running")
+        for route in (run_path, run_path + "?observe=1", report_path):
+            assert notice not in _get(origin + route)
+        output = tmp_path / "offline"
+        assert (
+            main(["report", "--experiment", "lab", "--source", str(source), "--out", str(output)])
+            == 0
+        )
+        expected = losses((output / "lab.html").read_text())
+        assert expected == [7.0, 8.0, 9.0]
+        assert losses(_get(origin + report_path)) == expected
+        assert losses(_get(origin + run_path + "?tab=charts")) == expected
+
+
+def test_oversize_training_block_uses_verified_bucket_bytes_once(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = secrets.token_bytes()
+    uid, address = "evidence", "lab/coin@0"
+    root = tmp_path / "track" / address
+    (root / "metrics").mkdir(parents=True)
+    record = RunRecord(
+        uid=uid, id=address, experiment="lab", kind="training", attempt_number=1,
+        clocks=(Clock(name="steps", kind="step", meaning="Steps"),),
+    )  # fmt: skip
+    (root / "run.json").write_text(record.model_dump_json())
+    writer = RunWriter(writer="0123456789ab", started_ms=0, host="pod", attempt_number=1)
+    (root / f"metrics/{writer.writer}.json").write_text(writer.model_dump_json())
+    rows = Builder(("steps",))
+    rows.add(1, {"steps": 1}, {"loss": 9.0, "notes": "x" * 5000})
+    key = block_key(2, 0, 0, writer.writer)
+    original = rows.columns(writer.writer, 0)
+    body = encode(original)
+    (root / key).write_bytes(body)
+    now = datetime.now(UTC)
+    state = publisher.AttemptState(now, RunProgress(writers=(writer,)), now, "succeeded")
+    context = AttemptContext(
+        machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
+    )
+    bucket, prefix = "training-evidence", f"results/{address}"
+    monkeypatch.setattr(publisher, "MAX_FILE_BYTES", 2048)
+    with mock_aws(), _live_server(postgres, None, secret) as origin:
+        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
+        client.create_bucket(Bucket=bucket)
+        cache = Cache(tmp_path / "cache")
+        storage = S3Storage(bucket, client=client, cache=cache)
+        monkeypatch.setattr(postgres_store, "_open_bucket", lambda bucket: storage)
+        grant = ServerGrant(
+            origin=origin, run=address, run_uid=uid, attempt="a", attempt_number=1,
+            exp=int(time.time()) + 60, storage_root=f"s3://{bucket}/{prefix}",
+        )  # fmt: skip
+        target = ServerGrantTarget(
+            origin=origin,
+            token=grant.sign(secret),
+            context=context,
+            storage_root=grant.storage_root,
+        )
+        attempt = publisher.AttemptPublisher(
+            publisher.EvidencePublisher(root, lambda: target), lambda: state, courier=True
+        )
+        run = f"{origin}/runs/{uid}"
+        assert attempt._publish(final=False) == (True, None)
+        assert "Evidence delivery pending" in _get(run)
+        assert client.requests == 0
+        storage.put(f"{prefix}/{key}", body)
+        attempt.delivered(Publication(keys=(key,), pointers={}, outcome=None))
+        assert attempt._publish(final=True) == (False, None)
+        assert "Evidence delivery" not in _get(run)
+        expected = [9.0]
+        report = _get(origin + "/experiments/lab/report")
+        assert _training(report).training.series["steps"]["loss"][0].mean == expected
+        assert (
+            _training(_get(run + "?tab=charts")).training.series["steps"]["loss"][0].mean
+            == expected
+        )
+        assert _get(run + "?tab=files").count(f"<code>{key}</code>") == 1
+        assert client.requests == 1 and client.read == {f"{prefix}/{key}": len(body)}
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT body FROM run_files WHERE key=%s", (key,)).fetchone() == (
+                None,
+            )
+            assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
+                (key, grant.storage_root)
+            ]
+        # A warm digest at the original root cannot vouch for a replacement locator.
+        stored = ObjectObservation(key=key, modified_at=now, **Content.of(body).model_dump())
+        moved = grant.model_copy(update={"storage_root": f"s3://{bucket}/moved"})
+        storage.put(f"moved/{key}", body + b"extra")
+        assert _receipt(origin, moved.sign(secret), stored) == (409, "server_evidence_conflict")
+        assert cache.held(Content.of(body)) is not None
+        assert client.requests == 2 and client.list_pages == 0
+        later = Builder(("steps",))
+        later.add(2, {"steps": 2}, {"loss": 10.0})
+        covered = encode(concat([original, later.columns(writer.writer, 1)]))
+        covering = block_key(3, 0, 1, writer.writer)
+        assert _post(origin, target.token, covering, covered) == 200
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT key FROM run_objects").fetchall() == []
+        files = _get(run + "?tab=files")
+        assert key not in files and covering in files
+        assert client.requests == 2
+
+
 @pytest.mark.parametrize("empty_object", [False, True])
-def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
+def test_a_finished_evaluation_with_a_refused_seal_shows_incomplete_evidence(
     postgres: str, tmp_path: Path, empty_object: bool
 ) -> None:
     secret = secrets.token_bytes()
@@ -1578,10 +1812,18 @@ def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
         with publish_attempt(session, "a", run, threading.Event(), None):
             pass
         page = _get(f"{origin}/runs/{grant.run_uid}")
-        assert '<span class="pill">delivering</span>' in page and "Scored" in page
-        with psycopg.connect(postgres) as db:
-            row = db.execute("SELECT state FROM runs WHERE address=%s", (run,)).fetchone()
-        assert row is not None and row[0] != "finished"
+        assert '<span class="pill">finished</span>' in page and "Scored" in page
+        assert "Evidence incomplete" in page
+        report = _get(origin + "/experiments/lab/report")
+        assert "finished · Evidence incomplete" in report
+        environment = Environment(name="lab", files="0" * 64).model_dump_json().encode()
+        token = grant.sign(secret)
+        assert _post(origin, token, "environment.json", environment) == 200
+        seal = Block(writer="ab", written_ns=1, matches=())
+        key = f"blocks/{seal.name}/block.json"
+        assert _post_block(origin, token, key, seal.model_dump_json().encode(), {}) == (200, "")
+        assert "Evidence incomplete" not in _get(f"{origin}/runs/{grant.run_uid}")
+        assert "Evidence incomplete" not in _get(origin + "/experiments/lab/report")
 
 
 def test_evaluation_objects_share_one_client_across_run_roots(
@@ -1750,7 +1992,7 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
         )
         for state, shown in (
             ("running", "no end recorded"),
-            ("delivering", "delivery unconfirmed"),
+            ("finished", "finished"),
             ("failed", "failed"),
         ):
             with psycopg.connect(postgres) as db:
@@ -3872,7 +4114,8 @@ def test_a_late_member_stays_readable_after_moving_its_seal_to_another_bucket(
         evidence.superseded = True
         state = publisher.AttemptState(started_at=now, progress=RunProgress())
         pending = evidence.publish([key], state)
-        assert pending.pending and not pending.outcome_blocked
+        assert pending.pending
+        assert [(gap.key, gap.refused) for gap in pending.delivery.missing] == [(key, False)]
         declaration = member + "/run.json"
         environment = member + "/environment.json"
         held = member + "/tournament.json"

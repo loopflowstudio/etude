@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from html import escape
 from math import isfinite
-from typing import Self
+from typing import Literal, Self
 
 from etude.observations import AttemptObservation
 from etude.records import Continuation, Tally
@@ -18,6 +18,7 @@ from etude.spec import Record, Until, number
 from etude.train.read import RunData
 
 _SILENT = timedelta(minutes=10)
+type DeliveryState = Literal["pending", "unconfirmed", "incomplete"]
 
 
 class RunPace(Record):
@@ -28,6 +29,11 @@ class RunPace(Record):
 class RunLink(Record):
     uid: str
     address: str
+
+
+class RunDelivery(RunLink):
+    state: str
+    delivery: DeliveryState
 
 
 class RunDetail(RunLink):
@@ -55,7 +61,8 @@ class RunDetail(RunLink):
     kind: str | None
     files: tuple[str, ...]
     storage_root: str | None
-    # Why the latest attempt's last evaluation block could not be read from storage.
+    delivery: DeliveryState | None
+    # Why the latest attempt's block could not be read from storage.
     block_error: str | None
 
 
@@ -96,13 +103,21 @@ def display_state(
     state: str, received: datetime, last_progress_at: datetime | None, now: datetime
 ) -> str:
     if now - received >= _SILENT:
-        if state == "delivering":
-            return "delivery unconfirmed"
         if state in ("running", "setting_up"):
             return "no end recorded"
     if state == "running" and last_progress_at is not None and now - last_progress_at >= _SILENT:
         return "stalled"
     return state.replace("_", " ")
+
+
+def delivery_message(delivery: DeliveryState | None, *, idle: timedelta | None = None) -> str:
+    if delivery == "incomplete":
+        return "Evidence incomplete"
+    if delivery == "pending" and idle is not None and idle < _SILENT:
+        return "Evidence delivery pending"
+    if delivery in ("pending", "unconfirmed"):
+        return "Evidence delivery unconfirmed"
+    return ""
 
 
 def _format_position(clocks: dict[str, float], preferred: str | None, target: Until | None) -> str:

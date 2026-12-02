@@ -1,7 +1,7 @@
 """Publish attempt observations and sealed evidence from the attempt's host.
 
 Local commands and session workers publish from disk.
-Bucket evaluation blocks and outcomes follow canonical delivery.
+Bucket evaluation blocks, large training blocks and outcomes follow canonical delivery.
 """
 
 from __future__ import annotations
@@ -35,6 +35,8 @@ from etude.observations import (
     AttemptObservation,
     BlockObservation,
     ConsoleObservation,
+    EvidenceDelivery,
+    EvidenceGap,
     ObjectObservation,
     ServerGrantTarget,
     ServerSigner,
@@ -45,6 +47,7 @@ from etude.observations import (
     evidence_prerequisite,
     loopback,
     member_folder,
+    required_evidence,
 )
 from etude.records import Cause, Outcome, RunOutcome, RunProgress, RunRecord, Tally, read_result
 from etude.spec import Until
@@ -65,7 +68,7 @@ class FilesSent:
     """What one publishing pass over a run's files left undone."""
 
     pending: bool  # A retry may still deliver a file, so keep retrying soon.
-    outcome_blocked: bool  # A refused eval block withheld outcome.json; retries cannot help.
+    delivery: EvidenceDelivery
     failure: str | None
 
 
@@ -92,9 +95,8 @@ class EvidencePublisher:
         self.superseded = False
         # A file's version, or a block's index and objects; a block version is final.
         self._sent: dict[str, tuple[_Version, ...]] = {}
-        # Retrying versions the server has refused would hold back the run's outcome.
+        # A refused version can only be retried after a rewrite.
         self._refused: dict[str, tuple[_Version, ...]] = {}
-        self._missing_root = False
         self._failed = False
 
     @property
@@ -106,7 +108,13 @@ class EvidencePublisher:
             print("Etude Server: " + failure, file=sys.stderr, flush=True)
         self._failed = failure is not None
 
-    def _send(self, key: str, root_outcome: bytes | None, state: AttemptState) -> None:
+    def _send(
+        self,
+        key: str,
+        root_outcome: bytes | None,
+        state: AttemptState,
+        canonical: frozenset[str] | None,
+    ) -> None:
         remaining()
         if key.endswith("/block.json"):
             return self._send_block(key)
@@ -118,7 +126,7 @@ class EvidencePublisher:
             if self._refused.get(key) == (version,):
                 raise _Refused("refused earlier")
             try:
-                if not self._send_open(key, stream, info, root_outcome, state):
+                if not self._send_open(key, stream, info, root_outcome, state, canonical):
                     return
             except _Refused as error:
                 self._refuse(key, (version,), error)
@@ -132,15 +140,6 @@ class EvidencePublisher:
         """
         if key in self._sent:
             return  # An acknowledged block is immutable.
-        if self.target.storage_root is None:
-            if not self._missing_root:
-                print(
-                    "Etude Server: no storage root for evaluation blocks",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                self._missing_root = True
-            return
         folder = key.rsplit("/", 1)[0]
         sealed = "blocks/" + folder.rpartition("blocks/")[2]
         names = sorted(
@@ -156,32 +155,21 @@ class EvidencePublisher:
             if self._refused.get(key) == version:
                 raise _Refused("refused earlier")
             try:
+                if self.target.storage_root is None:
+                    raise _Refused("no storage root for evaluation blocks")
                 index, *objects = opened
                 body = index[1].read(MAX_FILE_BYTES + 1)
                 if len(body) > MAX_FILE_BYTES:
                     raise _Refused("evaluation block index exceeds Etude Server limit")
-                sent = []
-                for (object_key, stream), stat in zip(objects, stats[1:], strict=True):
-                    if not stat.st_size:
-                        raise _Refused("empty evaluation object")
-                    digest = sha256()
-                    while piece := stream.read(1024 * 1024):
-                        remaining()
-                        digest.update(piece)
-                    sent.append(
-                        ObjectObservation(
-                            key=object_key,
-                            sha256=digest.hexdigest(),
-                            size_bytes=stat.st_size,
-                            modified_at=datetime.fromtimestamp(stat.st_mtime, UTC),
-                        )
-                    )
                 block = BlockObservation(
                     key=key,
                     sha256=sha256(body).hexdigest(),
                     modified_at=datetime.fromtimestamp(stats[0].st_mtime, UTC),
                     body=body.decode(errors="replace"),
-                    objects=tuple(sent),
+                    objects=tuple(
+                        _locate(object_key, stream, stat)
+                        for (object_key, stream), stat in zip(objects, stats[1:], strict=True)
+                    ),
                     requires_tournament="tournament.json"
                     in _names((self.root / folder).parents[1]),
                 )
@@ -207,11 +195,23 @@ class EvidencePublisher:
         info: os.stat_result,
         root_outcome: bytes | None,
         state: AttemptState,
+        canonical: frozenset[str] | None,
     ) -> bool:
         """Post the open file; False when this version is not the attempt's to send."""
         body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
         if info.st_size > MAX_FILE_BYTES or len(body) > MAX_FILE_BYTES:
-            raise _Refused("training evidence exceeds Etude Server limit")
+            root = self.target.storage_root
+            if parse(key) is None or root is None:
+                raise _Refused("evidence exceeds Etude Server inline limit")
+            if canonical is not None and key not in canonical:
+                raise _InTransit("waiting for canonical metric block")
+            stream.seek(0)
+            self.post(
+                "/api/observations/block",
+                _locate(key, stream, info).model_dump_json().encode(),
+                {"Content-Type": "application/json"},
+            )
+            return True
         modified = datetime.fromtimestamp(info.st_mtime, UTC)
         if key == "outcome.json":
             if root_outcome is not None and body != root_outcome:
@@ -264,6 +264,8 @@ class EvidencePublisher:
                         "server_block_receipt_changed",
                     ):
                         raise _InTransit(code)
+                    if response.status == 503 and code == "server_block_storage_unavailable":
+                        raise _InTransit(code)
                     if response.status == 409 and code == "superseded_attempt":
                         self.superseded = True
                         return
@@ -283,38 +285,43 @@ class EvidencePublisher:
         stopping: Callable[[], bool] | None = None,
         *,
         root_outcome: bytes | None = None,
+        canonical: frozenset[str] | None = None,
     ) -> FilesSent:
-        """Send each file once.
-
-        A refused evaluation block withholds this pass's outcome but is not retried:
-        its version is remembered, so the run never closes without its scores.
-        """
+        """Send selected files and keep retryable and refused seals visible."""
         pending = False
-        blocked_outcome = False
+        selected = False
+        missing: dict[str, EvidenceGap] = {}
         failure = None
         for key in keys:
             if self.superseded and not self._historical(key):
                 continue
             if stopping is not None and stopping():
                 break
-            if (pending or blocked_outcome or failure) and key.rpartition("/")[2] == "outcome.json":
-                continue  # Do not close a run before the evidence this pass selected.
-            is_block = key.endswith("/block.json")
+            required = required_evidence(key)
             try:
-                self._send(key, root_outcome, state)
-            except FileNotFoundError:
-                pending |= is_block  # An eval outcome cannot overtake a missing seal.
-                continue  # A training file may have folded into a wider block.
-            except _InTransit:
-                pending = True
+                self._send(key, root_outcome, state, canonical)
+            except (FileNotFoundError, _InTransit) as error:
+                # A metric file may have folded into a wider block since selection.
+                if required:
+                    missing[key] = EvidenceGap(key=key)
+                pending |= required or isinstance(error, _InTransit)
             except _Refused:
-                blocked_outcome |= is_block
+                if required:
+                    missing[key] = EvidenceGap(key=key, refused=True)
             except ValueError as error:
-                # One refused record must not starve later sealed blocks.
+                if required:
+                    missing[key] = EvidenceGap(key=key, refused=True)
                 failure = explain(error)
             except (OSError, HTTPException) as error:
-                return FilesSent(pending, blocked_outcome, explain(error))
-        return FilesSent(pending, blocked_outcome, failure)
+                if required:
+                    missing[key] = EvidenceGap(key=key)
+                failure = explain(error)
+                break
+        else:
+            selected = True
+        return FilesSent(
+            pending, EvidenceDelivery(selected=selected, missing=tuple(missing.values())), failure
+        )
 
     def _historical(self, key: str) -> bool:
         return immutable(key) or evidence_prerequisite(evidence_member(key)[1])
@@ -326,16 +333,33 @@ def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -
     indexes: list[str] = []
     outcomes: list[str] = []
     for key in delivered:
-        member, _, name = key.rpartition("/blocks/")
-        if member in scopes and name.endswith("/block.json"):
-            if evaluation_file("blocks/" + name if member else key):
-                indexes.append(key)
+        if (
+            key.endswith("/block.json")
+            and required_evidence(key)
+            and evidence_member(key)[0] in scopes
+        ):
+            indexes.append(key)
         member, _, name = key.rpartition("/")
         if member in scopes and name == "outcome.json":
             outcomes.append(key)
-    # The root outcome closes the evaluation only after all selected evidence.
+    # Send member outcomes first so the report can show their individual states.
     outcomes.sort(key=lambda key: key == "outcome.json")
     return indexes + outcomes
+
+
+def _locate(key: str, stream: BinaryIO, stat: os.stat_result) -> ObjectObservation:
+    if not stat.st_size:
+        raise _Refused("empty sealed object")
+    digest = sha256()
+    while piece := stream.read(1024 * 1024):
+        remaining()
+        digest.update(piece)
+    return ObjectObservation(
+        key=key,
+        sha256=digest.hexdigest(),
+        size_bytes=stat.st_size,
+        modified_at=datetime.fromtimestamp(stat.st_mtime, UTC),
+    )
 
 
 def _names(directory: Path) -> list[str]:
@@ -423,8 +447,8 @@ class AttemptPublisher:
                 yield index
         yield "outcome.json"
 
-    def _observe(self, state: AttemptState, *, awaiting_delivery: bool = False) -> None:
-        if self.evidence.superseded:
+    def _observe(self, state: AttemptState, *, delivery: EvidenceDelivery | None = None) -> None:
+        if self.evidence.superseded and (delivery is None or not delivery.missing):
             return
         now = time.monotonic()
         progress = state.progress
@@ -451,7 +475,7 @@ class AttemptPublisher:
             progress_idle_seconds=0 if self._progress_at is not None else None,
             context=self.evidence.target.context,
             console=state.console,
-            awaiting_delivery=awaiting_delivery,
+            delivery=delivery,
         )
         # The advancing idle duration alone does not trigger a push.
         if observation == self.last and now < self.heartbeat:
@@ -540,14 +564,14 @@ class AttemptPublisher:
     def _publish(self, final: bool) -> tuple[bool, str | None]:
         state = self.read_state()
         succeeded = state.outcome == "succeeded"
-        awaiting_delivery = succeeded and self.courier and not final
         failure = None
-        if not succeeded or awaiting_delivery:
+        if not succeeded or self.last is None or self.last.phase != "done":
             try:
-                self._observe(state, awaiting_delivery=awaiting_delivery)
-            except ValueError as error:
+                self._observe(state)
+            except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
-        delivery = self._delivery
+        canonical = self._delivery
+        delivery = canonical
         if not final and delivery is self._acknowledged:
             delivery = None
         sent = self.evidence.publish(
@@ -555,18 +579,19 @@ class AttemptPublisher:
             state,
             self._stopping,
             root_outcome=None if delivery is None else delivery.outcome,
+            canonical=(frozenset(canonical.keys) if canonical else frozenset())
+            if self.courier
+            else None,
         )
         if delivery is not None and not (sent.pending or sent.failure or self._stopping()):
             self._acknowledged = delivery
         failure = sent.failure or failure
-        if (
-            succeeded
-            and not awaiting_delivery
-            and not (sent.pending or failure or self._stopping())
-        ):
-            # Without its outcome the server must not read the run as finished; the
-            # observation still closes the console.
-            self._observe(state, awaiting_delivery=sent.outcome_blocked)
+        if succeeded and not self._stopping():
+            selected = sent.delivery.selected and (
+                not self.courier or final and canonical is not None
+            )
+            confirmation = sent.delivery.model_copy(update={"selected": selected})
+            self._observe(state, delivery=confirmation)
         return sent.pending, failure
 
 

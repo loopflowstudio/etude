@@ -15,7 +15,7 @@ from etude.identity import SAFE_NAME, run_address
 from etude.observations import ConsoleObservation, run_path
 from etude.page import read_asset, render_overview, render_run
 from etude.server.markup import table
-from etude.server.projection import RunDetail, RunLink, RunRow, display_state
+from etude.server.projection import RunDetail, RunLink, RunRow, delivery_message, display_state
 from etude.server.reports import ReportSummary
 from etude.server.store import Snapshot
 from etude.spec import number
@@ -51,8 +51,9 @@ class Pages:
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
+        delivery = _delivery_message(chart, now)
         details = json.dumps(
-            (chart.error, chart.block_error, chart.parent.uid if chart.parent else None)
+            (chart.error, chart.block_error, chart.parent.uid if chart.parent else None, delivery)
         )
         token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
         if tab == "files":
@@ -62,11 +63,14 @@ class Pages:
         notice = _observation(
             "run",
             token,
-            message
-            + (
-                f" · {state}"
-                if state in ("stalled", "no end recorded", "delivering", "delivery unconfirmed")
-                else ""
+            " · ".join(
+                item
+                for item in (
+                    message,
+                    state if state in ("stalled", "no end recorded") else "",
+                    delivery,
+                )
+                if item
             ),
         )
         if observe:
@@ -77,28 +81,30 @@ class Pages:
             _breadcrumbs(chart.experiment, run=chart)
             + f'<header class="head"><h1>{title}</h1></header>'
             + f"<p>{_run_summary(chart, state)}</p>"
+            + _delivery_notice(delivery)
         )
         if evaluation:
             heading += _evaluation_storage(chart, state)
             if chart.storage_root is not None:
                 heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
-            section = _attempt_panel(chart, "files" if tab == "files" else "console", state)
+            section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
+        heading += _block_error(chart, state)
         heading += _run_tabs(tab) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
                 address,
                 chart.payload,
                 heading,
-                _overview_facts(chart, state) + _attempt_panel(chart, tab, state)
+                _overview_facts(chart, state) + _attempt_panel(chart, tab)
                 if tab == "overview"
                 else "",
                 _WAITING_FOR_METRICS,
             )
-        return _document(address, heading + _attempt_panel(chart, tab, state))
+        return _document(address, heading + _attempt_panel(chart, tab))
 
     def experiments(self) -> str:
         rows = self.snapshot.rows(None)
@@ -194,9 +200,12 @@ class Pages:
                         else _WAITING_FOR_METRICS
                     )
                 else:
-                    section = _attempt_panel(found, tab, state)
+                    section = _attempt_panel(found, tab)
                 if evaluation:
                     section += _evaluation_storage(found, state)
+                else:
+                    section += _block_error(found, state)
+                section += _delivery_notice(_delivery_message(found, now))
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
                 detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
@@ -562,14 +571,23 @@ def _block_error(chart: RunDetail, state: str) -> str:
     if chart.block_error:
         retry = (
             " The worker will send it again."
-            if state in ("running", "setting up", "stalled", "delivering")
+            if state in ("running", "setting up", "stalled")
             else ""
         )
+        kind = "an evaluation" if chart.kind == "evaluation" else "a training"
         return (
-            '<p role="status">The server could not read an evaluation block from storage.'
+            f'<p role="status">The server could not read {kind} block from storage.'
             f"{retry} {escape(chart.block_error)}</p>"
         )
     return ""
+
+
+def _delivery_message(chart: RunDetail, now: datetime) -> str:
+    return delivery_message(chart.delivery, idle=now - chart.received)
+
+
+def _delivery_notice(message: str) -> str:
+    return f'<p role="status">{message}.</p>' if message else ""
 
 
 def _evaluation_storage(chart: RunDetail, state: str) -> str:
@@ -582,12 +600,11 @@ def _evaluation_storage(chart: RunDetail, state: str) -> str:
     return _block_error(chart, state)
 
 
-def _attempt_panel(chart: RunDetail, tab: str, state: str) -> str:
+def _attempt_panel(chart: RunDetail, tab: str) -> str:
     attempt = chart.attempt
     if tab == "files":
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
-        notice = _block_error(chart, state) if chart.kind != "evaluation" else ""
-        return f'<section class="sec"><h2>Files</h2><p>Evidence received by the server. Checkpoint weights and job outputs remain in canonical storage.</p>{notice}<ul class="file-keys">{files}</ul></section>'
+        return f'<section class="sec"><h2>Files</h2><p>Evidence received by the server. Checkpoint weights and job outputs remain in canonical storage.</p><ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
     checkpoints = f'<section class="sec"><h2>Checkpoints</h2>{marks}</section>'
     if tab == "checkpoints":
