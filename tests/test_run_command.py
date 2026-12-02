@@ -1159,7 +1159,6 @@ def _save_bucket() -> None:
         ("launch",),
         ("queue",),
         ("report",),
-        ("view",),
         ("eval",),
     ],
 )

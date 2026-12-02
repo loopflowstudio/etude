@@ -27,7 +27,7 @@ EVAL_READERS = tuple(
 @pytest.mark.parametrize(
     ("command", "count", "forbidden"),
     [
-        (["view", "--help"], 8, ("numpy", "pydantic")),
+        (["server", "--help"], 8, ("numpy", "pydantic", "psycopg", "alembic")),
         (["report", "--help"], 8, ("numpy", "pydantic")),
         (["run", "--help"], 8, ("numpy", "pydantic")),
         # No eval run and no eval_jobs(state), so nothing that reads or plays evaluations
@@ -35,8 +35,8 @@ EVAL_READERS = tuple(
         # recognises experiment files as `etude launch` does (`etude.experiment_file`).
         (
             ["report", "{directory}/pilot.py", "--source", "{directory}"],
-            37,  # shared experiment reader, declaration diagnostics and config formatting
-            ("boto3", "duckdb", *EVAL_READERS, "etude.jobs", "etude.train.tracking"),
+            39,  # shared experiment reader, declaration diagnostics and packaged page assets
+            ("boto3", "duckdb", "psycopg", *EVAL_READERS, "etude.jobs", "etude.train.tracking"),
         ),
         (
             ["sync", "--directory", "{directory}"],

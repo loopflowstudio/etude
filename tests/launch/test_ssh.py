@@ -1219,7 +1219,7 @@ def test_install_enospc_leaves_no_ended_and_empty_ended_settles(
             "    if fd in _ended_fds:\n"
             "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
             "    return _orig_write(fd, data)\n"
-            "def install(code):\n"
+            "def install(code: bytes, *, controller: bool = False) -> None:\n"
             "    os.open = _fail_open\n"
             "    os.write = _fail_write\n"
             "    raise OSError(errno.ENOSPC, 'No space left on device')\n",
