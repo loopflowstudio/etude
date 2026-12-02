@@ -236,14 +236,16 @@ def _schema(db: sqlite3.Connection) -> tuple[dict[str, frozenset[tuple[object, .
     return columns, indexes
 
 
-_ADDITIVE = re.compile(r"^(CREATE TABLE|CREATE INDEX|ALTER TABLE \w+ ADD COLUMN)\b", re.IGNORECASE)
+_ADDITIVE = re.compile(
+    r"^(CREATE TABLE|CREATE INDEX|ALTER TABLE \w+ ADD COLUMN|UPDATE)\b", re.IGNORECASE
+)
 
 
 def additive(migration: Migration, before: Sequence[Migration]) -> bool:
     """Whether a file holding `before` stays readable by their etude once this is applied.
 
-    Proven, never declared: every statement only creates a table or index or adds a
-    column, nothing that existed changes, and every new column can be left out.
+    Existing schema and values survive. New columns can be left out by older
+    writers, even when a migration populates them on existing rows.
     """
     if migration.breaks is not None:
         return False
@@ -260,8 +262,42 @@ def additive(migration: Migration, before: Sequence[Migration]) -> bool:
             for statement in _statements(predecessor):
                 db.execute(statement)
         old_columns, old_indexes = _schema(db)
+        existing = {
+            (table, column[0]) for table, columns in old_columns.items() for column in columns
+        }
+
+        def backfill(
+            action: int,
+            table: str | None,
+            column: str | None,
+            schema: str | None,
+            trigger: str | None,
+        ) -> int:
+            if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+                return sqlite3.SQLITE_OK
+            if (
+                action == sqlite3.SQLITE_UPDATE
+                and schema == "main"
+                and trigger is None
+                and (table, column) in added
+            ):
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+
         for statement in _statements(migration):
-            db.execute(statement)
+            if not _code(statement).upper().startswith("UPDATE "):
+                db.execute(statement)
+                continue
+            expanded, _ = _schema(db)
+            added = {(table, column[0]) for table, items in expanded.items() for column in items}
+            added -= existing
+            db.set_authorizer(backfill)
+            try:
+                db.execute(statement)
+            except sqlite3.DatabaseError:
+                return False
+            finally:
+                db.set_authorizer(None)
         new_columns, new_indexes = _schema(db)
         for table, columns in old_columns.items():
             if not columns <= new_columns.get(table, frozenset()):
@@ -1123,11 +1159,12 @@ class Database:
                     )
                     continue
                 self._write(
-                    """INSERT INTO runs(id, job, spec, seed, pool, rent,
+                    """INSERT INTO runs(id, uid, job, spec, seed, pool, rent,
                        created_at, autorun, queued, params, source, smoke)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         run.id,
+                        run.uid,
                         run.job,
                         run.launch.spec.model_dump_json(),
                         run.seed,
@@ -1791,7 +1828,7 @@ def _export(db: sqlite3.Connection, migration: Migration, path: Path) -> Path:
 def _contracts(migration: Migration) -> bool:
     if migration.name == "baseline":
         return False  # The shipped baseline seeds only empty settings.
-    return any(
+    may_contract = any(
         re.match(
             r"(?:DROP\s+(?:TABLE|VIEW)|ALTER\s+TABLE\s+.+\s+(?:DROP\s+COLUMN|RENAME)|UPDATE|DELETE|REPLACE|INSERT)\b",
             _code(statement),
@@ -1799,6 +1836,10 @@ def _contracts(migration: Migration) -> bool:
         )
         for statement in _statements(migration)
     )
+    if not may_contract:
+        return False
+    catalog = migrations()
+    return not additive(migration, catalog[: catalog.index(migration)])
 
 
 def _apply(db: sqlite3.Connection, path: Path, exports: list[Path]) -> tuple[str, ...]:

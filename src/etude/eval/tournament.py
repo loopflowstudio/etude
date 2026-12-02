@@ -244,6 +244,7 @@ def _open_evaluation(
             server,
             address,
             declared.base.resolve() / declared.root.relative_to(declared.base),
+            run_uid=declared.record.uid,
             storage_root=bucket,
             stops=(Stopped, Terminated),
         )

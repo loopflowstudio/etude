@@ -10,6 +10,7 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE runs (
             address text PRIMARY KEY,
+            uid text,
             experiment text NOT NULL,
             kind text,
             job text,

@@ -38,6 +38,7 @@ from etude.launch.records import Pool
 from etude.launch.remote_controller import _hand_over
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Finished
+from etude.spec import Job
 from tests.launch.fake import bench
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -244,6 +245,44 @@ def test_additive_upgrade_preserves_open_writer_and_backup(
         assert backup.execute("SELECT count(*) FROM migrations").fetchone()[0] == len(known)
 
 
+def test_upgrade_gives_existing_runs_distinct_identities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = migrations()
+    path = launcher_file(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            database, "migrations", lambda: tuple(m for m in catalog if m.name != "run_identity")
+        )
+        upgrade(tmp_path, development=True)
+    spec = Job(command="train", max_hours=1)
+    created = datetime.now(UTC).isoformat()
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.executemany(
+            "INSERT INTO runs(id, job, spec, pool, created_at) VALUES (?,?,?,?,?)",
+            [(name, "train", spec.model_dump_json(), "local", created) for name in ("a", "b")],
+        )
+    monkeypatch.setattr(database, "_merged", lambda: {m.name: m.sha256 for m in catalog})
+    result = upgrade(tmp_path)
+    assert result.applied == ("run_identity",) and result.exports == ()
+    store = open_home(tmp_path)
+    try:
+        one, two = (store.run(name) for name in ("a", "b"))
+        assert one.uid and two.uid and one.uid != two.uid
+        assert one.launch.spec == two.launch.spec == spec
+        with closing(sqlite3.connect(path)) as writer, writer:
+            # An older controller may still insert a row without knowing about the UID.
+            writer.execute(
+                "INSERT INTO runs(id, job, spec, pool, created_at) VALUES (?,?,?,?,?)",
+                ("legacy", "train", spec.model_dump_json(), "local", created),
+            )
+        assert store.run("legacy").uid is None
+        assert upgrade(tmp_path).applied == ()
+        assert store.run("a").uid == one.uid
+    finally:
+        store.close()
+
+
 def test_breaking_upgrade_fences_stale_writer_and_refuses_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -321,6 +360,11 @@ def test_previous_release_worker_journal_decodes() -> None:
         ("CREATE INDEX extra ON runs(id);", True),
         ("CREATE UNIQUE INDEX extra ON runs(job);", False),
         ("UPDATE runs SET queued=0;", False),
+        (
+            "ALTER TABLE runs ADD COLUMN note TEXT; UPDATE runs SET note=lower(hex(randomblob(16)));",
+            True,
+        ),
+        ("ALTER TABLE runs ADD COLUMN note TEXT; UPDATE runs SET note='new',queued=0;", False),
     ],
 )
 def test_reader_floor_classification(sql: str, expected: bool) -> None:

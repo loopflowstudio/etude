@@ -2575,6 +2575,7 @@ class Scheduler:
             repo=spec.repo,
             commit=None if spec.repo is None else spec.revision,
             run=run.id,
+            run_uid=run.uid,
             resumes=holder is not None,
             here=holder is not None and holder.machine == attempt.machine,
             job=run.job,
@@ -2585,10 +2586,10 @@ class Scheduler:
         )
         if not self._relay(attempt, work):
             return None
-        return work, self._server_grant(attempt, session, spec)
+        return work, self._server_grant(attempt, session, run)
 
     def _server_grant(
-        self, attempt: RunAttempt, session: Session, spec: Job
+        self, attempt: RunAttempt, session: Session, run: RunRecord
     ) -> ServerGrantTarget | None:
         try:
             signer = ServerSigner.configured()
@@ -2599,6 +2600,7 @@ class Scheduler:
             return None
         if signer is None:
             return None
+        spec = run.launch.spec
         delivery = self._store.supply(session.supply).delivery_seconds
         rental = self._store.rental_for(session)
         expires = (
@@ -2628,6 +2630,7 @@ class Scheduler:
             root = (directory.resolve() / attempt.run).as_uri()
         return signer.issue(
             run=attempt.run,
+            run_uid=run.uid,
             attempt=attempt.id,
             expires=int(expires.timestamp()),
             storage_root=root,
@@ -3131,6 +3134,7 @@ class Scheduler:
             )
         return RunRecord(
             id=run.id,
+            uid=uuid4().hex,
             experiment=job.experiment or "",
             submission=RunSubmission(
                 source=run.source,

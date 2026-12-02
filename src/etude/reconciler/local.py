@@ -14,8 +14,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stdout
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -287,7 +287,6 @@ def _prepare(
     if resume and prior is None:
         if not (start_if_missing or script):
             raise EtudeError("run_not_found", 404, detail=address)
-        resume = False
     settings: BaseModel | None = None
     text: str | None
     if recipe is not None:
@@ -492,23 +491,27 @@ def _train_each(
 
 def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
-    assert attempt.recipe is not None and attempt.settings is not None
+    recipe, settings = attempt.recipe, attempt.settings
+    assert recipe is not None and settings is not None
     signer = ServerSigner.configured()
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
-    publishing = (
-        publish_local(
+    publishing: AbstractContextManager[Path | None] = nullcontext()
+    if signer is not None:
+        uid = RunFiles(root).reserve_uid(
+            attempt.address, resume=attempt.values["ETUDE_RESUME"] == "1"
+        )
+        attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
+        publishing = publish_local(
             signer,
             attempt.address,
             base.resolve() / root.relative_to(base),
+            run_uid=uid,
             until=attempt.until,
             source=attempt.values.get("ETUDE_COMMIT"),
-            config=attempt.settings.model_dump_json(),
+            config=settings.model_dump_json(),
             stops=(Stopped,),
         )
-        if signer
-        else nullcontext()
-    )
     if not json_output:
         print(attempt.address, flush=True)
     print_server(
@@ -522,7 +525,7 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
         with publishing as outputs, _training_attempt(attempt, outputs):
             try:
                 with redirect_stdout(sys.stderr) if json_output else nullcontext():
-                    attempt.recipe(attempt.settings)
+                    recipe(settings)
             except Stopped:
                 raise
             except Exception as error:  # noqa: BLE001 - the recipe is authored code

@@ -17,6 +17,7 @@ import time
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
@@ -133,6 +134,9 @@ class Run:
         )
 
 
+_RUN_UID = ".run-uid"
+
+
 class RunFiles:
     """One run's local directory, and the markers of what each destination holds."""
 
@@ -144,6 +148,56 @@ class RunFiles:
     def run_file(self) -> RunRecord | None:
         path = self.root / "run.json"
         return RunRecord.model_validate_json(path.read_bytes()) if path.is_file() else None
+
+    @contextmanager
+    def _lock_declaration(self) -> Iterator[None]:
+        descriptor = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def identify(self, uid: str | None = None) -> RunRecord:
+        """Give a legacy declaration a UID, retaining any concurrent clock additions."""
+        with self._lock_declaration():
+            prior = self.run_file()
+            if prior is None:
+                raise ValueError("run declaration is missing")
+            return self._identify(prior, uid)
+
+    def _identify(self, prior: RunRecord, uid: str | None) -> RunRecord:
+        if prior.uid is not None:
+            return prior
+        identified = prior.model_copy(update={"uid": uid or secrets.token_hex(16)})
+        DirectoryStorage(self.root).put("run.json", identified.model_dump_json().encode())
+        return identified
+
+    def _reserved_uid(self) -> str | None:
+        try:
+            return (self.root / _RUN_UID).read_text()
+        except FileNotFoundError:
+            return None
+
+    def reserve_uid(self, address: str, *, resume: bool) -> str:
+        """Keep a local publisher's identity until its recipe declares the run."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._lock_declaration():
+            prior = self.run_file()
+            if prior is not None:
+                if not resume:
+                    raise run_name_taken(address)
+                uid = self._identify(prior, None).uid
+                assert uid is not None
+                (self.root / _RUN_UID).unlink(missing_ok=True)
+                return uid
+            if (uid := self._reserved_uid()) is not None:
+                if not resume:
+                    raise run_name_taken(address)
+                return uid
+            uid = secrets.token_hex(16)
+            DirectoryStorage(self.root).put(_RUN_UID, uid.encode())
+            return uid
 
     def _marker(self, destination: str, key: str) -> Path:
         return self.root / ".shipped" / destination / (key.replace("/", "__") + ".sent")
@@ -412,6 +466,12 @@ def declare(
     text = (
         config if isinstance(config, str) or config is None else json.dumps(config, sort_keys=True)
     )
+    out = handed.get("ETUDE_OUT")
+    assigned_root = out is not None and Path(out).parent.absolute() == root.absolute()
+    uid = handed.get("ETUDE_RUN_UID") if assigned_root else None
+    # A job running under an older controller has no assigned UID. That
+    # controller's database will issue the identity when it upgrades.
+    legacy = assigned_root and bool(handed.get("ETUDE_ATTEMPT")) and uid is None
     raw_parents = handed.get("ETUDE_PARENTS")
     parents: dict[str, str] = {}
     if raw_parents:
@@ -424,6 +484,8 @@ def declare(
         ):
             raise EtudeError("invalid_run_parents", 422)
         parents = parsed
+    files = RunFiles(root)
+    prior = files.run_file()
     declaration = RunRecord(
         id=run_address(address, experiment),
         experiment=experiment,
@@ -439,7 +501,6 @@ def declare(
         start=handed.get("ETUDE_START"),
         parents=parents,
     )
-    prior = RunFiles(root).run_file()
     if prior is not None:
         if prior.experiment != experiment:
             # Runs are kept by name alone, so a name belongs to one experiment.
@@ -453,9 +514,25 @@ def declare(
         if prior.members != members:
             raise EtudeError("eval_group_members_conflict", 409)
         validate_resume(prior, config=text, seed=seed)
+        if prior.uid is None and not legacy:
+            prior = files.identify(uid)
+        if uid is not None and prior.uid != uid:
+            raise run_name_taken(address)
         return Declared(base, root, prior)
     root.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream:
+    with (
+        files._lock_declaration(),
+        NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream,
+    ):
+        reserved = files._reserved_uid()
+        if reserved is not None:
+            if uid is None and assigned_root and resume and not legacy:
+                uid = reserved
+            if uid != reserved:
+                raise run_name_taken(address)
+        declaration = declaration.model_copy(
+            update={"uid": None if legacy else uid or secrets.token_hex(16)}
+        )
         stream.write(declaration.model_dump_json())
         stream.flush()
         os.fsync(stream.fileno())
@@ -463,6 +540,8 @@ def declare(
             os.link(stream.name, root / "run.json")
         except FileExistsError:
             raise EtudeError("run_name_taken", detail=name) from None
+        if reserved is not None:
+            (root / _RUN_UID).unlink()
     return Declared(base, root, declaration)
 
 
@@ -476,9 +555,7 @@ def run_name_taken(address: str) -> EtudeError:
 
 def declare_clock(files: RunFiles, clock: Clock) -> RunRecord:
     """Add an axis atomically across the run's contexts, retaining existing labels."""
-    descriptor = os.open(files.root, os.O_RDONLY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    with files._lock_declaration():
         prior = files.run_file()
         if prior is None:
             raise ValueError("run declaration is missing")
@@ -493,8 +570,6 @@ def declare_clock(files: RunFiles, clock: Clock) -> RunRecord:
         with files.lock:
             DirectoryStorage(files.root).put("run.json", updated.model_dump_json().encode())
         return updated
-    finally:
-        os.close(descriptor)
 
 
 def validate_resume(prior: RunRecord, *, config: str | None, seed: int | None) -> None:

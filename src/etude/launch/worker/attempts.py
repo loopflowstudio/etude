@@ -192,6 +192,7 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
     for name, value in (
         ("ETUDE_RUN", work.run.rsplit("/", 1)[-1]),
         ("ETUDE_RUN_ADDRESS", work.run),
+        ("ETUDE_RUN_UID", work.run_uid),
         ("ETUDE_JOB", work.job),
         ("ETUDE_JOB_NAME", work.job_name),
         ("ETUDE_EXPERIMENT", work.experiment),
@@ -710,7 +711,7 @@ def open_evidence(session: Path, attempt: str, run: str) -> EvidencePublisher | 
     except (OSError, RuntimeError) as error:
         print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
         return None
-    return EvidencePublisher(track / run, lambda: target)
+    return EvidencePublisher(run, track / run, lambda: target)
 
 
 def start_publisher(

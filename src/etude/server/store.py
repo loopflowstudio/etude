@@ -321,24 +321,32 @@ class _LockedRun:
     kind: str | None
 
 
+def _check_run_uid(uid: str | None, grant: ServerGrant) -> None:
+    if uid is not None and grant.run_uid is not None and uid != grant.run_uid:
+        raise EtudeError("run_address_taken", 409)
+
+
 def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
     """Register first accepted contact and serialize all evidence for one address."""
     db.execute(
-        """INSERT INTO runs(address,experiment) VALUES (%s,%s) ON CONFLICT DO NOTHING""",
-        (grant.run, grant.experiment),
+        """INSERT INTO runs(address,experiment,uid) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (grant.run, grant.experiment, grant.run_uid),
     )
     row = db.execute(
-        """SELECT latest_attempt_number,kind FROM runs WHERE address=%s FOR UPDATE""",
+        """SELECT latest_attempt_number,kind,uid FROM runs WHERE address=%s FOR UPDATE""",
         (grant.run,),
     ).fetchone()
     assert row is not None
-    latest, kind = row
+    latest, kind, uid = row
+    _check_run_uid(uid, grant)
     # Read after taking the lock so a concurrent first push has already registered.
     known = db.execute(
         "SELECT number FROM attempts WHERE address=%s AND attempt_id=%s",
         (grant.run, grant.attempt),
     ).fetchone()
     if known is not None:
+        if uid is None and grant.run_uid is not None:
+            db.execute("UPDATE runs SET uid=%s WHERE address=%s", (grant.run_uid, grant.run))
         return _LockedRun(known[0], known[0] == latest, kind)
     number = latest + 1
     db.execute(
@@ -348,8 +356,8 @@ def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
     db.execute(
         """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
            last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
-           block_error=NULL WHERE address=%s""",
-        (number, grant.storage_root, grant.run),
+           block_error=NULL,uid=coalesce(uid,%s) WHERE address=%s""",
+        (number, grant.storage_root, grant.run_uid, grant.run),
     )
     return _LockedRun(number, True, kind)
 
@@ -405,6 +413,8 @@ class _RunFile:
                 or (member and (record.members is not None or record.kind != "evaluation"))
             ):
                 raise EtudeError("run_address_mismatch", 422)
+            if not member and record.uid and grant.run_uid and record.uid != grant.run_uid:
+                raise EtudeError("server_run_uid_mismatch", 422)
         elif name.startswith("checkpoints/"):
             CheckpointRecord.model_validate_json(body)
         elif name == "outcome.json":
@@ -586,17 +596,21 @@ class ServerStore:
                 storage, object_key = _RunObject(root, o.key, o).location()
                 if not probe_artifact(storage, object_key):
                     raise FileNotFoundError(o.key)
-            except FileNotFoundError:
-                raise EtudeError("server_block_objects_undelivered", 409) from None
             except Exception as error:
-                reason = " ".join(explain(error).splitlines())
-                print(
-                    f"Etude Server: evaluation storage probe failed: {reason}",
-                    file=sys.stderr,
-                    flush=True,
+                reason = (
+                    None
+                    if isinstance(error, FileNotFoundError)
+                    else " ".join(explain(error).splitlines())
                 )
-                # Shown until the current attempt verifies storage or a newer attempt starts.
                 with self.pool.connection() as db:
+                    row = db.execute(
+                        "SELECT uid FROM runs WHERE address=%s FOR UPDATE", (grant.run,)
+                    ).fetchone()
+                    if row is not None:
+                        _check_run_uid(row[0], grant)
+                    if reason is None:
+                        raise EtudeError("server_block_objects_undelivered", 409) from None
+                    # Visible until this attempt verifies storage or a newer one starts.
                     db.execute(
                         """UPDATE runs SET block_error=%s
                            WHERE address=%s AND EXISTS(
@@ -604,6 +618,11 @@ class ServerStore:
                                AND number=runs.latest_attempt_number AND attempt_id=%s)""",
                         (reason, grant.run, grant.attempt),
                     )
+                print(
+                    f"Etude Server: evaluation storage probe failed: {reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 raise EtudeError("server_block_storage_unavailable", 503) from None
         self._accept(
             grant, file, key, observation.sha256, observation.modified_at, body, observation.objects

@@ -33,8 +33,9 @@ its HTTPS origin.
 
 `src/etude/server/http.py` serves HTTP. `store.py` owns ingest and committed
 snapshots, and `pages.py` renders the live pages. `schema.py` applies Alembic
-revisions from `migrations/`. Create a fresh development database if it was
-initialized before the `observation_store` revision. Live pages and offline
+revisions from `migrations/`. Create a fresh development database for this
+unreleased version of `observation_store` if your existing database predates
+run UIDs. Live pages and offline
 reports share the packaged charts and styles in `src/etude/page_assets/`.
 The server commands in `src/etude/cli.py` are the only entry points into
 `etude.server` from the rest of the package.
@@ -134,7 +135,11 @@ The diagram includes the planned controller pushes and research layer.
 The controller signs an attempt-scoped grant for each launched worker.
 The parent of a local CLI run signs its own grant and starts the same
 publisher against its run directory. The server verifies the grant before
-reading any evidence. File roots require both a loopback grant origin and a
+reading any evidence. The signed `run_uid` identifies the run from its first
+push. Retries and resumes retain it across storage roots. Under the run row
+lock, the server rejects a different UID with `409 run_address_taken`. Older
+grants can omit the UID and the first identified push fills an unclaimed UID.
+File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers
 launcher queries from its own database.

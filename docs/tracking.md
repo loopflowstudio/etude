@@ -243,6 +243,14 @@ configured server, runs write files locally or to your bucket as usual, and
 `etude report` builds offline static HTML reports—including for stored runs
 that predate the server or were missed during an outage.
 
+The first run to publish claims its address on the server. Resuming that run
+keeps the claim, even after moving to another bucket. If an independent run
+uses the same address, the publisher prints a refusal and the job continues
+writing to its own storage. Choose a new job name or seed for a fresh run on
+a shared server. If `etude run` fails during setup, use `--resume` to retry
+under the same address. To reuse the address on a disposable local server,
+start it with a fresh Postgres database and run `etude server upgrade` against it.
+
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |

@@ -43,6 +43,7 @@ class Work(Record):
     repo: str | None
     commit: str | None
     run: str  # names the run's folder in storage, shared by all its attempts
+    run_uid: str | None = Field(default=None, exclude_if=lambda uid: uid is None)
     # A retry: restore its run's records and out files before starting. When
     # its latest attempt ran on this machine (`here`), the folder there is
     # newer than storage and is restored only if it is gone: a wiped disk, or

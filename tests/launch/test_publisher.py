@@ -198,7 +198,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         )
         journal_read = AttemptJournal(journal).read
         attempt = AttemptPublisher(
-            EvidencePublisher(tmp_path / "track", lambda: target), journal_read
+            EvidencePublisher("lab/coin@0", tmp_path / "track", lambda: target), journal_read
         )
 
         def observe() -> None:
@@ -311,7 +311,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
                 machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
-        evidence = EvidencePublisher(root, lambda: target)
+        evidence = EvidencePublisher("lab/coin@0", root, lambda: target)
         attempt = AttemptPublisher(evidence, AttemptJournal(journal).read, courier=True)
         assert attempt._publish(final=False) == (False, None)
         assert receiver.evidence == ["run.json"]
@@ -375,7 +375,7 @@ def test_a_refused_evaluation_block_withholds_only_the_outcome(tmp_path: Path) -
         receiver.replies[index] = [(409, "server_block_pack_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
-        evidence = EvidencePublisher(root, lambda: target)
+        evidence = EvidencePublisher("lab/games@0", root, lambda: target)
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
         assert AttemptPublisher(evidence, AttemptJournal(session / "attempts" / "a").read)._publish(
             final=False
@@ -406,7 +406,8 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            EvidencePublisher(root, lambda: target), AttemptJournal(session / "attempts" / "a").read
+            EvidencePublisher("lab/games@0", root, lambda: target),
+            AttemptJournal(session / "attempts" / "a").read,
         )
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
         assert attempt._publish(final=True) == (False, None)
@@ -444,7 +445,8 @@ def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Pa
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            EvidencePublisher(root, lambda: target), AttemptJournal(session / "attempts" / "a").read
+            EvidencePublisher("lab/games@0", root, lambda: target),
+            AttemptJournal(session / "attempts" / "a").read,
         )
         assert attempt._publish(final=False) == (True, None)
         assert index not in receiver.evidence

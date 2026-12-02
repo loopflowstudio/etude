@@ -143,11 +143,12 @@ class RunRecord(Record):
 
     Standalone writers have no execution specification. A launched run's config
     lives in its specification; its digest is derived from those exact bytes.
-    Historical nested run.json declarations decode here and are never rewritten.
+    Older declarations can lack the UID that distinguishes births of an address.
     """
 
     schema_version: Literal[2] = 2
     id: str
+    uid: str | None = Field(default=None, exclude_if=lambda uid: uid is None)
     experiment: str = ""
     namespace: str = "local"
     source_kind: str = "run"

@@ -58,8 +58,8 @@ class _Refused(ValueError):
     """The server refused this file version and may accept a rewrite."""
 
 
-class _Superseded(ValueError):
-    """A newer attempt owns the run, so this attempt has nothing left to publish."""
+class _PublicationEnded(Exception):
+    """The server permanently refused this attempt's claim to the run."""
 
 
 @dataclass(frozen=True)
@@ -87,7 +87,8 @@ class AttemptState:
 class EvidencePublisher:
     """Send one attempt's sealed evidence, remembering each acknowledged version."""
 
-    def __init__(self, root: Path, target: Callable[[], ServerGrantTarget]) -> None:
+    def __init__(self, run: str, root: Path, target: Callable[[], ServerGrantTarget]) -> None:
+        self.run = run
         self.root = root
         self._target = target
         self.record: RunRecord | None = None
@@ -258,8 +259,14 @@ class EvidencePublisher:
                     code = response.read(128).decode("ascii", errors="replace")
                     if response.status == 409 and code == "server_block_objects_undelivered":
                         raise _InTransit(code)
-                    if response.status == 409 and code == "superseded_attempt":
-                        raise _Superseded(code)
+                    if response.status == 409:
+                        if code == "superseded_attempt":
+                            raise _PublicationEnded("a newer attempt owns this run")
+                        if code == "run_address_taken":
+                            raise _PublicationEnded(
+                                f"{self.run} is already on this server as another run; "
+                                "choose a new job= or seed="
+                            )
                     if response.status in (409, 413, 422):
                         suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
                         raise _Refused(
@@ -298,8 +305,6 @@ class EvidencePublisher:
                 continue  # A training file may have folded into a wider block.
             except _InTransit:
                 pending = True
-            except _Superseded:
-                raise
             except _Refused:
                 blocked_outcome |= is_block
             except ValueError as error:
@@ -510,8 +515,8 @@ class AttemptPublisher:
                 # Reuse the closing allowance for every file and the final observation.
                 with limit_time(None if until is None else until - time.monotonic()):
                     pending, failure = self._publish(final)
-            except _Superseded:
-                print("Etude Server: a newer attempt owns this run", file=sys.stderr, flush=True)
+            except _PublicationEnded as error:
+                print(f"Etude Server: {error}", file=sys.stderr, flush=True)
                 return
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
@@ -531,8 +536,6 @@ class AttemptPublisher:
         if not succeeded or awaiting_delivery:
             try:
                 self._observe(state, awaiting_delivery=awaiting_delivery)
-            except _Superseded:
-                raise
             except ValueError as error:
                 failure = explain(error)
         delivery = self._delivery
@@ -564,6 +567,7 @@ def publish_local(
     run: str,
     root: Path,
     *,
+    run_uid: str | None,
     storage_root: str | None = None,
     until: Until | None = None,
     source: str | None = None,
@@ -588,6 +592,7 @@ def publish_local(
         # for the same attempt, including after a long receiver outage.
         return signer.issue(
             run=run,
+            run_uid=run_uid,
             attempt=attempt,
             expires=int(time.time()) + 3600,
             context=context,
@@ -603,7 +608,7 @@ def publish_local(
             terminal = final
             return terminal or AttemptState(started_at, read_result(outputs))
 
-        publisher = AttemptPublisher(EvidencePublisher(root, target), read_state)
+        publisher = AttemptPublisher(EvidencePublisher(run, root, target), read_state)
         publisher.start()
         outcome: Outcome
         try:

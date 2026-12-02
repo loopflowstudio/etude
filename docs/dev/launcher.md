@@ -297,6 +297,10 @@ changes even when DDL is additive. Prefer compatible expansion; a destructive
 contraction must name its preceding expansion and durably export superseded
 facts before SQL commits. Preserve shipped worker journal decoding.
 
+A migration may populate its own new nullable columns on existing rows. The
+upgrade checks the columns targeted by each backfill before keeping the older
+reader floor.
+
 ## Safeguards and bills
 
 ```text

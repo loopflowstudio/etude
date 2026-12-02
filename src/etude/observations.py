@@ -123,6 +123,7 @@ class ServerGrant(Record):
     v: Literal[1] = 1
     origin: ServerOrigin
     run: str
+    run_uid: str | None = Field(default=None, exclude_if=lambda uid: uid is None)
     attempt: str
     exp: int
     storage_root: StorageRoot | None = None
@@ -194,6 +195,7 @@ class ServerSigner(Record):
         self,
         *,
         run: str,
+        run_uid: str | None,
         attempt: str,
         expires: int,
         context: AttemptContext,
@@ -202,6 +204,7 @@ class ServerSigner(Record):
         grant = ServerGrant(
             origin=self.origin,
             run=run,
+            run_uid=run_uid,
             attempt=attempt,
             exp=expires,
             storage_root=storage_root,

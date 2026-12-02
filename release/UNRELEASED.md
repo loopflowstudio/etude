@@ -586,6 +586,11 @@ host restricts grants to that origin; setting `ETUDE_SERVER_URL` and
 (`etude run`, `etude train`, `etude eval`) and launched workers push live runs
 and print `server:` links.
 
+- **Shared run addresses.** The first run to publish claims its address.
+  Later attempts of that run keep publishing after a resume or a bucket
+  move. An independent run at the same address keeps its local or bucket
+  results and reports the server refusal. Choose a new job name or seed for
+  a fresh run on a shared server.
 - **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
