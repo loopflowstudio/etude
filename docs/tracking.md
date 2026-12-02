@@ -219,6 +219,8 @@ reports). When rendering custom experiment reports, install your project beside
 evaluation results, supply read-only bucket credentials in the server's
 environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
+An evaluation without a storage root sends no blocks to the server and reports
+this only on the worker's stderr.
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` together wherever you run or
 launch experiments, injecting the secret from your secret store. Everyone who publishes shares

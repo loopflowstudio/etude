@@ -33,8 +33,8 @@ from etude.observations import (
     AttemptContext,
     AttemptObservation,
     BlockObject,
-    BlockReceipt,
     ConsoleObservation,
+    SealedBlock,
     ServerGrantTarget,
     ServerSigner,
     evaluation_file,
@@ -151,7 +151,7 @@ class FilePublisher:
                 body = index[1].read(MAX_FILE_BYTES + 1)
                 if len(body) > MAX_FILE_BYTES:
                     raise _Refused("evaluation block index exceeds Etude Server limit")
-                receipt = BlockReceipt(
+                seal = SealedBlock(
                     key=key,
                     sha256=sha256(body).hexdigest(),
                     modified_at=datetime.fromtimestamp(stats[0].st_mtime, UTC),
@@ -165,7 +165,7 @@ class FilePublisher:
                 )
                 self.post(
                     "/api/blocks",
-                    receipt.model_dump_json().encode(),
+                    seal.model_dump_json().encode(),
                     {"Content-Type": "application/json"},
                 )
             except _Refused as error:
@@ -237,7 +237,7 @@ class FilePublisher:
                     if response.status in (409, 413, 422):
                         suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
                         raise _Refused(
-                            f"Etude Server refused observation (HTTP {response.status}{suffix})"
+                            f"Etude Server refused {route} (HTTP {response.status}{suffix})"
                         )
                     if response.status == 401:
                         raise HTTPException(

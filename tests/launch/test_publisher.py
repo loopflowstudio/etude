@@ -18,7 +18,7 @@ from etude.launch.worker.attempts import AttemptJournal, open_files, publish_att
 from etude.observations import (
     AttemptContext,
     AttemptObservation,
-    BlockReceipt,
+    SealedBlock,
     ServerGrantTarget,
 )
 from etude.publisher import AttemptPublisher, FilePublisher
@@ -38,7 +38,7 @@ class _Receiver(ThreadingHTTPServer):
         # Replies queued for a file or block index key before it is accepted.
         self.replies: dict[str, list[tuple[int, str]]] = {}
         self.posted: list[str] = []  # Every file and block index key posted, accepted or not.
-        self.blocks: list[BlockReceipt] = []  # Every block posted, accepted or not.
+        self.blocks: list[SealedBlock] = []  # Every block posted, accepted or not.
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -58,7 +58,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.final_evidence = tuple(self.server.evidence)
         elif self.path in ("/api/files", "/api/blocks"):
             if self.path == "/api/blocks":
-                self.server.blocks.append(BlockReceipt.model_validate_json(body))
+                self.server.blocks.append(SealedBlock.model_validate_json(body))
             key = self.headers["X-Etude-Key"] or json.loads(body)["key"]
             self.server.posted.append(key)
             if queued := self.server.replies.get(key):

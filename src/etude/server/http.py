@@ -21,7 +21,7 @@ from etude.observations import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
-    BlockReceipt,
+    SealedBlock,
     ServerGrant,
     split_run_key,
 )
@@ -167,6 +167,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         is_block = self.path == "/api/blocks"
         if not (is_file or is_block) and self.path != "/api/attempts":
             return self._reply(404)
+        evidence = "file" if is_file else "block" if is_block else "attempt"
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
@@ -202,9 +203,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("expected_json", 415)
                 data = self.rfile.read(size)
                 if len(data) != size:
-                    raise EtudeError("incomplete_observation", 422)
+                    raise EtudeError(f"incomplete_server_{evidence}", 422)
                 if is_block:
-                    self.server.store.accept_block(grant, BlockReceipt.model_validate_json(data))
+                    self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)
@@ -225,7 +226,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         except EtudeError as error:
             return self._reply(error.status, error.code)
         except (ValueError, LauncherError):
-            return self._reply(422, "invalid_server_file" if is_file else "invalid_observation")
+            return self._reply(422, f"invalid_server_{evidence}")
         except _DISCONNECTED:
             raise
         except Exception as error:

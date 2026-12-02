@@ -27,13 +27,12 @@ def upgrade() -> None:
             projection_error text,
             -- Why the latest attempt's last evaluation block could not be read from storage.
             block_error text,
-            outcome_attempt bigint,
             file_state text,
             attempt_state text,
             state text GENERATED ALWAYS AS (
                 CASE
                     WHEN coalesce(attempt_state, 'running') IN ('running','finished')
-                      AND outcome_attempt = latest_attempt_number AND file_state <> 'running' THEN file_state
+                      AND file_state <> 'running' THEN file_state
                     ELSE coalesce(attempt_state, 'running')
                 END
             ) STORED,
@@ -61,7 +60,7 @@ def upgrade() -> None:
         CREATE TABLE run_files (
             run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
             key text NOT NULL, sha256 text NOT NULL, body bytea NOT NULL,
-            attempt_number bigint NOT NULL, modified_at timestamptz NOT NULL,
+            modified_at timestamptz NOT NULL,
             writer text, seq_first bigint, seq_last bigint, level bigint,
             PRIMARY KEY (run_uid, key)
         )

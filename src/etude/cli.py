@@ -493,7 +493,7 @@ def server_run(
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
 ) -> None:
-    """Receive observations and serve live run charts and reports."""
+    """Receive live run evidence and serve charts and reports."""
     url = _server_database_url(database_url)
     secret = os.environ.get("ETUDE_SERVER_SECRET")
     if not secret:

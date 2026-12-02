@@ -67,8 +67,8 @@ from etude.observations import (
     AttemptContext,
     AttemptObservation,
     BlockObject,
-    BlockReceipt,
     ConsoleObservation,
+    SealedBlock,
     ServerGrant,
     ServerGrantTarget,
     run_file,
@@ -256,7 +256,7 @@ def _post_block(
     objects: Mapping[str, bytes],
 ) -> tuple[int, str]:
     now = datetime.now(UTC)
-    observation = BlockReceipt(
+    seal = SealedBlock(
         key=key,
         sha256=sha256(body).hexdigest(),
         modified_at=now,
@@ -268,13 +268,13 @@ def _post_block(
             for name, data in objects.items()
         ),
     )
-    return _receipt(origin, token, observation)
+    return _receipt(origin, token, seal)
 
 
-def _receipt(origin: str, token: str, observation: BlockReceipt | BlockObject) -> tuple[int, str]:
+def _receipt(origin: str, token: str, seal: SealedBlock | BlockObject) -> tuple[int, str]:
     request = Request(
         origin + "/api/blocks",
-        data=observation.model_dump_json().encode(),
+        data=seal.model_dump_json().encode(),
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
     )
     try:
@@ -440,13 +440,13 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
         finally:
             file_queries[key] = sql_log.read_bytes()[offset:].decode()
 
-    def block_sql(view: ServerStore, grant: ServerGrant, observation: BlockReceipt) -> None:
+    def block_sql(view: ServerStore, grant: ServerGrant, seal: SealedBlock) -> None:
         offset = sql_log.stat().st_size
         try:
-            accept_block(view, grant, observation)
+            accept_block(view, grant, seal)
         finally:
             statements = sql_log.read_bytes()[offset:].decode()
-            block_requests.append((observation.key, len(observation.objects), statements))
+            block_requests.append((seal.key, len(seal.objects), statements))
 
     monkeypatch.setattr(_ServerHandler, "do_POST", record_member_post)
     monkeypatch.setattr(ServerStore, "accept_file", file_sql)
@@ -704,18 +704,16 @@ def report() -> Report:
             assert "<code>grouped/blocks/outcome.json</code>" in files
             assert member_posts and len(member_posts) == len(set(member_posts))
             assert all("SELECT projection_rev,key" not in file_queries[key] for key in member_posts)
-            # Each block commits in one request that takes the run lock once. The
-            # early block's outage and in-flight replies, and the final outage, each
-            # cost one request, not one per object.
-            # A failed probe also locks the run to check who can update its storage notice.
-            assert all(statements.count("FOR UPDATE") == 1 for _, _, statements in block_requests)
+            # Each request checks its attempt before probing and again before
+            # committing the block or recording a storage diagnostic.
+            assert all(statements.count("FOR UPDATE") == 2 for _, _, statements in block_requests)
             committed = [
                 request for request in block_requests if "INSERT INTO run_objects" in request[2]
             ]
             assert sorted(key for key, _, _ in committed) == sorted(blocks)
             assert len(block_requests) == len(blocks) + 2 + (not extra_bytes)
             for key, count, statements in committed:
-                assert " ".join(statements.split()).count("FROM run_files WHERE") == 1
+                assert " ".join(statements.split()).count("FROM run_files WHERE") == 2
                 assert count == len(blocks[key].files)
                 assert statements.count("INSERT INTO run_objects") == 1
                 assert "SELECT projection_rev,key" not in statements
@@ -801,6 +799,17 @@ def report() -> Report:
                 unavailable_storage.setattr(postgres_store, "_open_bucket", offline)
                 with pytest.raises(StorageUnavailable, match="blobs.zip: offline"):
                     visible.get_range(f"{grant.run_uid}/{pack}", 0, 1)
+
+            replacement = grant.model_copy(update={"attempt": "b", "attempt_number": 2})
+            assert (
+                _post(
+                    origin, replacement.sign(secret), "run.json", (root / "run.json").read_bytes()
+                )
+                == 200
+            )
+            files = _get(files_url)
+            assert "outcome.json" not in files
+            assert all(key in files for key in blocks)
 
 
 def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
@@ -1207,11 +1216,8 @@ def report() -> Report:
         assert projections
         for statements in projections:
             assert statements.splitlines()[-1].endswith(": COMMIT")
-            assert (
-                statements.count("SELECT projection_rev,key,sha256,modified_at,body,attempt_number")
-                == 1
-            )
-            assert statements.count("FROM run_files WHERE") == 1  # the ingest replay check
+            assert statements.count("SELECT projection_rev,key,sha256,modified_at,body") == 1
+            assert statements.count("SELECT key,sha256,") == 1  # the ingest replay check
 
 
 def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Path) -> None:
@@ -1582,7 +1588,7 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
             size_bytes=MAX_FILE_BYTES + 1,
             modified_at=datetime.now(UTC),
         )
-        assert _receipt(origin, token, locator)[0] == 422
+        assert _receipt(origin, token, locator) == (422, "invalid_server_block")
         assert _post(origin, token, metric_key, b"", length=MAX_FILE_BYTES + 1) == 413
         assert version("files") == files
         index = f"blocks/{block.name}/block.json"
@@ -1903,7 +1909,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
         assert _post(origin, token, "run.json", record) == 200
         checkpoint = b'{"ordinal":1,"artifact":{"uri":"file:///first.bin"},"at":{"steps":1}}'
-        assert _post(origin, token, "checkpoints/first.json", checkpoint) == 200
+        assert _post(origin, token, "checkpoints/outcome.json", checkpoint) == 200
         overview = _get(run)
         assert "Waiting for an attempt observation" in overview and "first.bin" in overview
         assert "Waiting for sealed metrics." in overview
@@ -2035,12 +2041,16 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         page = _get(charts)
         assert '<span class="pill">running</span> · Attempt 2' in page
         assert "Last progress" not in page
+        files = _get(run + "?tab=files")
+        assert "<code>outcome.json</code>" not in files
+        assert "<code>checkpoints/outcome.json</code>" in files
         with psycopg.connect(postgres) as db:
             replaced = db.execute(freshness, (grant.run,)).fetchone()
             assert replaced and replaced[1] is None
         cards = _get(origin + "/status")
         assert "1 running" in cards and "No open experiments" not in cards
         assert _post(origin, token, "outcome.json", b'{"state":"stopped","counters":{}}') == 200
+        assert '<span class="pill">stopped</span> · Attempt 2' in _get(charts)
         terminal = observation.model_copy(
             update={
                 "producer_seq": 3,
@@ -2069,6 +2079,39 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         assert _post(origin, token, None, setup_body) == 200
         assert _post(origin, token, "outcome.json", b'{"state":"failed","counters":{}}') == 200
         assert '<span class="pill">setting up</span>' in _get(charts)
+
+
+def test_a_projection_in_flight_cannot_restore_the_previous_attempt_outcome(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = threading.Event(), threading.Event()
+    secret = secrets.token_bytes()
+    record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
+    panels = ServerStore._panels
+
+    def paused(store: ServerStore, experiment: str) -> Report:
+        started.set()
+        assert release.wait(5)
+        return panels(store, experiment)
+
+    with _live_server(postgres, None, secret) as origin, ThreadPoolExecutor(1) as pushes:
+        first = ServerGrant(
+            origin=origin, run="lab/coin@0", run_uid="coin", attempt="first", attempt_number=1,
+            exp=int(time.time()) + 60,
+        )  # fmt: skip
+        token = first.sign(secret)
+        assert _post(origin, token, "run.json", record) == 200
+        monkeypatch.setattr(ServerStore, "_panels", paused)
+        ended = b'{"state":"finished","counters":{}}'
+        pending = pushes.submit(_post, origin, token, "outcome.json", ended)
+        try:
+            assert started.wait(5)
+            retry = first.model_copy(update={"attempt": "second", "attempt_number": 2})
+            assert _post(origin, retry.sign(secret), "run.json", record) == 200
+        finally:
+            release.set()
+        assert pending.result(timeout=5) == 200
+        assert '<span class="pill">running</span> · Attempt 2' in _get(f"{origin}/runs/coin")
 
 
 def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_path: Path) -> None:
@@ -3396,6 +3439,7 @@ def test_replayed_evaluation_block_keeps_its_first_location(
 ) -> None:
     old_root, new_root = (tmp_path.resolve() / name for name in ("old", "new"))
     block = _block(old_root, 1)
+    unreadable = _block(new_root, 2)
     secret = secrets.token_bytes()
     with _live_server(postgres, None, secret) as origin:
         first = ServerGrant(
@@ -3405,10 +3449,12 @@ def test_replayed_evaluation_block_keeps_its_first_location(
         old = first.sign(secret)
         record = RunRecord(id=first.run, uid=first.run_uid, experiment="lab", kind="evaluation")
         assert _post_block(origin, old, *block) == (409, "server_block_prerequisites_pending")
+        assert "No evidence received yet" in _get(f"{origin}/runs/eval?observe=1")
         assert _post(origin, old, "run.json", record.model_dump_json().encode()) == 200
         env = Environment(name="lab", files="0" * 64)
         assert _post(origin, old, "environment.json", env.model_dump_json().encode()) == 200
         assert _post_block(origin, old, *block) == (200, "")
+        assert _post(origin, old, "outcome.json", b'{"state":"finished","counters":{}}') == 200
 
         def unavailable(storage: Storage, key: str) -> bool:
             raise OSError("storage is unavailable")
@@ -3422,7 +3468,13 @@ def test_replayed_evaluation_block_keeps_its_first_location(
             }
             # fmt: skip
         )
-        assert _post_block(origin, newer.sign(secret), *block) == (200, "")
+        replacement = newer.sign(secret)
+        assert _post_block(origin, replacement, *unreadable) == (
+            503,
+            "server_block_storage_unavailable",
+        )
+        assert '<span class="pill">finished</span> · Attempt 1' in _get(f"{origin}/runs/eval")
+        assert _post_block(origin, replacement, *block) == (200, "")
         assert _post_block(origin, old, *block) == (409, "superseded_attempt")
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
@@ -3430,16 +3482,17 @@ def test_replayed_evaluation_block_keeps_its_first_location(
             ]
             db.execute("SET LOCAL enable_seqscan TO off")
             plan = db.execute(
-                """EXPLAIN SELECT latest_attempt_number,sha256,
-                          COALESCE(%s, (SELECT number FROM attempts
-                                       WHERE run_uid=runs.uid AND attempt_id=%s))
-                   FROM runs LEFT JOIN run_files ON run_uid=runs.uid AND key=%s
-                   WHERE runs.uid=%s""",
-                (first.attempt_number, first.attempt, block[0], first.run_uid),
+                "EXPLAIN SELECT 1 FROM run_files WHERE run_uid=%s AND key=%s",
+                (first.run_uid, block[0]),
             ).fetchall()
             assert any("run_files_pkey" in line for (line,) in plan)
-            if not numbered:
-                assert any("attempts_run_uid_attempt_id_key" in line for (line,) in plan)
+            cleared = db.execute(
+                """EXPLAIN DELETE FROM run_files WHERE run_uid=%s
+                   AND (key='outcome.json' OR right(key,13)='/outcome.json')
+                   AND key<>'checkpoints/outcome.json'""",
+                (first.run_uid,),
+            ).fetchall()
+            assert any("run_files_pkey" in line for (line,) in cleared)
 
 
 @pytest.mark.parametrize("replacement_first", [False, True])
@@ -3730,12 +3783,12 @@ def test_coverage_credits_the_same_seal_as_the_score(
     ):
         for index, (run, time_ms, score) in enumerate(order):
             assert run.uid
-            # Physical discovery order follows the receipt order, independently of seal order.
+            # Attempt and discovery order follow delivery, independently of seal time.
             base = offline.root / str(index)
             sealed = _seal_lab_match(base, run, env, match, time_ms=time_ms, score=score)
             token = ServerGrant(
-                origin=origin, run=run.id, run_uid=run.uid, attempt=f"attempt-{time_ms}",
-                attempt_number=time_ms, exp=int(time.time()) + 120,
+                origin=origin, run=run.id, run_uid=run.uid, attempt=f"attempt-{index + 1}",
+                attempt_number=index + 1, exp=int(time.time()) + 120,
                 storage_root=(base / run.id).as_uri(),
             ).sign(secret)  # fmt: skip
             assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200

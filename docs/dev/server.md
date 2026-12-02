@@ -23,10 +23,11 @@ the live pages.
 The controller signs a grant for one origin, run UID, attempt and expiration,
 with an optional storage root. Local CLI runs sign their own grants in the
 parent process. Controller grants carry the allocation's attempt number.
-Postgres assigns local attempts a number on first contact. The run row lock
+Postgres assigns local attempts a number on their first accepted push. The run row lock
 fences writes to the highest accepted number. A superseded publisher stops on
-`409 superseded_attempt`. Previous sealed results stay available. The run UID
-keeps `/runs/UID` stable across attempts and storage roots.
+`409 superseded_attempt`. Registering a new attempt clears the preceding
+attempt's run and member outcomes. Previous sealed results stay available.
+The run UID keeps `/runs/UID` stable across attempts and storage roots.
 
 ## Push protocol
 
@@ -37,7 +38,7 @@ grant origin and listener.
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
 | `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics and checkpoint descriptors. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/blocks` | `BlockReceipt` JSON with the sealed evaluation index and every object's exact key, SHA256 and byte length under the grant's storage root. |
+| `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
 
 Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers publish evaluation seals

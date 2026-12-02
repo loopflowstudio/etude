@@ -246,7 +246,7 @@ class BlockObject(Content):
     modified_at: AwareDatetime
 
 
-class BlockReceipt(Record):
+class SealedBlock(Record):
     """A sealed evaluation block: its `block.json` and every object it names, committed together."""
 
     key: str

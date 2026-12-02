@@ -39,7 +39,7 @@ from etude.identity import resume_conflicts, run_address
 from etude.observations import (
     MAX_FILE_BYTES,
     AttemptObservation,
-    BlockReceipt,
+    SealedBlock,
     ServerGrant,
     evaluation_file,
     member_folder,
@@ -236,9 +236,7 @@ def _report_files(
         f"""SELECT uid,key,sha256,modified_at,
                    CASE WHEN NOT starts_with(key,'artifacts/') THEN body END
             FROM runs JOIN run_files ON run_files.run_uid=runs.uid
-            WHERE experiment=ANY(%s) AND job IS NOT NULL
-              AND (NOT (key='outcome.json' OR right(key,13)='/outcome.json')
-                   OR attempt_number=latest_attempt_number) {keys}""",
+            WHERE experiment=ANY(%s) AND job IS NOT NULL {keys}""",
         (sorted(experiments),),
     ):
         files.setdefault(uid, {})[key] = (
@@ -339,18 +337,15 @@ class _ReportLines(Exception):
         self.names = names
 
 
-def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None]:
-    """Lock the run and resolve the grant to an attempt number and the run kind."""
+def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool]:
+    """Lock an existing run and resolve the grant's number, kind and registration."""
     uid, signed = grant.run_uid, grant.attempt_number
-    db.execute(
-        """INSERT INTO runs(uid,address,experiment) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
-        (uid, grant.run, grant.experiment),
-    )
     row: tuple[int, str | None, str] | None = db.execute(
         "SELECT latest_attempt_number,kind,address FROM runs WHERE uid=%s FOR UPDATE",
         (uid,),
     ).fetchone()
-    assert row is not None
+    if row is None:
+        return signed or 1, None, False
     latest, kind, address = row
     if address != grant.run:
         raise EtudeError("run_address_mismatch", 422)
@@ -367,27 +362,44 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None]:
             raise EtudeError("server_attempt_conflict", 409)
         if number < latest:
             raise EtudeError("superseded_attempt", 409)
+        return number, kind, True
+    return latest + 1 if signed is None else signed, kind, False
+
+
+def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | None]:
+    """Register the attempt in the transaction accepting its first push."""
+    uid = grant.run_uid
+    db.execute(
+        """INSERT INTO runs(uid,address,experiment) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (uid, grant.run, grant.experiment),
+    )
+    number, kind, registered = _lock_run(db, grant)
+    if registered:
         return number, kind
-    number = latest + 1 if signed is None else signed
     db.execute(
         "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
         (uid, number, grant.attempt),
     )
-    if number > latest:
-        db.execute(
-            """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
+    # Fence in-flight projections. A root checkpoint descriptor can share the outcome basename.
+    db.execute(
+        """WITH cleared AS (
+               DELETE FROM run_files WHERE run_uid=%s
+               AND (key='outcome.json' OR right(key,13)='/outcome.json')
+               AND key<>'checkpoints/outcome.json'
+           )
+           UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
                last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
                accepted_rev=accepted_rev+(accepted_rev>0)::int,
-               block_error=NULL WHERE uid=%s""",
-            (number, grant.storage_root, uid),
-        )
+               projection_rev=projection_rev+(projection_rev>0)::int,
+               file_state=NULL,block_error=NULL WHERE uid=%s""",
+        (uid, number, grant.storage_root, uid),
+    )
     return number, kind
 
 
 @dataclass(frozen=True)
 class _FileReceipt:
     digest: str
-    attempt: int
     body: bytes | None
 
     @classmethod
@@ -396,9 +408,9 @@ class _FileReceipt:
     ) -> dict[str, _FileReceipt]:
         # Read metadata and prerequisites together. Only declarations need decoding.
         return {
-            name: cls(digest, attempt, data)
-            for name, digest, attempt, data in db.execute(
-                """SELECT key,sha256,attempt_number,
+            name: cls(digest, data)
+            for name, digest, data in db.execute(
+                """SELECT key,sha256,
                           CASE WHEN key=ANY(%s) THEN body END
                    FROM run_files WHERE run_uid=%s AND key=ANY(%s)""",
                 (sorted(bodies), uid, sorted(keys | bodies)),
@@ -414,7 +426,6 @@ class _RunFile:
     record: RunRecord | None
     block: BlockFile | None
     objects: dict[str, Content | None]
-    outcome: RunOutcome | None
 
     def check_member(self, receipts: dict[str, _FileReceipt]) -> None:
         if not self.member:
@@ -435,7 +446,6 @@ class _RunFile:
         block = parse(name)
         objects: dict[str, Content | None] = {}
         record = None
-        outcome = None
         if block:
             try:
                 columns = decode(body)
@@ -461,7 +471,7 @@ class _RunFile:
         elif name.startswith("checkpoints/"):
             CheckpointRecord.model_validate_json(body)
         elif name == "outcome.json":
-            outcome = RunOutcome.model_validate_json(body)
+            RunOutcome.model_validate_json(body)
         elif name.startswith("artifacts/"):
             if name != f"artifacts/{digest}.json":
                 raise EtudeError("server_artifact_digest_mismatch", 422)
@@ -484,7 +494,7 @@ class _RunFile:
             writer = RunWriter.model_validate_json(body)
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
-        return cls(member, record, block, objects, outcome)
+        return cls(member, record, block, objects)
 
 
 def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
@@ -559,7 +569,7 @@ class ServerStore:
         body = observation.model_dump_json()
         context = observation.context
         with self.pool.connection() as db:
-            number, _ = _lock_run(db, grant)
+            number, _ = _register_attempt(db, grant)
             # Render headers on every tab without reading a retained console or job config.
             label = (
                 f"Attempt {number} of {context.max_attempts}"
@@ -625,20 +635,20 @@ class ServerStore:
             raise EtudeError("server_block_needs_objects", 422)
         self._accept(grant, _RunFile.read(grant, key, digest, body), key, digest, modified, body)
 
-    def accept_block(self, grant: ServerGrant, receipt: BlockReceipt) -> None:
+    def accept_block(self, grant: ServerGrant, seal: SealedBlock) -> None:
         """Probe new evaluation objects outside the lock, then commit the whole seal."""
-        key = receipt.key
+        key = seal.key
         _, name = split_run_key(key)
-        body = receipt.body.encode()
+        body = seal.body.encode()
         if (
             not (name.startswith("blocks/") and evaluation_file(name))
             or len(body) > MAX_FILE_BYTES
-            or sha256(body).hexdigest() != receipt.sha256
+            or sha256(body).hexdigest() != seal.sha256
         ):
             raise EtudeError("invalid_server_block", 422)
-        file = _RunFile.read(grant, key, receipt.sha256, body)
-        objects = {item.key: item for item in receipt.objects}
-        if len(objects) != len(receipt.objects) or objects.keys() != file.objects.keys():
+        file = _RunFile.read(grant, key, seal.sha256, body)
+        objects = {item.key: item for item in seal.objects}
+        if len(objects) != len(seal.objects) or objects.keys() != file.objects.keys():
             raise EtudeError("server_block_objects_mismatch", 422)
         for object_key, pack in file.objects.items():
             obj = objects[object_key]
@@ -648,17 +658,11 @@ class ServerStore:
         if objects and root is None:
             raise EtudeError("server_objects_need_storage", 422)
         with self.pool.connection() as db:
+            _lock_run(db, grant)
             prior = db.execute(
-                """SELECT latest_attempt_number,sha256,
-                          COALESCE(%s, (SELECT number FROM attempts
-                                       WHERE run_uid=runs.uid AND attempt_id=%s))
-                   FROM runs LEFT JOIN run_files ON run_uid=runs.uid AND key=%s
-                   WHERE runs.uid=%s""",
-                (grant.attempt_number, grant.attempt, key, grant.run_uid),
+                "SELECT 1 FROM run_files WHERE run_uid=%s AND key=%s", (grant.run_uid, key)
             ).fetchone()
-        if prior is not None and prior[2] is not None and prior[2] < prior[0]:
-            raise EtudeError("superseded_attempt", 409)
-        if prior is None or prior[1] is None:
+        if prior is None:
             for obj in objects.values():
                 assert root is not None
                 try:
@@ -669,30 +673,17 @@ class ServerStore:
                     self._block_failed(grant, error)
         # A replay keeps the committed index and object locations. The lock still
         # fences attempts that were replaced while the object store was being read.
-        self._accept(grant, file, key, receipt.sha256, receipt.modified_at, body, seal=receipt)
+        self._accept(grant, file, key, seal.sha256, seal.modified_at, body, seal=seal)
 
     def _block_failed(self, grant: ServerGrant, error: Exception) -> NoReturn:
         reason = " ".join(explain(error).splitlines())
         with self.pool.connection() as db:
-            run = db.execute(
-                """SELECT latest_attempt_number,
-                          COALESCE(%s, (SELECT number FROM attempts
-                                       WHERE run_uid=runs.uid AND attempt_id=%s))
-                   FROM runs WHERE uid=%s FOR UPDATE""",
-                (grant.attempt_number, grant.attempt, grant.run_uid),
-            ).fetchone()
-            if run is not None and run[1] is not None and run[1] < run[0]:
-                raise EtudeError("superseded_attempt", 409) from None
+            _, _, registered = _lock_run(db, grant)
             if isinstance(error, FileNotFoundError):
                 raise EtudeError("server_block_objects_undelivered", 409) from None
             # A later attempt can clear the previous one's storage error on registration.
-            db.execute(
-                """UPDATE runs SET block_error=%s
-                   WHERE uid=%s AND EXISTS(
-                       SELECT 1 FROM attempts WHERE run_uid=runs.uid
-                       AND number=runs.latest_attempt_number AND attempt_id=%s)""",
-                (reason, grant.run_uid, grant.attempt),
-            )
+            if registered:
+                db.execute("UPDATE runs SET block_error=%s WHERE uid=%s", (reason, grant.run_uid))
         print(
             f"Etude Server: evaluation storage probe failed: {reason}", file=sys.stderr, flush=True
         )
@@ -707,16 +698,15 @@ class ServerStore:
         modified: datetime,
         body: bytes,
         *,
-        seal: BlockReceipt | None = None,
+        seal: SealedBlock | None = None,
     ) -> None:
         """Retain one validated file, and a block's objects with its index, under the run lock."""
         block = file.block
         uid = grant.run_uid
         objects = seal.objects if seal else ()
         with self.pool.connection() as db:
-            number, kind = _lock_run(db, grant)
+            _, kind = _register_attempt(db, grant)
             record = file.record
-            outcome = file.outcome
             evaluation = bool(file.member) or kind == "evaluation"
             folder = file.member + "/" if file.member else ""
             required: set[str] = set()
@@ -737,7 +727,7 @@ class ServerStore:
                 raise EtudeError("server_block_requires_evaluation", 422)
             old = receipts.get(key)
             if old is not None:
-                if old.digest == digest and (outcome is None or old.attempt == number):
+                if old.digest == digest:
                     return
                 if record is not None:
                     assert old.body is not None
@@ -785,18 +775,17 @@ class ServerStore:
                 )
             db.execute(
                 """
-                INSERT INTO run_files(run_uid,key,sha256,body,attempt_number,modified_at,
+                INSERT INTO run_files(run_uid,key,sha256,body,modified_at,
                                       writer,seq_first,seq_last,level)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(run_uid,key) DO UPDATE SET sha256=excluded.sha256,body=excluded.body,
-                    attempt_number=excluded.attempt_number,modified_at=excluded.modified_at
+                    modified_at=excluded.modified_at
                 """,
                 (
                     uid,
                     key,
                     digest,
                     body,
-                    number,
                     modified,
                     block.writer if block else None,
                     block.first if block else None,
@@ -895,9 +884,8 @@ class ServerStore:
         """Publish the chart projection if it still describes the current evidence."""
         with self.snapshot() as view:
             rows = view.db.execute(
-                """SELECT projection_rev,key,sha256,modified_at,body,attempt_number
+                """SELECT projection_rev,key,sha256,modified_at,body
                    FROM runs LEFT JOIN run_files ON runs.uid=run_files.run_uid
-                     AND (key<>'outcome.json' OR attempt_number=latest_attempt_number)
                      AND (kind IS DISTINCT FROM 'evaluation'
                           OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))
                    WHERE runs.uid=%s""",
@@ -907,12 +895,8 @@ class ServerStore:
             revision = rows[0][0]
             if expected_revision is not None and expected_revision != revision:
                 return
-            outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
-            storage = EvidenceSnapshot(
-                view.db,
-                uid,
-                {key: _file(digest, at, body) for _, key, digest, at, body, _ in rows if key},
-            )
+            files = {key: _file(digest, at, body) for _, key, digest, at, body in rows if key}
+            storage = EvidenceSnapshot(view.db, uid, files)
         file_state = None
         try:
             record = RunRecord.model_validate_json(storage.get("run.json"))
@@ -941,23 +925,22 @@ class ServerStore:
             error = None
         except (Exception, SystemExit) as exc:
             charts, error = None, explain(exc)
-            if file_state is None and outcome_attempt is not None:
+            if file_state is None and "outcome.json" in files:
                 file_state = RunOutcome.model_validate_json(storage.get("outcome.json")).state
         with self.pool.connection() as db:
             if error is not None:
                 db.execute(
-                    """UPDATE runs SET projection_error=%s,outcome_attempt=%s,file_state=%s
+                    """UPDATE runs SET projection_error=%s,file_state=%s
                        WHERE uid=%s AND projection_rev=%s""",
-                    (error, outcome_attempt, file_state, uid, revision),
+                    (error, file_state, uid, revision),
                 )
                 return
             published = db.execute(
-                """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
+                """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,file_state=%s,
                        reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s,
                        continuation=%s,pace=%s
                    WHERE uid=%s AND projection_rev=%s""",
                 (
-                    outcome_attempt,
                     file_state,
                     Jsonb(reached) if reached else None,
                     headline.model_dump_json(exclude_defaults=True) if headline else None,
