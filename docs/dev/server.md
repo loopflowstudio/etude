@@ -137,10 +137,13 @@ The parent of a local CLI run signs its own grant and starts the same
 publisher against its run directory. The publisher waits for `run.json` to
 carry the granted UID. The server verifies the grant before reading any
 evidence. The signed `run_uid` identifies the run from its first push.
-Retries and resumes retain it across storage roots. Under the run row lock,
-the server rejects a different UID with `409 run_address_taken`. Printed
-`/runs/ADDRESS?uid=UID` links carry the same identity. A mismatched link
-opens a page showing when another run first claimed the address.
+Retries and resumes retain it across storage roots. The UID keys the run's
+rows, evidence, projections and `/runs/UID` links; the address is display,
+declaration checks and storage layout, and two UIDs may share it. The grant
+also signs the attempt's allocation number (`RunAttempt.number`, or the local
+parent's durable count under the run-directory claim). Under the run row lock
+the greatest accepted number owns console, liveness, mutable files and outcome;
+a lower number may add immutable sealed evidence only.
 File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers

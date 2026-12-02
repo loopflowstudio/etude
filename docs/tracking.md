@@ -195,7 +195,7 @@ $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
 $ export ETUDE_SERVER_SECRET=...
 $ uv run etude run examples/prototype.py
 ...
-server: http://127.0.0.1:8765/runs/prototype
+server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
 `etude server run [--experiments PATH] [--database-url URL] [--host HOST]
@@ -243,15 +243,15 @@ configured server, runs write files locally or to your bucket as usual, and
 `etude report` builds offline static HTML reports—including for stored runs
 that predate the server or were missed during an outage.
 
-The first run to publish claims its address on the server. Resuming that run
-keeps the claim, even after moving to another bucket. The printed link names
-your run, not only its address: if an independent run already holds the
-address, the link opens a page saying which run holds it and that yours was
-not published. The job continues writing to its own storage. Start it under a
-new name for a fresh run on a shared server. A local run that fails before
-`track()` claims nothing, so a plain rerun works. To reuse the address on a
-disposable local server, start it with a fresh Postgres database and run
-`etude server upgrade` against it.
+The link names your run by its UID, which it keeps across retries and
+resumes, even after moving to another bucket. Runs with the same address from
+different checkouts or records directories are separate runs on the server:
+the experiment lists each under its address with its first publication time
+and machine, and each link opens its own run. A run whose link has received no
+evidence yet says so. Retries are ordered by the controller's attempt number,
+not by which one reached the server first, so a late message from an older
+attempt adds its sealed evidence without taking over the console, progress or
+outcome.
 
 | Path | What you see |
 | --- | --- |
@@ -261,9 +261,9 @@ disposable local server, start it with a fresh Postgres database and run
 | `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
 | `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
-| `/runs/ADDRESS` | Training Overview, or an evaluation's status and link to its report |
-| `/runs/ADDRESS?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
-| `/runs/ADDRESS?observe=1` | Current push/progress ages and the version of the run shown in the tab |
+| `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
+| `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
+| `/runs/UID?observe=1` | Current push/progress ages and the version of the run shown in the tab |
 | `/reports` | Experiment states and the reports built on this server |
 | `/reports/status` | The rows used to refresh the reports index |
 | `/healthz` | HTTP process health check |
@@ -283,7 +283,7 @@ ages. Open `/experiments/prototype?run=prototype&tab=curves` to inspect a run's
 copy the URL to share that selection. Click a command to copy it for your
 terminal.
 
-**Runs.** Open `/runs/prototype` for **Overview**: clock, **Latest metric**,
+**Runs.** Open the printed `/runs/UID` link for **Overview**: clock, **Latest metric**,
 mean pace, **Ends about** (UTC ETA for a running job with a target and positive
 pace), assigned machine and last push, beside the first two report panels with
 data, checkpoints and console tail. Mean pace divides the change in the
