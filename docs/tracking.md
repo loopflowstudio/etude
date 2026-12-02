@@ -322,7 +322,8 @@ tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
-timestamps in place and reloading when run details or chart inputs change.
+timestamps in place. A run page reloads when its details or chart inputs
+change; the experiment cards redraw in place.
 The run page waits for the first push. The latest accepted attempt owns the
 live stream, and the server rejects pushes from superseded attempts. A
 successful exit reads **finished**. A failed or stopped outcome from the

@@ -1,8 +1,9 @@
 // Visible tabs refresh the rail and the page from one observation.
 (() => {
   const hasRail = Boolean(document.getElementById("experiment-rail"));
-  const {id, dataset: {version, refresh}} = document.querySelector("[data-refresh]:not(#experiment-rail)")
+  const {id, dataset: {refresh}} = document.querySelector("[data-refresh]:not(#experiment-rail)")
     || document.getElementById("experiment-rail");
+  let {version} = document.getElementById(id).dataset;
   const railOnly = id === "experiment-rail";
   const error = document.getElementById("status-error");
   const path = railOnly || version ? location.pathname : location.pathname.replace(/\/$/, "") + "/status";
@@ -58,6 +59,14 @@
   const output = document.getElementById("retained-output");
   if (output) output.scrollTop = output.scrollHeight;
 
+  async function fragment(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const template = document.createElement("template");
+    template.innerHTML = await response.text();
+    return template.content.firstElementChild;
+  }
+
   async function check() {
     let navigating = false;
     try {
@@ -66,12 +75,14 @@
       if (railOnly || version) params.set("observe", "1");
       const mounted = experimentTabs && document.querySelector(".run-curves");
       if (mounted) params.set("curves", mounted.dataset.generation);
-      const response = await fetch(params.size ? path + "?" + params : path);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const template = document.createElement("template");
-      template.innerHTML = await response.text();
-      const next = template.content.firstElementChild;
+      let next = await fragment(params.size ? path + "?" + params : path);
       if (!railOnly && (next?.id !== id || (version && !next.dataset.version))) throw new Error("Invalid observation");
+      // Changed experiment cards are fetched whole and redrawn in place; other versioned pages reload.
+      const redraw = charts && version && next.dataset.version !== version;
+      if (redraw) {
+        next = await fragment(location.pathname.replace(/\/$/, "") + "/status");
+        if (next?.id !== id || !next.dataset.version) throw new Error("Invalid observation");
+      }
       if (document.hidden) return;
 
       if (hasRail) {
@@ -80,7 +91,7 @@
         replace(document.getElementById("experiment-rail"), nav);
       }
       const current = document.getElementById(id);
-      if (version && next.dataset.version !== version) {
+      if (version && !redraw && next.dataset.version !== version) {
         location.reload();
         navigating = true;
         return;
@@ -88,7 +99,7 @@
       if (version && !charts) {
         current.textContent = next.textContent;
       } else if (!railOnly) {
-        if (version) {
+        if (version && !redraw) {
           // A matching card observation carries fresh run status. Keep its mounted charts.
           const cards = new Map([...next.querySelectorAll(".experiment-card")].map(card => [card.dataset.experiment, card]));
           for (const card of current.querySelectorAll(".experiment-card")) {
@@ -104,7 +115,8 @@
         const scroll = oldOutput?.scrollTop;
         replace(current, next);
         if (experimentTabs) rememberSelection();
-        if (charts && !version && !keep) draw();
+        if (charts && (!version || redraw) && !keep) draw();
+        if (redraw) version = next.dataset.version;
         const tail = next.querySelector("#retained-output");
         if (tail) tail.scrollTop = follow ? tail.scrollHeight : scroll;
       }

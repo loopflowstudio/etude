@@ -870,7 +870,7 @@ test("a visible run updates dates in place and reloads only when its content cha
   assert.equal(tick, undefined); // A slow navigation must finish before another check.
 });
 
-test("a card observation updates status, keeping its chart until the report changes", async () => {
+test("a card observation updates status in place, redrawing its chart only when the cards change", async () => {
   const chart = {};
   const card = {dataset: {experiment: "lab"}, querySelector: () => chart};
   const updated = {dataset: {experiment: "lab"}, querySelector: () => ({after: plot => { updated.chart = plot; }})};
@@ -880,18 +880,24 @@ test("a card observation updates status, keeping its chart until the report chan
     contains: () => false, replaceWith: next => { visible = next; }, scrollTo() {},
   });
   const initial = status([card]), next = status([updated]);
-  let visible = initial, tick, redraws = 0, reloads = 0;
-  const error = {};
+  const built = status([]);
+  built.dataset.version = "report-built";
+  let visible = initial, tick, redraws = 0, reloads = 0, served = next;
+  const error = {}, requests = [];
   const document = {
     querySelector: () => visible,
     getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
-    createElement: () => ({content: {firstElementChild: next}}),
+    createElement: () => ({content: {firstElementChild: served}}),
   };
   const browser = vm.createContext({
     document, URLSearchParams, window: {addEventListener() {}},
     location: {pathname: "/", search: "", reload: () => reloads++},
     drawExperimentCurves: () => redraws++,
-    fetch: async path => { assert.equal(path, "/?observe=1"); return {ok: true, text: async () => ""}; },
+    fetch: async path => {
+      requests.push(path);
+      served = path === "/status" ? built : next;
+      return {ok: true, text: async () => ""};
+    },
     setTimeout: callback => { tick = callback; },
   });
   vm.runInContext(fs.readFileSync("src/etude/page_assets/refresh_status.js", "utf8"), browser);
@@ -902,8 +908,19 @@ test("a card observation updates status, keeping its chart until the report chan
   assert.equal(redraws, 1);
   assert.equal(reloads, 0);
   assert.equal(error.textContent, "");
+  assert.deepEqual(requests, ["/?observe=1"]);
 
+  // A built report changes the cards: fetch them whole once and redraw without a reload.
   next.dataset.version = "report-built";
   await tick();
-  assert.equal(reloads, 1);
+  assert.deepEqual(requests.slice(1), ["/?observe=1", "/status"]);
+  assert.equal(visible, built);
+  assert.equal(redraws, 2);
+  assert.equal(reloads, 0);
+
+  // The redrawn cards carry the new version, so the next matching observation keeps them.
+  await tick();
+  assert.deepEqual(requests.slice(3), ["/?observe=1"]);
+  assert.equal(redraws, 2);
+  assert.equal(reloads, 0);
 });
