@@ -637,7 +637,7 @@ from etude.train.tracking import track
     points = data.points("loss", "updates")
     assert list(points.x) == [1, 2, 3]
     assert list(points.y) == [10, 200, 300]
-    assert [writer.first_row for writer in data.writers] == [True, True, False]
+    assert [bool(writer.resumed_at) for writer in data.writers] == [True, True, False]
 
 
 @pytest.mark.parametrize("declared", [False, True])

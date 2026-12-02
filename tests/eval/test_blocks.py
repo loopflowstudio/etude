@@ -359,8 +359,8 @@ def test_a_rollup_is_summed_once_per_block_and_a_new_block_adds_only_its_own_tot
     reading = MeasuredStorage(DirectoryStorage(tmp_path / "bucket"))
     db = statsdb("cards", reading)
     # Two new blocks, each read once: its index, two tables and its partial totals;
-    # and the resumed run's end, written again.
-    assert (reading.listings, reading.requests) == (1, 2 * 4 + 1)
+    # and the resumed run's declaration and end, written again.
+    assert (reading.listings, reading.requests) == (1, 2 * 4 + 2)
     assert sum(key.endswith("/wins.parquet") for key in reading.got) == 2
     assert totals(db) == from_rows(db)
     assert db.sql("select sum(rows) from wins").fetchone() == (5 * 2 * 2,)

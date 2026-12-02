@@ -79,7 +79,8 @@ def test_row_tables_resolve_only_surviving_updates_across_machine_folders(
     tmp_path: Path, empty_resume: bool
 ) -> None:
     first = tmp_path / "pool/first/out/track"
-    with open_run(experiment="e", run="r", clocks=CLOCKS, directory=first) as run:
+    uid = "shared-run"
+    with open_run(experiment="e", run="r", uid=uid, clocks=CLOCKS, directory=first) as run:
         run.log_table("decks", [{"result": "keep"}], updates=1, seconds=1)
         run.log_table("decks", [{"result": "checkpoint"}], updates=2, seconds=2)
         run.log_table("decks", [{"result": "superseded"}], updates=3, seconds=3)
@@ -91,6 +92,7 @@ def test_row_tables_resolve_only_surviving_updates_across_machine_folders(
     with open_run(
         experiment="e",
         run="r",
+        uid=uid,
         clocks=CLOCKS,
         directory=second,
     ) as resumed:

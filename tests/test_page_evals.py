@@ -888,8 +888,8 @@ def test_a_continued_run_is_one_line_with_the_run_it_continues(
     page = build(runs, file)
     lines = {(run_name(page, each.run), each.line, each.at["updates"]) for each in page.players}
     assert lines == {("a", "a", 100), ("b", "a", 600)}
-    # One job, and one seed: a continuation is the learner it continues.
-    assert [job.label for job in page.training.jobs] == ["a · 1 seed"]
+    # The continuation shares its parent's learner line.
+    assert [job.label for job in page.training.jobs] == ["a · 1 run"]
 
 
 @pytest.mark.parametrize("restored", [False, True], ids=["no-outcome", "restored-outcome"])

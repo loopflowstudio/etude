@@ -615,7 +615,7 @@ def test_refusal_lookup_upgrade_from_the_preceding_schema_preserves_facts(
     preceding = known[: next(i for i, m in enumerate(known) if m.name == "provider_refusal_lookup")]
     with monkeypatch.context() as old:
         old.setattr(database, "migrations", lambda: preceding)
-        upgrade(tmp_path)
+        upgrade(tmp_path, development=True)
         store = open_home(tmp_path)
         store.add_pool(Pool(name="preserved"))
         store._db.execute(

@@ -254,6 +254,7 @@ def test_cli_continue_waits_without_capacity(
         experiment="capacity",
         clocks=[Clock(name="steps", kind="step", meaning="steps")],
         run=parent_name,
+        uid=b.scheduler.record(parent).uid,
         directory=tmp_path,
     )
     tracked.checkpoint(weights, steps=3)

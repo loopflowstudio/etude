@@ -14,8 +14,8 @@ import pytest
 
 from etude.cli import main
 from etude.jobs import evaluation_group, hold_group
-from etude.launch import client, remote_controller
-from etude.launch.database import Database, launcher_file
+from etude.launch import client, database, remote_controller
+from etude.launch.database import Database, launcher_file, migrations
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
@@ -659,6 +659,7 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
                 with open_run(
                     experiment="attached",
                     run=record.name,
+                    uid=record.uid,
                     job="base",
                     seed=0,
                     directory=root,
@@ -1044,6 +1045,8 @@ class _Automatic:
 
 @pytest.fixture
 def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
+    frontier = {migration.name: migration.sha256 for migration in migrations()}
+    monkeypatch.setattr(database, "_merged", lambda: frontier)
     home = tmp_path / "fresh"
     bucket = tmp_path / "delivery"
     file = tmp_path / "automatic.py"
@@ -1113,6 +1116,7 @@ def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
             with open_run(
                 experiment="automatic",
                 run=record.name,
+                uid=record.uid,
                 job="base",
                 seed=record.seed,
                 directory=bucket,

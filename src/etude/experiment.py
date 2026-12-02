@@ -253,6 +253,7 @@ def _training_lines(
     for address, ancestors in ancestry.items():
         run = runs[address]
         first = runs[ancestors.first]
+        parent = runs[ancestors.parent] if ancestors.parent else None
         saved = jobs.Checkpoints(
             record.model_copy(
                 update={
@@ -273,7 +274,7 @@ def _training_lines(
         summaries.append(
             replace(
                 run,
-                parent_address=runs[ancestors.parent].address if ancestors.parent else None,
+                parent_address=(parent.stored_address or parent.address) if parent else None,
                 line=ancestors.line,
                 _line_key=ancestors.line_key,
                 checkpoints=saved,

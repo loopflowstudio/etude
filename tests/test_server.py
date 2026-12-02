@@ -3175,9 +3175,10 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
     postgres: str,
 ) -> None:
     secret = secrets.token_bytes()
+    uid = "resumed"
     record = RunRecord(
         id="lab@0",
-        uid="resumed",
+        uid=uid,
         experiment="lab",
         kind="training",
         job_name="fit",
@@ -3195,7 +3196,7 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
         token = ServerGrant(
             origin=origin,
             run=record.id,
-            run_uid=record.uid,
+            run_uid=uid,
             attempt_number=2,
             attempt="b",
             exp=int(time.time()) + 60,
@@ -3203,7 +3204,7 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, tail_key(0, first), encode(earlier.columns(first, 0))) == 200
         assert _post(origin, token, tail_key(0, second), encode(resumed.columns(second, 0))) == 200
-        assert "<b>Mean pace</b> 0.9 updates/s" in _get(origin + "/runs/resumed")
+        assert "<b>Mean pace</b> 0.9 updates/s" in _get(origin + f"/runs/{uid}")
 
 
 @pytest.mark.parametrize("parent_first", [False, True])

@@ -425,10 +425,12 @@ def test_card_skips_empty_ungrouped_metrics_and_keeps_authored_series_together(
 
 def test_seated_headline_uses_the_latest_evaluated_checkpoint_of_the_job(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
+    uids = ("coin-run-zero", "coin-run-one")
     for seed in (0, 1):
         with open_run(
             experiment="coin",
             run=f"coin@{seed}",
+            uid=uids[seed],
             job="coin",
             seed=seed,
             clocks=["updates"],
@@ -444,7 +446,7 @@ def test_seated_headline_uses_the_latest_evaluated_checkpoint_of_the_job(tmp_pat
         Point(
             selection=0,
             score=0,
-            run=f"coin@{seed}",
+            run=uids[seed],
             ordinal=ordinal,
             line=None,
             at={"updates": 100 * ordinal},

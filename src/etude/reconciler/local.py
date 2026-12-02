@@ -178,6 +178,7 @@ def train(
                             until=until or request.job.until,
                             seconds=seconds,
                             start_if_missing=prior is not None,
+                            uid=prior.uid if prior and (resume or resume_stopped) else None,
                             environment=request.job.environment,
                             inputs_directory=inputs,
                         )
@@ -274,6 +275,7 @@ def _prepare(
     seconds: float | None,
     script: bool = False,
     start_if_missing: bool = False,
+    uid: str | None = None,
     environment: tuple[Variable, ...] = (),
     inputs_directory: Path | None = None,
 ) -> _Training | _Finished:
@@ -377,7 +379,7 @@ def _prepare(
         settings=settings,
         values=values,
         address=address,
-        uid=prior.uid if prior else None,
+        uid=(prior.uid if prior else None) or uid,
         experiment=label,
         seconds=seconds,
         until=until,
@@ -507,7 +509,7 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
         if attempt.values["ETUDE_RESUME"] == "1"
         else None
     )
-    uid = prior.uid if prior is not None else secrets.token_hex(16)
+    uid = prior.uid if prior is not None else attempt.uid or secrets.token_hex(16)
     number = prior.attempt_number if prior is not None else 1
     assert uid is not None
     attempt = replace(

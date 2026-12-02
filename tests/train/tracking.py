@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from etude.records import Clock, Continuation
 from etude.run import declare, destinations
-from etude.storage import Storage
+from etude.storage import Storage, run_directory
 from etude.train.tracking import TrainingRun, _inherited
 
 
@@ -22,6 +22,7 @@ def open_run(
     experiment: str | None = None,
     clocks: Sequence[str | Clock] | None = None,
     run: str | None = None,
+    uid: str | None = None,
     job: str | None = None,
     seed: int | None = None,
     kind: str | None = None,
@@ -46,6 +47,10 @@ def open_run(
         for name, value in (("ETUDE_JOB", job), ("ETUDE_SEED", seed))
         if value is not None
     }
+    if uid is not None:
+        assert run is not None
+        _, root = run_directory(directory, experiment, run)
+        assigned.update(ETUDE_RUN_UID=uid, ETUDE_OUT=str(root / "out"))
     # The launcher assigns a run's job and seed through its environment.
     with patch.dict(os.environ, assigned):
         declared = declare(

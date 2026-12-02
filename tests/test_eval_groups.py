@@ -959,7 +959,7 @@ def test_statsdb_rebuilds_the_last_released_schema_with_retry_flags(tmp_path: Pa
     upgraded = statsdb("grouped", tmp_path)
     try:
         assert upgraded.sql("select state, retry from matches").fetchall() == [("done", False)]
-        assert upgraded.sql("select schema from kept.statsdb").fetchone() == (18,)
+        assert upgraded.sql("select schema from kept.statsdb").fetchone() == (20,)
     finally:
         upgraded.close()
 

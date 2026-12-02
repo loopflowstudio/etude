@@ -165,10 +165,11 @@ def heuristic(tmp_path: Path) -> Code:
     return Code(name="heuristic", source=[script], config={"strength": 0})
 
 
-def trainer(bucket: DirectoryStorage, tmp_path: Path) -> Run_:
+def trainer(bucket: DirectoryStorage, tmp_path: Path, *, uid: str | None = None) -> Run_:
     return open_run(
         experiment="ppo",
         run="ppo-1",
+        uid=uid,
         clocks=[Clock(name="updates", kind="step", meaning="optimizer updates")],
         directory=tmp_path / "trainer",
         storages=[bucket],
@@ -702,16 +703,16 @@ def test_a_checkpoint_carries_the_wall_time_its_record_stored(tmp_path: Path) ->
 
 def test_a_run_the_launcher_lost_has_ended_at_its_last_stored_checkpoint(tmp_path: Path) -> None:
     bucket = DirectoryStorage(tmp_path / "bucket")
-    run = trainer(bucket, tmp_path)
-    save(run, bucket, tmp_path, range(1, 3))
-    # Its process never wrote an end, as when its machine is lost: storage says running.
-    assert observe(bucket, "ppo").run("ppo-1").state == "running"
-    # The launcher's own record of the run, closed without success.
     import etude.launch.client as client  # noqa: PLC0415 - as the passes above import it
 
     client.launch(
         RunRequest(id="ppo-1", job=Job(command="exit 3", max_hours=0.1, experiment="ppo")), "local"
     )
+    record = client.default().record("ppo/ppo-1")
+    run = trainer(bucket, tmp_path, uid=record.uid)
+    save(run, bucket, tmp_path, range(1, 3))
+    # The writer never stored an end. Its files alone still describe an open run.
+    assert state_of(read_all(bucket), "ppo", retained=()).run("ppo-1").state == "running"
     (closed,) = client.wait("ppo/ppo-1", timeout=60)
     assert closed.outcome == "failed"
     state = observe(bucket, "ppo")

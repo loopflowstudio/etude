@@ -86,6 +86,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     with open_run(
         experiment="packs",
         run="player@0",
+        uid=b.scheduler.record("packs/player@0").uid,
         job="player",
         seed=0,
         directory=tmp_path / "producer",
@@ -185,7 +186,10 @@ def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
     assert (measured.listings, measured.requests) == (1, 0)
     assert len(b.scheduler.runs()) == 2
     # Stored compact spelling must match its declared job and seed.
-    with open_run(experiment="two", run="two@0", job="base", seed=0, directory=source.root):
+    with open_run(
+        experiment="two", run="two@0", uid=b.scheduler.record("two/base@0").uid,
+        job="base", seed=0, directory=source.root,
+    ):  # fmt: skip
         pass
     measured = MeasuredStorage(source)
     with counts.record():
@@ -883,6 +887,7 @@ def training_jobs() -> list[TrainingJob]:
     assert main(["train", str(file), "--job", "base", "--seed", "0", "--resume"]) == 0
     (run,) = observe(default_root(), "cancelled").runs
     assert run.state == "finished"
+    assert run.uid == queued.uid
 
 
 RANKED = """
@@ -1015,6 +1020,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     with open_run(
         experiment="fresh_policy",
         run="small@0",
+        uid=b.scheduler.record("fresh_policy/small@0").uid,
         job="small",
         seed=0,
         directory=source.root,
@@ -1027,7 +1033,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     decisions = advance(definition, source=source, directory=tmp_path / "evals").tournaments
     assert [(decision.new, decision.played) for decision in decisions] == [(1, 1)]
     stored = StoredRuns.read("fresh_policy", RunListing.read(source))
-    assert sum(len(stored.records(folder)) for folder in stored.folders) == 1
+    assert len(stored.environment_results(environment("duel").identity).matches) == 1
 
 
 def test_policy_key_of_a_job_added_to_a_started_experiment_is_queued(
@@ -1169,7 +1175,8 @@ def eval_jobs(state):
     assert all(measured.got.count(key) == 1 for key in measured.got)
     assert not any(key.endswith("weights.pt") for key in measured.got)
     stored = StoredRuns.read("rival", RunListing.read(source))
-    matches = [record.match for folder in stored.folders for record in stored.records(folder)]
+    results = stored.environment_results(environment("duel").identity)
+    matches = [result.record.match for result in results.matches.values()]
     assert {
         tuple(
             player.checkpoint.key
@@ -1185,8 +1192,10 @@ def eval_jobs(state):
     advance(read_experiment(file), source=source, directory=tmp_path / "evals")
     assert "eval frontier: nothing to play" in capsys.readouterr().out
     # The report keeps tla-frontier's runs apart from rival's own run of the same name.
+    uid = observe(source, "rival").run("small@0").uid
+    assert uid is not None
     assert {(player.run, player.line) for player in build(source.root, file).players} == {
-        ("small@0", "small@0"),
+        (uid, "small@0"),
         (None, "tla-frontier/small@0"),
         (None, "tla-frontier/small@1"),
     }
