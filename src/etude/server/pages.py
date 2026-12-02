@@ -16,7 +16,6 @@ from etude.page import read_asset, render_overview, render_run
 from etude.push import AttemptObservation, run_path
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow
-from etude.server.reports import ReportSummary
 from etude.server.store import Snapshot
 from etude.spec import number
 
@@ -40,7 +39,19 @@ class Pages:
             f'<a href="/experiments/{quote(name)}">{escape(name)}</a>'
             for name in self.open_experiments
         )
-        return _rail(section, links or "<span>None</span>")
+        nav = []
+        for path, label in (
+            ("/", "Experiments"),
+            ("/reports", "Reports"),
+        ):
+            current = ' aria-current="location"' if path == section else ""
+            nav.append(f'<a href="{path}"{current}>{label}</a>')
+        return (
+            f'<nav id="experiment-rail" aria-label="Etude Server" data-refresh="{_REFRESH * 1000}">'
+            f'<div class="rail-pages">{"".join(nav)}</div>'
+            f'<div class="rail-group"><h2>Open experiments</h2>{links or "<span>None</span>"}</div>'
+            "</nav>"
+        )
 
     def run(self, uid: str, *, tab: str, observe: bool = False) -> str | None:
         chart = self.snapshot.detail(uid, tab=tab, observe=observe)
@@ -100,34 +111,29 @@ class Pages:
         now = self.snapshot.now
         opened: list[str] = []
         completed: list[str] = []
-        selections = []
+        versions = []
         for name, members in groupby(rows, lambda r: r.experiment):
             runs = list(members)
             panel = _headline_panel(runs)
-            selections.append((name, panel))
-            totals = Counter(r.display_state(now) for r in runs)
-            dots = [_run_dot(run, now) for run in runs]
-            chart = None
-            if not observe:
-                report = reports.get(name)
-                chart = report.chart if report else None
-                if chart is None:
-                    panels = [
-                        r.headline for r in runs if r.headline and (r.definition, r.order) == panel
-                    ]
-                    if panels:
-                        chart = "[" + ",".join(panels) + "]"
-            age = _age(max(r.received for r in runs), now)
-            cards = opened if name in self.open_experiments else completed
-            cards.append(_card(name, chart, dots, totals, "Last push " + age))
-        inputs = json.dumps(
-            (
-                [(r.uid, r.revision) for r in rows],
-                selections,
-                self.open_experiments,
-                sorted((name, report.built.isoformat()) for name, report in reports.items()),
+            report = reports.get(name)
+            versions.append(
+                (
+                    name,
+                    panel,
+                    [(r.uid, r.revision) for r in runs],
+                    report.built.isoformat() if report else None,
+                )
             )
-        )
+            chart = report.chart if report else None
+            if chart is None and not observe:
+                panels = [
+                    r.headline for r in runs if r.headline and (r.definition, r.order) == panel
+                ]
+                if panels:
+                    chart = "[" + ",".join(panels) + "]"
+            cards = opened if name in self.open_experiments else completed
+            cards.append(_card(name, chart, runs, now))
+        inputs = json.dumps((self.open_experiments, versions))
         body = (
             _experiment_cards("Open", opened) + _experiment_cards("Completed", completed)
             if rows
@@ -136,11 +142,38 @@ class Pages:
         return _live_status(body, version=sha256(inputs.encode()).hexdigest()[:12])
 
     def reports(self, files: Mapping[str, Path]) -> str:
-        return _reports(
-            self.snapshot.experiments(),
-            self.open_experiments,
-            files,
-            self.snapshot.report_index(),
+        visible = self.snapshot.experiments()
+        served = self.snapshot.report_index()
+        rows = []
+        for name in sorted(visible | files.keys()):
+            report = served.get(name)
+            state = "Completed" if name in visible else "Not started"
+            if name in self.open_experiments:
+                state = "Open"
+            built = (
+                f'<time datetime="{report.built.isoformat()}">{report.built:%Y-%m-%d %H:%M:%S UTC}</time>'
+                if report
+                else "Never"
+            )
+            declaration = report.declaration if report else ("—" if name in files else "Default")
+            headline = escape(report.headline) if report and report.headline else "—"
+            rows.append(
+                f'<tr><td><a href="/experiments/{quote(name)}/report">{escape(name)}</a></td>'
+                f"<td>{state}</td><td>{built}</td><td>{escape(declaration)}</td>"
+                f"<td>{headline}</td><td>{escape(report.runs_label) if report else '—'}</td></tr>"
+            )
+        columns = (
+            "Experiment",
+            "State",
+            "Built at",
+            "Declared at",
+            "Headline",
+            "Runs drawn",
+        )
+        return _live_status(
+            f'<div class="reports-index">{table(columns, rows)}</div>'
+            if rows
+            else "<p>No experiments yet.</p>",
         )
 
     def experiment_status(
@@ -305,45 +338,6 @@ def _experiment_table(rows: list[str], detail: str) -> str:
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
 
 
-def _reports(
-    visible: set[str],
-    opened: tuple[str, ...],
-    declared: Mapping[str, Path],
-    served: Mapping[str, ReportSummary],
-) -> str:
-    rows = []
-    for name in sorted(visible | set(declared)):
-        report = served.get(name)
-        state = "Completed" if name in visible else "Not started"
-        if name in opened:
-            state = "Open"
-        built = (
-            f'<time datetime="{report.built.isoformat()}">{report.built:%Y-%m-%d %H:%M:%S UTC}</time>'
-            if report
-            else "Never"
-        )
-        declaration = report.declaration if report else ("—" if name in declared else "Default")
-        headline = escape(report.headline) if report and report.headline else "—"
-        rows.append(
-            f'<tr><td><a href="/experiments/{quote(name)}/report">{escape(name)}</a></td>'
-            f"<td>{state}</td><td>{built}</td><td>{escape(declaration)}</td>"
-            f"<td>{headline}</td><td>{escape(report.runs_label) if report else '—'}</td></tr>"
-        )
-    columns = (
-        "Experiment",
-        "State",
-        "Built at",
-        "Declared at",
-        "Headline",
-        "Runs drawn",
-    )
-    return _live_status(
-        f'<div class="reports-index">{table(columns, rows)}</div>'
-        if rows
-        else "<p>No experiments yet.</p>",
-    )
-
-
 def _curves_section(kind: str | None, generation: str, payload: str | None) -> str:
     if kind == "evaluation":
         return '<p>Evaluation scores are in the <a href="#report">Report</a> tab.</p>'
@@ -368,22 +362,6 @@ def _run_detail(run: RunDetail, pick: str, tab: str, section: str, summary: str)
 
 def _run_link(run: RunLink) -> str:
     return f'<a href="{run_path(run.uid)}">{escape(run.address)}</a>'
-
-
-def _rail(section: str, opened: str) -> str:
-    nav = []
-    for path, label in (
-        ("/", "Experiments"),
-        ("/reports", "Reports"),
-    ):
-        current = ' aria-current="location"' if path == section else ""
-        nav.append(f'<a href="{path}"{current}>{label}</a>')
-    return (
-        f'<nav id="experiment-rail" aria-label="Etude Server" data-refresh="{_REFRESH * 1000}">'
-        f'<div class="rail-pages">{"".join(nav)}</div>'
-        f'<div class="rail-group"><h2>Open experiments</h2>{opened}</div>'
-        "</nav>"
-    )
 
 
 def _experiment_tabs(title: str, status: str) -> str:
@@ -411,19 +389,21 @@ def _live_status(body: str, *, version: str | None = None) -> str:
     return f'<div id="experiment-status" data-refresh="{_REFRESH * 1000}"{token}>{body}</div>'
 
 
-def _run_dot(run: RunRow, now: datetime) -> str:
-    state = run.display_state(now)
-    freshness = _freshness(run.received, run.last_progress_at, now)
-    facts = (run.address, state, run.position, run.machine, freshness)
-    label = escape(" · ".join(fact for fact in facts if fact))
-    return (
-        f'<a class="run-dot" href="{run_path(run.uid)}" aria-label="{label}" title="{label}">'
-        f'<i class="state-dot" aria-hidden="true" data-state="{escape(state)}"></i></a>'
-    )
-
-
-def _card(name: str, data: str | None, dots: list[str], counts: Counter[str], footer: str) -> str:
+def _card(name: str, data: str | None, runs: list[RunRow], now: datetime) -> str:
+    counts = Counter[str]()
+    dots = []
+    for run in runs:
+        state = run.display_state(now)
+        counts[state] += 1
+        freshness = _freshness(run.received, run.last_progress_at, now)
+        facts = (run.address, state, run.position, run.machine, freshness)
+        label = escape(" · ".join(fact for fact in facts if fact))
+        dots.append(
+            f'<a class="run-dot" href="{run_path(run.uid)}" aria-label="{label}" title="{label}">'
+            f'<i class="state-dot" aria-hidden="true" data-state="{escape(state)}"></i></a>'
+        )
     totals = " · ".join(f"{count} {escape(state)}" for state, count in sorted(counts.items()))
+    age = _age(max(r.received for r in runs), now)
     chart = ""
     if data is not None:
         data = data.replace("<", "\\u003c")
@@ -432,7 +412,7 @@ def _card(name: str, data: str | None, dots: list[str], counts: Counter[str], fo
         f'<article class="card experiment-card" data-experiment="{escape(name)}">'
         f'<h3><a href="/experiments/{quote(name)}">{escape(name)}</a></h3>'
         f'{chart}<div class="run-dots">{"".join(dots)}</div>'
-        f"<p>{totals}</p><footer>{footer}</footer></article>"
+        f"<p>{totals}</p><footer>Last push {age}</footer></article>"
     )
 
 

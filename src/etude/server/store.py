@@ -1033,7 +1033,7 @@ class ServerStore:
                 # Authored eval_jobs can compute line references from the stored state.
                 # Take a fresh coherent snapshot before resolving any of those lines.
                 lines.update(needed.names)
-        report = render_report(page, file, commit)
+        report = render_report(page, file, commit, built=started)
         with self.pool.connection() as db:
             db.execute(
                 """INSERT INTO reports(experiment,html,built_at,declaration,headline,card_chart,runs_label,dependencies,evidence)
@@ -1046,7 +1046,7 @@ class ServerStore:
                 (
                     experiment,
                     report.html,
-                    started,
+                    report.built,
                     report.declaration,
                     report.headline,
                     report.card_chart,

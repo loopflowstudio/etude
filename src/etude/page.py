@@ -117,7 +117,7 @@ from etude.storage import (
     store_identity,
 )
 from etude.train.read import RunData, read_all, read_located
-from etude.train.report import BUCKETS, Trace, Training, training
+from etude.train.report import BUCKETS, Trace, Training, shift_clocks, training
 
 if TYPE_CHECKING:
     import duckdb
@@ -312,6 +312,12 @@ class Failure(Record):
     error: str | None
 
 
+@dataclass(frozen=True)
+class ReportPreview:
+    headline: str | None
+    chart: tuple[CardPanel, ...]
+
+
 class Page(Record):
     """Everything the page draws. Equal pages draw the same, so a watch rewrites only on change."""
 
@@ -355,34 +361,42 @@ class Page(Record):
         clocks = [c.name for c in self.training.clocks]
         return self.report.clock if self.report.clock in clocks else clocks[0]
 
-    def _evaluation_panels(self, curve: int) -> tuple[CardPanel, ...]:
-        if not self.scores:
-            return ()
-        panel = self.report.evals[curve]
-        assert isinstance(panel, Curve)
-        resolved = self.panel_selections[curve]
-        selection = (
-            next(_selection_choices(self.selections), None)
-            if resolved.control
-            else resolved.selection
-        )
-        if selection is None:
-            return ()
-        return _evaluation_panels(self, panel, self._curve_score(curve), selection)
+    def preview(self) -> ReportPreview:
+        """The first drawable curve for cards and the primary score for the reports index."""
+        primary = self._primary_curve()
+        if primary is None or not self.scores:
+            return ReportPreview(self._training_headline(), ())
+        default_selection = next(_selection_choices(self.selections), None)
+        chart: tuple[CardPanel, ...] = ()
+        headline = None
+        for i, panel in enumerate(self.report.evals):
+            if not isinstance(panel, Curve) or (chart and i != primary):
+                continue
+            resolved = self.panel_selections[i]
+            selection = default_selection if resolved.control else resolved.selection
+            if selection is None:
+                continue
+            score = self._curve_score(i)
+            panels = _evaluation_panels(self, panel, score, selection)
+            if not panels:
+                continue
+            chart = chart or panels
+            if i == primary:
+                measure = self.scores[score]
+                values = [
+                    trace.last
+                    for p in panels
+                    for trace in p.curves.values()
+                    if trace.last is not None
+                ]
+                headline = f"{measure.table}.{measure.value} {_value_range(values)}"
+        return ReportPreview(headline or self._training_headline(), chart)
 
     def headline(self) -> str | None:
-        """Latest evaluated value per job or external line, else a training metric per run."""
-        curve = self._primary_curve()
-        if curve is not None and (panels := self._evaluation_panels(curve)):
-            values = [
-                trace.last
-                for panel in panels
-                for trace in panel.curves.values()
-                if trace.last is not None
-            ]
-            measure = self.scores[self._curve_score(curve)]
-            return f"{measure.table}.{measure.value} {_value_range(values)}"
+        """Latest primary evaluation score or training metric for the report index."""
+        return self.preview().headline
 
+    def _training_headline(self) -> str | None:
         if self.training.clocks:
             clock = self._report_clock()
             measured = self.training.series.get(clock, {})
@@ -434,25 +448,22 @@ def _evaluation_panels(
     values = _scored_marks(page, score, selection, clock)
     if not values:
         return ()
-    lines: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
+    lines: dict[str, dict[float, _Evaluated | None]] = defaultdict(dict)
     for player in external:
         if clock is not None and clock in player.at:
-            lines[player.line or ""][player.at[clock]] = _mark_key(player)
+            lines[player.line or ""][player.at[clock]] = values.get(_mark_key(player))
 
-    runs: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
-    saved: dict[_MarkKey, float] = {}
+    runs: dict[str, dict[float, _Evaluated | None]] = defaultdict(dict)
     for mark in page.training.checkpoints:
-        saved_key = (mark.run, mark.ordinal)
-        runs[mark.run][mark.align] = saved_key
-        if clock is None:
-            saved[saved_key] = float(mark.ordinal)
-        elif clock in mark.at:
-            saved[saved_key] = mark.at[clock]
+        scored = values.get((mark.run, mark.ordinal))
+        if scored is not None and scored.x is None:
+            # A seating's own position wins over the checkpoint's recorded clocks.
+            x = mark.at.get(clock) if clock is not None else float(mark.ordinal)
+            scored = replace(scored, x=x)
+        runs[mark.run][mark.align] = scored
 
-    # One external line has one member. A job needs every seed at a position,
-    # except where its seating explicitly chose one seed for the whole job.
     labels = page.report.labels
-    groups: list[tuple[str, list[dict[float, _MarkKey]]]] = []
+    groups: list[tuple[str, list[dict[float, _Evaluated | None]]]] = []
     for job in page.training.jobs:
         label = labels.get(job.name)
         if label is None and job.launch in labels:
@@ -465,46 +476,49 @@ def _evaluation_panels(
         groups.append((labels.get(name, name), [marks]))
 
     measure = page.scores[score]
-    panels = []
-    for label, members in groups:
-        by_position: dict[float, list[_Evaluated]] = defaultdict(list)
-        for marks in members:
-            for position, key in marks.items():
-                if (scored := values.get(key)) is not None:
-                    by_position[position].append(
-                        replace(scored, x=saved.get(key)) if scored.x is None else scored
-                    )
-        points: list[tuple[float, float | None]] = []
-        for seeds in by_position.values():
-            whole = [v for v in seeds if v.whole]
-            xs = [v.x for v in whole or seeds if v.x is not None]
-            if not xs:
-                continue
-            value = None
-            if whole:
-                value = fmean(v.value for v in whole)
-            elif len(seeds) == len(members) and len({v.config for v in seeds}) == 1:
-                value = fmean(v.value for v in seeds)
-            points.append((fmean(xs), value))
-        points.sort(key=lambda point: point[0])
-        if (last := next((y for _, y in reversed(points) if y is not None), None)) is None:
-            continue
-        # Keep the final scored checkpoint even when later checkpoints await other seeds.
-        while points[-1][1] is None:
-            points.pop()
-        if len(points) > BUCKETS:
-            points = [points[i * (len(points) - 1) // (BUCKETS - 1)] for i in range(BUCKETS)]
-        trace = Trace(owner=label, x=[x for x, _ in points], mean=[y for _, y in points], last=last)
-        panels.append(
-            CardPanel(
-                title=panel.title,
-                clock=clock or "checkpoint",
-                range=measure.range,
-                reference=measure.reference,
-                curves={panel.title: trace},
-            )
+    return tuple(
+        CardPanel(
+            title=panel.title,
+            clock=clock or "checkpoint",
+            range=measure.range,
+            reference=measure.reference,
+            curves={panel.title: trace},
         )
-    return tuple(panels)
+        for label, members in groups
+        if (trace := _evaluation_trace(label, members)) is not None
+    )
+
+
+def _evaluation_trace(label: str, members: list[dict[float, _Evaluated | None]]) -> Trace | None:
+    by_position: dict[float, list[_Evaluated]] = defaultdict(list)
+    for marks in members:
+        for position, scored in marks.items():
+            if scored is not None:
+                by_position[position].append(scored)
+    points: list[tuple[float, float | None]] = []
+    for seeds in by_position.values():
+        # A seating can choose one seed to represent the whole job.
+        whole = [v for v in seeds if v.whole]
+        xs = [v.x for v in whole or seeds if v.x is not None]
+        if not xs:
+            continue
+        value = None
+        if whole:
+            value = fmean(v.value for v in whole)
+        elif len(seeds) == len(members) and len({v.config for v in seeds}) == 1:
+            value = fmean(v.value for v in seeds)
+        points.append((fmean(xs), value))
+    points.sort(key=lambda point: point[0])
+    # End at the last scored checkpoint, even when later ones await other seeds.
+    while points and points[-1][1] is None:
+        points.pop()
+    if not points:
+        return None
+    if len(points) > BUCKETS:
+        points = [points[i * (len(points) - 1) // (BUCKETS - 1)] for i in range(BUCKETS)]
+    return Trace(
+        owner=label, x=[x for x, _ in points], mean=[y for _, y in points], last=points[-1][1]
+    )
 
 
 def _scored_marks(
@@ -866,12 +880,6 @@ def _page_cache_key(
     return hashlib.sha256(
         json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-
-
-def _shift_at(at: Mapping[str, float], offset: Mapping[str, float] | None) -> dict[str, float]:
-    if not offset:
-        return dict(at)
-    return {clock: value + offset.get(clock, 0.0) for clock, value in at.items()}
 
 
 def _included_training(
@@ -1808,7 +1816,7 @@ def _players(
         offset = offsets.get(bound.run) if bound is not None else None
         recorded = {} if bound is None else bound.at
         seated_at: list[dict[str, float]] = json.loads(given)
-        seated = _shift_at(_merged(seated_at), offset)
+        seated = shift_clocks(_merged(seated_at), offset)
         if _disagree(seated_at):
             earlier = "; ".join(_described(each) for each in seated_at if each != seated)
             notes.append(
@@ -1900,7 +1908,7 @@ def _saved_checkpoints(
 
     found = db.sql(_CHECKPOINT_PRODUCERS).fetchall()
     return {
-        (key, artifact): _Saved(run, ordinal, _shift_at(json.loads(at), offsets.get(run)))
+        (key, artifact): _Saved(run, ordinal, shift_clocks(json.loads(at), offsets.get(run)))
         for key, artifact, run, _, ordinal, at in found
     }
 
@@ -1994,7 +2002,7 @@ def _seated_checkpoints(
             ref = refs[checkpoint]
             place = saved.get((checkpoint, ref.artifact.sha256 or ""))
             offset = offsets.get(place.run) if place is not None else None
-            at = _shift_at(ref.at, offset) if ref.at else ({} if place is None else place.at)
+            at = shift_clocks(ref.at, offset) if ref.at else ({} if place is None else place.at)
             selected.checkpoints[checkpoint] = Point(
                 selection=number,
                 run=None if place is None else place.run,

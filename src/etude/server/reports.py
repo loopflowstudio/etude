@@ -6,11 +6,10 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from etude.page import Page, read_asset, render
-from etude.report import Curve
 
 
 @dataclass(frozen=True)
@@ -103,7 +102,9 @@ def stale_report(html: str) -> str:
     return html.replace("<body>", f'<body><p role="status">{notice}</p>', 1)
 
 
-def render_report(page: Page, file: Path | None, commit: str | None) -> ServedReport:
+def render_report(
+    page: Page, file: Path | None, commit: str | None, built: datetime
+) -> ServedReport:
     control = (
         '<button id="refresh-report">Refresh report</button> '
         '<span id="refresh-status" role="status"></span>'
@@ -117,19 +118,17 @@ def render_report(page: Page, file: Path | None, commit: str | None) -> ServedRe
             if file and commit and declaration_commit(file) == commit
             else "Working tree"
         )
-    card_chart = None
-    for i, panel in enumerate(page.report.evals):
-        if isinstance(panel, Curve) and (panels := page._evaluation_panels(i)):
-            card_chart = (
-                "[" + ",".join(p.model_dump_json(exclude_defaults=True) for p in panels) + "]"
-            )
-            break
+    preview = page.preview()
     return ServedReport(
         html=html,
-        card_chart=card_chart,
-        built=datetime.now(UTC),
+        card_chart=(
+            "[" + ",".join(p.model_dump_json(exclude_defaults=True) for p in preview.chart) + "]"
+            if preview.chart
+            else None
+        ),
+        built=built,
         declaration=declaration,
-        headline=page.headline(),
+        headline=preview.headline,
         runs_label="Eval only"
         if page.selections and not page.training.runs
         else str(len(page.training.runs)),

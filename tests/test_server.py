@@ -1,4 +1,4 @@
-"""A directory worker's first sealed point reaches a live Charts page before exit."""
+"""Hosted pages and reports from published worker evidence in PostgreSQL."""
 
 from __future__ import annotations
 
@@ -224,6 +224,21 @@ def _wait_for(predicate: Callable[[], bool]) -> None:
 def _training(html: str) -> Page:
     payload = html.split('<script type="application/json" id="data">')[1].split("</script>")[0]
     return Page.model_validate_json(payload, extra="ignore")
+
+
+def _observation_version(html: str) -> str:
+    return html.split('data-version="', 1)[1].split('"', 1)[0]
+
+
+def _card_charts(html: str) -> dict[str, list[dict[str, object]]]:
+    charts = {}
+    for article in html.split('data-experiment="')[1:]:
+        name, _, body = article.partition('"')
+        body = body.split("</article>", 1)[0]
+        _, _, payload = body.partition('<div class="card-charts"><script type="application/json">')
+        if payload:
+            charts[name] = json.loads(payload.split("</script>", 1)[0])
+    return charts
 
 
 def _post(
@@ -1355,13 +1370,6 @@ def report() -> Report:
                 exp=int(time.time()) + 60, storage_root=folder.as_uri() if folder else None,
             ).sign(secret)  # fmt: skip
 
-        def cards(html: str) -> dict[str, list[dict[str, object]]]:
-            return {
-                card.split('"', 1)[0]: json.loads(card.split('<script type="application/json">', 1)[1].split('</script>', 1)[0])
-                for card in html.split('data-experiment="')[1:]
-                if '<div class="card-charts">' in card.split('</article>', 1)[0]
-            }  # fmt: skip
-
         for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
             address = f"{experiment}/{job}@0"
             with open_run(
@@ -1391,7 +1399,7 @@ def report() -> Report:
         report_url = origin + "/experiments/lab/report"
         _get(report_url)
         home = origin + "/"
-        initial = cards(_get(home))
+        initial = _card_charts(_get(home))
         assert [p["title"] for p in initial["lab"]] == ["Total loss"] * 2
         assert [p["title"] for p in initial["training"]] == ["loss"]
 
@@ -1415,13 +1423,12 @@ def report() -> Report:
                 origin, grant, file_key(block.name, index.name), index.read_bytes(), objects
             ) == (200, "")
 
-        def version(html: str) -> str:
-            return html.split('data-version="', 1)[1].split('"', 1)[0]
-
         poll = home + "?observe=1"
-        before = version(_get(poll))
-        assert cards(_get(home)) == initial
+        before = _observation_version(_get(poll))
+        assert _card_charts(_get(home)) == initial
         _get(report_url)
+        # The primary score is still pending, so the reports index keeps its training headline.
+        assert "<td>loss 1</td>" in _get(origin + "/reports")
 
         def unexpected_read(*args: object, **kwargs: object) -> None:
             raise AssertionError("Experiment cards must read only their Postgres projection")
@@ -1430,12 +1437,12 @@ def report() -> Report:
             reading.setattr(duckdb, "connect", unexpected_read)
             reading.setattr(postgres_store, "read_artifact", unexpected_read)
             html = _get(home)
-            updated = cards(html)
+            updated = _card_charts(html)
             log = tmp_path / "sql.log"
             offset = log.stat().st_size
             observation = _get(poll)
             sql = log.read_bytes()[offset:].decode()
-        assert version(observation) == version(html) != before
+        assert _observation_version(observation) == _observation_version(html) != before
         assert "Last push" in observation and "application/json" not in observation
         assert sql.count(": SELECT") == 4 and "SELECT experiment,built_at,NULL FROM reports" in sql
         assert all(blob not in sql for blob in ("card_chart", "html", "run_charts", "run_files"))
@@ -1706,7 +1713,7 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
         run = origin + "/runs/fixture"
 
         def version(tab: str) -> str:
-            return _get(f"{run}?tab={tab}&observe=1").split('data-version="')[1].split('"')[0]
+            return _observation_version(_get(f"{run}?tab={tab}&observe=1"))
 
         files, charts = version("files"), version("charts")
         metric_key = tail_key(0, "0123456789ab")
@@ -1787,10 +1794,7 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
         assert "bucket offline" in _get(run) and problem not in _get(run)
         problem = "credentials expired"
         assert _post_block(origin, first, *one)[0] == 503
-        assert (
-            _get(observe).split('data-version="')[1].split('"')[0]
-            != (first_error.split('data-version="')[1].split('"')[0])
-        )
+        assert _observation_version(_get(observe)) != _observation_version(first_error)
         for state, shown in (
             ("running", "no end recorded"),
             ("finished", "finished"),
@@ -1935,7 +1939,7 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
 ) -> None:
     fault: Exception = ValueError("invalid card")
 
-    def cards(pages: Pages) -> str:
+    def cards(pages: Pages, *, observe: bool) -> str:
         raise fault
 
     monkeypatch.setattr(Pages, "experiments", cards)
@@ -2571,10 +2575,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
         queries = (tmp_path / "sql.log").read_bytes()[mark:].decode()
         assert "run_files" not in queries and "run_charts" not in queries
         assert queries.count(": SELECT") == 3
-        changed = (
-            before.split('data-version="')[1].split('"')[0]
-            != (after.split('data-version="')[1].split('"')[0])
-        )
+        changed = _observation_version(before) != _observation_version(after)
         assert changed is not parent_first
         html = _get(run)
         assert linked in html
@@ -3147,8 +3148,7 @@ with track(clocks=["steps"]) as run:
         table_page = _get(table_url)
         assert table_page.count("second 4") == 2 and "first 3" not in table_page
         cards = _get(origin + "/status")
-        plots = cards.split('<div class="card-charts"><script type="application/json">')[1]
-        assert len(json.loads(plots.split("</script>")[0])) == 2
+        assert len(_card_charts(cards)["grouped"]) == 2
         file.write_text("raise ValueError('invalid declaration')\n")
         with pytest.raises(HTTPError) as failed:
             urlopen(Request(origin + report, data=b""), timeout=10)

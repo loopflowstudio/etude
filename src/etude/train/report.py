@@ -268,7 +268,7 @@ def _jobs(data: Sequence[RunData], *, scoped: bool) -> tuple[JobGroup, ...]:
     return tuple(found)
 
 
-def _shift_at(at: Mapping[str, float], offset: Mapping[str, float] | None) -> dict[str, float]:
+def shift_clocks(at: Mapping[str, float], offset: Mapping[str, float] | None) -> dict[str, float]:
     if not offset:
         return dict(at)
     return {clock: value + offset.get(clock, 0.0) for clock, value in at.items()}
@@ -301,7 +301,7 @@ def _summary(run: RunData, *, offset: Mapping[str, float] | None = None) -> RunS
             )
             for writer in run.writers
         ),
-        at=_shift_at(run.reached, offset),
+        at=shift_clocks(run.reached, offset),
     )
 
 
@@ -332,7 +332,7 @@ def _marks(run: RunData, *, offset: Mapping[str, float] | None = None) -> list[M
                 if not restarted and here is not None and there is not None and seconds > 0
                 else None
             )
-        shifted = _shift_at(checkpoint.at, offset)
+        shifted = shift_clocks(checkpoint.at, offset)
         marks.append(
             Mark(
                 run=run.key,
