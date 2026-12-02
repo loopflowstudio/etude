@@ -53,7 +53,7 @@ def baseline(count: int) -> dict[str, Counts]:
     return {
         "status": Counts(database=49 * count + 1),
         "runs": Counts(database=17 * count + 1),
-        "tick": Counts(provider=2 * count, bucket=count, database=30 * count + 23),
+        "tick": Counts(provider=count, bucket=count, database=26 * count + 22),
     }
 
 
@@ -168,13 +168,13 @@ def test_refusal_status_and_pause_query_counts(tmp_path: Path, history: int) -> 
     with counting.record():
         b.scheduler.tick()
         planning = counting.snapshot()
-    assert planning == Counts(database=48)
+    assert planning == Counts(database=46)
     assert b.service.creates == 1
     b.clock.advance(60)
     with counting.record():
         b.scheduler.tick()
         admission = counting.snapshot()
-    assert admission == Counts(provider=4, bucket=1, database=111), admission.model_dump()
+    assert admission == Counts(provider=3, bucket=1, database=105), admission.model_dump()
     assert b.scheduler.attempts(run)[-1].number == history + 1
     assert b.scheduler.read(run).attempts == 1
     since = b.clock() - timedelta(seconds=60)
