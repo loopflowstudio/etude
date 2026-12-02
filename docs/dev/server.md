@@ -137,8 +137,9 @@ The parent of a local CLI run signs its own grant and starts the same
 publisher against its run directory. The server verifies the grant before
 reading any evidence. The signed `run_uid` identifies the run from its first
 push. Retries and resumes retain it across storage roots. Under the run row
-lock, the server rejects a different UID with `409 run_address_taken`. Older
-grants can omit the UID and the first identified push fills an unclaimed UID.
+lock, the server rejects a different UID with `409 run_address_taken`. Every
+grant carries a UID. Printed run links carry it too, so a link whose UID
+differs from the stored run opens a page naming the run that holds the address.
 File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers
