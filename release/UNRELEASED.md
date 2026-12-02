@@ -586,11 +586,9 @@ host restricts grants to that origin; setting `ETUDE_SERVER_URL` and
 (`etude run`, `etude train`, `etude eval`) and launched workers push live runs
 and print `server:` links.
 
-- **Shared run addresses.** The first run to publish claims its address.
-  Later attempts of that run keep publishing after a resume or a bucket
-  move. An independent run at the same address keeps its local or bucket
-  results and reports the server refusal. Choose a new job name or seed for
-  a fresh run on a shared server.
+- **Shared run addresses.** Each independent run has its own `/runs/UID`
+  link, even when several runs use the same experiment, job and seed. A run
+  keeps its link across resumes and storage moves.
 - **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
@@ -615,10 +613,10 @@ and print `server:` links.
   verification and local caching (zero bucket `LIST` calls). Supply read-only
   S3/R2 credentials on the server host to serve bucket-backed evaluation
   reports.
-- **Bucket delivery and liveness.** The server orders attempts by their first
-  accepted push. The latest attempt owns live status and mutable files. A bucket
-  courier publishes live curves, run metadata, attempt state and console during
-  uploads; evaluation blocks and outcomes follow bucket delivery. A successful
+- **Bucket delivery and liveness.** The greatest accepted allocation number
+  owns live status and mutable files. Older attempts can still send sealed
+  evidence after a retry begins. A bucket courier publishes live curves, run
+  metadata, attempt state and console during uploads; evaluation blocks and outcomes follow bucket delivery. A successful
   exit shows **delivering** while uploads finish, **finished** once closing
   evidence commits, and **delivery unconfirmed** after 10 silent minutes. A
   failed or stopped outcome refines an exit-0 finish from the same attempt.
@@ -626,8 +624,9 @@ and print `server:` links.
   or tally while heartbeats continue reads **stalled**; 10 silent minutes with
   no exit reads **no end recorded**.
 - **Continuations, pace and reports.** Run Overview shows mean pace, **Ends
-  about** ETA and parent links for `etude continue` runs. Reports draw
-  baselines from `Report(include=...)` and rebuild on the next visit when
+  about** ETA and a parent link when an `etude continue` run has one
+  matching parent. Reports draw baselines from `Report(include=...)` and
+  rebuild on the next visit when
   inputs change, retaining the last successful report on error. Startup
   reconciles charts in the background, and a training push after a panel edit
   or repair refreshes siblings in the background.

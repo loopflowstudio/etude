@@ -129,7 +129,7 @@ def state_of(
     job = job_names(ours)
     retained = client.standing(experiment, local=True) if retained is None else retained
     runs = {
-        data.address: jobs.TrainingRunSummary(
+        data.listing_address: jobs.TrainingRunSummary(
             name=data.name,
             experiment=data.experiment,
             job=job[data.name].name,
@@ -291,7 +291,7 @@ def _evaluations(
     inputs: dict[str, list[RunData]] = defaultdict(list)
     for data in copies:
         owner = owners.get(data.eval_folder or "")
-        inputs[owner or data.address].append(data)
+        inputs[owner or data.listing_address].append(data)
 
     summaries: dict[str, jobs.EvalRunSummary] = {}
     for address, files in inputs.items():

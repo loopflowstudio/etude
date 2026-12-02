@@ -25,9 +25,12 @@ class RunPace(Record):
     sample_ms: int  # Wall time of the last sealed row, independent of push time.
 
 
-class RunDetail(Record):
+class RunLink(Record):
     uid: str
-    first_push_at: datetime
+    address: str
+
+
+class RunDetail(RunLink):
     revision: int
     evidence_revision: int
     received: datetime
@@ -45,7 +48,7 @@ class RunDetail(Record):
     latest: str | None
     pace: RunPace | None
     continuation: Continuation | None
-    parent: str | None
+    parent: RunLink | None
     attempt: AttemptObservation | None
     checkpoints: str | None
     experiment: str
@@ -70,6 +73,8 @@ class AttemptProgress(Record):
 
 @dataclass(frozen=True)
 class RunRow:
+    uid: str
+    first_push_at: datetime
     experiment: str
     address: str
     job: str | None

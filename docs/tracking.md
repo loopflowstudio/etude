@@ -278,7 +278,7 @@ hardware without reading `launcher.sqlite`.
 **Experiments.** Each card at `/` shows the first drawable ML series in report
 order (or each run's first drawable ungrouped metric when no authored series
 has data), with hover readouts and run-state dots showing push and progress
-ages. Open `/experiments/prototype?run=prototype&tab=curves` to inspect a run's
+ages. Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
 **Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
 copy the URL to share that selection. Click a command to copy it for your
 terminal.
@@ -313,8 +313,8 @@ storage faults and server restarts.
 
 **Liveness, delivery and outages.** Visible pages poll every 5 seconds,
 updating timestamps in place and reloading only when run details or chart
-inputs change. The run page waits for the first push; a replacement attempt
-becomes current when the server accepts its first push.
+inputs change. The run page waits for the first push. Its live status follows
+the greatest accepted attempt number.
 
 - **Finished and delivering.** A worker sends sealed evidence before reporting
   a successful exit. A run reads **finished** once the server has its

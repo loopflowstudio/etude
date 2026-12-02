@@ -55,7 +55,7 @@ def show_runs(
         if origin:
             linked.append(record)
     for record in linked:
-        print_server(record.id, record.uid, origin=origin)
+        print_server(record.uid, origin=origin)
 
 
 def resolve_runs(

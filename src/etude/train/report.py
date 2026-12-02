@@ -230,7 +230,10 @@ def job_names(data: Sequence[RunData]) -> dict[str, JobName]:
         declaration = run.file
         named = declaration.job_name if declaration else None
         config = declaration.config_sha256 if declaration else None
-        keys[run.name] = (named or run.job or run.name, config)
+        keys[run.name] = (
+            named or run.job or (declaration.name if declaration else run.name),
+            config,
+        )
     configs = Counter(named for named, _ in set(keys.values()))
     return {
         run: JobName(

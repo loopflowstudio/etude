@@ -65,7 +65,7 @@ from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
 from etude.observations import ConsoleObservation, ServerGrantTarget
 from etude.publisher import AttemptPublisher, AttemptState, EvidencePublisher
-from etude.records import RESULT, Cause, Outcome, RunProgress, read_result
+from etude.records import RESULT, Cause, Outcome, RunProgress, RunRecord, read_result
 from etude.spec import Input, Record, Runtime, number
 
 # Set when the worker is told to end: running phases stop as they would at SIGTERM.
@@ -189,6 +189,8 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
     out.mkdir(parents=True, exist_ok=True)
     environment["ETUDE_OUT"] = str(out)
     environment["ETUDE_ATTEMPT"] = work.attempt
+    if work.attempt_number is not None:
+        environment["ETUDE_ATTEMPT_NUMBER"] = str(work.attempt_number)
     for name, value in (
         ("ETUDE_RUN", work.run.rsplit("/", 1)[-1]),
         ("ETUDE_RUN_ADDRESS", work.run),
@@ -711,7 +713,7 @@ def open_evidence(session: Path, attempt: str, run: str) -> EvidencePublisher | 
     except (OSError, RuntimeError) as error:
         print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
         return None
-    return EvidencePublisher(run, track / run, lambda: target)
+    return EvidencePublisher(track / run, lambda: target)
 
 
 def start_publisher(
@@ -766,8 +768,19 @@ def _attempt(session: Path, packet: Packet, work: Work) -> None:
     if packet.deadline is not None and _now() >= packet.deadline:
         return  # no time left: the launcher decides what that means
     home.mkdir(parents=True, exist_ok=True)
-    write(home / "run", work.run)  # visible even if cancelled before layout
+    allocation_error = None
+    if work.run_uid is not None and work.attempt_number is not None:
+        try:
+            # An existing tracked run carries this allocation even if setup fails.
+            root = session.parent.parent / "track" / work.run
+            RunRecord.allocate_attempt(root, uid=work.run_uid, number=work.attempt_number)
+        except (OSError, ValueError) as error:
+            allocation_error = explain(error)
+    write(home / "run", work.run)  # publication can start when the allocation is recorded
     with publish_attempt(session, work.attempt, work.run, _halt, packet.deadline):
+        if allocation_error is not None:
+            (home / "log").write_text("run declaration failed: " + allocation_error + "\n")
+            return _finish(home, "lost", "setup_failed")
         _run_attempt(session, home, stop, packet, work)
 
 

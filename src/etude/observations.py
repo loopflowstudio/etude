@@ -19,7 +19,7 @@ from etude.cache import Content
 from etude.carriage import within
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
-from etude.records import Cause, Outcome, Tally
+from etude.records import Cause, Outcome, RunUid, Tally
 from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
@@ -123,8 +123,9 @@ class ServerGrant(Record):
     v: Literal[1] = 1
     origin: ServerOrigin
     run: str
-    run_uid: str
+    run_uid: RunUid
     attempt: str
+    attempt_number: int = Field(ge=1, le=2**63 - 1)
     exp: int
     storage_root: StorageRoot | None = None
 
@@ -168,16 +169,13 @@ def configured_origin() -> str | None:
         ) from None
 
 
-def run_path(address: str, uid: str | None = None) -> str:
-    query = "" if uid is None else "?uid=" + quote(uid, safe="")
-    return "/runs/" + quote(address, safe="/@=") + query
+def run_path(uid: str) -> str:
+    return "/runs/" + quote(uid, safe="")
 
 
-def print_server(
-    run: str, uid: str | None, *, origin: str | None, file: TextIO | None = None
-) -> None:
-    if origin:
-        print(f"server: {origin}{run_path(run, uid)}", file=file, flush=True)
+def print_server(uid: str | None, *, origin: str | None, file: TextIO | None = None) -> None:
+    if origin and uid:
+        print(f"server: {origin}{run_path(uid)}", file=file, flush=True)
 
 
 class ServerSigner(Record):
@@ -200,6 +198,7 @@ class ServerSigner(Record):
         run: str,
         run_uid: str,
         attempt: str,
+        attempt_number: int,
         expires: int,
         context: AttemptContext,
         storage_root: StorageRoot | None,
@@ -209,6 +208,7 @@ class ServerSigner(Record):
             run=run,
             run_uid=run_uid,
             attempt=attempt,
+            attempt_number=attempt_number,
             exp=expires,
             storage_root=storage_root,
         )
@@ -223,8 +223,7 @@ class ServerSigner(Record):
 class AttemptContext(Record):
     machine: str
     hardware: str | None
-    max_attempts: int
-    attempt_number: int | None = Field(default=None, ge=1)
+    max_attempts: int | None
     until: Until | None
     source: str | None
     config: str | None

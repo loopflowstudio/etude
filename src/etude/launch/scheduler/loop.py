@@ -2570,6 +2570,7 @@ class Scheduler:
         # its own state; an unclaimed child still needs the parent's initial out.
         work = Work(
             attempt=attempt.id,
+            attempt_number=attempt.number,
             command=spec.command,
             runtime=spec.runtime,
             prepare=spec.prepare,
@@ -2636,12 +2637,12 @@ class Scheduler:
             run=attempt.run,
             run_uid=uid,
             attempt=attempt.id,
+            attempt_number=attempt.number,
             expires=int(expires.timestamp()),
             storage_root=root,
             context=AttemptContext(
                 machine=session.machine,
                 hardware=str(session.hardware) if session.hardware else None,
-                attempt_number=attempt.number,
                 max_attempts=spec.max_attempts,
                 until=spec.until,
                 source=spec.revision,

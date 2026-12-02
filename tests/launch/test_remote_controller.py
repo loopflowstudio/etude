@@ -565,8 +565,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     queued = command("queue", str(path), "--pool", "waiting")
     assert queued.returncode == 0, queued.stderr
     links = {
-        name: f"server: https://server.example/runs/{name}?uid={scheduler.record(name).uid}"
-        for name in ids
+        name: f"server: https://server.example/runs/{scheduler.record(name).uid}" for name in ids
     }
     assert all(link in queued.stdout.splitlines() for link in links.values())
     shown = command("status", ids[0])

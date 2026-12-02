@@ -34,9 +34,8 @@ its HTTPS origin.
 `src/etude/server/http.py` serves HTTP. `store.py` owns ingest and committed
 snapshots, and `pages.py` renders the live pages. `schema.py` applies Alembic
 revisions from `migrations/`. Create a fresh development database for this
-unreleased version of `observation_store` if your existing database predates
-run UIDs. Live pages and offline
-reports share the packaged charts and styles in `src/etude/page_assets/`.
+UID-keyed revision of the unreleased `observation_store`. Live pages and
+offline reports share the packaged charts and styles in `src/etude/page_assets/`.
 The server commands in `src/etude/cli.py` are the only entry points into
 `etude.server` from the rest of the package.
 
@@ -277,11 +276,10 @@ delivery. Local CLI commands use the same publisher, with progress from the
 job's output directory and a short-lived grant signed in the parent process.
 The final flush sends the root outcome after the files it closes.
 
-The server registers an attempt and assigns its number under the run row lock
-on its first accepted push. The server sees attempts in arrival order, even
-when a host begins while offline or its clock disagrees with the controller's.
-Only the latest registered attempt can change live state and mutable evidence.
-Previously registered attempts can still send immutable evidence.
+The publisher signs the allocation number. The server registers it under the
+run's row lock and uses the greatest number it has accepted. An older attempt
+can still send sealed evidence even if its first push follows a retry. The
+server refuses a second attempt ID at the same number.
 
 Ingest projects the receiving run and queues a background refresh for
 siblings with changed panels or unfinished projections. Startup reconciles
@@ -291,7 +289,7 @@ projections in the background. **Refresh report** reconciles synchronously.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); first-contact attempt fencing for both local CLI (`etude run`/`train`/`eval`) and launched runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
+| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); signed attempt ordering for both local CLI (`etude run`/`train`/`eval`) and launched runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: Controller intent & spend push** | Push controller intent, queue/placement/spend updates, pushed report declarations and controller-side replay (including stored-run publishing) to the server; restore the Machines view from pushed controller state. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |

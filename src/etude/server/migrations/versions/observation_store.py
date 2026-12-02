@@ -9,8 +9,8 @@ down_revision = None
 def upgrade() -> None:
     op.execute("""
         CREATE TABLE runs (
-            address text PRIMARY KEY,
-            uid text NOT NULL,
+            uid text PRIMARY KEY,
+            address text NOT NULL,
             experiment text NOT NULL,
             kind text,
             job text,
@@ -52,14 +52,15 @@ def upgrade() -> None:
         )
     """)
     op.execute("""
-        CREATE INDEX pending_projections ON runs(experiment,address)
+        CREATE INDEX pending_projections ON runs(experiment,uid)
         WHERE published_rev < projection_rev OR projection_error IS NOT NULL
     """)
-    op.execute("CREATE INDEX experiment_runs ON runs(experiment,address)")
+    op.execute("CREATE INDEX experiment_runs ON runs(experiment,address,first_push_at,uid)")
+    op.execute("CREATE INDEX run_addresses ON runs(address)")
     op.execute("CREATE INDEX experiment_panels ON runs(experiment,panel_definition)")
     op.execute("""
         CREATE INDEX run_sources ON runs(experiment,source_key)
-        INCLUDE(address) WHERE source_key IS NOT NULL
+        INCLUDE(uid,address) WHERE source_key IS NOT NULL
     """)
     op.execute("""
         CREATE INDEX open_experiments ON runs(last_push_at,experiment)
@@ -67,36 +68,36 @@ def upgrade() -> None:
     """)
     op.execute("""
         CREATE TABLE run_files (
-            address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
+            run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
             key text NOT NULL, sha256 text NOT NULL, body bytea NOT NULL,
             attempt_number bigint NOT NULL, modified_at timestamptz NOT NULL,
             writer text, seq_first bigint, seq_last bigint, level bigint,
-            PRIMARY KEY (address, key)
+            PRIMARY KEY (run_uid, key)
         )
     """)
     op.execute("""
-        CREATE INDEX run_writer_blocks ON run_files(address, writer, seq_first, seq_last)
+        CREATE INDEX run_writer_blocks ON run_files(run_uid, writer, seq_first, seq_last)
         WHERE writer IS NOT NULL
     """)
     op.execute("""
         CREATE TABLE run_objects (
-            address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
+            run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
             key text NOT NULL, storage_root text NOT NULL, sha256 text NOT NULL,
             size_bytes bigint NOT NULL, attempt_number bigint NOT NULL,
             modified_at timestamptz NOT NULL,
-            PRIMARY KEY (address, key)
+            PRIMARY KEY (run_uid, key)
         )
     """)
     op.execute("""
         CREATE TABLE run_charts (
-            address text PRIMARY KEY REFERENCES runs(address) ON DELETE CASCADE,
+            run_uid text PRIMARY KEY REFERENCES runs(uid) ON DELETE CASCADE,
             overview text NOT NULL, payload text NOT NULL, checkpoints text
         )
     """)
     op.execute("""
         CREATE TABLE attempts (
-            address text NOT NULL REFERENCES runs(address) ON DELETE CASCADE,
-            -- Allocated under the run lock when this attempt first publishes.
+            run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
+            -- Allocation number signed by the producer.
             number bigint NOT NULL,
             attempt_id text NOT NULL,
             producer_seq bigint NOT NULL DEFAULT 0,
@@ -104,8 +105,8 @@ def upgrade() -> None:
             finished boolean NOT NULL DEFAULT false,
             summary text,
             observation text,
-            PRIMARY KEY (address, number),
-            UNIQUE (address, attempt_id)
+            PRIMARY KEY (run_uid, number),
+            UNIQUE (run_uid, attempt_id)
         )
     """)
     op.execute("""

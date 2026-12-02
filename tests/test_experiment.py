@@ -1234,7 +1234,10 @@ def test_unstored_summaries_use_local_names_and_accept_both_lookup_spellings(
         assert summary.last_write is None
 
 
-def test_observe_dates_each_runs_files_across_copies_from_one_listing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("uid", [None, "same-birth"], ids=["legacy-address", "uid"])
+def test_observe_dates_each_runs_files_across_copies_from_one_listing(
+    tmp_path: Path, uid: str | None
+) -> None:
     source = DirectoryStorage(tmp_path)
     started = 1_700_000_000
     for folder, address, kind, seconds in (
@@ -1244,7 +1247,12 @@ def test_observe_dates_each_runs_files_across_copies_from_one_listing(tmp_path: 
     ):
         key = f"{folder}/run.json"
         source.put(
-            key, RunRecord(id=address, experiment="lab", kind=kind).model_dump_json().encode()
+            key,
+            RunRecord(
+                id=address, uid=uid if kind == "training" else None, experiment="lab", kind=kind
+            )
+            .model_dump_json()
+            .encode(),
         )
         os.utime(tmp_path / key, (started + seconds, started + seconds))
     for key, seconds in (
@@ -1257,6 +1265,7 @@ def test_observe_dates_each_runs_files_across_copies_from_one_listing(tmp_path: 
 
     measured = MeasuredStorage(source)
     state = observe(measured, "lab")
+    assert len(state.runs) == 1
     assert state.run("lab").last_write == datetime.fromtimestamp(started + 15, UTC)
     assert state.eval_runs[0].last_write == datetime.fromtimestamp(started + 30, UTC)
     assert (measured.listings, measured.requests) == (1, 3)

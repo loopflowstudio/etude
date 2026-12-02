@@ -188,6 +188,13 @@ class RunData(Arrays):
         return run_address(self.file.id if self.file else self.name, self.experiment)
 
     @property
+    def listing_address(self) -> str:
+        """The report catalog qualifies names shared by independent runs."""
+        if self.file is not None and self.name.startswith(self.file.name + "~"):
+            return f"{self.experiment}/{self.name}"
+        return self.address
+
+    @property
     def stored_state(self) -> Literal["running", "stopped", "finished", "failed"]:
         return self.outcome.state if self.outcome else "running"
 
@@ -847,11 +854,11 @@ class RunSources:
 
 def lines(data: Sequence[RunData]) -> dict[str, str]:
     """Each run's learner line, named for the first known ancestor."""
-    sources = RunSources((run.address, run.file) for run in data if run.file)
+    sources = RunSources((run.listing_address, run.file) for run in data if run.file)
     ancestry = sources.ancestry(
-        {run.address: run.file.continues for run in data if run.file and run.file.continues}
+        {run.listing_address: run.file.continues for run in data if run.file and run.file.continues}
     )
-    return {run.name: ancestry[run.address].line if run.file else run.name for run in data}
+    return {run.name: ancestry[run.listing_address].line if run.file else run.name for run in data}
 
 
 def read_all(

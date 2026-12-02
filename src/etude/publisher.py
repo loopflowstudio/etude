@@ -25,7 +25,7 @@ from typing import BinaryIO, NoReturn
 from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
-from etude.carriage import Publication
+from etude.carriage import Publication, immutable
 from etude.deadline import call, limit_time, remaining
 from etude.errors import explain, sanitize
 from etude.local_files import open_directory, open_regular_file
@@ -58,10 +58,6 @@ class _Refused(ValueError):
     """The server refused this file version and may accept a rewrite."""
 
 
-class _PublicationEnded(Exception):
-    """The server permanently refused this attempt's claim to the run."""
-
-
 @dataclass(frozen=True)
 class FilesSent:
     """What one publishing pass over a run's files left undone."""
@@ -87,11 +83,11 @@ class AttemptState:
 class EvidencePublisher:
     """Send one attempt's sealed evidence, remembering each acknowledged version."""
 
-    def __init__(self, run: str, root: Path, target: Callable[[], ServerGrantTarget]) -> None:
-        self.run = run
+    def __init__(self, root: Path, target: Callable[[], ServerGrantTarget]) -> None:
         self.root = root
         self._target = target
         self.record: RunRecord | None = None
+        self.superseded = False
         # A file's version, or a block's index and objects; a block version is final.
         self._sent: dict[str, tuple[_Version, ...]] = {}
         # Retrying versions the server has refused would hold back the run's outcome.
@@ -223,7 +219,10 @@ class EvidencePublisher:
                     return False
             elif state.started_at is None or modified <= state.started_at:
                 return False
-        record = RunRecord.model_validate_json(body) if key == "run.json" else None
+        if key == "run.json":
+            self.record = RunRecord.model_validate_json(body)
+        if self.superseded and not immutable(key):
+            return True
         self.post(
             "/api/observations/file",
             body,
@@ -234,8 +233,6 @@ class EvidencePublisher:
                 "X-Etude-Modified-At": modified.isoformat(),
             },
         )
-        if record is not None:
-            self.record = record
         return True
 
     def post(self, route: str, body: bytes, headers: dict[str, str]) -> None:
@@ -259,14 +256,9 @@ class EvidencePublisher:
                     code = response.read(128).decode("ascii", errors="replace")
                     if response.status == 409 and code == "server_block_objects_undelivered":
                         raise _InTransit(code)
-                    if response.status == 409:
-                        if code == "superseded_attempt":
-                            raise _PublicationEnded("a newer attempt owns this run")
-                        if code == "run_address_taken":
-                            raise _PublicationEnded(
-                                f"{self.run} is already on this server as another run. "
-                                "To publish, start it under a new name."
-                            )
+                    if response.status == 409 and code == "superseded_attempt":
+                        self.superseded = True
+                        return
                     if response.status in (409, 413, 422):
                         suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
                         raise _Refused(
@@ -293,6 +285,8 @@ class EvidencePublisher:
         blocked_outcome = False
         failure = None
         for key in keys:
+            if self.superseded and key != "run.json" and not immutable(key):
+                continue
             if stopping is not None and stopping():
                 break
             if (pending or blocked_outcome or failure) and key.rpartition("/")[2] == "outcome.json":
@@ -419,6 +413,8 @@ class AttemptPublisher:
         yield "outcome.json"
 
     def _observe(self, state: AttemptState, *, awaiting_delivery: bool = False) -> None:
+        if self.evidence.superseded:
+            return
         now = time.monotonic()
         progress = state.progress
         # Keep the last known position across unreadable results and HTTP failures.
@@ -520,9 +516,6 @@ class AttemptPublisher:
                 # Reuse the closing allowance for every file and the final observation.
                 with limit_time(None if until is None else until - time.monotonic()):
                     pending, failure = self._publish(final)
-            except _PublicationEnded as error:
-                print(f"Etude Server: {error}", file=sys.stderr, flush=True)
-                return
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
             self.evidence._diagnose(failure)
@@ -573,6 +566,7 @@ def publish_local(
     root: Path,
     *,
     run_uid: str,
+    attempt_number: int,
     storage_root: str | None = None,
     until: Until | None = None,
     source: str | None = None,
@@ -586,7 +580,7 @@ def publish_local(
     context = AttemptContext(
         machine=socket.gethostname(),
         hardware=None,
-        max_attempts=1,
+        max_attempts=None,
         until=until,
         source=source,
         config=sanitize(config) if config else config,
@@ -599,12 +593,13 @@ def publish_local(
             run=run,
             run_uid=run_uid,
             attempt=attempt,
+            attempt_number=attempt_number,
             expires=int(time.time()) + 3600,
             context=context,
             storage_root=storage_root,
         )
 
-    evidence = EvidencePublisher(run, root, target)
+    evidence = EvidencePublisher(root, target)
 
     def declared() -> bool:
         try:
@@ -613,7 +608,7 @@ def publish_local(
             if len(body) <= MAX_FILE_BYTES:
                 record = RunRecord.model_validate_json(body)
                 evidence._diagnose(None)
-                return record.uid == run_uid
+                return record.uid == run_uid and record.attempt_number >= attempt_number
         except FileNotFoundError:
             return False
         except (OSError, ValueError):

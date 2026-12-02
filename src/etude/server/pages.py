@@ -15,7 +15,7 @@ from etude.identity import SAFE_NAME, run_address
 from etude.observations import ConsoleObservation, run_path
 from etude.page import read_asset, render_overview, render_run
 from etude.server.markup import table
-from etude.server.projection import RunDetail, RunRow, display_state
+from etude.server.projection import RunDetail, RunLink, RunRow, display_state
 from etude.server.reports import ReportSummary
 from etude.server.store import Snapshot
 from etude.spec import number
@@ -42,21 +42,18 @@ class Pages:
         )
         return _rail(section, links or "<span>None</span>")
 
-    def run(
-        self, address: str, *, tab: str, uid: str | None = None, observe: bool = False
-    ) -> str | None:
-        chart = self.snapshot.detail(address, tab=tab, observe=observe)
+    def run(self, uid: str, *, tab: str, observe: bool = False) -> str | None:
+        chart = self.snapshot.detail(uid, tab=tab, observe=observe)
         if chart is None:
             return _waiting_for_push() if observe else None
-        if uid is not None and uid != chart.uid:
-            return _taken_run_page(
-                address, chart.experiment, chart.first_push_at, uid=uid, observe=observe
-            )
+        address = chart.address
         now = self.snapshot.now
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
-        details = json.dumps((chart.error, chart.block_error, chart.parent))
+        details = json.dumps(
+            (chart.error, chart.block_error, chart.parent.uid if chart.parent else None)
+        )
         token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
         if tab == "files":
             token += f"-{chart.evidence_revision}"
@@ -74,11 +71,10 @@ class Pages:
         )
         if observe:
             return notice
-        tab_query = "?tab=" if uid is None else f"?uid={quote(uid, safe='')}&amp;tab="
         evaluation = chart.kind == "evaluation"
         title = ("Evaluation · " if evaluation else "") + escape(address)
         heading = (
-            _breadcrumbs(chart.experiment, run=address, uid=uid)
+            _breadcrumbs(chart.experiment, run=chart)
             + f'<header class="head"><h1>{title}</h1></header>'
             + f"<p>{_run_summary(chart, state)}</p>"
         )
@@ -86,12 +82,12 @@ class Pages:
             heading += _evaluation_storage(chart, state)
             if chart.storage_root is not None:
                 heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
-            links = f'<p><a href="{tab_query}console">Console</a> · <a href="{tab_query}files">Files</a></p>'
+            links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console", state)
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
-        heading += _run_tabs(tab, tab_query) + notice
+        heading += _run_tabs(tab) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
                 address,
@@ -117,6 +113,7 @@ class Pages:
             totals = Counter(r.display_state(now) for r in runs)
             dots = [
                 _run_dot(
+                    r.uid,
                     r.address,
                     r.display_state(now),
                     r.position,
@@ -155,36 +152,42 @@ class Pages:
         if not rows and file is None:
             return None
         now = self.snapshot.now
-        addresses = {r.address for r in rows}
-        selected = rows[0].address if rows else None
-        if run:
-            selected = next(
-                (key for key in (run, experiment + "/" + run) if key in addresses), None
-            )
+        selected = run or (rows[0].uid if rows else None)
+        addresses = Counter(row.address for row in rows)
+        labels = Counter(
+            (row.address, row.first_push_at.replace(microsecond=0), row.machine) for row in rows
+        )
         panel = _headline_panel(rows)
         detail = ""
         body = []
         for row in rows:
             short = row.address.removeprefix(experiment + "/")
-            pick = f"/experiments/{quote(experiment)}?run={quote(row.address, safe='@')}&amp;tab="
+            pick = f"/experiments/{quote(experiment)}?run={quote(row.uid, safe='')}&amp;tab="
             state = row.display_state(now)
-            current = ' aria-current="true"' if row.address == selected else ""
+            current = ' aria-current="true"' if row.uid == selected else ""
             metric = row.latest if (row.definition, row.order) == panel else None
             freshness = _freshness(row.received, row.last_progress_at, now)
+            label = row.job or ""
+            if addresses[row.address] > 1:
+                first = row.first_push_at.replace(microsecond=0)
+                published = first.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+                label = " · ".join(part for part in (label, published) if part)
+                if labels[row.address, first, row.machine] > 1:
+                    label += f" · {row.uid[:8]}"
             body.append(
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
-                f'<small>{escape(row.job or "")}</small></td><td><span class="pill">{escape(state)}</span></td>'
+                f'<small>{escape(label)}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
                 f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td></tr>"
             )
-            if row.address == selected:
+            if row.uid == selected:
                 found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
                 assert found is not None
                 evaluation = found.kind == "evaluation"
                 if tab == "curves" and evaluation and found.storage_root is None:
                     section = ""
                 elif tab == "curves":
-                    generation = str(found.revision)
+                    generation = f"{found.uid}-{found.revision}"
                     section = (
                         _curves_section(found.kind, generation, found.payload)
                         if evaluation or found.payload or curves == generation
@@ -196,8 +199,8 @@ class Pages:
                     section += _evaluation_storage(found, state)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
-                detail = _run_detail(selected, pick, tab, section, _run_summary(found, state))
-        if run and selected is None:
+                detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
+        if run and not detail:
             detail = "<p>The selected run is unavailable in this experiment.</p>"
         return _live_status(_experiment_table(body, detail, "Waiting for the first push."))
 
@@ -214,7 +217,6 @@ class Pages:
             html = self.run(
                 path.removeprefix("/runs/"),
                 tab=tab if tab in _RUN_TABS else "overview",
-                uid=query.get("uid", [None])[0],
                 observe=observe,
             )
             if html is None:
@@ -280,37 +282,16 @@ def report_error_page(experiment: str, reason: str, rail: str) -> str:
     return _shell(html, rail, _breadcrumbs(experiment, report=True)) if rail else html
 
 
-def waiting_run_page(address: str, rail: str, *, uid: str | None) -> str:
-    experiment, _, _ = address.rpartition("/")
+def waiting_run_page(uid: str, rail: str) -> str:
     return _shell(
         _document("Run", _waiting_for_push()),
         rail,
-        _breadcrumbs(experiment or None, run=address, uid=uid),
-    )
-
-
-def _taken_run_page(
-    address: str, experiment: str, first: datetime, *, uid: str, observe: bool
-) -> str:
-    notice = _observation(
-        "run",
-        "address-taken",
-        f"Another run holds {address} on this server "
-        f"(first published {first.astimezone(UTC):%Y-%m-%d %H:%M:%S UTC}). "
-        "Your run was not published. Start it under a new name.",
-    )
-    if observe:
-        return notice
-    return _document(
-        address,
-        _breadcrumbs(experiment, run=address, uid=uid)
-        + f'<header class="head"><h1>{escape(address)}</h1></header>'
-        + notice,
+        _breadcrumbs(None, run=RunLink(uid=uid, address=uid)),
     )
 
 
 def _waiting_for_push() -> str:
-    return _observation("run", "waiting", "Waiting for the run to appear on the server.")
+    return _observation("run", "waiting", "No evidence received yet.")
 
 
 def _experiment_table(rows: list[str], detail: str, empty: str) -> str:
@@ -366,7 +347,7 @@ def _curves_section(kind: str | None, generation: str, payload: str | None) -> s
     return f'<div class="run-curves" data-generation="{generation}">{data}</div>'
 
 
-def _run_detail(address: str, pick: str, tab: str, section: str, summary: str) -> str:
+def _run_detail(run: RunDetail, pick: str, tab: str, section: str, summary: str) -> str:
     tabs = "".join(
         f'<a id="detail-{name}" href="{pick}{name}#run-detail"'
         + (' aria-current="page"' if name == tab else "")
@@ -374,14 +355,14 @@ def _run_detail(address: str, pick: str, tab: str, section: str, summary: str) -
         for name in _DETAIL_TABS
     )
     return (
-        f'<aside id="run-detail" class="run-detail"><h2>{_run_link(address)}</h2>'
+        f'<aside id="run-detail" class="run-detail"><h2>{_run_link(run)}</h2>'
         f"<p>{summary}</p>"
         f'<nav aria-label="Run detail">{tabs}</nav>{section}</aside>'
     )
 
 
-def _run_link(address: str) -> str:
-    return f'<a href="{run_path(address)}">{escape(address)}</a>'
+def _run_link(run: RunLink) -> str:
+    return f'<a href="{run_path(run.uid)}">{escape(run.address)}</a>'
 
 
 def _rail(section: str, opened: str) -> str:
@@ -424,12 +405,18 @@ def _live_status(body: str) -> str:
 
 
 def _run_dot(
-    address: str, state: str, position: str | None, machine: str | None, *, freshness: str = ""
+    uid: str,
+    address: str,
+    state: str,
+    position: str | None,
+    machine: str | None,
+    *,
+    freshness: str = "",
 ) -> str:
     facts = (address, state, position, machine, freshness)
     label = escape(" · ".join(fact for fact in facts if fact))
     return (
-        f'<a class="run-dot" href="{run_path(address)}" aria-label="{label}" title="{label}">'
+        f'<a class="run-dot" href="{run_path(uid)}" aria-label="{label}" title="{label}">'
         f'<i class="state-dot" aria-hidden="true" data-state="{escape(state)}"></i></a>'
     )
 
@@ -487,7 +474,7 @@ def _observation(page: str, token: str, message: str) -> str:
 
 
 def _breadcrumbs(
-    experiment: str | None, *, run: str | None = None, uid: str | None = None, report: bool = False
+    experiment: str | None, *, run: RunLink | None = None, report: bool = False
 ) -> str:
     pages = [("Experiments", "/")]
     if experiment is not None:
@@ -496,8 +483,8 @@ def _breadcrumbs(
         if report:
             pages.append(("Report", path + "/report"))
     if run is not None:
-        label = run.removeprefix(experiment + "/") if experiment else run
-        pages.append((label, run_path(run, uid)))
+        label = run.address.removeprefix(experiment + "/") if experiment else run.address
+        pages.append((label, run_path(run.uid)))
     links = []
     for i, (label, url) in enumerate(pages):
         current = ' aria-current="page"' if i == len(pages) - 1 else ""
@@ -515,9 +502,9 @@ def _shell(html: str, rail: str, breadcrumbs: str = "") -> str:
     return html.replace("<body>", opening, 1).replace("</body>", closing, 1)
 
 
-def _run_tabs(tab: str, tab_query: str) -> str:
+def _run_tabs(tab: str) -> str:
     links = "".join(
-        f'<a href="{tab_query}{name}"'
+        f'<a href="?tab={name}"'
         + (' aria-current="page"' if name == tab else "")
         + f">{name.title()}</a>"
         for name in _RUN_TABS

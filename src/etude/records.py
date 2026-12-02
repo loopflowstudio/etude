@@ -13,9 +13,15 @@ launcher database. Declarations omit it from run.json; providers are not represe
 
 from __future__ import annotations
 
+import fcntl
+import os
+import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
@@ -28,6 +34,7 @@ __all__ = ("Record", "ArtifactRef", "Clock", "SourceKey")
 
 
 Name = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^\S+$")]
+RunUid = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")]
 Writer = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0)]
@@ -46,6 +53,17 @@ Cause = Literal[
     "spot_machine_lost",
     "create_unconfirmed",
 ]
+
+
+@contextmanager
+def lock_records(path: Path) -> Iterator[int]:
+    """Hold the directory claim while reading and replacing its records."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
 class Record(BaseModel):
@@ -148,7 +166,9 @@ class RunRecord(Record):
 
     schema_version: Literal[2] = 2
     id: str
-    uid: str | None = Field(default=None, exclude_if=lambda uid: uid is None)
+    uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
+    # Last allocation recorded in this run directory, including before a resumed recipe starts.
+    attempt_number: Count = Field(default=0, exclude_if=lambda number: number == 0)
     experiment: str = ""
     namespace: str = "local"
     source_kind: str = "run"
@@ -169,6 +189,51 @@ class RunRecord(Record):
     submission: RunSubmission | None = Field(
         default=None, exclude_if=lambda submission: submission is None
     )
+
+    @classmethod
+    def read(cls, root: Path) -> Self | None:
+        try:
+            return cls.model_validate_json((root / "run.json").read_bytes())
+        except FileNotFoundError:
+            return None
+
+    @classmethod
+    def allocate_attempt(
+        cls, root: Path, *, uid: str | None, number: int | None = None
+    ) -> Self | None:
+        """Advance an existing declaration under its directory claim.
+
+        A local resume allocates the next number. A worker records the number
+        already allocated by its controller. A new run is claimed by declare().
+        """
+        if not (root / "run.json").is_file():
+            return None
+        with lock_records(root) as directory:
+            prior = cls.read(root)
+            if prior is None:
+                return None
+            if uid is not None and prior.uid not in (None, uid):
+                raise ValueError("run identity changed before allocating its attempt")
+            attempt = prior.attempt_number + 1 if number is None else number
+            if attempt <= prior.attempt_number and prior.uid is not None:
+                return prior
+            updated = prior.model_copy(
+                update={
+                    "uid": prior.uid or uid or secrets.token_hex(16),
+                    "attempt_number": max(attempt, prior.attempt_number),
+                }
+            )
+            with NamedTemporaryFile(mode="w", prefix=".run-", dir=root, delete=False) as stream:
+                partial = Path(stream.name)
+                try:
+                    stream.write(updated.model_dump_json())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    partial.replace(root / "run.json")
+                    os.fsync(directory)
+                finally:
+                    partial.unlink(missing_ok=True)
+            return updated
 
     @model_validator(mode="before")
     @classmethod

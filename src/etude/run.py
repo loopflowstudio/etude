@@ -8,7 +8,6 @@ historical copies by declared experiment and run.
 from __future__ import annotations
 
 import codecs
-import fcntl
 import json
 import os
 import secrets
@@ -17,7 +16,6 @@ import time
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
@@ -59,6 +57,7 @@ from etude.records import (
     RunSubmission,
     RunWriter,
     Tally,
+    lock_records,
 )
 from etude.storage import (
     DirectoryStorage,
@@ -143,29 +142,7 @@ class RunFiles:
         self.lock = threading.RLock()
 
     def run_file(self) -> RunRecord | None:
-        path = self.root / "run.json"
-        return RunRecord.model_validate_json(path.read_bytes()) if path.is_file() else None
-
-    @contextmanager
-    def _lock_declaration(self) -> Iterator[None]:
-        descriptor = os.open(self.root, os.O_RDONLY)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(descriptor)
-
-    def identify(self, uid: str | None = None) -> RunRecord:
-        """Give a legacy declaration a UID, retaining any concurrent clock additions."""
-        with self._lock_declaration():
-            prior = self.run_file()
-            if prior is None:
-                raise ValueError("run declaration is missing")
-            if prior.uid is not None:
-                return prior
-            identified = prior.model_copy(update={"uid": uid or secrets.token_hex(16)})
-            DirectoryStorage(self.root).put("run.json", identified.model_dump_json().encode())
-            return identified
+        return RunRecord.read(self.root)
 
     def _marker(self, destination: str, key: str) -> Path:
         return self.root / ".shipped" / destination / (key.replace("/", "__") + ".sent")
@@ -437,6 +414,7 @@ def declare(
     out = handed.get("ETUDE_OUT")
     assigned_root = out is not None and Path(out).parent.absolute() == root.absolute()
     uid = handed.get("ETUDE_RUN_UID") if assigned_root else None
+    number = int(handed.get("ETUDE_ATTEMPT_NUMBER", "0")) if assigned_root else 0
     # A job running under an older controller has no assigned UID. That
     # controller's database will issue the identity when it upgrades.
     legacy = assigned_root and bool(handed.get("ETUDE_ATTEMPT")) and uid is None
@@ -458,6 +436,7 @@ def declare(
         id=run_address(address, experiment),
         experiment=experiment,
         namespace="local",
+        attempt_number=number,
         clocks=tuple(inherited_clocks if clocks is None else clocks),
         job=handed.get("ETUDE_JOB"),
         job_name=handed.get("ETUDE_JOB_NAME"),
@@ -482,17 +461,20 @@ def declare(
         if prior.members != members:
             raise EtudeError("eval_group_members_conflict", 409)
         validate_resume(prior, config=text, seed=seed)
-        if prior.uid is None and not legacy:
-            prior = files.identify(uid)
-        if uid is not None and prior.uid != uid:
+        if uid is not None and prior.uid not in (None, uid):
             raise run_name_taken(address)
+        if not legacy and (prior.uid is None or number > prior.attempt_number):
+            identified = RunRecord.allocate_attempt(root, uid=uid, number=number)
+            if identified is None:
+                raise ValueError("run declaration is missing")
+            prior = identified
         return Declared(base, root, prior)
     root.mkdir(parents=True, exist_ok=True)
     declaration = declaration.model_copy(
         update={"uid": None if legacy else uid or secrets.token_hex(16)}
     )
     with (
-        files._lock_declaration(),
+        lock_records(files.root) as directory_fd,
         NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream,
     ):
         stream.write(declaration.model_dump_json())
@@ -500,6 +482,7 @@ def declare(
         os.fsync(stream.fileno())
         try:
             os.link(stream.name, root / "run.json")
+            os.fsync(directory_fd)
         except FileExistsError:
             raise EtudeError("run_name_taken", detail=name) from None
     return Declared(base, root, declaration)
@@ -515,7 +498,7 @@ def run_name_taken(address: str) -> EtudeError:
 
 def declare_clock(files: RunFiles, clock: Clock) -> RunRecord:
     """Add an axis atomically across the run's contexts, retaining existing labels."""
-    with files._lock_declaration():
+    with lock_records(files.root):
         prior = files.run_file()
         if prior is None:
             raise ValueError("run declaration is missing")
@@ -759,7 +742,7 @@ class RunListing:
         for (name, folder), file in zip(folders, records, strict=True):
             if file is not None:
                 # A tournament name can occur in several independent launches.
-                copy = folder if file.kind == "evaluation" else ""
+                copy = file.uid or (folder if file.kind == "evaluation" else "")
                 found.setdefault((file.experiment, name, copy), (file, []))[1].append(folder)
         return [
             LocatedRun(
@@ -872,9 +855,7 @@ def report_progress(
     """
     if outputs is None:
         return
-    descriptor = os.open(outputs, os.O_RDONLY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    with lock_records(Path(outputs)):
         path = Path(outputs) / RESULT
         previous = (
             RunProgress.model_validate_json(path.read_bytes()) if path.exists() else RunProgress()
@@ -883,5 +864,3 @@ def report_progress(
         writers[writer.writer] = writer
         current = RunProgress(clocks=clocks, tally=tally, writers=tuple(writers.values()))
         DirectoryStorage(Path(outputs)).put(RESULT, current.model_dump_json().encode())
-    finally:
-        os.close(descriptor)

@@ -20,7 +20,7 @@ from etude.launch.storage.files import write
 from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
 from etude.observations import ServerGrantTarget
-from etude.records import Cause, Outcome, RunProgress, RunWriter, Tally, read_result
+from etude.records import Cause, Outcome, RunProgress, RunUid, RunWriter, Tally, read_result
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 
 
@@ -34,6 +34,7 @@ class Work(Record):
     runtime: Runtime | None = None
     prepare: Preparation | None = None
     attempt: str
+    attempt_number: int | None = Field(default=None, ge=1, exclude_if=lambda number: number is None)
     command: str
     limit_seconds: int
     limit_kind: Limit
@@ -43,7 +44,7 @@ class Work(Record):
     repo: str | None
     commit: str | None
     run: str  # names the run's folder in storage, shared by all its attempts
-    run_uid: str | None = Field(default=None, exclude_if=lambda uid: uid is None)
+    run_uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     # A retry: restore its run's records and out files before starting. When
     # its latest attempt ran on this machine (`here`), the folder there is
     # newer than storage and is restored only if it is gone: a wiped disk, or

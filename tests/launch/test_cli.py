@@ -273,9 +273,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         line, link = run(capsys, "launch", str(path))
         assert "new, running" in line
         run_id = line.split()[0]
-        assert (
-            link == f"server: http://localhost:1/runs/{run_id}?uid={default().record(run_id).uid}"
-        )
+        assert link == f"server: http://localhost:1/runs/{default().record(run_id).uid}"
         assert "succeeded" in run(capsys, "wait", run_id)[0]
         shown = run(capsys, "status", run_id)
         assert "1 of 3 attempts used" in shown[0] and link in shown

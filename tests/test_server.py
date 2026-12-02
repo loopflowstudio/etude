@@ -27,8 +27,9 @@ from http.client import RemoteDisconnected
 from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import boto3  # type: ignore[import-untyped]
@@ -47,6 +48,7 @@ from etude.eval.query import _open_statsdb, read_blobs
 from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_executor
 from etude.launch.records import Storage as Place
+from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Bootstrap, Delivery, Finished, Inbox, Packet, Work
 from etude.launch.ssh import AddRequest, StartRequest
 from etude.launch.ssh_boot import handle_add
@@ -61,6 +63,7 @@ from etude.observations import (
     AttemptContext,
     AttemptObservation,
     BlockObservation,
+    ConsoleObservation,
     ObjectObservation,
     ServerGrant,
     ServerGrantTarget,
@@ -94,6 +97,7 @@ from tests.eval.games import play_with_evidence, play_with_large_pack
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import pair
 from tests.experiments import authored
+from tests.launch.fake import open_database
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, released, tracked_repository
 from tests.launch.test_worker_attempts import local
@@ -331,6 +335,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
             origin=origin,
             run=address,
             run_uid="fixture",
+            attempt_number=1,
             attempt="first",
             exp=int(time.time()) + 60,
         )
@@ -338,7 +343,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
             _post(origin, first.sign(secret), "outcome.json", b'{"state":"finished","counters":{}}')
             == 200
         )
-        grant = first.model_copy(update={"attempt": work.attempt})
+        grant = first.model_copy(update={"attempt": work.attempt, "attempt_number": 2})
         target = ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
@@ -368,7 +373,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
         assert released.is_set()
         assert not replacement.is_set()
         assert not (tmp_path / "sessions/s/attempts").exists()
-        run = _get(origin + f"/runs/{address}")
+        run = _get(origin + "/runs/fixture")
         assert '<span class="pill">finished</span> · Attempt 1' in run
 
 
@@ -552,6 +557,7 @@ def report() -> Report:
                 origin=origin,
                 run=address,
                 run_uid="fixture",
+                attempt_number=1,
                 attempt="a",
                 exp=int(time.time()) + 60,
                 storage_root=f"s3://journals/{prefix.rstrip('/')}",
@@ -571,7 +577,7 @@ def report() -> Report:
                 ),
             ).place(session, "a")
             courier.start_publication("a", address)
-            files_url = f"{origin}/runs/{address}?tab=files"
+            files_url = f"{origin}/runs/fixture?tab=files"
             _wait_for(lambda: f"{first}/run.json" in file_queries)
             with psycopg.connect(postgres) as db:
                 assert db.execute(
@@ -588,7 +594,7 @@ def report() -> Report:
                 assert _post_block(origin, token, index_key, body, early_files)[0] == 503
             assert "s3_requires_boto3" in capsys.readouterr().err
             notice = "could not read an evaluation block from storage"
-            assert notice in _get(f"{origin}/runs/{address}")
+            assert notice in _get(origin + "/runs/fixture")
 
             unavailable = False
 
@@ -596,7 +602,7 @@ def report() -> Report:
                 nonlocal unavailable
                 if unavailable:
                     unavailable = False
-                    page = _get(f"{origin}/runs/{address}?tab=files")
+                    page = _get(f"{origin}/runs/fixture?tab=files")
                     assert '<span class="pill">delivering</span>' in page
                     assert "<code>outcome.json</code>" not in page
                     raise StorageUnavailable("temporary bucket outage")
@@ -658,7 +664,7 @@ def report() -> Report:
                     "UPDATE runs SET last_progress_at=now()-interval '12 minutes' WHERE address=%s",
                     (address,),
                 )
-            landing_url = f"{origin}/runs/{address}"
+            landing_url = origin + "/runs/fixture"
             _wait_for(lambda: "Finished playing." in _get(landing_url))
             landing = _get(landing_url)
             assert (
@@ -675,7 +681,7 @@ def report() -> Report:
                     (address,),
                 )
             assert '<span class="pill">delivery unconfirmed</span>' in _get(files_url)
-            assert "delivery unconfirmed" in _get(f"{origin}/runs/{address}?observe=1")
+            assert "delivery unconfirmed" in _get(f"{origin}/runs/fixture?observe=1")
             assert "1 delivery unconfirmed" in _get(origin + "/status")
             assert "No open experiments" in _get(origin + "/status")
             paused.clear()
@@ -721,7 +727,7 @@ def report() -> Report:
             # A delayed final worker message cannot reopen a delivered attempt.
             with psycopg.connect(postgres) as db:
                 stored_observation = db.execute(
-                    "SELECT observation FROM attempts WHERE address=%s", (address,)
+                    "SELECT observation FROM attempts WHERE run_uid=%s", ("fixture",)
                 ).fetchone()
             assert stored_observation
             final = AttemptObservation.model_validate_json(stored_observation[0])
@@ -796,7 +802,7 @@ def report() -> Report:
             with monkeypatch.context() as unavailable_storage:
                 unavailable_storage.setattr(postgres_store, "_open_bucket", offline)
                 with pytest.raises(StorageUnavailable, match="blobs.zip: offline"):
-                    visible.get_range(f"{quote(address, safe='')}/{pack}", 0, 1)
+                    visible.get_range(f"{grant.run_uid}/{pack}", 0, 1)
 
 
 def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
@@ -849,6 +855,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
                     origin=origin,
                     run=run,
                     run_uid=uid if run == address else "second-fixture",
+                    attempt_number=number,
                     attempt=attempt,
                     exp=int(time.time()) + 60,
                 ).sign(secret),
@@ -856,7 +863,6 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
                     machine="pod",
                     hardware=None,
                     max_attempts=2,
-                    attempt_number=number,
                     until=None,
                     source=None,
                     config=None,
@@ -867,8 +873,8 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
         (session / "work").mkdir()
         target(address, "a").place(session, "a")
         courier.start_publication("a", address)
-        url = f"{origin}/runs/{address}"
-        assert "Waiting for the run to appear" in _get(url + "?observe=1")
+        url = f"{origin}/runs/{uid}"
+        assert "No evidence received yet" in _get(url + "?observe=1")
         journal.mkdir(parents=True)
         (journal / "run").write_text(address)
         _wait_for(lambda: "setting up" in _get(url + "?observe=1"))
@@ -917,7 +923,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
             try:
                 assert uploading.wait(5)
                 _attempt(session, Packet(session="s", deadline=None, work=(), slots=2), second)
-                second_url = origin + f"/runs/{second.run}"
+                second_url = origin + "/runs/second-fixture"
                 _wait_for(lambda: "delivering" in _get(second_url + "?observe=1"))
                 assert "Second slot is live" in _get(second_url + "?tab=console")
                 assert f"runs/{second.run}/attempts/b.json" not in transport.objects
@@ -1007,6 +1013,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             origin=origin,
             run=address,
             run_uid="fixture",
+            attempt_number=1,
             attempt="a",
             exp=int(time.time()) + 60,
             storage_root=storage_root,
@@ -1066,12 +1073,12 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             )
         assert not refused.is_set()
         courier.start_publication("a", address)
-        url = origin + "/runs/" + address
+        url = origin + "/runs/fixture"
         with ThreadPoolExecutor(max_workers=1) as pool:
             delivery = pool.submit(courier.carry_out, final=True)
             try:
                 assert uploading.wait(5) and refused.wait(5)
-                assert "Waiting for the run to appear" in _get(url + "?observe=1")
+                assert "No evidence received yet" in _get(url + "?observe=1")
                 elapsed += 6
             finally:
                 finish_upload.set()
@@ -1143,6 +1150,7 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
                 origin=origin,
                 run=address,
                 run_uid=_run_uid(root),
+                attempt_number=1,
                 attempt=name,
                 exp=int(time.time()) + 60,
             )
@@ -1220,7 +1228,12 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
     secret = secrets.token_bytes()
     with _live_server(postgres, None, secret) as origin:
         token = ServerGrant(
-            origin=origin, run=record.id, run_uid="fixture", attempt="a", exp=int(time.time()) + 60
+            origin=origin,
+            run=record.id,
+            run_uid="fixture",
+            attempt_number=1,
+            attempt="a",
+            exp=int(time.time()) + 60,
         ).sign(secret)
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, f"artifacts/{digest}.json", table) == 200
@@ -1235,7 +1248,7 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
             assert run.read_table("plays", "steps") == (TablePoint(x=1, rows=({"value": 1},)),)
             sql = log.read_bytes()[mark:].decode()
             assert sql.count(": SELECT") == 1
-            assert "SELECT body FROM run_files WHERE address=" in sql
+            assert "SELECT body FROM run_files WHERE run_uid=" in sql
 
 
 def test_file_push_reprojects_only_its_run_until_report_panels_change(
@@ -1277,6 +1290,7 @@ def report() -> Report:
                 origin=origin,
                 run=address,
                 run_uid=_run_uid(root),
+                attempt_number=1,
                 attempt="a",
                 exp=int(time.time()) + 60,
             ).sign(secret)
@@ -1411,6 +1425,7 @@ def test_hosted_retry_closes_only_with_its_own_outcome(
             origin=origin,
             run=run,
             run_uid="fixture",
+            attempt_number=1,
             attempt="retry",
             exp=int(time.time()) + 60,
         )
@@ -1423,7 +1438,7 @@ def test_hosted_retry_closes_only_with_its_own_outcome(
         ).place(session, "retry")
         with publish_attempt(session, "retry", run, threading.Event(), None):
             pass
-        url = f"{origin}/runs/{run}"
+        url = f"{origin}/runs/{grant.run_uid}"
         assert '<span class="pill">running</span>' in _get(url)
         assert "<code>outcome.json</code>" not in _get(url + "?tab=files")
         outcome.write_text(
@@ -1472,7 +1487,12 @@ def test_a_run_with_refused_evidence_still_finishes(
     )
     with _live_server(postgres, None, secret) as origin:
         grant = ServerGrant(
-            origin=origin, run=run, run_uid="fixture", attempt="a", exp=int(time.time()) + 60
+            origin=origin,
+            run=run,
+            run_uid="fixture",
+            attempt_number=1,
+            attempt="a",
+            exp=int(time.time()) + 60,
         )
         ServerGrantTarget(
             origin=origin,
@@ -1483,7 +1503,7 @@ def test_a_run_with_refused_evidence_still_finishes(
         ).place(session, "a")
         with publish_attempt(session, "a", run, threading.Event(), None):
             pass
-        url = f"{origin}/runs/{run}"
+        url = f"{origin}/runs/{grant.run_uid}"
         assert '<span class="pill">finished</span>' in _get(url)
         assert "Last words" in _get(url + "?tab=console")
         files = _get(url + "?tab=files")
@@ -1529,7 +1549,12 @@ def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
     )
     with _live_server(postgres, None, secret) as origin:
         grant = ServerGrant(
-            origin=origin, run=run, run_uid="fixture", attempt="a", exp=int(time.time()) + 60
+            origin=origin,
+            run=run,
+            run_uid="fixture",
+            attempt_number=1,
+            attempt="a",
+            exp=int(time.time()) + 60,
         )
         ServerGrantTarget(
             origin=origin,
@@ -1541,7 +1566,7 @@ def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
         ).place(session, "a")
         with publish_attempt(session, "a", run, threading.Event(), None):
             pass
-        page = _get(f"{origin}/runs/{run}")
+        page = _get(f"{origin}/runs/{grant.run_uid}")
         assert '<span class="pill">delivering</span>' in page and "Scored" in page
         with psycopg.connect(postgres) as db:
             row = db.execute("SELECT state FROM runs WHERE address=%s", (run,)).fetchone()
@@ -1618,6 +1643,7 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
             origin=origin,
             run=address,
             run_uid="fixture",
+            attempt_number=1,
             attempt="a",
             exp=int(time.time()) + 60,
             storage_root=root.as_uri(),
@@ -1629,7 +1655,7 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
         table = root / key
         table.parent.mkdir(parents=True)
         table.write_bytes(b"scores")
-        run = f"{origin}/runs/{address}"
+        run = origin + "/runs/fixture"
 
         def version(tab: str) -> str:
             return _get(f"{run}?tab={tab}&observe=1").split('data-version="')[1].split('"')[0]
@@ -1677,12 +1703,13 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
                 origin=origin,
                 run=address,
                 run_uid=run_uid,
+                attempt_number=number,
                 attempt="ab"[number - 1],
                 exp=int(time.time()) + 60,
                 storage_root=root.as_uri(),
             ).sign(secret)
 
-        run = f"{origin}/runs/{address}"
+        run = f"{origin}/runs/{uid}"
         notice = "could not read an evaluation block from storage"
         retry = "The worker will send it again."
         observe = run + "?observe=1"
@@ -1694,10 +1721,7 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
         assert all(text in _get(run) for text in (notice, "bucket offline", retry))
         first_error = _get(observe)
         problem = "another run's bucket"
-        assert _post_block(origin, token(1, secrets.token_hex(16)), *one) == (
-            409,
-            "run_address_taken",
-        )
+        assert _post_block(origin, token(1, secrets.token_hex(16)), *one)[0] == 503
         assert "bucket offline" in _get(run) and problem not in _get(run)
         problem = "credentials expired"
         assert _post_block(origin, first, *one)[0] == 503
@@ -1779,6 +1803,7 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
             origin=origin,
             run="lab/job@0",
             run_uid="fixture",
+            attempt_number=1,
             attempt="a",
             exp=int(time.time()) + 60,
         )
@@ -1815,6 +1840,7 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
+            attempt_number=1,
             attempt="a",
             exp=int(time.time()) + 60,
         )
@@ -1896,6 +1922,7 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
+            attempt_number=1,
             attempt="first",
             exp=int(time.time()) + 3600,
         )
@@ -1915,6 +1942,7 @@ def test_server_on_all_interfaces_refuses_a_signed_local_root(
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
+            attempt_number=1,
             attempt="first",
             exp=int(time.time()) + 60,
             storage_root=tmp_path.resolve().as_uri(),
@@ -1931,21 +1959,24 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
     secret = secrets.token_hex()
     monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
     with _server(tmp_path, host="0.0.0.0") as origin:
-        run = origin + "/runs/lab/coin@0"
+        run = origin + "/runs/fixture"
         charts = run + "?tab=charts"
         table = origin + "/experiments/lab/status"
         grant = ServerGrant(
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
+            attempt_number=1,
             attempt="first",
             exp=int(time.time()) + 3600,
         )
         token = grant.sign(secret.encode())
-        early = grant.model_copy(update={"run": "other/job@0", "attempt": "early"})
+        early = grant.model_copy(
+            update={"run": "other/job@0", "run_uid": "early", "attempt": "early"}
+        )
         ended = b'{"state":"finished","counters":{}}'
         assert _post(origin, early.sign(secret.encode()), "outcome.json", ended) == 200
-        assert '<span class="pill">finished</span>' in _get(origin + "/runs/other/job@0")
+        assert '<span class="pill">finished</span>' in _get(origin + "/runs/early")
         record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
         assert _post(origin, token, "run.json", record) == 200
         checkpoint = b'{"ordinal":1,"artifact":{"uri":"file:///first.bin"},"at":{"steps":1}}'
@@ -1970,7 +2001,6 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
                 machine="bench",
                 hardware="L4",
                 max_attempts=3,
-                attempt_number=1,
                 until=None,
                 source=None,
                 config=None,
@@ -2063,7 +2093,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         assert _post(origin, token, "outcome.json", ended) == 200
         assert '<span class="pill">finished</span>' in _get(charts)
         assert _post(origin, early.sign(secret.encode()), None, completed) == 200
-        assert '<span class="pill">finished</span>' in _get(origin + "/runs/other/job@0")
+        assert '<span class="pill">finished</span>' in _get(origin + "/runs/early")
         assert '<span class="pill">finished</span>' in _get(table)
         cards = _get(origin + "/status")
         assert "1 finished" in cards and "No open experiments" in cards
@@ -2073,7 +2103,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
             assert f'<span class="pill">{state}</span>' in _get(charts)
             assert f'<span class="pill">{state}</span>' in _get(table)
 
-        replacement = grant.model_copy(update={"attempt": "second"})
+        replacement = grant.model_copy(update={"attempt": "second", "attempt_number": 2})
         token = replacement.sign(secret.encode())
         assert _post(origin, token, "run.json", record) == 200
         page = _get(charts)
@@ -2106,7 +2136,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         header = _get(charts).split('<nav class="tabs" aria-label="Run tabs"')[0]
         assert '<span class="pill">lost</span>' in header and "machine_lost" in header
 
-        third = grant.model_copy(update={"attempt": "third"})
+        third = grant.model_copy(update={"attempt": "third", "attempt_number": 3})
         token = third.sign(secret.encode())
         assert _post(origin, token, None, setup_body) == 200
         assert _post(origin, token, "outcome.json", b'{"state":"failed","counters":{}}') == 200
@@ -2147,7 +2177,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         )
 
     def positions(origin: str) -> list[str]:
-        url = f"{origin}/runs/{address}"
+        url = f"{origin}/runs/{_run_uid(root)}"
         header = _get(url).split('<nav class="tabs" aria-label="Run tabs"')[0]
         return [header, _get(origin + "/experiments/lab/status"), _get(origin + "/status")]
 
@@ -2156,6 +2186,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
             origin=origin,
             run=address,
             run_uid=_run_uid(root),
+            attempt_number=attempt,
             attempt=str(attempt),
             exp=int(time.time()) + 60,
         ).sign(secret)
@@ -2178,7 +2209,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         for key in keys[1:]:
             assert _post(origin, first, key, (root / key).read_bytes()) == 200
         queries = sql_log.read_bytes()[mark:].decode()
-        assert queries.count("SELECT number FROM attempts") == len(keys) - 1
+        assert queries.count("SELECT number,attempt_id FROM attempts") == len(keys) - 1
         assert "SELECT observation FROM attempts" not in queries
         assert all("updates 100" in page for page in positions(origin))
         assert not any("steps 3200" in page for page in positions(origin))
@@ -2225,12 +2256,17 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
     writer = "0123456789ab"
     with _live_server(postgres, None, secret) as origin:
         grant = ServerGrant(
-            origin=origin, run=child.id, run_uid="fixture", attempt="a", exp=int(time.time()) + 60
+            origin=origin,
+            run=child.id,
+            run_uid="fixture",
+            attempt_number=1,
+            attempt="a",
+            exp=int(time.time()) + 60,
         )
         token = grant.sign(secret)
         assert _post(origin, token, "run.json", child.model_dump_json().encode()) == 200
         assert _post(origin, token, tail_key(0, writer), encode(rows.columns(writer, 0))) == 200
-        run = f"{origin}/runs/{child.id}"
+        run = origin + "/runs/fixture"
         first = _get(run)
         assert "Continued from lab@0 at steps 1000" in first
         assert "<b>Mean pace</b> 0.1667 updates/s" in first
@@ -2257,7 +2293,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
         )
         assert _post(origin, token, None, observation.model_dump_json().encode()) == 200
         before = _get(run + "?observe=1")
-        parent_token = grant.model_copy(update={"run": parent.id}).sign(secret)
+        parent_token = grant.model_copy(update={"run": parent.id, "run_uid": "parent"}).sign(secret)
         assert _post(origin, parent_token, "run.json", parent.model_dump_json().encode()) == 200
         mark = (tmp_path / "sql.log").stat().st_size
         after = _get(run + "?observe=1")
@@ -2269,7 +2305,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
             != (after.split('data-version="')[1].split('"')[0])
         )
         html = _get(run)
-        assert 'Continued from <a href="/runs/lab@0">lab@0</a> at steps 1000' in html
+        assert 'Continued from <a href="/runs/parent">lab@0</a> at steps 1000' in html
         assert "steps 1400 / 1800" in html
         assert "<b>Mean pace</b> 6.667 steps/s" in html
         assert "<b>Ends about</b> 2026-10-01 12:01 UTC" in html
@@ -2283,7 +2319,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
         stale = _get(run)
         assert '<span class="pill">stalled</span>' in stale and "Ends about" not in stale
         alias = parent.model_copy(update={"id": "lab/lab@0"})
-        alias_token = grant.model_copy(update={"run": alias.id}).sign(secret)
+        alias_token = grant.model_copy(update={"run": alias.id, "run_uid": "alias"}).sign(secret)
         assert _post(origin, alias_token, "run.json", alias.model_dump_json().encode()) == 200
         assert "Continued from lab@0 at steps 1000" in _get(run)
 
@@ -2292,7 +2328,7 @@ def test_worker_publishes_live_curve(
     postgres: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     address = "lab/coin@0"
-    route = "/runs/" + address + "?tab=charts"
+    route = "/runs/missing?tab=charts"
     secret = secrets.token_hex()
     monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
     view_home = tmp_path / "view-home"
@@ -2377,8 +2413,7 @@ while not Path({str(finish)!r}).exists():
         with absent.value as response:
             assert response.code == 404
             waiting = response.read().decode()
-            assert "appear on the server" in waiting and 'aria-label="Breadcrumb"' in waiting
-            assert 'href="/experiments/lab">lab</a>' in waiting
+            assert "No evidence received yet" in waiting and 'aria-label="Breadcrumb"' in waiting
         assert "waiting" in _get(origin + route + "&observe=1")
         assert scheduler.launch(request) == (address,)
         try:
@@ -2390,7 +2425,8 @@ while not Path({str(finish)!r}).exists():
             assert stat.S_IMODE(handoff.stat().st_mode) == 0o600
             assert token not in (session / "packet.json").read_text()
             grant = ServerGrant.verify(token, secret.encode(), origin)
-            assert (grant.run, grant.attempt, target.context.attempt_number) == (
+            route = f"/runs/{grant.run_uid}?tab=charts"
+            assert (grant.run, grant.attempt, grant.attempt_number) == (
                 address,
                 attempt.id,
                 1,
@@ -2408,7 +2444,7 @@ while not Path({str(finish)!r}).exists():
             while time.monotonic() < deadline:
                 if "waiting" not in _get(origin + route + "&observe=1"):
                     html = _get(origin + route)
-                    overview = _get(origin + "/runs/" + address)
+                    overview = _get(origin + "/runs/" + grant.run_uid)
                     if (
                         'id="data"' in html
                         and "loss" in (page := _training(html)).training.metrics
@@ -2422,7 +2458,7 @@ while not Path({str(finish)!r}).exists():
             assert page.training.series["steps"]["loss"][0].mean == [7.0]
             cards = _get(origin + "/")
             assert "/experiments/lab" in cards and '"loss"' in cards and 'class="run-dot"' in cards
-            experiment = _get(origin + "/experiments/lab?run=coin@0")
+            experiment = _get(origin + f"/experiments/lab?run={grant.run_uid}")
             assert "loss 7" in experiment and "trainer ready" in experiment
             assert _training(_get(origin + "/experiments/lab/report")).training.series["steps"][
                 "loss"
@@ -2474,7 +2510,7 @@ while not Path({str(finish)!r}).exists():
             scheduler.fetch(address, "weights.bin", tmp_path / "download").read_bytes()
             == b"canonical checkpoint"
         )
-        overview = _get(origin + "/runs/" + address)
+        overview = _get(origin + "/runs/" + grant.run_uid)
         assert '<span class="pill">finished</span>' in overview and "Final output" in overview
         assert (
             "steps-2.bin" in overview
@@ -2527,14 +2563,14 @@ while not Path({str(finish)!r}).exists():
             "/reports",
             "/experiments/lab?tab=curves",
             "/experiments/lab/report",
-            "/runs/" + address + "?tab=files",
+            "/runs/" + grant.run_uid + "?tab=files",
         ):
             join = "&" if "?" in page_path else "?"
             assert 'id="experiment-rail"' in _get(origin + page_path + join + "observe=1")
         polls = sql_log.read_bytes()[mark:].decode()
         assert "run_charts" not in polls and "run_files" not in polls
         mark = sql_log.stat().st_size
-        files = _get(origin + "/runs/" + address + "?tab=files")
+        files = _get(origin + "/runs/" + grant.run_uid + "?tab=files")
         sql = sql_log.read_bytes()[mark:].decode()
         # The selected detail and rail share one Postgres snapshot time.
         assert sql.count(": SELECT") == 3 and sql.count("FROM run_files") == 1
@@ -2568,7 +2604,7 @@ while not Path({str(finish)!r}).exists():
             _post(origin, token, "run.json", (source.root / address / "run.json").read_bytes())
             == 409
         )
-        overview = _get(origin + "/runs/" + address)
+        overview = _get(origin + "/runs/" + grant.run_uid)
         assert "replacement-console" in overview and "Attempt 2" in overview
         assert "trainer ready" not in overview
     assert reads.read_text().splitlines() == ["view started"] * 3
@@ -2628,7 +2664,8 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
             grant = ServerGrant(
                 origin=origin,
                 run=run,
-                run_uid="fixture",
+                run_uid=attempt,
+                attempt_number=1,
                 attempt=attempt,
                 exp=int(time.time()) + 60,
             )
@@ -2670,7 +2707,7 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
                 ).failure
                 is None
             )
-            assert "Waiting for an attempt observation" in _get(origin + "/runs/" + run)
+            assert "Waiting for an attempt observation" in _get(origin + "/runs/" + attempt)
 
 
 def test_group_results_and_edited_report_survive_restart(
@@ -2724,9 +2761,10 @@ if __name__ == "__main__":
         private = host / "sessions" / attempt.session / ".server" / (attempt.id + ".json")
         target = ServerGrantTarget.model_validate_json(private.read_bytes())
         token = target.token
+        grant = ServerGrant.verify(token, secret.encode(), origin)
         assert address in _get(origin + "/experiments/grouped")
         for suffix in ("", "?tab=charts"):
-            evaluation = _get(origin + "/runs/" + address + suffix)
+            evaluation = _get(origin + "/runs/" + grant.run_uid + suffix)
             assert f"<h1>Evaluation · {address}</h1>" in evaluation
             assert 'href="/experiments/grouped#report"' in evaluation
             assert 'href="?tab=files"' in evaluation and "<h2>Console</h2>" in evaluation
@@ -2751,7 +2789,6 @@ if __name__ == "__main__":
         assert page.report.baseline == "first" and any(cell.value == 7 for cell in page.cells)
         assert "Eval only" in _get(origin + "/reports")
         root = host / "track" / address
-        grant = ServerGrant.verify(token, secret.encode(), origin)
         assert target.storage_root == grant.storage_root == root.as_uri()
         index = next(root.rglob("block.json"))
         table = next(index.parent.glob("*.parquet"))
@@ -2793,7 +2830,7 @@ if __name__ == "__main__":
             422,
             "server_block_objects_mismatch",
         )
-        files_url = origin + "/runs/" + address + "?tab=files"
+        files_url = origin + "/runs/" + grant.run_uid + "?tab=files"
         assert _post_block(origin, token, index_key, body, objects) == (
             409,
             "server_block_objects_undelivered",
@@ -2825,7 +2862,7 @@ with track(clocks=["steps"]) as run:
         assert "first 3" in _get(table_url)
         artifacts = list((host / "track" / trained / "artifacts").glob("*.json"))
         assert len(artifacts) == 1 and artifacts[0].name in _get(
-            origin + "/runs/" + trained + "?tab=files"
+            origin + "/runs/" + _run_uid(host / "track" / trained) + "?tab=files"
         )
         assert _training(_get(origin + report)).report.baseline == "first"
         file.write_text(declaration.replace("first", "second"))
@@ -2876,6 +2913,7 @@ def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machin
                 origin=origin,
                 run=address,
                 run_uid="fixture",
+                attempt_number=number,
                 attempt=f"a{number}",
                 exp=int(time.time()) + 60,
                 storage_root=storage_root,
@@ -2883,10 +2921,10 @@ def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machin
             assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
 
         def pages() -> list[str]:
-            status = f"{origin}/experiments/lab?run={address}&tab="
+            status = f"{origin}/experiments/lab?run=fixture&tab="
             return [
-                _get(f"{origin}/runs/{address}"),
-                _get(f"{origin}/runs/{address}?tab=files"),
+                _get(origin + "/runs/fixture"),
+                _get(f"{origin}/runs/fixture?tab=files"),
                 _get(status + "console"),
                 _get(status + "curves"),
             ]
@@ -2925,6 +2963,7 @@ def report() -> Report:
             origin=origin,
             run="lab/coin@0",
             run_uid=_run_uid(root),
+            attempt_number=1,
             attempt="a",
             exp=int(time.time()) + 60,
         ).sign(secret)
@@ -3035,7 +3074,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
         with psycopg.connect(postgres) as db:
             runs = db.execute(
                 """SELECT address,kind,state,latest_attempt_number,observation,uid
-                   FROM runs JOIN attempts USING(address) WHERE experiment=%s ORDER BY address""",
+                   FROM runs JOIN attempts ON attempts.run_uid=runs.uid WHERE experiment=%s ORDER BY address""",
                 (experiment,),
             ).fetchall()
             assert [row[1] or "training" for row in runs] == {
@@ -3056,32 +3095,32 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 assert observation.outcome == "succeeded"
                 assert observation.console is None
                 assert secret not in body
-                link = f"{origin}/runs/{address}?uid={uid}"
+                link = f"{origin}/runs/{uid}"
                 assert (
                     f"server: {link}"
                     in (capture.err if command == "train" else capture.out).splitlines()
                 )
                 if kind != "evaluation":
                     assert observation.clocks["steps"] == 1
-                    chart = _get(f"{link}&tab=charts")
+                    chart = _get(f"{link}?tab=charts")
                     assert _training(chart).training.series["steps"]["loss"][0].mean == [2.0]
                 else:
                     assert (
                         observation.tally and observation.tally.done == observation.tally.total == 1
                     )
                     received = db.execute(
-                        "SELECT storage_root,key FROM run_objects WHERE address=%s",
-                        (address,),
+                        "SELECT storage_root,key FROM run_objects WHERE run_uid=%s",
+                        (uid,),
                     ).fetchone()
                     assert received is not None
                     root, key = received
                     assert root == (source.resolve() / address).as_uri()
                     assert (source / address / key).is_file()
-                    files = _get(f"{link}&tab=files")
+                    files = _get(f"{link}?tab=files")
                     assert key in files and "outcome.json" in files
 
 
-def test_local_run_address_is_claimed_by_one_birth(
+def test_independent_local_and_launched_runs_share_an_address(
     postgres: str,
     tmp_path: Path,
     command_python: str,
@@ -3108,7 +3147,6 @@ def train(config: Config) -> None:
     clone = other / recipe.name
     clone.write_bytes(recipe.read_bytes())
     secret = secrets.token_hex()
-    refusal = f"{address} is already on this server as another run. To publish, start it under a new name."
 
     def train_at(home: Path, file: Path, *options: str) -> RunRecord:
         monkeypatch.setenv("ETUDE_HOME", str(home))
@@ -3119,47 +3157,40 @@ def train(config: Config) -> None:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
         first_home = tmp_path / "first"
-        winner = train_at(first_home, recipe)
-        assert winner.uid
-        winner_link = _printed_link(capsys.readouterr().out)
-        assert winner_link == f"{origin}/runs/{address}?uid={winner.uid}"
-        with psycopg.connect(postgres) as db:
-            row = db.execute("SELECT first_push_at FROM runs").fetchone()
-            assert row is not None
-        first_published = row[0].astimezone(UTC)
-        assert train_at(first_home, recipe, "--resume", "--until", "steps=2").uid == winner.uid
-        resumed = capsys.readouterr()
-        assert _printed_link(resumed.out) == winner_link and refusal not in resumed.err
-        assert f"?uid={winner.uid}&amp;tab=charts" in _get(winner_link)
-        assert _training(_get(winner_link + "&tab=charts")).training.series["steps"]["loss"]
+        first = train_at(first_home, recipe)
+        assert first.uid and first.attempt_number == 1
+        link = _printed_link(capsys.readouterr().out)
+        assert link == f"{origin}/runs/{first.uid}"
+        resumed = train_at(first_home, recipe, "--resume", "--until", "steps=2")
+        assert (resumed.uid, resumed.attempt_number) == (first.uid, 2)
+        assert _printed_link(capsys.readouterr().out) == link
 
         second_home = tmp_path / "second"
-        contender = train_at(second_home, recipe)
-        assert contender.uid and contender.uid != winner.uid
-        capture = capsys.readouterr()
-        assert capture.err.count(refusal) == 1
-        contender_link = _printed_link(capture.out)
-        assert contender_link == f"{origin}/runs/{address}?uid={contender.uid}"
-        observed = (
-            f"Another run holds {address} on this server "
-            f"(first published {first_published:%Y-%m-%d %H:%M:%S UTC})."
-        )
-        page = _get(contender_link + "&tab=charts")
-        assert observed in page and "Start it under a new name." in page
-        assert f'href="/runs/{address}?uid={contender.uid}" aria-current="page"' in page
-        assert '<nav class="tabs"' not in page and 'id="data"' not in page
-        assert observed in _get(contender_link + "&observe=1")
-        assert train_at(second_home, recipe, "--resume", "--until", "steps=2").uid == contender.uid
-        assert capsys.readouterr().err.count(refusal) == 1
+        second = train_at(second_home, clone, "--until", "steps=3")
+        assert second.uid and second.uid != first.uid
+        second_link = _printed_link(capsys.readouterr().out)
+        assert second_link == f"{origin}/runs/{second.uid}"
+        first_curve = _training(_get(link + "?tab=charts")).training.series["steps"]["loss"]
+        second_curve = _training(_get(second_link + "?tab=charts")).training.series["steps"]["loss"]
+        assert first_curve[0].mean == [1, 2] and second_curve[0].mean == [3]
+        report = _training(_get(f"{origin}/experiments/{address}/report"))
+        curves = report.training.series["steps"]["loss"]
+        assert sorted(curve.mean for curve in curves) == [[1, 2], [3]]
+        assert len({curve.owner for curve in curves}) == 2
+        index = _get(f"{origin}/experiments/{address}/status")
+        assert f"?run={first.uid}" in index and f"?run={second.uid}" in index
+        assert "UTC" in index
 
-        # Moving the folder aside or training from another checkout starts a new run.
-        (first_home / "track" / address).rename(tmp_path / "original")
+        # Moving a run folder preserves the local allocation counter.
+        moved = tmp_path / "moved"
+        (moved / "track").mkdir(parents=True)
+        (first_home / "track" / address).rename(moved / "track" / address)
+        resumed = train_at(moved, recipe, "--resume", "--until", "steps=4")
+        assert (resumed.uid, resumed.attempt_number) == (first.uid, 3)
+        assert _printed_link(capsys.readouterr().out) == link
         reborn = train_at(first_home, recipe)
-        assert capsys.readouterr().err.count(refusal) == 1
-        (first_home / "track" / address).rename(tmp_path / "reborn")
-        checked_out = train_at(first_home, clone)
-        assert capsys.readouterr().err.count(refusal) == 1
-        assert len({winner.uid, contender.uid, reborn.uid, checked_out.uid}) == 4
+        assert reborn.uid not in (first.uid, second.uid)
+        assert _printed_link(capsys.readouterr().out) == f"{origin}/runs/{reborn.uid}"
 
         host = tmp_path / "launched"
         host.mkdir()
@@ -3180,30 +3211,134 @@ def train(config: Config) -> None:
         capsys.readouterr()
         monkeypatch.setenv("ETUDE_HOME", str(host))
         assert main(["status", address]) == 0
-        assert _printed_link(capsys.readouterr().out) == f"{origin}/runs/{address}"
+        assert "server:" not in capsys.readouterr().out
         assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
         launched = RunRecord.model_validate_json(
             (host / "track" / address / "run.json").read_bytes()
         )
-        assert launched.uid == scheduler.record(address).uid and launched.uid != winner.uid
+        assert launched.uid == scheduler.record(address).uid and launched.uid != first.uid
         capsys.readouterr()
         assert main(["status", address]) == 0
         launched_link = _printed_link(capsys.readouterr().out)
-        assert launched_link == f"{origin}/runs/{address}?uid={launched.uid}"
-        assert observed in _get(launched_link)
-        assert "Another run holds" not in _get(winner_link)
+        assert launched_link == f"{origin}/runs/{launched.uid}"
+        assert '<span class="pill">finished</span>' in _get(launched_link)
+        assert launched.attempt_number == 1
+        assert len({first.uid, second.uid, reborn.uid, launched.uid}) == 4
+        continued = train_at(host, recipe, "--resume", "--until", "steps=2")
+        assert (continued.uid, continued.attempt_number) == (launched.uid, 2)
+        assert _printed_link(capsys.readouterr().out) == launched_link
 
         with psycopg.connect(postgres) as db:
-            assert db.execute(
-                "SELECT uid,latest_attempt_number,state,first_push_at FROM runs"
-            ).fetchall() == [(winner.uid, 2, "finished", first_published)]
-            assert db.execute("SELECT number FROM attempts ORDER BY number").fetchall() == [
-                (1,),
-                (2,),
-            ]
-            assert db.execute("SELECT body FROM run_files WHERE key='run.json'").fetchone() == (
-                (tmp_path / "original" / "run.json").read_bytes(),
+            assert dict(
+                db.execute(
+                    "SELECT uid,latest_attempt_number FROM runs WHERE address=%s AND state='finished'",
+                    (address,),
+                ).fetchall()
+            ) == {first.uid: 3, second.uid: 1, reborn.uid: 1, launched.uid: 2}
+
+
+def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_path: Path) -> None:
+    address = "lab/games@0"
+    secret = secrets.token_bytes()
+    players = pair(tmp_path)
+    started = datetime.now(UTC)
+
+    with _live_server(postgres, None, secret) as origin:
+        report = f"{origin}/experiments/lab/report"
+        runs: tuple[tuple[str, str, Literal["finished", "failed"]], ...] = (
+            ("first", "east machine", "finished"),
+            ("second", "west machine", "failed"),
+        )
+        for uid, machine, state in runs:
+            root = tmp_path.resolve() / uid
+            play_tournament(
+                tournament("duel"),
+                experiment="lab",
+                play=play_with_evidence,
+                enter=players,
+                directory=root,
             )
+            (index,) = root.rglob("block.json")
+            folder = index.parents[2]
+            member = folder.relative_to(root).as_posix()
+            key = index.relative_to(root).as_posix()
+            grant = ServerGrant(
+                origin=origin,
+                run=address,
+                run_uid=uid,
+                attempt="a",
+                attempt_number=1,
+                exp=int(time.time()) + 60,
+                storage_root=root.as_uri(),
+            )
+            token = grant.sign(secret)
+            header = RunRecord(
+                id=address, uid=uid, kind="evaluation", experiment="lab", members=(member,)
+            )
+            assert _post(origin, token, "run.json", header.model_dump_json().encode()) == 200
+            for path in sorted(folder.rglob("*.json")):
+                name = path.relative_to(root).as_posix()
+                if not name.endswith(("/block.json", "/outcome.json")):
+                    assert _post(origin, token, name, path.read_bytes()) == 200
+            block = Block.model_validate_json(index.read_bytes(), context={"experiment": "lab"})
+            objects = {
+                index.with_name(name).relative_to(root).as_posix(): index.with_name(
+                    name
+                ).read_bytes()
+                for name in block.files
+            }
+            assert _post_block(origin, token, key, index.read_bytes(), objects) == (200, "")
+            assert (
+                _post(
+                    origin, token, member + "/outcome.json", (folder / "outcome.json").read_bytes()
+                )
+                == 200
+            )
+            ended = RunOutcome(state=state, counters=RunCounters())
+            assert _post(origin, token, "outcome.json", ended.model_dump_json().encode()) == 200
+            observation = AttemptObservation(
+                producer_seq=1,
+                phase="done",
+                started_at=started,
+                finished_at=started,
+                outcome="succeeded" if state == "finished" else "failed",
+                cause=None,
+                exit_code=0 if state == "finished" else 1,
+                clocks={},
+                tally=None,
+                context=AttemptContext(
+                    machine=machine,
+                    hardware=None,
+                    max_attempts=1,
+                    until=None,
+                    source=None,
+                    config=None,
+                ),
+                console=ConsoleObservation(position=1, body=machine, gaps=False, complete=True),
+            )
+            assert _post(origin, token, None, observation.model_dump_json().encode()) == 200
+            view = _get(f"{origin}/runs/{uid}?tab=console")
+            assert machine in view and f'<span class="pill">{state}</span>' in view
+            page = _training(_get(report))
+            assert page.cells, (page.notes, page.selections)
+
+        assert "east machine" not in _get(f"{origin}/runs/second?tab=console")
+        assert "west machine" not in _get(f"{origin}/runs/first?tab=console")
+        with ConnectionPool(postgres, open=False) as connections, connections.connection() as db:
+            evidence = _report_evidence(db, connections, "lab", {"lab"}, set())
+            assert set(evidence.revisions) == {"first", "second"}
+            listed = [run for run in evidence.listing.declarations if run.file.members is None]
+            assert len(listed) == 2 and listed[0].file.uid != listed[1].file.uid
+            assert listed[0].file.id == listed[1].file.id
+            assert {
+                root for (root,) in db.execute("SELECT DISTINCT storage_root FROM run_objects")
+            } == {(tmp_path.resolve() / uid).as_uri() for uid in ("first", "second")}
+        with _open_statsdb("lab", evidence.listing) as stats:
+            expected = {member.name for member in listed}
+            for table in ("matches", "plays"):
+                assert {
+                    run for (run,) in stats.execute(f"SELECT DISTINCT run FROM {table}").fetchall()
+                } == expected
 
 
 def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
@@ -3211,7 +3346,8 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
 ) -> None:
     host = tmp_path / "mini"
     host.mkdir()
-    c = cloud(tmp_path, owned=local_executor(host / "sessions"))
+    owned = local_executor(host / "sessions")
+    c = cloud(tmp_path, owned=owned)
     c.scheduler.add_storage(
         Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
     )
@@ -3225,6 +3361,21 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         max_hours=0.1,
         max_usd=Decimal(1),
     )
+    post = _ServerHandler.do_POST
+    delayed: list[ServerGrant] = []
+
+    def receive(handler: _ServerHandler) -> None:
+        token = handler.headers["Authorization"].removeprefix("Bearer ")
+        grant = ServerGrant.verify(token, secret.encode(), None)
+        if grant.attempt_number == 1 and not replaying:
+            if not delayed:
+                delayed.append(grant)
+            handler._reply(503)
+        else:
+            post(handler)
+
+    replaying = False
+    monkeypatch.setattr(_ServerHandler, "do_POST", receive)
     with _live_server(postgres, None, secret.encode()) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
@@ -3235,18 +3386,35 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         prior = RunRecord.model_validate_json(c.storage.objects[key])
         assert prior.uid and prior.uid == c.scheduler.record(address).uid
         with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT uid,storage_root,state FROM runs").fetchall() == [
-                (prior.uid, f"s3://journals/etude/t/{address}", "finished")
-            ]
+            assert db.execute("SELECT uid FROM runs").fetchall() == []
+        (old,) = delayed
+        assert (prior.attempt_number, old.run_uid, old.storage_root) == (
+            1,
+            prior.uid,
+            f"s3://journals/etude/t/{address}",
+        )
 
         extended = job.model_copy(update={"until": Until.parse("steps=7")})
-        c.scheduler.launch(RunRequest(id=address, job=extended, seed=7, resume=True), "mini")
-        (status,) = c.scheduler.wait(address, every=0.05, timeout=30)
-        assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 7})
+        c.store.close()
+        with closing(open_database(launcher_file(tmp_path))) as store:
+            scheduler = Scheduler(store, {"runpod": lambda _: c.service, "ssh": lambda _: owned})
+            scheduler.launch(RunRequest(id=address, job=extended, seed=7, resume=True), "mini")
+            (status,) = scheduler.wait(address, every=0.05, timeout=30)
+            assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 7})
+            first, second = scheduler.attempts(address)
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT number FROM attempts").fetchall() == [(2,)]
         root = host / "track" / address
-        assert RunRecord.model_validate_json((root / "run.json").read_bytes()).uid == prior.uid
+        resumed = RunRecord.model_validate_json((root / "run.json").read_bytes())
+        assert (resumed.uid, resumed.attempt_number) == (prior.uid, 2)
         assert (root / "checkpoints/steps-7.pt").read_text() == "trained to 3\ntrained to 7\n"
-        first, second = c.scheduler.attempts(address)
+        replaying = True
+        old_token = old.sign(secret.encode())
+        assert _post(origin, old_token, "run.json", c.storage.objects[key]) == 409
+        table = RowTable(rows=({"late": True},)).model_dump_json().encode()
+        artifact = f"artifacts/{sha256(table).hexdigest()}.json"
+        assert _post(origin, old_token, artifact, table) == 200
+        assert artifact in _get(f"{origin}/runs/{prior.uid}?tab=files")
         with psycopg.connect(postgres) as db:
             assert db.execute(
                 "SELECT uid,storage_root,latest_attempt_number FROM runs"
@@ -3292,8 +3460,8 @@ def train(config: Config) -> None:
         with pytest.raises(HTTPError) as missing:
             _get(failed_link)
         with missing.value as response:
-            assert response.code == 404 and b"Waiting for the run to appear" in response.read()
-        assert "Waiting for the run to appear" in _get(failed_link + "&observe=1")
+            assert response.code == 404 and b"No evidence received yet" in response.read()
+        assert "No evidence received yet" in _get(failed_link + "?observe=1")
         assert not (root / "run.json").exists()
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT count(*) FROM runs").fetchone() == (0,)
@@ -3301,8 +3469,8 @@ def train(config: Config) -> None:
         assert main(["run", str(recipe)]) == 0
         uid = _run_uid(root)
         link = _printed_link(capsys.readouterr().out)
-        assert link == f"{origin}/runs/{recipe.stem}?uid={uid}" and link != failed_link
-        assert "Another run holds" in _get(failed_link)
+        assert link == f"{origin}/runs/{uid}" and link != failed_link
+        assert "No evidence received yet" in _get(failed_link + "?observe=1")
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT uid,latest_attempt_number,state FROM runs").fetchone() == (
                 uid,
@@ -3359,8 +3527,8 @@ def train(config: Config) -> None:
                 assert contender.returncode == 1 and "run_name_taken" in err
                 losing_link = _printed_link(out)
                 assert winner != losing_link
-                assert "Another run holds" in _get(losing_link)
-                assert "Another run holds" not in _get(winner)
+                assert "No evidence received yet" in _get(losing_link + "?observe=1")
+                assert '<span class="pill">finished</span>' in _get(winner)
             finally:
                 if contender.poll() is None:
                     contender.kill()
@@ -3369,102 +3537,135 @@ def train(config: Config) -> None:
             assert db.execute("SELECT count(*) FROM attempts").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("first_push", ["identified", "legacy", "outage"])
-def test_first_contact_fences_a_known_attempt_even_with_skewed_clocks(
+@pytest.mark.parametrize("first_push", ["observation", "declaration", "block"])
+def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     postgres: str, tmp_path: Path, first_push: str
 ) -> None:
-    address = "lab/coin@0"
+    address = "lab/games@0"
+    uid = secrets.token_hex(16)
+    old_root, new_root = tmp_path.resolve() / "old", tmp_path.resolve() / "new"
+    old_block = _block(old_root, 1)
+    new_block = _block(new_root, 2)
+    late_block = _block(old_root, 3)
     secret = secrets.token_bytes()
-    started = datetime.now(UTC)
-    lookup = "SELECT number FROM attempts WHERE address=%s AND attempt_id=%s"
-    with open_run(experiment="lab", run="coin@0", clocks=["steps"], directory=tmp_path) as run:
-        run.log({"loss": 1.0}, steps=1)
-    root = tmp_path / address
-    block = next((root / "metrics").glob("*.blk"))
-    declaration = (root / "run.json").read_bytes()
-    record = RunRecord.model_validate_json(declaration)
-    uid = record.uid
-    assert uid is not None
-    if first_push == "legacy":
-        declaration = record.model_copy(update={"uid": None}).model_dump_json().encode()
+    outcome = b'{"state":"finished","counters":{}}'
+    failed = b'{"state":"failed","counters":{}}'
+    record = RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
+    declaration = record.model_dump_json().encode()
+    began = datetime.now(UTC)
 
-    def observation(at: datetime) -> bytes:
+    def grant(origin: str, number: int, root: Path) -> ServerGrant:
+        return ServerGrant(
+            origin=origin,
+            run=address,
+            run_uid=uid,
+            attempt=f"a{number}",
+            attempt_number=number,
+            exp=int(time.time()) + 60,
+            storage_root=root.as_uri(),
+        )
+
+    def heartbeat(machine: str, number: int, *, done: bool = False) -> bytes:
+        # Clock skew must not reorder attempts, even after the newer one's terminal push.
+        started = began + timedelta(hours=1 if number == 1 else -1)
         return (
             AttemptObservation(
-                producer_seq=1,
-                phase="running",
-                started_at=at,
-                finished_at=None,
-                outcome=None,
+                producer_seq=2 if done else 1,
+                phase="done" if done else "running",
+                started_at=started,
+                finished_at=began if done else None,
+                outcome="succeeded" if done else None,
                 cause=None,
-                exit_code=None,
-                clocks={},
+                exit_code=0 if done else None,
+                clocks={"steps": number},
                 tally=None,
+                progress_idle_seconds=0,
                 context=AttemptContext(
-                    machine="host",
+                    machine=machine,
                     hardware=None,
-                    max_attempts=1,
+                    max_attempts=2,
                     until=None,
                     source=None,
                     config=None,
                 ),
-                console=None,
+                console=ConsoleObservation(position=1, body=machine, gaps=False, complete=done),
             )
             .model_dump_json()
             .encode()
         )
 
     with _live_server(postgres, None, secret) as origin:
+        newer = grant(origin, 2, new_root)
+        token = newer.sign(secret)
+        for field in ("run_uid", "attempt_number"):
+            payload = base64.urlsafe_b64encode(newer.model_dump_json(exclude={field}).encode())
+            invalid = payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
+            assert _post(origin, invalid, None, heartbeat("wrong", 2)) == 401
+        if first_push == "observation":
+            assert _post(origin, token, None, heartbeat("newer host", 2)) == 200
+        elif first_push == "declaration":
+            assert _post(origin, token, "run.json", declaration) == 200
+        else:
+            assert _post_block(origin, token, *new_block) == (200, "")
+        assert _post(origin, token, "run.json", declaration) == 200
+        assert _post(origin, token, None, heartbeat("newer host", 2)) == 200
+        old = grant(origin, 1, old_root).sign(secret)
+        assert _post(origin, old, None, heartbeat("older host", 1)) == 409
+        assert _post(origin, old, "run.json", declaration) == 409
+        assert _post(origin, old, "outcome.json", failed) == 409
+        assert _post_block(origin, old, *old_block) == (200, "")
+        assert _post(origin, token, "outcome.json", outcome) == 200
+        assert _post(origin, token, None, heartbeat("newer host", 2, done=True)) == 200
 
-        def mint(attempt: str, run_uid: str = uid) -> ServerGrant:
-            return ServerGrant(
-                origin=origin,
-                run=address,
-                run_uid=run_uid,
-                attempt=attempt,
-                exp=int(time.time()) + 60,
-                storage_root="s3://bucket/fixture",
-            )
+    with _live_server(postgres, None, secret) as origin:
+        old = grant(origin, 1, old_root).sign(secret)
+        assert _post_block(origin, old, *old_block) == (200, "")
+        assert _post_block(origin, old, *late_block) == (200, "")
+        assert _post(origin, old, None, heartbeat("older host", 1, done=True)) == 409
+        assert _post(origin, old, "outcome.json", failed) == 409
+        newer = grant(origin, 2, new_root)
+        conflict = newer.model_copy(update={"attempt": "conflict"}).sign(secret)
+        assert _post(origin, conflict, None, heartbeat("another host", 2)) == 409
+        wrong_number = newer.model_copy(update={"attempt_number": 3}).sign(secret)
+        assert _post(origin, wrong_number, None, heartbeat("another host", 3)) == 409
+        wrong_address = newer.model_copy(update={"run": "other/job@0"}).sign(secret)
+        assert _post(origin, wrong_address, None, heartbeat("another host", 2)) == 422
 
-        initial = mint("launched")
-        first = initial.sign(secret)
-        replacement = mint("local").sign(secret)
-        newer_clock = observation(started + timedelta(hours=1))
-        older_clock = observation(started - timedelta(hours=1))
-        if first_push == "legacy":
-            payload = base64.urlsafe_b64encode(
-                initial.model_dump_json(exclude={"run_uid"}).encode()
-            )
-            token = payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
-            assert _post(origin, token, None, newer_clock) == 401
-        # A file may arrive before the first observation and still establish attempt order.
-        if first_push != "outage":
-            assert _post(origin, first, "run.json", declaration) == 200
-        assert _post(origin, replacement, None, older_clock) == 200
-        if first_push != "outage":
-            assert _post(origin, first, None, newer_clock) == 409
-            assert _post(origin, first, "outcome.json", b'{"state":"failed","counters":{}}') == 409
-            assert _post(origin, first, f"metrics/{block.name}", block.read_bytes()) == 200
-        wrong_uid = mint("intruder", secrets.token_hex(16)).sign(secret)
-        assert _post(origin, wrong_uid, None, newer_clock) == 409
-        assert _post(origin, wrong_uid, f"metrics/{block.name}", block.read_bytes()) == 409
-
-        latest = 1 if first_push == "outage" else 2
+        url = f"{origin}/runs/{uid}"
+        console = _get(url + "?tab=console")
+        assert "newer host" in console and "older host" not in console
+        assert '<span class="pill">finished</span>' in console and "Attempt 2" in console
+        files = _get(url + "?tab=files")
+        assert old_block[0] in files and late_block[0] in files
         with psycopg.connect(postgres) as db:
-            assert db.execute(lookup, (address, "launched")).fetchone() == (
-                None if first_push == "outage" else (1,)
-            )
-            assert db.execute(lookup, (address, "local")).fetchone() == (latest,)
-            assert db.execute(lookup, (address, "intruder")).fetchone() is None
             assert db.execute(
-                "SELECT latest_attempt_number,state,uid FROM runs WHERE address=%s", (address,)
-            ).fetchone() == (latest, "running", uid)
-            # The address and attempt ID index resolves a registration without reading its body.
+                """SELECT latest_attempt_number,state,machine,last_progress_at IS NOT NULL,
+                          storage_root,attempt_progress->'clocks'
+                   FROM runs WHERE uid=%s""",
+                (uid,),
+            ).fetchone() == (2, "finished", "newer host", True, new_root.as_uri(), {"steps": 2})
+            assert db.execute(
+                "SELECT number,attempt_id FROM attempts WHERE run_uid=%s ORDER BY number", (uid,)
+            ).fetchall() == [(1, "a1"), (2, "a2")]
+            assert db.execute(
+                "SELECT body FROM run_files WHERE run_uid=%s AND key='outcome.json'", (uid,)
+            ).fetchone() == (outcome,)
+            assert {
+                root
+                for (root,) in db.execute(
+                    "SELECT storage_root FROM run_objects WHERE run_uid=%s AND attempt_number=1",
+                    (uid,),
+                )
+            } == {old_root.as_uri()}
             db.execute("SET LOCAL enable_seqscan TO off")
-            plan = db.execute("EXPLAIN " + lookup, (address, "local")).fetchall()
-            assert "Index Scan" in plan[0][0]
             run_lock = db.execute(
-                "EXPLAIN SELECT latest_attempt_number,kind,uid FROM runs WHERE address=%s FOR UPDATE",
-                (address,),
+                "EXPLAIN SELECT latest_attempt_number,kind,address FROM runs WHERE uid=%s FOR UPDATE",
+                (uid,),
             ).fetchall()
             assert any("Index Scan using runs_pkey" in line for (line,) in run_lock)
+            attempts = db.execute(
+                """EXPLAIN SELECT number,attempt_id FROM attempts WHERE run_uid=%s
+                   AND (number=%s OR attempt_id=%s)""",
+                (uid, 2, "a2"),
+            ).fetchall()
+            assert any("Index" in line for (line,) in attempts)

@@ -398,14 +398,14 @@ def advance(
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:
-                print_server(address, uids[address], origin=origin)
+                print_server(uids[address], origin=origin)
         if quoted is not None:
             show_quote(quoted)
         for decision in decisions:
             _show_tournament(decision)
         if not quote:
             for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
-                print_server(address, uids[address], origin=origin)
+                print_server(uids[address], origin=origin)
     if failed_here is not None:
         raise failed_here
     return Pass(

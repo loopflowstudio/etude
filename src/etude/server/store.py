@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -20,7 +20,7 @@ from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -131,18 +131,18 @@ class _RowTableFile:
     """A content-addressed row table survives projection and metric compaction."""
 
     pool: ConnectionPool
-    address: str
+    run_uid: str
     key: str
     digest: str
 
     def read(self) -> bytes:
         with self.pool.connection() as db:
             row = db.execute(
-                "SELECT body FROM run_files WHERE address=%s AND key=%s AND sha256=%s",
-                (self.address, self.key, self.digest),
+                "SELECT body FROM run_files WHERE run_uid=%s AND key=%s AND sha256=%s",
+                (self.run_uid, self.key, self.digest),
             ).fetchone()
         if row is None:
-            raise StorageUnavailable(f"{self.address}/{self.key}: row table missing")
+            raise StorageUnavailable(f"{self.run_uid}/{self.key}: row table missing")
         return bytes(row[0])
 
 
@@ -229,17 +229,19 @@ def _report_files(
         else ""
     )
     files: dict[str, dict[str, _Evidence]] = defaultdict(dict)
-    for address, key, digest, at, body in db.execute(
-        f"""SELECT address,key,sha256,modified_at,
+    for uid, key, digest, at, body in db.execute(
+        f"""SELECT uid,key,sha256,modified_at,
                    CASE WHEN NOT starts_with(key,'artifacts/') THEN body END
-            FROM runs JOIN run_files USING(address)
-            WHERE experiment=ANY(%s) AND job IS NOT NULL {keys}""",
+            FROM runs JOIN run_files ON run_files.run_uid=runs.uid
+            WHERE experiment=ANY(%s) AND job IS NOT NULL
+              AND (NOT (key='outcome.json' OR right(key,13)='/outcome.json')
+                   OR attempt_number=latest_attempt_number) {keys}""",
         (sorted(experiments),),
     ):
-        files[address][key] = (
+        files[uid][key] = (
             _file(digest, at, body)
             if body is not None
-            else _Evidence(ObjectVersion(digest, at), _RowTableFile(pool, address, key, digest))
+            else _Evidence(ObjectVersion(digest, at), _RowTableFile(pool, uid, key, digest))
         )
     return files
 
@@ -248,24 +250,38 @@ def _report_listing(
     db: Connection, experiment: str, files: dict[str, dict[str, _Evidence]]
 ) -> RunListing:
     entries: dict[str, _Evidence] = {}
-    folders: dict[str, list[str]] = defaultdict(list)
-    for address, evidence in sorted(files.items()):
+    declarations: list[tuple[str, str, str]] = []
+    for uid, evidence in sorted(files.items()):
         if (declaration := evidence.get("run.json")) is None:
             continue
         assert isinstance(declaration.value, bytes)
         record = RunRecord.model_validate_json(declaration.value)
-        # Each accepted address is one segment. A compact run can own a member
-        # at the same relative path as a separately published, qualified run.
-        root = quote(address, safe="") + "/"
+        root = uid + "/"
+        declarations.append((record.name, uid, root))
         members = {member for member in record.members or () if member + "/run.json" in evidence}
-        folders[record.name].append(root)
         for member in sorted(members):
-            folders[member.rsplit("/", 1)[-1]].append(root + member + "/")
+            member_body = evidence[member + "/run.json"].value
+            assert isinstance(member_body, bytes)
+            nested = RunRecord.model_validate_json(member_body)
+            folder = root + member + "/"
+            # Keep independent members apart, including historical member declarations without UIDs.
+            identity = nested.uid or sha256(folder.encode()).hexdigest()[:32]
+            declarations.append((nested.name, identity, folder))
         for key, entry in evidence.items():
             member, _ = evidence_member(key, object_key=isinstance(entry.value, _RunObject))
             if not member or member in members:
                 entries[root + key] = entry
-    storage = EvidenceSnapshot(db, f"reports/{experiment}", entries)
+    identities = Counter(name for name, _ in {(name, uid) for name, uid, _ in declarations})
+    ambiguous = sorted(name for name, count in identities.items() if count > 1)
+    folders: dict[str, list[str]] = defaultdict(list)
+    for name, uid, folder in declarations:
+        folders[f"{name}~{uid}" if identities[name] > 1 else name].append(folder)
+    # Eval caches use these names to join evidence. Change their scope when a
+    # previously unique name splits, while reusing it as more births arrive.
+    scope = f"reports/{experiment}"
+    if ambiguous:
+        scope += "/" + sha256("\0".join(ambiguous).encode()).hexdigest()[:20]
+    storage = EvidenceSnapshot(db, scope, entries)
     return RunListing(storage, storage.versions(""), folders=dict(folders))
 
 
@@ -289,20 +305,20 @@ def _report_evidence(
     lines = (find_line_experiments(tournaments) | extra_lines) - full
     if lines:
         files.update(_report_files(db, pool, lines, lines_only=True))
-    for address, key, root, digest, size, at in db.execute(
-        """SELECT address,key,run_objects.storage_root,sha256,size_bytes,modified_at
-           FROM runs JOIN run_objects USING(address)
+    for uid, key, root, digest, size, at in db.execute(
+        """SELECT uid,key,run_objects.storage_root,sha256,size_bytes,modified_at
+           FROM runs JOIN run_objects ON run_objects.run_uid=runs.uid
            WHERE experiment=ANY(%s) AND job IS NOT NULL""",
         (sorted(full),),
     ):
-        files[address][key] = _Evidence(
+        files[uid][key] = _Evidence(
             ObjectVersion(digest, at, size=size),
             _RunObject(root, key, Content(sha256=digest, size_bytes=size)),
         )
     experiments = tuple(sorted(full | lines))
     revisions: dict[str, int] = dict(
         db.execute(
-            "SELECT address,accepted_rev FROM runs WHERE experiment=ANY(%s) AND accepted_rev>0",
+            "SELECT uid,accepted_rev FROM runs WHERE experiment=ANY(%s) AND accepted_rev>0",
             (list(experiments),),
         ).fetchall()
     )
@@ -316,59 +332,56 @@ class _ReportLines(Exception):
 
 @dataclass(frozen=True)
 class _LockedRun:
-    number: int
     current: bool
     kind: str | None
 
 
-def _check_run_uid(uid: str, grant: ServerGrant) -> None:
-    if uid != grant.run_uid:
-        raise EtudeError("run_address_taken", 409)
-
-
 def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
-    """Register first accepted contact and serialize all evidence for one address."""
+    """Register the signed allocation and serialize evidence for one run."""
+    uid, number = grant.run_uid, grant.attempt_number
     db.execute(
-        """INSERT INTO runs(address,experiment,uid) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
-        (grant.run, grant.experiment, grant.run_uid),
+        """INSERT INTO runs(uid,address,experiment) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (uid, grant.run, grant.experiment),
     )
     row = db.execute(
-        """SELECT latest_attempt_number,kind,uid FROM runs WHERE address=%s FOR UPDATE""",
-        (grant.run,),
+        "SELECT latest_attempt_number,kind,address FROM runs WHERE uid=%s FOR UPDATE",
+        (uid,),
     ).fetchone()
     assert row is not None
-    latest, kind, uid = row
-    _check_run_uid(uid, grant)
-    # Read after taking the lock so a concurrent first push has already registered.
+    latest, kind, address = row
+    if address != grant.run:
+        raise EtudeError("run_address_mismatch", 422)
     known = db.execute(
-        "SELECT number FROM attempts WHERE address=%s AND attempt_id=%s",
-        (grant.run, grant.attempt),
+        """SELECT number,attempt_id FROM attempts WHERE run_uid=%s
+           AND (number=%s OR attempt_id=%s)""",
+        (uid, number, grant.attempt),
     ).fetchone()
     if known is not None:
-        return _LockedRun(known[0], known[0] == latest, kind)
-    number = latest + 1
+        if known != (number, grant.attempt):
+            raise EtudeError("server_attempt_conflict", 409)
+        return _LockedRun(number == latest, kind)
     db.execute(
-        "INSERT INTO attempts(address,number,attempt_id) VALUES (%s,%s,%s)",
-        (grant.run, number, grant.attempt),
+        "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
+        (uid, number, grant.attempt),
     )
-    db.execute(
-        """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
-           last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
-           block_error=NULL WHERE address=%s""",
-        (number, grant.storage_root, grant.run),
-    )
-    return _LockedRun(number, True, kind)
+    if number > latest:
+        db.execute(
+            """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
+               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
+               accepted_rev=accepted_rev+(accepted_rev>0)::int,
+               block_error=NULL WHERE uid=%s""",
+            (number, grant.storage_root, uid),
+        )
+    return _LockedRun(number > latest, kind)
 
 
-def _check_member(
-    db: Connection, address: str, member: str, record: RunRecord | None = None
-) -> None:
+def _check_member(db: Connection, uid: str, member: str, record: RunRecord | None = None) -> None:
     if not member:
         return
     root = db.execute(
         """SELECT convert_from(body,'UTF8')::jsonb FROM run_files
-           WHERE address=%s AND key='run.json'""",
-        (address,),
+           WHERE run_uid=%s AND key='run.json'""",
+        (uid,),
     ).fetchone()
     if not root or member not in (root[0].get("members") or ()):
         raise EtudeError("undeclared_server_member", 409)
@@ -504,9 +517,9 @@ class ServerStore:
                 raise EtudeError("superseded_attempt", 409)
             # Render headers on every tab without reading a retained console or job config.
             label = (
-                f"Attempt {context.attempt_number} of {context.max_attempts}"
-                if context.attempt_number is not None
-                else f"Attempt {run.number}"
+                f"Attempt {grant.attempt_number} of {context.max_attempts}"
+                if context.max_attempts is not None
+                else f"Attempt {grant.attempt_number}"
             )
             summary = " · ".join(
                 part
@@ -515,7 +528,7 @@ class ServerStore:
             )
             accepted = db.execute(
                 """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
-                   summary=%s,observation=%s WHERE address=%s AND number=%s
+                   summary=%s,observation=%s WHERE run_uid=%s AND number=%s
                    AND producer_seq < %s AND console_position <= %s AND (NOT finished OR %s)""",
                 (
                     observation.producer_seq,
@@ -523,8 +536,8 @@ class ServerStore:
                     finished,
                     summary,
                     body,
-                    grant.run,
-                    run.number,
+                    grant.run_uid,
+                    grant.attempt_number,
                     observation.producer_seq,
                     position,
                     finished,
@@ -533,9 +546,9 @@ class ServerStore:
             if not accepted.rowcount:
                 # A lost HTTP reply can replay the same snapshot. It was already counted as a push.
                 replay = db.execute(
-                    """SELECT 1 FROM attempts WHERE address=%s AND number=%s
+                    """SELECT 1 FROM attempts WHERE run_uid=%s AND number=%s
                        AND observation=%s""",
-                    (grant.run, run.number, body),
+                    (grant.run_uid, grant.attempt_number, body),
                 ).fetchone()
                 if replay:
                     return
@@ -549,13 +562,13 @@ class ServerStore:
                 """UPDATE runs SET last_push_at=now(),
                    last_progress_at=coalesce(now()-make_interval(secs => %s),last_progress_at),
                    attempt_state=%s,machine=%s,attempt_progress=%s
-                   WHERE address=%s""",
+                   WHERE uid=%s""",
                 (
                     observation.progress_idle_seconds,
                     state,
                     observation.context.machine,
                     AttemptProgress.of(observation).model_dump_json(),
-                    grant.run,
+                    grant.run_uid,
                 ),
             )
 
@@ -601,20 +614,16 @@ class ServerStore:
                     else " ".join(explain(error).splitlines())
                 )
                 with self.pool.connection() as db:
-                    row = db.execute(
-                        "SELECT uid FROM runs WHERE address=%s FOR UPDATE", (grant.run,)
-                    ).fetchone()
-                    if row is not None:
-                        _check_run_uid(row[0], grant)
+                    db.execute("SELECT uid FROM runs WHERE uid=%s FOR UPDATE", (grant.run_uid,))
                     if reason is None:
                         raise EtudeError("server_block_objects_undelivered", 409) from None
                     # Visible until this attempt verifies storage or a newer one starts.
                     db.execute(
                         """UPDATE runs SET block_error=%s
-                           WHERE address=%s AND EXISTS(
-                               SELECT 1 FROM attempts WHERE attempts.address=runs.address
+                           WHERE uid=%s AND latest_attempt_number=%s AND EXISTS(
+                               SELECT 1 FROM attempts WHERE run_uid=runs.uid
                                AND number=runs.latest_attempt_number AND attempt_id=%s)""",
-                        (reason, grant.run, grant.attempt),
+                        (reason, grant.run_uid, grant.attempt_number, grant.attempt),
                     )
                 print(
                     f"Etude Server: evaluation storage probe failed: {reason}",
@@ -638,38 +647,40 @@ class ServerStore:
     ) -> None:
         """Retain one validated file, and a block's objects with its index, under the run lock."""
         block = file.block
-        address = grant.run
+        uid, number = grant.run_uid, grant.attempt_number
         with self.pool.connection() as db:
             run = _lock_run(db, grant)
             if not immutable(key) and not run.current:
                 raise EtudeError("superseded_attempt", 409)
-            _check_member(db, address, file.member, file.record)
+            _check_member(db, uid, file.member, file.record)
             old = db.execute(
-                "SELECT sha256,attempt_number FROM run_files WHERE address=%s AND key=%s",
-                (address, key),
+                "SELECT sha256,attempt_number FROM run_files WHERE run_uid=%s AND key=%s",
+                (uid, key),
             ).fetchone()
             recovered = run.current and bool(objects)
             if old:
-                if old[0] == digest and (key != "outcome.json" or old[1] == run.number):
+                if old[0] == digest and (
+                    key.rsplit("/", 1)[-1] != "outcome.json" or old[1] == number
+                ):
                     if recovered:
                         db.execute(
-                            "UPDATE runs SET block_error=NULL WHERE address=%s AND block_error IS NOT NULL",
-                            (address,),
+                            "UPDATE runs SET block_error=NULL WHERE uid=%s AND block_error IS NOT NULL",
+                            (uid,),
                         )
                     return
                 if immutable(key):
                     raise EtudeError("server_evidence_conflict", 409)
             if objects:
                 db.execute(
-                    """INSERT INTO run_objects(address,key,storage_root,sha256,size_bytes,
+                    """INSERT INTO run_objects(run_uid,key,storage_root,sha256,size_bytes,
                                                attempt_number,modified_at)
                        SELECT %s,key,%s,sha256,size_bytes,%s,modified_at
                        FROM unnest(%s::text[],%s::text[],%s::bigint[],%s::timestamptz[])
                            AS o(key,sha256,size_bytes,modified_at)""",
                     (
-                        address,
+                        uid,
                         grant.storage_root,
-                        run.number,
+                        number,
                         [o.key for o in objects],
                         [o.sha256 for o in objects],
                         [o.size_bytes for o in objects],
@@ -678,7 +689,7 @@ class ServerStore:
                 )
             if block:
                 cover = (
-                    address,
+                    uid,
                     block.writer,
                     block.first,
                     block.last,
@@ -688,31 +699,31 @@ class ServerStore:
                 )
                 # Same ordering as block_file.select: wider coverage, then higher level.
                 if db.execute(
-                    """SELECT 1 FROM run_files WHERE address=%s AND writer=%s
+                    """SELECT 1 FROM run_files WHERE run_uid=%s AND writer=%s
                        AND seq_first<=%s AND seq_last>=%s
                        AND (seq_first<>%s OR seq_last<>%s OR level>=%s) LIMIT 1""",
                     cover,
                 ).fetchone():
                     return
                 db.execute(
-                    """DELETE FROM run_files WHERE address=%s AND writer=%s
+                    """DELETE FROM run_files WHERE run_uid=%s AND writer=%s
                        AND seq_first>=%s AND seq_last<=%s""",
                     cover[:4],
                 )
             db.execute(
                 """
-                INSERT INTO run_files(address,key,sha256,body,attempt_number,modified_at,
+                INSERT INTO run_files(run_uid,key,sha256,body,attempt_number,modified_at,
                                       writer,seq_first,seq_last,level)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT(address,key) DO UPDATE SET sha256=excluded.sha256,body=excluded.body,
+                ON CONFLICT(run_uid,key) DO UPDATE SET sha256=excluded.sha256,body=excluded.body,
                     attempt_number=excluded.attempt_number,modified_at=excluded.modified_at
                 """,
                 (
-                    address,
+                    uid,
                     key,
                     digest,
                     body,
-                    run.number,
+                    number,
                     modified,
                     block.writer if block else None,
                     block.first if block else None,
@@ -724,12 +735,12 @@ class ServerStore:
             if (record := file.record) and not file.member:
                 kind = record.kind
                 db.execute(
-                    "UPDATE runs SET experiment=%s,job=%s,kind=%s WHERE address=%s",
+                    "UPDATE runs SET experiment=%s,job=%s,kind=%s WHERE uid=%s",
                     (
-                        record.experiment or address,
+                        record.experiment or grant.run,
                         record.job_name or record.name,
                         kind,
-                        address,
+                        uid,
                     ),
                 )
             # Report freshness includes every file. An eval table, block index
@@ -745,10 +756,10 @@ class ServerStore:
                        projection_rev=projection_rev+%s,
                        last_push_at=CASE WHEN latest_attempt_number=%s THEN now() ELSE last_push_at END,
                        block_error=CASE WHEN %s THEN NULL ELSE block_error END
-                   WHERE address=%s""",
-                (int(projects), run.number, recovered, address),
+                   WHERE uid=%s""",
+                (int(projects), number, recovered, uid),
             )
-        if projects and (changed := self._project(address)):
+        if projects and (changed := self._project(uid)):
             self._queue_projections(*changed)
 
     def _panels(self, experiment: str) -> Report:
@@ -802,7 +813,7 @@ class ServerStore:
         args: tuple[str, ...] = (experiment,) if experiment is not None else ()
         with self.pool.connection() as db:
             rows = db.execute(
-                f"""SELECT address,experiment,kind,panel_definition,projection_rev,
+                f"""SELECT uid,experiment,kind,panel_definition,projection_rev,
                            published_rev<projection_rev OR projection_error IS NOT NULL
                     FROM runs WHERE projection_rev>0 {where}
                     ORDER BY experiment,(kind='evaluation') IS TRUE""",
@@ -821,7 +832,7 @@ class ServerStore:
                 except (Exception, SystemExit):
                     continue  # Keep sibling charts and revisions on the last readable declaration.
                 definition = panel_definition(report)
-            for address, _, _, previous, revision, pending in siblings:
+            for uid, _, _, previous, revision, pending in siblings:
                 if self._closed:
                     return
                 if not pending and previous == definition:
@@ -830,24 +841,24 @@ class ServerStore:
                 with self.pool.connection() as db:
                     row = db.execute(
                         """UPDATE runs SET projection_rev=projection_rev+1
-                           WHERE address=%s AND projection_rev=%s RETURNING projection_rev""",
-                        (address, revision),
+                           WHERE uid=%s AND projection_rev=%s RETURNING projection_rev""",
+                        (uid, revision),
                     ).fetchone()
                 if row is not None:
-                    self._project(address, report=report, expected_revision=row[0])
+                    self._project(uid, report=report, expected_revision=row[0])
 
     def _project(
-        self, address: str, *, report: Report | None = None, expected_revision: int | None = None
+        self, uid: str, *, report: Report | None = None, expected_revision: int | None = None
     ) -> tuple[str, str] | None:
         """Publish one run and return the current training panel definition."""
         with self.snapshot() as view:
             rows = view.db.execute(
                 """SELECT projection_rev,key,sha256,modified_at,body,attempt_number
-                   FROM runs LEFT JOIN run_files ON runs.address=run_files.address
+                   FROM runs LEFT JOIN run_files ON runs.uid=run_files.run_uid
                      AND (kind IS DISTINCT FROM 'evaluation'
                           OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))
-                   WHERE runs.address=%s""",
-                (address,),
+                   WHERE runs.uid=%s""",
+                (uid,),
             ).fetchall()
             assert rows
             revision = rows[0][0]
@@ -856,15 +867,19 @@ class ServerStore:
             outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
             storage = EvidenceSnapshot(
                 view.db,
-                address,
+                uid,
                 {key: _file(digest, at, body) for _, key, digest, at, body, _ in rows if key},
             )
         file_state = None
         try:
             record = RunRecord.model_validate_json(storage.get("run.json"))
-            run = LocatedRun(name=address.rsplit("/", 1)[-1], file=record, folders=("",))
+            run = LocatedRun(name=record.name, file=record, folders=("",))
             data = read_located(storage, run, storage.keys(""), whole_blocks=True)
-            file_state = data.stored_state
+            file_state = (
+                RunOutcome.model_validate_json(storage.get("outcome.json")).state
+                if outcome_attempt is not None
+                else data.stored_state
+            )
             evaluation = record.kind == "evaluation"
             report = DEFAULT_REPORT if evaluation else report or self._panels(record.experiment)
             default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
@@ -889,15 +904,15 @@ class ServerStore:
             if error is not None:
                 db.execute(
                     """UPDATE runs SET projection_error=%s,outcome_attempt=%s,file_state=%s
-                       WHERE address=%s AND projection_rev=%s""",
-                    (error, outcome_attempt, file_state, address, revision),
+                       WHERE uid=%s AND projection_rev=%s""",
+                    (error, outcome_attempt, file_state, uid, revision),
                 )
                 return None
             published = db.execute(
                 """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
                        reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s,
                        source_key=%s,continuation=%s,pace=%s
-                   WHERE address=%s AND projection_rev=%s""",
+                   WHERE uid=%s AND projection_rev=%s""",
                 (
                     outcome_attempt,
                     file_state,
@@ -910,7 +925,7 @@ class ServerStore:
                     source_key,
                     Jsonb(record.continues.model_dump(mode="json")) if record.continues else None,
                     Jsonb(pace.model_dump(mode="json")) if pace else None,
-                    address,
+                    uid,
                     revision,
                 ),
             )
@@ -920,11 +935,11 @@ class ServerStore:
                 # Keep checkpoints available while the run waits for its first block.
                 db.execute(
                     """
-                    INSERT INTO run_charts(address,overview,payload,checkpoints) VALUES (%s,%s,%s,%s)
-                    ON CONFLICT(address) DO UPDATE SET overview=excluded.overview,payload=excluded.payload, checkpoints=excluded.checkpoints
+                    INSERT INTO run_charts(run_uid,overview,payload,checkpoints) VALUES (%s,%s,%s,%s)
+                    ON CONFLICT(run_uid) DO UPDATE SET overview=excluded.overview,payload=excluded.payload, checkpoints=excluded.checkpoints
                     """,
                     (
-                        address,
+                        uid,
                         charts.overview if charts else "",
                         charts.payload if charts else "",
                         checkpoints,
@@ -946,7 +961,7 @@ class ServerStore:
             with self.pool.connection() as db:
                 saved = db.execute(
                     """SELECT html,evidence=(
-                          SELECT coalesce(jsonb_object_agg(address,accepted_rev),'{}'::jsonb)
+                          SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
                           FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
                        )
                        FROM reports WHERE experiment=%s""",
@@ -1045,8 +1060,8 @@ class Snapshot:
         rows = self.db.execute(
             f"""SELECT experiment,address,job,state,last_push_at,last_progress_at,
                    reached,attempt_progress,run_clock,machine,panel_order,
-                   panel_definition || ':' || run_clock,{panel}
-                FROM runs {where} ORDER BY experiment,address""",
+                   panel_definition || ':' || run_clock,{panel},uid,first_push_at
+                FROM runs {where} ORDER BY experiment,address,first_push_at,uid""",
             () if experiment is None else (experiment,),
         )
         return [
@@ -1063,6 +1078,8 @@ class Snapshot:
                 definition=row[11],
                 headline=row[12],
                 latest=row[13],
+                uid=row[14],
+                first_push_at=row[15],
             )
             for row in rows
         ]
@@ -1089,18 +1106,22 @@ class Snapshot:
         return None if row[0] is None else bool(row[0])
 
     def detail(
-        self, address: str, *, tab: str, observe: bool, mounted: str | None = None
+        self, uid: str, *, tab: str, observe: bool, mounted: str | None = None
     ) -> RunDetail | None:
         payload = "NULL"
         if not observe and tab in ("overview", "charts", "curves"):
             payload = "overview" if tab == "overview" else "payload"
         marks = "checkpoints" if not observe and tab in ("overview", "checkpoints") else "NULL"
-        join = "" if marks == payload == "NULL" else "LEFT JOIN run_charts USING(address)"
-        args: tuple[str, ...] = (address,)
+        join = (
+            ""
+            if marks == payload == "NULL"
+            else "LEFT JOIN run_charts ON run_charts.run_uid=runs.uid"
+        )
+        args: tuple[str, ...] = (uid,)
         if mounted and payload != "NULL":
             # Publication advances this revision for both evidence and changed panel definitions.
-            args = (mounted, address)
-            payload = f"CASE WHEN published_rev::text<>%s THEN {payload} END"
+            args = (mounted, uid)
+            payload = f"CASE WHEN runs.uid || '-' || published_rev::text <> %s THEN {payload} END"
         attempt = "NULL"
         if not observe and tab != "files":
             attempt = (
@@ -1109,8 +1130,8 @@ class Snapshot:
                 else "CASE WHEN kind='evaluation' THEN observation END"
             )
         files = (
-            """ARRAY(SELECT key FROM run_files WHERE address=runs.address
-                 UNION ALL SELECT key FROM run_objects WHERE address=runs.address ORDER BY key)"""
+            """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid
+                 UNION ALL SELECT key FROM run_objects WHERE run_uid=runs.uid ORDER BY key)"""
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
         )
@@ -1123,8 +1144,9 @@ class Snapshot:
         # Two matches make the recorded source ambiguous. A visible parent can
         # arrive after its child, so resolve against this snapshot even on polls.
         parent = (
-            """(SELECT CASE WHEN count(*)=1 AND min(address)<>runs.address THEN min(address) END FROM (
-                       SELECT address FROM runs AS source
+            """(SELECT CASE WHEN count(*)=1 AND min(uid)<>runs.uid
+                               THEN jsonb_build_object('uid',min(uid),'address',min(address)) END FROM (
+                       SELECT uid,address FROM runs AS source
                        WHERE source.experiment=runs.experiment
                          AND source.source_key IS NOT NULL
                          AND source.source_key=runs.continuation->'parent'
@@ -1135,15 +1157,15 @@ class Snapshot:
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
-                f"""SELECT uid,first_push_at,published_rev AS revision,accepted_rev AS evidence_revision,
+                f"""SELECT runs.uid,address,published_rev AS revision,accepted_rev AS evidence_revision,
                            last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,reached,attempt_progress AS progress,run_clock,
                            {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
                            runs.storage_root,block_error
-                    FROM runs {join} LEFT JOIN attempts ON attempts.address=runs.address
-                        AND attempts.number=runs.latest_attempt_number WHERE runs.address=%s""",
+                    FROM runs {join} LEFT JOIN attempts ON attempts.run_uid=runs.uid
+                        AND attempts.number=runs.latest_attempt_number WHERE runs.uid=%s""",
                 args,
             ).fetchone()
         if row is None:

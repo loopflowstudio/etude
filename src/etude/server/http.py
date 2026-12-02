@@ -147,7 +147,6 @@ class _ServerHandler(BaseHTTPRequestHandler):
                         html = waiting_run_page(
                             path.removeprefix("/runs/"),
                             pages.rail("/"),
-                            uid=query.get("uid", [None])[0],
                         )
         except _DISCONNECTED:
             raise

@@ -63,10 +63,9 @@ failure recovery requires.
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
-  server orders attempts by their first accepted push. After it sees a new
-  attempt, earlier attempts can still contribute sealed evidence. The latest
-  attempt owns live status and mutable files. An attempt that was offline
-  from the start enters this order when its first push reaches the server.
+  signed allocation number orders the attempts. The greatest accepted number
+  owns live status and mutable files. Earlier attempts can still contribute
+  sealed evidence, including after an outage delays their first push.
   Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
   HTTP redirects. Pushed files are capped at 32 MiB and
   exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.

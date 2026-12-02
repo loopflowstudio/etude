@@ -43,6 +43,7 @@ from etude.reconciler.declarations import (
 )
 from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
 from etude.reconciler.source import open_directory
+from etude.records import RunRecord
 from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
@@ -146,7 +147,6 @@ def train(
                                 file=sys.stderr if json_output else sys.stdout,
                             )
                             print_server(
-                                prior.address,
                                 prior._uid,
                                 origin=configured_origin(),
                                 file=sys.stderr if json_output else sys.stdout,
@@ -219,7 +219,7 @@ def train(
                 break
             if not resume or (prior.state == "finished" and until is None):
                 print(f"{label}  {prior.state}", flush=True)
-                print_server(prior.address, prior._uid, origin=configured_origin())
+                print_server(prior._uid, origin=configured_origin())
                 return _known_status(reattach, prior, job=file.stem, seed=0)
     return _train_each(
         [
@@ -463,7 +463,6 @@ def _train_each(
                 )
             print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
             print_server(
-                attempt.address,
                 attempt.uid,
                 origin=configured_origin(),
                 file=sys.stderr if json_output else sys.stdout,
@@ -503,15 +502,29 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
     publishing: AbstractContextManager[Path | None] = nullcontext()
-    uid = attempt.uid
+    prior = (
+        RunRecord.allocate_attempt(root, uid=attempt.uid)
+        if attempt.values["ETUDE_RESUME"] == "1"
+        else None
+    )
+    uid = prior.uid if prior is not None else secrets.token_hex(16)
+    number = prior.attempt_number if prior is not None else 1
+    assert uid is not None
+    attempt = replace(
+        attempt,
+        values={
+            **attempt.values,
+            "ETUDE_RUN_UID": uid,
+            "ETUDE_ATTEMPT_NUMBER": str(number),
+        },
+    )
     if signer is not None:
-        uid = uid or secrets.token_hex(16)
-        attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
         publishing = publish_local(
             signer,
             attempt.address,
             base.resolve() / root.relative_to(base),
             run_uid=uid,
+            attempt_number=number,
             until=attempt.until,
             source=attempt.values.get("ETUDE_COMMIT"),
             config=settings.model_dump_json(),
@@ -520,7 +533,6 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     if not json_output:
         print(attempt.address, flush=True)
     print_server(
-        attempt.address,
         uid,
         origin=signer.origin if signer else None,
         file=sys.stderr if json_output else sys.stdout,

@@ -79,7 +79,7 @@ from etude.eval.schedule import ordered
 from etude.identity import run_address
 from etude.observations import ServerSigner, print_server
 from etude.publisher import publish_local
-from etude.records import Digest, Record
+from etude.records import Digest, Record, RunRecord
 from etude.run import RunListing, declare, destinations
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
@@ -234,11 +234,16 @@ def _open_evaluation(
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
     publishing: AbstractContextManager[Path | None] = nullcontext()
+    allocation = (
+        RunRecord.allocate_attempt(declared.root, uid=declared.record.uid)
+        if not assigned or server is not None
+        else None
+    )
     if server is not None:
         address = run_address(declared.record.id, experiment)
-        uid = declared.record.uid
-        assert uid is not None  # a local evaluation has declared its identity
-        print_server(address, uid, origin=server.origin)
+        assert allocation is not None and allocation.uid is not None
+        uid = allocation.uid
+        print_server(uid, origin=server.origin)
         bucket = next(
             (place.uri(address) for place in storages if isinstance(place, S3Storage)), None
         )
@@ -247,6 +252,7 @@ def _open_evaluation(
             address,
             declared.base.resolve() / declared.root.relative_to(declared.base),
             run_uid=uid,
+            attempt_number=allocation.attempt_number,
             storage_root=bucket,
             stops=(Stopped, Terminated),
         )

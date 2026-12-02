@@ -1264,8 +1264,16 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _qualify_arrived(db: duckdb.DuckDBPyConnection, *, players: bool = False) -> None:
-    """Translate released table identities with the block's own match and player records."""
+def _stage_rows(
+    db: duckdb.DuckDBPyConnection, run: str, path: Path, *, players: bool = False
+) -> None:
+    """Read a block's rows under the listing's run and qualified match identities."""
+    # Rows carry their original run name. The listing assigns the same name
+    # as their match records, including independent births at one address.
+    db.execute(
+        f"create or replace temp table _arrived as select * replace ({quote(run)} as run)"
+        f" from read_parquet({quote(path)})"
+    )
     if not db.execute("select 1 from _qualified_matches limit 1").fetchone():
         return
     db.execute(
@@ -1297,10 +1305,7 @@ def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, file: str, path:
     Blocks holding one match may arrive in either order; their names order by
     their zero-padded seal time.
     """
-    db.execute(
-        f"create or replace temp table _arrived as select * from read_parquet({quote(path)})"
-    )
-    _qualify_arrived(db)
+    _stage_rows(db, run, path)
     db.execute(
         f'delete from _arrived using kept.table_files f where f."table" = {quote(table)} and f.run = _arrived.run'
         f" and f.match = _arrived.match and f.file > {quote(file)}"
@@ -1335,10 +1340,7 @@ def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, 
     it counts once, from the latest block. Nothing earlier is summed again.
     """
     name = rollup.name
-    db.execute(
-        f"create or replace temp table _arrived as select * from read_parquet({quote(path)})"
-    )
-    _qualify_arrived(db, players=True)
+    _stage_rows(db, run, path, players=True)
     db.execute(
         f'delete from _arrived using kept.table_files f where f."table" = {quote(name)} and f.run = _arrived.run'
         f" and f.match = _arrived.match and f.file > {quote(file)}"

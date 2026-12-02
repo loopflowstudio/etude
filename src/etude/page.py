@@ -1542,7 +1542,7 @@ def _included_statsdb_listing(
                                 rel.startswith("checkpoints/") and rel.endswith(".json")
                             ):
                                 selected[key] = source.objects.get(key)
-            elif inc.tournaments and _eval_run_matches_tournaments(d.name, inc.tournaments):
+            elif inc.tournaments and _eval_run_matches_tournaments(d.file.name, inc.tournaments):
                 for folder in d.folders:
                     for key in under(source.keys, folder):
                         selected[key] = source.objects.get(key)
@@ -1647,7 +1647,7 @@ def _held_tournaments(
             if (
                 d.file.experiment == inc.experiment
                 and d.file.kind == "evaluation"
-                and _eval_run_matches_tournaments(d.name, inc.tournaments)
+                and _eval_run_matches_tournaments(d.file.name, inc.tournaments)
             ):
                 for folder in d.folders:
                     for key in under(source.keys, folder):
