@@ -478,6 +478,14 @@ Copy a live old file only with `sqlite3 "file:SRC?mode=ro" ".backup DST"`.
 Old QA folders under `/tmp` can hold read-only prepared venvs; use a new folder.
 `etude usage` with no filter reads every transfer (about 135 s on 1.77 M rows); run it once.
 
+Billing on returning data: on a `cp -c` clone of `~/.etude/launcher.sqlite` (no `-wal`
+present), call `default().bill()` from a `uv run python` driver under the RunPod and R2
+Doppler chain; it only reads provider billing. Count requests by wrapping
+`urllib.request.urlopen` in the driver: provider requests write no `transfers` rows.
+Without R2 keys the RunPod service cannot be built and the sweep makes no request.
+A `429 ... day window` means the account's daily quota is spent; settlement then
+waits for the next day's sweep.
+
 ## Etude: rehearsing a launcher database upgrade on this machine's data
 
 The one-time conversion of this machine's pre-ledger files is separate from the
