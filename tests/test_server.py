@@ -2355,6 +2355,128 @@ def test_training_results_follow_the_writer_allocation(
         assert (trace.x, trace.mean) == ([1, 2, 3], [10, 20, 30])
 
 
+@pytest.mark.parametrize(
+    ("copy", "legacy"), [("m", False), ("a", False), ("z", False), ("a", True)]
+)
+def test_training_reports_close_only_with_the_current_writers_outcome(
+    postgres: str, tmp_path: Path, copy: str, legacy: bool
+) -> None:
+    source = tmp_path / "stored"
+    address, uid = "lab/train@0", "training"
+    original, current = (DirectoryStorage(source / part / address) for part in ("m", copy))
+    run = RunRecord(
+        id=address, uid=uid, experiment="lab", attempt_number=0 if legacy else 1,
+        clocks=(Clock(name="steps", kind="step", meaning="training steps"),),
+    )  # fmt: skip
+    earlier = RunWriter(
+        writer="a" * 12, started_ms=1, host="old", attempt_number=None if legacy else 1
+    )
+    recovered = RunWriter(writer="b" * 12, started_ms=2, host="new", attempt_number=3)
+    latest = recovered.model_copy(update={"writer": "c" * 12, "started_ms": 3})
+    secret = secrets.token_bytes()
+    with (
+        _live_server(postgres, None, secret) as origin,
+        ConnectionPool(postgres, open=False) as connections,
+    ):
+
+        def grant(number: int) -> str:
+            return ServerGrant(
+                origin=origin, run=address, run_uid=uid, attempt=f"a{number}",
+                attempt_number=number, exp=int(time.time()) + 120,
+            ).sign(secret)  # fmt: skip
+
+        def publish(root: DirectoryStorage, token: str, key: str, body: bytes) -> None:
+            root.put(key, body)
+            assert _post(origin, token, key, body) == 200
+
+        def writer(root: DirectoryStorage, token: str, record: RunWriter) -> None:
+            publish(root, token, f"metrics/{record.writer}.json", record.model_dump_json().encode())
+
+        def point(
+            root: DirectoryStorage, token: str, record: RunWriter, step: int, loss: int
+        ) -> None:
+            builder = Builder(("steps",))
+            builder.add(step, {"steps": step}, {"loss": loss})
+            publish(
+                root, token, tail_key(0, record.writer), encode(builder.columns(record.writer, 0))
+            )
+
+        def outcome(record: RunWriter) -> bytes:
+            return (
+                RunOutcome(state="finished", counters=RunCounters(), writer=record.writer)
+                .model_dump_json()
+                .encode()
+            )
+
+        def check(closed: bool, steps: list[int], losses: list[int]) -> None:
+            with connections.connection() as db:
+                hosted = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            measured = MeasuredStorage(DirectoryStorage(source))
+            for listing in (hosted, RunListing.read(measured)):
+                (data,) = read_all(listing)
+                assert data.stored_state == ("finished" if closed else "running")
+            assert all(key.endswith(".json") for key in measured.got)
+            page = _training(_get(origin + "/experiments/lab/report"))
+            output = tmp_path / "report"
+            assert main(["report", "--experiment", "lab", "--source", str(source),
+                         "--out", str(output)]) == 0  # fmt: skip
+            for report in (page, _training((output / "lab.html").read_text())):
+                (trace,) = report.training.series["steps"]["loss"]
+                assert (trace.x, trace.mean) == (steps, losses)
+
+        first, second, third = (grant(number) for number in (1, 2, 3))
+        publish(original, first, "run.json", run.model_dump_json().encode())
+        writer(original, first, earlier)
+        point(original, first, earlier, 1, 7)
+        prior = outcome(earlier)
+        publish(original, first, "outcome.json", prior)
+        check(True, [1], [7])
+
+        # Setup advanced the stored declaration but never opened a writer. The
+        # server can learn about that allocation without receiving its declaration.
+        current.put(
+            "run.json", run.model_copy(update={"attempt_number": 2}).model_dump_json().encode()
+        )
+        setup = AttemptObservation(
+            producer_seq=1, phase="done", started_at=None, finished_at=datetime.now(UTC),
+            outcome="lost", cause="setup_failed", exit_code=None, clocks={}, tally=None, console=None,
+            context=AttemptContext(
+                machine="host", hardware=None, max_attempts=3, until=None, source=None, config=None,
+            ),
+        )  # fmt: skip
+        assert _post(origin, second, None, setup.model_dump_json().encode()) == 200
+        check(False, [1], [7])
+        assert _post(origin, second, "outcome.json", prior) == 200
+        with connections.connection() as db:
+            assert db.execute(
+                "SELECT attempt_number FROM run_files WHERE run_uid=%s AND key='outcome.json'",
+                (uid,),
+            ).fetchone() == (1,)
+        check(False, [1], [7])
+
+        publish(
+            current,
+            third,
+            "run.json",
+            run.model_copy(update={"attempt_number": 3}).model_dump_json().encode(),
+        )
+        assert _post(origin, third, "outcome.json", outcome(recovered)) == 409
+        writer(current, third, recovered)
+        point(current, third, recovered, 3, 9)
+        publish(current, third, "outcome.json", outcome(recovered))
+        check(True, [1, 3], [7, 9])
+
+        writer(current, third, latest)
+        check(False, [1, 3], [7, 9])
+        assert '<span class="pill">running</span>' in _get(origin + f"/runs/{uid}")
+        # The newest writer's outcome can arrive in a different copy while the
+        # writer's own folder still holds the previous writer's outcome.
+        alternate = DirectoryStorage(source / "other" / address)
+        alternate.put("run.json", current.get("run.json"))
+        publish(alternate, third, "outcome.json", outcome(latest))
+        check(True, [1, 3], [7, 9])
+
+
 @pytest.mark.parametrize("parent_first", [False, True])
 def test_overview_updates_a_continuation_link_and_estimates_its_end(
     postgres: str, tmp_path: Path, parent_first: bool
@@ -4398,8 +4520,16 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     new_block = _block(new_root, 2)
     late_block = _block(old_root, 3)
     secret = secrets.token_bytes()
-    outcome = b'{"state":"finished","counters":{}}'
-    failed = b'{"state":"failed","counters":{}}'
+    outcome = (
+        RunOutcome(state="finished", counters=RunCounters(), attempt_number=2)
+        .model_dump_json()
+        .encode()
+    )
+    failed = (
+        RunOutcome(state="failed", counters=RunCounters(), attempt_number=1)
+        .model_dump_json()
+        .encode()
+    )
     record = RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
     declaration = record.model_dump_json().encode()
     environment = Environment(name="lab", files="0" * 64).model_dump_json().encode()

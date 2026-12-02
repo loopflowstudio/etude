@@ -55,7 +55,7 @@ from etude.page import (
     read_report,
     run_chart_data,
 )
-from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
+from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter, closes_attempt
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.projection import (
@@ -267,14 +267,7 @@ def _report_listing(db: Connection, experiment: str, files: dict[str, _ReportRun
         root = uid + "/"
         folders[uid].append(root)
         # The snapshot includes signed allocations even before their recipes open.
-        projected = record.model_copy(
-            update={
-                "uid": uid,
-                "attempt_number": run.allocation
-                if record.kind == "evaluation"
-                else record.attempt_number,
-            }
-        )
+        projected = record.model_copy(update={"uid": uid, "attempt_number": run.allocation})
         if projected != record:
             body = projected.model_dump_json().encode()
             assert declaration.version.modified is not None
@@ -799,13 +792,37 @@ class ServerStore:
             if not immutable(key) and not (run.current or fill):
                 raise EtudeError("superseded_attempt", 409)
             _check_member(db, uid, file.member, file.record)
-            if (outcome := file.outcome) is not None:
-                producer = outcome.attempt_number
+            outcome = file.outcome
+            evaluation = bool(file.member) or run.kind == "evaluation"
+            writer_key = (
+                f"metrics/{outcome.writer}.json"
+                if outcome is not None and outcome.writer is not None and not evaluation
+                else None
+            )
+            producer = outcome.attempt_number if outcome is not None and evaluation else None
+            old: tuple[str, int, bytes | None] | None = None
+            if writer_key is not None:
+                retained = db.execute(
+                    """SELECT previous.sha256,previous.attempt_number,writer.body
+                       FROM (VALUES (%s::text,%s::text)) AS requested(uid,key)
+                       LEFT JOIN run_files previous
+                         ON previous.run_uid=requested.uid AND previous.key=requested.key
+                       LEFT JOIN run_files writer
+                         ON writer.run_uid=requested.uid AND writer.key=%s""",
+                    (uid, key, writer_key),
+                ).fetchone()
+                assert retained is not None
+                prior_digest, prior_attempt, writer_body = retained
+                if writer_body is not None:
+                    producer = RunWriter.model_validate_json(writer_body).attempt_number
+                elif number > 1:
+                    raise EtudeError("server_block_prerequisites_pending", 409)
+                if prior_digest is not None:
+                    old = (prior_digest, prior_attempt, None)
+            if outcome is not None:
                 if producer is not None and producer > number:
                     raise EtudeError("server_outcome_attempt_mismatch", 422)
-                if (
-                    producer is not None or file.member or run.kind != "training"
-                ) and not outcome.closes(number):
+                if not closes_attempt(number, producer):
                     return  # A replacement can redeliver the file its predecessor wrote.
             folder = file.member + "/" if file.member else ""
             required: list[str] = []
@@ -817,7 +834,6 @@ class ServerStore:
                     required.append(folder + "tournament.json")
             elif fill and file.record is None:
                 required = [folder + "run.json"]
-            old: tuple[str, int, bytes | None] | None
             if required:
                 rows = {
                     stored_key: (digest, attempt, None)
@@ -832,7 +848,7 @@ class ServerStore:
                 if seal is not None and not file.member and run.kind != "evaluation":
                     raise EtudeError("server_block_requires_evaluation", 422)
                 old = rows.get(key)
-            else:
+            elif writer_key is None:
                 previous_body = "body" if file.record is not None and run.current else "NULL"
                 old = db.execute(
                     f"SELECT sha256,attempt_number,{previous_body} FROM run_files WHERE run_uid=%s AND key=%s",
@@ -1049,7 +1065,7 @@ class ServerStore:
         """Publish one run and return the current training panel definition."""
         with self.snapshot() as view:
             rows = view.db.execute(
-                """SELECT projection_rev,key,sha256,modified_at,body,attempt_number
+                """SELECT projection_rev,key,sha256,modified_at,body,attempt_number,latest_attempt_number
                    FROM runs LEFT JOIN projected_run_files ON runs.uid=projected_run_files.run_uid
                      AND (kind IS DISTINCT FROM 'evaluation'
                           OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))
@@ -1057,27 +1073,25 @@ class ServerStore:
                 (uid,),
             ).fetchall()
             assert rows
-            revision = rows[0][0]
+            revision, *_, allocation = rows[0]
             if expected_revision is not None and expected_revision != revision:
                 return None
             outcome_attempt = next((row[5] for row in rows if row[1] == "outcome.json"), None)
             storage = EvidenceSnapshot(
                 view.db,
                 uid,
-                {key: _file(digest, at, body) for _, key, digest, at, body, _ in rows if key},
+                {key: _file(digest, at, body) for _, key, digest, at, body, _, _ in rows if key},
             )
         file_state = None
         try:
             record = RunRecord.model_validate_json(storage.get("run.json"))
             run = LocatedRun(
-                name=record.name, file=record.model_copy(update={"uid": uid}), folders=("",)
+                name=record.name,
+                file=record.model_copy(update={"uid": uid, "attempt_number": allocation}),
+                folders=("",),
             )
             data = read_located(storage, run, storage.keys(""), whole_blocks=True)
-            file_state = (
-                RunOutcome.model_validate_json(storage.get("outcome.json")).state
-                if outcome_attempt is not None
-                else data.stored_state
-            )
+            file_state = data.stored_state
             evaluation = record.kind == "evaluation"
             report = DEFAULT_REPORT if evaluation else report or self._panels(record.experiment)
             default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])

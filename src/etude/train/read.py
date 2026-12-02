@@ -52,6 +52,7 @@ from etude.records import (
     RunRecord,
     RunWriter,
     SourceKey,
+    closes_attempt,
 )
 from etude.run import (
     _OUTCOME_FILES,
@@ -1111,7 +1112,11 @@ def _selected(
 
 
 def _training_outcome(
-    storage: Storage, folders: Sequence[str], keys: Collection[tuple[str, str]], records: _Records
+    storage: Storage,
+    folders: Sequence[str],
+    keys: Collection[tuple[str, str]],
+    records: _Records,
+    attempt_number: int,
 ) -> RunOutcome | None:
     ended = {
         folder: name
@@ -1119,17 +1124,24 @@ def _training_outcome(
         for name in reversed(_OUTCOME_FILES)
         if (folder, name) in keys
     }
-    writers = records.writers
-    left = (records.folder_of[attempt.writer] for attempt in reversed(writers))
-    folder = next((folder for folder in left if folder in ended), next(reversed(ended), None))
-    if folder is None:
-        return None
-    outcome = RunOutcome.model_validate_json(storage.get(folder + ended[folder]))
-    # A writerless legacy completion is conclusive for a single attempt.
-    if writers and outcome.writer != writers[-1].writer:
-        if outcome.writer is not None or len(writers) != 1:
-            return None
-    return outcome
+    latest = records.writers[-1] if records.writers else None
+    if latest is not None:
+        attempt_number = max(attempt_number, latest.attempt_number or 0)
+    # Prefer the latest writer's folder, while checking other copies if its outcome is stale.
+    preferred = records.folder_of[latest.writer] if latest is not None else None
+    if preferred is not None and preferred in ended:
+        ended[preferred] = ended.pop(preferred)
+    for folder in reversed(ended):
+        outcome = RunOutcome.model_validate_json(storage.get(folder + ended[folder]))
+        producer = None
+        if latest is not None:
+            if outcome.writer == latest.writer:
+                producer = latest.attempt_number
+            elif outcome.writer is not None or len(records.writers) != 1:
+                continue
+        if closes_attempt(attempt_number, producer):
+            return outcome
+    return None
 
 
 def _read(
@@ -1165,7 +1177,9 @@ def _read(
             run_file.attempt_number,
         )
     else:
-        outcome = _training_outcome(storage, folders, keys, records)
+        outcome = _training_outcome(
+            storage, folders, keys, records, run_file.attempt_number if run_file else 0
+        )
     writers = records.writers
     data = RunData(
         experiment=experiment,

@@ -57,6 +57,7 @@ from etude.records import (
     RunSubmission,
     RunWriter,
     Tally,
+    closes_attempt,
     lock_records,
 )
 from etude.storage import (
@@ -603,17 +604,17 @@ _OUTCOME_FILES = ("outcome.json", "state.json")
 
 
 @dataclass(frozen=True)
-class _EvalAllocation:
+class _RunAllocation:
     run: str
     number: int
     members: tuple[str, ...] | None
 
     @classmethod
-    def from_record(cls, record: RunRecord) -> _EvalAllocation:
+    def from_record(cls, record: RunRecord) -> _RunAllocation:
         return cls(run_key(record), record.attempt_number, record.members)
 
 
-def _eval_attempt_numbers(folders: Mapping[str, _EvalAllocation]) -> dict[str, int]:
+def _attempt_numbers(folders: Mapping[str, _RunAllocation]) -> dict[str, int]:
     """The greatest allocation for each run, including across copies of its group."""
     numbers: dict[str, int] = {}
     groups: dict[str, str] = {}
@@ -634,7 +635,7 @@ def _evaluation_outcome(candidates: Iterable[bytes], attempt_number: int) -> Run
     legacy = None
     for body in candidates:
         outcome = RunOutcome.model_validate_json(body)
-        if outcome.closes(attempt_number):
+        if closes_attempt(attempt_number, outcome.attempt_number):
             if outcome.attempt_number is not None:
                 return outcome
             if legacy is None:
@@ -790,7 +791,7 @@ class RunListing:
     @cached_property
     def declarations(self) -> list[LocatedRun]:
         found: dict[str | tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
-        allocations: dict[str, _EvalAllocation] = {}
+        allocations: dict[str, _RunAllocation] = {}
         folders = [folder for copies in self.folders.values() for folder in copies]
         records = (
             self._executor.map(self.declaration, folders)
@@ -799,8 +800,7 @@ class RunListing:
         )
         for folder, file in zip(folders, records, strict=True):
             if file is not None:
-                if file.kind == "evaluation":
-                    allocations[folder] = _EvalAllocation.from_record(file)
+                allocations[folder] = _RunAllocation.from_record(file)
                 # A tournament name can occur in several independent launches.
                 key = file.uid or (
                     file.experiment,
@@ -808,12 +808,12 @@ class RunListing:
                     folder if file.kind == "evaluation" else "",
                 )
                 found.setdefault(key, (file, []))[1].append(folder)
-        attempts = _eval_attempt_numbers(allocations)
+        attempts = _attempt_numbers(allocations)
         return [
             LocatedRun(
                 name=file.name,
                 file=file.model_copy(update={"attempt_number": attempts[run_key(file)]})
-                if file.kind == "evaluation" and attempts[run_key(file)] != file.attempt_number
+                if attempts[run_key(file)] != file.attempt_number
                 else file,
                 folders=tuple(folders),
                 last_write=self._last_write(folders),

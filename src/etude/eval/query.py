@@ -124,9 +124,9 @@ from etude.records import Digest, Record, RunRecord
 from etude.run import (
     _OUTCOME_FILES,
     RunListing,
-    _eval_attempt_numbers,
-    _EvalAllocation,
+    _attempt_numbers,
     _evaluation_outcome,
+    _RunAllocation,
     as_storage,
     run_key,
 )
@@ -365,8 +365,8 @@ class _FolderBinding:
     members: tuple[str, ...] | None
 
     @property
-    def allocation(self) -> _EvalAllocation:
-        return _EvalAllocation(self.owner.run, self.attempt_number, self.members)
+    def allocation(self) -> _RunAllocation:
+        return _RunAllocation(self.owner.run, self.attempt_number, self.members)
 
     @classmethod
     def read(cls, db: duckdb.DuckDBPyConnection) -> dict[str, _FolderBinding]:
@@ -524,7 +524,7 @@ class _SnapshotFiles:
     def read(cls, listing: RunListing, allowed: frozenset[str], kept: _Ingested) -> _SnapshotFiles:
         """Read the mutable file inventory without fetching any bytes."""
         found = cls()
-        allocations: dict[str, _EvalAllocation] = {}
+        allocations: dict[str, _RunAllocation] = {}
         folders_by_run: dict[_RunFolder, list[str]] = defaultdict(list)
         for folder in sorted(_declaration_versions(listing)):
             binding = kept.declarations.get(folder)
@@ -543,7 +543,7 @@ class _SnapshotFiles:
                     if directory == CHECKPOINTS and "/" not in leaf and leaf.endswith(".json"):
                         key = folder + name
                         found.checkpoints[key] = owner, listing.objects[key]
-        attempts = _eval_attempt_numbers(allocations)
+        attempts = _attempt_numbers(allocations)
         for owner, folders in folders_by_run.items():
             files = found.located[owner] = _located(listing, folders)
             for name in files:

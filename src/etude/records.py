@@ -330,11 +330,10 @@ class RunOutcome(Record):
     # Evaluation groups share the allocation of the process that played them.
     attempt_number: Count | None = Field(default=None, exclude_if=lambda number: number is None)
 
-    def closes(self, attempt_number: int) -> bool:
-        """Unnumbered evaluation outcomes can close an original allocation."""
-        if self.attempt_number is None:
-            return attempt_number <= 1
-        return self.attempt_number == attempt_number
+
+def closes_attempt(current: int, producer: int | None) -> bool:
+    """An outcome of unknown allocation can close the original attempt."""
+    return current <= 1 if producer is None else producer == current
 
 
 class RunWriter(Record):
