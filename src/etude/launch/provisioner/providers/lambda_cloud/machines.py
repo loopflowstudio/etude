@@ -9,8 +9,8 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
-    Bill,
     MachineRequest,
+    Machines,
     Safeguards,
     check_creation,
 )
@@ -23,7 +23,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
     Launch,
 )
 from etude.launch.provisioner.providers.program import Program
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer, Session
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -61,7 +61,7 @@ curl -fsS --max-time 20 -H @/run/etude-lambda-auth -H 'Content-Type: application
 END"""
 
 
-class LambdaMachines:
+class LambdaMachines(Machines):
     safeguards = Safeguards(machine_timer=True)
     owned = False
 
@@ -216,6 +216,3 @@ class LambdaMachines:
             if intent is None or datetime.now(UTC) < intent.deadline:
                 return None
         return datetime.now(UTC)
-
-    def bill(self, session: Session, now: datetime) -> Bill | None:
-        return None

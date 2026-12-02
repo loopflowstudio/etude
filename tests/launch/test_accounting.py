@@ -58,22 +58,16 @@ def test_wait_bills_hourly_while_status_and_cancel_never_bill(
     b.scheduler.rent("l4", hours=4)
     job = Job(command="true", max_hours=2, max_usd=Decimal(2))
     (cancelled,) = b.scheduler.launch(job, rent="l4")
-    billed: list[datetime] = []
 
-    def bill(session: Session, now: datetime) -> Bill | None:
-        billed.append(now)
-        return None
-
-    monkeypatch.setattr(b.service, "bill", bill)
     assert main(["status", cancelled]) == 0
     assert main(["cancel", cancelled]) == 0
-    assert billed == []
+    assert b.service.billing_requests == []
     b.run(1)
     (run,) = b.scheduler.launch(job, rent="l4")
     start = b.clock()
     with pytest.raises(TimeoutError):
         b.scheduler.wait(run, every=1800, timeout=3600)
-    assert billed == [start, start + timedelta(hours=1)]
+    assert b.service.billing_requests == [start, start + timedelta(hours=1)]
 
 
 @pytest.mark.parametrize("rate_limited_by", ["offer", "bill"])

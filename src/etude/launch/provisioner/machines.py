@@ -85,10 +85,12 @@ class Machines(Protocol):
 
     def alive(self, session_id: str) -> bool: ...
     def end(self, session_id: str) -> datetime | None: ...
-    def bill(self, session: Session, now: datetime) -> Bill | None: ...
+    def bill(self, session: Session, now: datetime) -> Bill | None:
+        """Keep the estimate unless the provider can establish billed coverage."""
+        return None
 
 
-class OwnedMachine:
+class OwnedMachine(Machines):
     """An address already supplied by its owner. Ending work never deletes it."""
 
     safeguards = Safeguards()
@@ -118,7 +120,4 @@ class OwnedMachine:
         return True
 
     def end(self, session_id: str) -> datetime | None:
-        return None
-
-    def bill(self, session: Session, now: datetime) -> Bill | None:
         return None

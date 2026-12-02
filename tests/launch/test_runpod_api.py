@@ -230,29 +230,46 @@ def test_delete_checks_retained_creation_time_and_dates_confirmed_absence() -> N
     assert all(method == "GET" for method, _, _ in reused.asked + gone.asked)
 
 
-def test_bills_are_whole_hours_for_this_pod_only() -> None:
-    fact = RunPodAPI._pod(POD)
-    now = datetime(2026, 10, 11, 14, 30, tzinfo=UTC)
-    hour = {
-        "podId": "abc123",
-        "startTime": "2026-10-11T12:00:00+00:00",
-        "endTime": "2026-10-11T13:00:00+00:00",
-        "totalAmount": 0.49,
-    }
-    later = {**hour, "startTime": hour["endTime"], "endTime": "2026-10-11T14:00:00+00:00"}
-    api = RunPodAPI(
-        "key", Provider(replies={"GET billing/pods": (200, {"records": [later, hour]})})
+def _ledger(pod_id: str, *hours: datetime) -> Provider:
+    rows = [
+        {
+            "podId": pod_id,
+            "startTime": hour.isoformat(),
+            "endTime": (hour + timedelta(hours=1)).isoformat(),
+            "totalAmount": 0.49,
+        }
+        for hour in hours
+    ]
+    return Provider(replies={"GET billing/pods": (200, {"records": rows})})
+
+
+def _billing_machines(counted: Counting, ledger: Provider) -> RunPodMachines:
+    return RunPodMachines(
+        Account(name="runpod", kind="runpod", registry="", storage="test"),
+        MachineTemplate(provider="runpod"),
+        RunPodAPI("key", counted.transport("provider", ledger)),
+        Bucket(
+            "journal",
+            "us-west-2",
+            Keys(access_key="fixture", secret_key="fixture"),
+            counted.transport("bucket", Storage()),
+        ),
+        "test",
     )
-    assert [(b.hour.hour, b.usd) for b in api.bills(fact.id, fact.created_at, now)] == [
+
+
+def test_bills_are_whole_hours_for_this_pod_only() -> None:
+    first = datetime(2026, 10, 11, 12, tzinfo=UTC)
+    start = first.replace(minute=10)
+    now = first.replace(hour=14, minute=30)
+    api = RunPodAPI("key", _ledger("abc123", first.replace(hour=13), first))
+    assert [(b.hour.hour, b.usd) for b in api.bills("abc123", start, now)] == [
         (12, Decimal("0.49")),
         (13, Decimal("0.49")),
     ]
-    wrong = {"records": [{**hour, "podId": "someone-else"}]}
     with pytest.raises(ProviderUnavailable, match="incomplete"):
-        RunPodAPI("key", Provider(replies={"GET billing/pods": (200, wrong)})).bills(
-            fact.id, fact.created_at, now
-        )
-    assert api.bills(fact.id, fact.created_at, datetime(2026, 10, 11, 12, 50, tzinfo=UTC)) == ()
+        api.bills("someone-else", start, now)
+    assert api.bills("abc123", start, first.replace(minute=50)) == ()
 
 
 def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: Path) -> None:
@@ -260,31 +277,9 @@ def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: 
     retained = claimed_session("session", "abc123", at)
     first = at.replace(hour=13, minute=0)
     now = first + timedelta(hours=12)  # An old gap is still open without a recorded end.
-    rows = [
-        {
-            "podId": "abc123",
-            "startTime": hour.isoformat(),
-            "endTime": (hour + timedelta(hours=1)).isoformat(),
-            "totalAmount": 0.49,
-        }
-        for hour in (first, first + timedelta(hours=2))
-    ]
-    provider = Provider(replies={"GET billing/pods": (200, {"records": rows})})
     with closing(open_database(launcher_file(tmp_path))) as store:
         counted = Counting(store)
-        bucket = Bucket(
-            "journal",
-            "us-west-2",
-            Keys(access_key="fixture", secret_key="fixture"),
-            counted.transport("bucket", Storage()),
-        )
-        machines = RunPodMachines(
-            Account(name="runpod", kind="runpod", registry="", storage="test"),
-            MachineTemplate(provider="runpod"),
-            RunPodAPI("key", counted.transport("provider", provider)),
-            bucket,
-            "test",
-        )
+        machines = _billing_machines(counted, _ledger("abc123", first, first + timedelta(hours=2)))
         bill = machines.bill(retained, now)
         assert bill is not None
         assert (bill.usd, bill.through) == (Decimal("0.49"), first + timedelta(hours=1))
@@ -315,30 +310,10 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
         name = b.scheduler.rent("l4", hours=2)
         session = b.store.rented_session(name)
         b.store.confirm_ended(session, day + timedelta(hours=ended_hour))
-        rows = [
-            {
-                "podId": session.provider_id,
-                "startTime": (day + timedelta(hours=hour)).isoformat(),
-                "endTime": (day + timedelta(hours=hour + 1)).isoformat(),
-                "totalAmount": 0.49,
-            }
-            for hour in billed_hours
-        ]
-        provider = Provider(replies={"GET billing/pods": (200, {"records": rows})})
+        assert session.provider_id is not None
+        ledger = _ledger(session.provider_id, *(day + timedelta(hours=h) for h in billed_hours))
         counted = Counting(b.store)
-        bucket = Bucket(
-            "journal",
-            "us-west-2",
-            Keys(access_key="fixture", secret_key="fixture"),
-            counted.transport("bucket", Storage()),
-        )
-        machines = RunPodMachines(
-            Account(name="fake", kind="runpod", registry="", storage="test"),
-            b.store.ondemand("l4").template,
-            RunPodAPI("key", counted.transport("provider", provider)),
-            bucket,
-            "test",
-        )
+        machines = _billing_machines(counted, ledger)
         monkeypatch.setattr(b.service, "bill", machines.bill)
 
         for hour in poll_hours[:-1]:

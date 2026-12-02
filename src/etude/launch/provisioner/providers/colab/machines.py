@@ -18,8 +18,8 @@ from etude.deadline import limit_time, remaining
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
-    Bill,
     MachineRequest,
+    Machines,
     Safeguards,
     check_creation,
 )
@@ -33,7 +33,7 @@ from etude.launch.provisioner.providers.colab.api import (
     resolve_template,
 )
 from etude.launch.provisioner.providers.program import Program, boot_source
-from etude.launch.records import MachineTemplate, Offer, Session, affordable_seconds, provider_unit
+from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 
@@ -106,7 +106,7 @@ while True:
 """
 
 
-class ColabMachines:
+class ColabMachines(Machines):
     safeguards = Safeguards()
     owned = False
 
@@ -374,6 +374,3 @@ class ColabMachines:
     def _unassign(self, endpoint: str) -> bool:
         self._api.unassign(endpoint)
         return self._proxy_for(endpoint) is None
-
-    def bill(self, session: Session, now: datetime) -> Bill | None:
-        return None

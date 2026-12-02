@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
@@ -35,8 +35,7 @@ from etude.launch.client import (
 )
 from etude.launch.database import launcher_file, upgrade
 from etude.launch.logs import snapshot_stream
-from etude.launch.provisioner.machines import Bill
-from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Session, Standing
+from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
 from etude.launch.server import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
 from etude.spec import Job, RunRequest, Runtime, Until
@@ -771,15 +770,10 @@ def test_server_loop_bills_at_most_once_an_hour(
     b = bench(tmp_path)
     b.scheduler.rent("l4", hours=4)
     start = b.clock()
-    billed: list[datetime] = []
     gaps = iter((3599, 1))
 
     class _Stop(BaseException):
         pass
-
-    def bill(session: Session, now: datetime) -> Bill | None:
-        billed.append(now)
-        return None
 
     def sleep(seconds: float) -> None:
         gap = next(gaps, None)
@@ -787,11 +781,10 @@ def test_server_loop_bills_at_most_once_an_hour(
             raise _Stop
         b.clock.advance(gap)
 
-    monkeypatch.setattr(b.service, "bill", bill)
     monkeypatch.setattr("etude.launch.server.time.sleep", sleep)
     with pytest.raises(_Stop):
         loop(b.scheduler)
-    assert billed == [start, start + timedelta(hours=1)]
+    assert b.service.billing_requests == [start, start + timedelta(hours=1)]
 
 
 def test_server_rejects_traversal_commits_and_sanitizes_remote_stderr(

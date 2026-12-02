@@ -614,16 +614,12 @@ changes state, then back off to every 10 seconds while active state is steady,
 so a finished or cancelled run can take up to 10 seconds to notice; an idle
 server loop caps its backoff at 4 seconds so newly queued runs start promptly.
 
-Those two loops (`etude wait` and `etude server run`) also fetch provider bills
-at most once an hour per process; one-shot commands (`status`, `machines`,
-`limits`, `cancel`, `terminate`) read retained costs without calling provider
-billing endpoints. While placing queued work, background passes reuse an
-on-demand's offer for 60 seconds; explicit `availability`, `--quote`, `rent`
-and `launch` still ask the provider directly. If a provider answers HTTP 429
-to a background offer or billing call, Etude pauses background offers and
-billing for that provider with exponential backoff (60 seconds up to 30
-minutes, resetting on success) and records one `provider rate limit`
-diagnostic per quiet period.
+`etude wait` and `etude server run` also refresh bills at most once an hour
+per process. One-shot commands read retained costs. Queued jobs reuse offers
+for 60 seconds. Explicit `availability`, `--quote`, `rent` and `launch` fetch
+fresh offers. If background polling receives HTTP 429, it pauses for that
+provider account for one minute. Repeated refusals double the pause
+up to 30 minutes. A successful background request resets it.
 
 ## Fetching a run's files
 

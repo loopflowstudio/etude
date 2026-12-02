@@ -27,7 +27,7 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1928,7 +1928,10 @@ class Scheduler:
         if self._billed_at is not None and now - self._billed_at < _BILL_INTERVAL:
             return
         self._billed_at = now
+        hour = now.replace(minute=0, second=0, microsecond=0)
         for rental in self._store.rentals():
+            if rental.billed_through is not None and rental.billed_through >= hour:
+                continue
             machine = self._store.machine(rental.machine)
             if machine.provider_id is None or not has_unbilled_time(rental, machine, now):
                 continue
@@ -1936,22 +1939,15 @@ class Scheduler:
             assert provider is not None  # a confirmed rental belongs to a provider account
             if self._quiet_until(provider) is not None:
                 continue
-            if rental.billed_through is not None and rental.billed_through >= now.replace(
-                minute=0, second=0, microsecond=0
-            ):
-                continue
             session = self._store.rented_session(rental.machine)
             try:
-                bill = self._service(session).bill(session, now)
-            except ProviderRejected as error:
-                self._back_off(provider, error)
-                continue
+                with self._provider_poll(provider):
+                    bill = self._service(session).bill(session, now)
             except (ProviderUnavailable, StorageUnavailable):
                 continue  # the next sweep can replace the estimate
             except Exception as error:
                 self._diagnose("billing", "billing failed", error, session=session.id)
                 continue
-            self._provider_quiet.pop(provider, None)
             if bill is not None and (
                 rental.billed_through is None or bill.through > rental.billed_through
             ):
@@ -1964,14 +1960,22 @@ class Scheduler:
         quiet = self._provider_quiet.get(provider)
         return quiet[0] if quiet is not None and self._clock() < quiet[0] else None
 
-    def _back_off(self, provider: str, error: ProviderRejected) -> None:
-        if error.status != 429 or self._quiet_until(provider) is not None:
-            return
-        prior = self._provider_quiet.get(provider)
-        delay = _RATE_LIMIT_INITIAL if prior is None else min(2 * prior[1], _RATE_LIMIT_MAX)
-        until = self._clock() + delay
-        self._provider_quiet[provider] = (until, delay)
-        self._diagnose("provider rate limit", f"{provider} polling paused until {until}", error)
+    @contextmanager
+    def _provider_poll(self, provider: str) -> Iterator[None]:
+        """Only a successful provider request resets the backoff shared by offers and bills."""
+        try:
+            yield
+        except ProviderRejected as error:
+            if error.status == 429 and self._quiet_until(provider) is None:
+                prior = self._provider_quiet.get(provider)
+                delay = _RATE_LIMIT_INITIAL if prior is None else min(2 * prior[1], _RATE_LIMIT_MAX)
+                until = self._clock() + delay
+                self._provider_quiet[provider] = (until, delay)
+                self._diagnose(
+                    "provider rate limit", f"{provider} polling paused until {until}", error
+                )
+            raise
+        self._provider_quiet.pop(provider, None)
 
     def _plan(self, supply: Supply, now: datetime) -> None:
         """Send waiting runs to free slots of running machines, free owned machines, or new rentals.
@@ -2145,30 +2149,26 @@ class Scheduler:
         )
         return None
 
-    def _offer(self, ondemand: OnDemand, *, background: bool = False) -> Offer:
-        """Value the provider's offer at the account's current conversion."""
+    def _background_offer(self, ondemand: OnDemand) -> Offer:
         provider = ondemand.template.provider
-        if background:
-            until = self._quiet_until(provider)
-            if until is not None:
-                raise ProviderUnavailable(f"{provider} polling paused until {until}")
-            template = ondemand.template.model_copy(update={"image": None})
-            cached = self._offers.get(template)
-            if cached is not None and self._clock() - cached[0] < _OFFER_TTL:
-                offer = cached[1]
-            else:
-                try:
-                    offer = self._reach(ondemand).offer()
-                except ProviderRejected as error:
-                    self._back_off(provider, error)
-                    raise
-                self._provider_quiet.pop(provider, None)
-                self._offers[template] = (self._clock(), offer)
-        else:
+        until = self._quiet_until(provider)
+        if until is not None:
+            raise ProviderUnavailable(f"{provider} polling paused until {until}")
+        template = ondemand.template.model_copy(update={"image": None})
+        cached = self._offers.get(template)
+        if cached is not None and self._clock() - cached[0] < _OFFER_TTL:
+            return cached[1]
+        with self._provider_poll(provider):
             offer = self._reach(ondemand).offer()
+        self._offers[template] = (self._clock(), offer)
+        return offer
+
+    def _offer(self, ondemand: OnDemand, *, background: bool = False) -> Offer:
+        """Value even a cached provider offer at the account's current conversion."""
+        offer = self._background_offer(ondemand) if background else self._reach(ondemand).offer()
         if not offer.available or offer.unit == "usd":
             return offer
-        account = self._store.find_provider(provider)
+        account = self._store.find_provider(ondemand.template.provider)
         usd_per_unit = (
             account.usd_per_unit if account and account.usd_per_unit is not None else Decimal(0)
         )

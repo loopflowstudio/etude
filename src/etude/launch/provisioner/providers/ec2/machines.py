@@ -12,15 +12,15 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
-    Bill,
     MachineRequest,
+    Machines,
     Safeguards,
     check_creation,
 )
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer, Instance
 from etude.launch.provisioner.providers.host import container_boot, fetch_boot, user_data
 from etude.launch.provisioner.providers.program import Program
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Session
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -46,7 +46,7 @@ class Intent(Record):
         )
 
 
-class EC2Machines:
+class EC2Machines(Machines):
     owned = False
     safeguards = Safeguards(machine_timer=True)
 
@@ -251,6 +251,3 @@ class EC2Machines:
         if self.api.volumes_remain(session_id):
             return None
         return datetime.now(UTC)
-
-    def bill(self, session: Session, now: datetime) -> Bill | None:
-        return None

@@ -9,29 +9,18 @@ $ uv run etude machines --all
 l4-41840a01c3b1  l4  deleted, NVIDIA L4 with at least 6 vCPUs, 48 GB, rented, ended 2026-12-02 09:04 UTC, $0.1400 billed
 ```
 
-Etude now settles estimated RunPod bills for deleted rentals and reduces
-background provider requests.
+RunPod billing now uses the pod ID and timestamps in SQLite, saving a storage
+read per request. Coverage starts at the first charged hour and stops at a gap.
+For a deleted rental still marked `~`, Etude totals all published charges once
+six hours have passed since both the recorded end and the last billed hour.
+The rental then shows its final cost and polling stops. Existing databases
+already have the fields needed to settle these bills.
 
-- **RunPod bills settle after a six-hour grace period.** RunPod bills count
-  contiguous hours from the first charged hour, including starts near the
-  hour and multi-hour image pulls. For a deleted rental whose bill is still
-  estimated, the grace period starts at the later of the recorded session
-  end and the end of the last published billing hour. A sweep after the grace
-  period totals all published hours, clears `~` from `etude machines --all` and
-  `etude limits`, and stops polling that rental. RunPod billing uses session
-  metadata from SQLite and makes zero storage reads.
-- **Billing runs only in loops, at most hourly.** Provider billing moved out of
-  `Scheduler.tick()` into an hourly sweep in `etude server run` and
-  `etude wait`. One-shot commands (`status`, `cancel`, `terminate`) make
-  zero billing calls.
-- **Background offer reuse and HTTP 429 backoff.** Background placement reuses
-  an on-demand's offer for 60 seconds per template (ignoring image); explicit
-  `availability`, `--quote`, `rent` and `launch` stay fresh. A provider HTTP
-  429 pauses that provider's background offers and billing with exponential
-  backoff (60 seconds up to 30 minutes, resetting on success) and records one
-  `provider rate limit` diagnostic per quiet period.
-- **No database migration.** Settled bills use existing `rentals` columns; no
-  `etude database upgrade` is required.
+`etude server run` and `etude wait` refresh bills at most hourly per process.
+One-shot commands such as `status` and `cancel` use retained costs. Queued
+work reuses an offer for 60 seconds while explicit quotes and rentals stay
+fresh. A background HTTP 429 pauses offers and billing for that provider
+account for one minute, doubling on repeated refusals up to 30 minutes.
 
 See [Queue, launch and wait](../docs/launcher.md#queue-launch-and-wait) and
 [Limits](../docs/limits.md).

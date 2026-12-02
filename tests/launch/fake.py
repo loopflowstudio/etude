@@ -103,6 +103,7 @@ class FakeService:
         # A session told to finish ends this long after, running nothing added since.
         self.finish_seconds = 0.0
         self.offers = 0
+        self.billing_requests: list[datetime] = []
         self.creates = 0
         self.sessions: dict[str, FakeSession] = {}
         self.most_live = 0
@@ -124,6 +125,7 @@ class FakeService:
         )
 
     def bill(self, session: Session, now: datetime) -> Bill | None:
+        self.billing_requests.append(now)
         self._call("provider")
         return None
 
