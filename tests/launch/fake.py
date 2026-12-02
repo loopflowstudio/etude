@@ -31,6 +31,7 @@ from etude.launch.records import (
     Outcome,
     Output,
     Provider,
+    Session,
     Storage,
 )
 from etude.launch.scheduler.loop import Scheduler
@@ -54,6 +55,21 @@ class Clock:
 
     def advance(self, seconds: float) -> None:
         self.now += timedelta(seconds=seconds)
+
+
+def claimed_session(id: str, provider_id: str, at: datetime) -> Session:
+    return Session(
+        id=id,
+        supply="test",
+        machine=f"test-{id}",
+        planned_at=at,
+        claimed_at=at,
+        provider_id=provider_id,
+        started_at=None,
+        refused_at=None,
+        ended_at=None,
+        version=0,
+    )
 
 
 @dataclass
@@ -107,7 +123,7 @@ class FakeService:
             id=session_id, address=None, usd_per_hour=self.usd_per_hour, created_at=self.clock()
         )
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
+    def bill(self, session: Session, now: datetime) -> Bill | None:
         self._call("provider")
         return None
 

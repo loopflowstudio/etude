@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import urllib.error
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.message import Message
@@ -28,7 +29,7 @@ from etude.launch.records import Provider as Account
 from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import open_database
+from tests.launch.fake import claimed_session, open_database
 from tests.launch.test_runpod_machines import RunPod, Storage
 
 POD = {
@@ -241,14 +242,52 @@ def test_bills_are_whole_hours_for_this_pod_only() -> None:
     api = RunPodAPI(
         "key", Provider(replies={"GET billing/pods": (200, {"records": [later, hour]})})
     )
-    assert [(b.hour.hour, b.usd) for b in api.bills(fact, now)] == [
+    assert [(b.hour.hour, b.usd) for b in api.bills(fact.id, fact.created_at, now)] == [
         (12, Decimal("0.49")),
         (13, Decimal("0.49")),
     ]
     wrong = {"records": [{**hour, "podId": "someone-else"}]}
     with pytest.raises(ProviderUnavailable, match="incomplete"):
-        RunPodAPI("key", Provider(replies={"GET billing/pods": (200, wrong)})).bills(fact, now)
-    assert api.bills(fact, datetime(2026, 10, 11, 12, 50, tzinfo=UTC)) == ()
+        RunPodAPI("key", Provider(replies={"GET billing/pods": (200, wrong)})).bills(
+            fact.id, fact.created_at, now
+        )
+    assert api.bills(fact.id, fact.created_at, datetime(2026, 10, 11, 12, 50, tzinfo=UTC)) == ()
+
+
+def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: Path) -> None:
+    at = datetime(2026, 10, 11, 12, 59, tzinfo=UTC)
+    retained = claimed_session("session", "abc123", at)
+    first = at.replace(hour=13, minute=0)
+    now = first + timedelta(hours=3)
+    rows = [
+        {
+            "podId": "abc123",
+            "startTime": hour.isoformat(),
+            "endTime": (hour + timedelta(hours=1)).isoformat(),
+            "totalAmount": 0.49,
+        }
+        for hour in (first, first + timedelta(hours=2))
+    ]
+    provider = Provider(replies={"GET billing/pods": (200, {"records": rows})})
+    with closing(open_database(launcher_file(tmp_path))) as store:
+        counted = Counting(store)
+        bucket = Bucket(
+            "journal",
+            "us-west-2",
+            Keys(access_key="fixture", secret_key="fixture"),
+            counted.transport("bucket", Storage()),
+        )
+        machines = RunPodMachines(
+            Account(name="runpod", kind="runpod", registry="", storage="test"),
+            MachineTemplate(provider="runpod"),
+            RunPodAPI("key", counted.transport("provider", provider)),
+            bucket,
+            "test",
+        )
+        bill = machines.bill(retained, now)
+        assert bill is not None
+        assert (bill.usd, bill.through) == (Decimal("0.49"), first + timedelta(hours=1))
+        assert counted.snapshot() == Counts(provider=1)
 
 
 def test_stock_create_counts_package_reuse_without_waiting_for_ssh(

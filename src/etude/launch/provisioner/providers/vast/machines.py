@@ -36,7 +36,7 @@ from etude.launch.provisioner.providers.vast.api import (
     VastAPI,
     VastOffer,
 )
-from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer
+from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
 
@@ -255,7 +255,7 @@ class VastMachines:
         # declaring the rental ended and releasing its reservation.
         return datetime.now(UTC) if self._api.identity(current.id) is None else None
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
+    def bill(self, session: Session, now: datetime) -> Bill | None:
         # Vast's daily charge totals do not establish contiguous settled
         # coverage. Keep estimates until the provider supplies that evidence;
         # even confirmed deletion cannot turn a daily date into a watermark.

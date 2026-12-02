@@ -1942,7 +1942,7 @@ class Scheduler:
                 continue
             session = self._store.rented_session(rental.machine)
             try:
-                bill = self._service(session).bill(session.id, now)
+                bill = self._service(session).bill(session, now)
             except ProviderRejected as error:
                 self._back_off(provider, error)
                 continue

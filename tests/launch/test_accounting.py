@@ -13,7 +13,7 @@ from etude.errors import LauncherError
 from etude.launch import cli
 from etude.launch.errors import ProviderRejected
 from etude.launch.provisioner.machines import Allocation, Bill
-from etude.launch.records import MachineTemplate, Offer, OnDemand, Storage
+from etude.launch.records import MachineTemplate, Offer, OnDemand, Session, Storage
 from etude.launch.schemas import Observation
 from etude.spec import Job
 from tests.launch.fake import bench
@@ -26,7 +26,7 @@ def test_bills_cover_only_their_hours_and_do_not_change_admission(tmp_path: Path
     held = b.store.session(b.scheduler.attempts(run)[0].session)
     b.service.seconds = 5000
     b.clock.advance(4000)
-    b.service.bill = lambda session_id, now: Bill(  # type: ignore[method-assign]
+    b.service.bill = lambda session, now: Bill(  # type: ignore[method-assign]
         usd=Decimal("1.2"), through=held.planned_at + timedelta(hours=1)
     )
     b.scheduler.bill()
@@ -36,7 +36,7 @@ def test_bills_cover_only_their_hours_and_do_not_change_admission(tmp_path: Path
     b.run(1100)
     ended = b.store.session(held.id)
     assert ended.ended_at is not None
-    b.service.bill = lambda session_id, now: Bill(  # type: ignore[method-assign]
+    b.service.bill = lambda session, now: Bill(  # type: ignore[method-assign]
         usd=Decimal("1.6"), through=held.planned_at + timedelta(hours=2)
     )
     b.clock.advance(3600)
@@ -60,7 +60,7 @@ def test_wait_bills_hourly_while_status_and_cancel_never_bill(
     (cancelled,) = b.scheduler.launch(job, rent="l4")
     billed: list[datetime] = []
 
-    def bill(session_id: str, now: datetime) -> Bill | None:
+    def bill(session: Session, now: datetime) -> Bill | None:
         billed.append(now)
         return None
 
@@ -92,7 +92,7 @@ def test_provider_rate_limit_is_shared_by_background_offers_and_bills(
     bills = offers = 0
     fresh = b.service.offer
 
-    def bill(session_id: str, now: datetime) -> Bill | None:
+    def bill(session: Session, now: datetime) -> Bill | None:
         nonlocal bills
         bills += 1
         raise ProviderRejected(429, "account rate limit")

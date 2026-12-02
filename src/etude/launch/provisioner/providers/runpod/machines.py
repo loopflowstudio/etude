@@ -22,7 +22,7 @@ from etude.launch.provisioner.machines import (
 )
 from etude.launch.provisioner.providers.program import Program, boot_source
 from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, RunPodAPI
-from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider
+from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
 from etude.launch.storage.s3 import Bucket
 
@@ -163,19 +163,21 @@ class RunPodMachines:
             return None
         return self._api.delete(pod)
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
-        pod = self._stored_pod(session_id)
-        if not isinstance(pod, PodFact):
+    def bill(self, session: Session, now: datetime) -> Bill | None:
+        if session.provider_id is None or session.claimed_at is None:
             return None
-        rows = self._api.bills(pod, now)
-        through = pod.created_at.replace(minute=0, second=0, microsecond=0)
+        rows = self._api.bills(session.provider_id, session.claimed_at, now)
+        if not rows:
+            return None
+        # Image pulls can span a clock boundary before RunPod charges for the pod.
+        through = rows[0].hour
         usd = Decimal(0)
         for row in rows:
             if row.hour != through:
                 break  # never estimate across a missing hour as if it had been billed
             usd += row.usd
             through += timedelta(hours=1)
-        return Bill(usd=usd, through=through) if through > pod.created_at else None
+        return Bill(usd=usd, through=through)
 
 
 def _disk_gb(hardware: Hardware) -> int:

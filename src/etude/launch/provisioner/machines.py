@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
 
-from etude.launch.records import BootstrapLinks, Hardware, Offer
+from etude.launch.records import BootstrapLinks, Hardware, Offer, Session
 from etude.spec import Record
 
 _creation_check: ContextVar[Callable[[], None] | None] = ContextVar("creation_check", default=None)
@@ -85,7 +85,7 @@ class Machines(Protocol):
 
     def alive(self, session_id: str) -> bool: ...
     def end(self, session_id: str) -> datetime | None: ...
-    def bill(self, session_id: str, now: datetime) -> Bill | None: ...
+    def bill(self, session: Session, now: datetime) -> Bill | None: ...
 
 
 class OwnedMachine:
@@ -120,5 +120,5 @@ class OwnedMachine:
     def end(self, session_id: str) -> datetime | None:
         return None
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
+    def bill(self, session: Session, now: datetime) -> Bill | None:
         return None

@@ -20,7 +20,7 @@ from etude.launch.provisioner.machines import (
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer, Instance
 from etude.launch.provisioner.providers.host import container_boot, fetch_boot, user_data
 from etude.launch.provisioner.providers.program import Program
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Session
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -252,5 +252,5 @@ class EC2Machines:
             return None
         return datetime.now(UTC)
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
+    def bill(self, session: Session, now: datetime) -> Bill | None:
         return None

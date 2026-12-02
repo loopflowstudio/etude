@@ -23,7 +23,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
     Launch,
 )
 from etude.launch.provisioner.providers.program import Program
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -217,5 +217,5 @@ class LambdaMachines:
                 return None
         return datetime.now(UTC)
 
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
+    def bill(self, session: Session, now: datetime) -> Bill | None:
         return None

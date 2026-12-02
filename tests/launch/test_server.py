@@ -36,7 +36,7 @@ from etude.launch.client import (
 from etude.launch.database import launcher_file, upgrade
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.machines import Bill
-from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
+from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Session, Standing
 from etude.launch.server import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
 from etude.spec import Job, RunRequest, Runtime, Until
@@ -777,7 +777,7 @@ def test_server_loop_bills_at_most_once_an_hour(
     class _Stop(BaseException):
         pass
 
-    def bill(session_id: str, now: datetime) -> Bill | None:
+    def bill(session: Session, now: datetime) -> Bill | None:
         billed.append(now)
         return None
 
