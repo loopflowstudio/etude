@@ -142,8 +142,15 @@ declaration checks and storage layout, and two UIDs may share it. The grant
 also signs the attempt's allocation number (`RunAttempt.number`, or the local
 parent's durable count under the run-directory claim). Under the run row lock
 the greatest accepted number owns console, liveness, mutable files and outcome.
-A lower number may add immutable sealed evidence and fill missing evaluation
-records for its run and declared members.
+A lower number may add immutable sealed evidence and fill what that evidence
+needs when it is missing: the run's or a declared member's declaration,
+environment and tournament records, its own writer record and unseen
+checkpoint descriptors. It never replaces an accepted record or moves the
+current checkpoint. Training readers order writers by the allocation number
+recorded on each `RunWriter`, falling back to start time only for evidence
+without one, so clock skew and arrival order do not change a curve. When two
+attempts both finish a match, scores, seats, blobs and provenance all come
+from the one block that the portable score order selects.
 File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers
