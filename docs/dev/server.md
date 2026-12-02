@@ -275,8 +275,11 @@ The scope includes the experiment, its `Report.include` experiments and the
 run and checkpoint records needed to resolve relative seats. A saved report
 records the revisions of its inputs. The next visit after any input changes
 builds again and retains the last successful page if that build fails.
-Only the current allocation's outcome can close a run in the report. Registering
-a replacement clears the previous outcome while preserving its sealed results.
+Only the current allocation's outcome can close a run in the report. Each
+evaluation outcome records the allocation that produced it; a group member's
+outcome carries its group's allocation. Registering a replacement clears the
+previous outcome while preserving its sealed results, and an earlier
+allocation's outcome republished by a retry never closes the replacement.
 Chart projections have their own revisions, so a panel refresh leaves saved
 reports that include that experiment cached.
 An explicit refresh returns 404 while waiting for run files, 500 on a
