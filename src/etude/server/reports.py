@@ -9,8 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from etude.page import Page, render
-from etude.server.markup import read_asset
+from etude.page import Page, read_asset, render
 
 
 @dataclass(frozen=True)

@@ -50,6 +50,10 @@ def test_folder_rules() -> None:
                 )
             ), path
         assert "etude" not in imports, path
+        if module != "etude.cli" and not module.startswith("etude.server."):
+            assert not any(
+                name == "etude.server" or name.startswith("etude.server.") for name in imports
+            ), path
         edges[module] = imports
         if path.name == "__init__.py":
             if module == "etude":

@@ -32,7 +32,7 @@ from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import TrainingRunSummary, load_job_function
 from etude.launch import client
-from etude.observations import ServerSigner, configured_origin
+from etude.observations import ServerSigner, configured_origin, print_server
 from etude.publisher import publish_local
 from etude.reconciler.declarations import (
     format_known_run,
@@ -43,7 +43,6 @@ from etude.reconciler.declarations import (
 from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
 from etude.reconciler.source import open_directory
 from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
-from etude.server.links import print_server
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory

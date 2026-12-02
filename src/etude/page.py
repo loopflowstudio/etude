@@ -79,7 +79,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cache, cached_property
 from html import escape
 from importlib.util import cache_from_source
 from pathlib import Path
@@ -109,7 +109,6 @@ from etude.report import (
     Series,
 )
 from etude.run import DeclarationCache, RunListing, as_storage, under
-from etude.server.markup import read_asset
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -2732,6 +2731,12 @@ def _payload(data: dict[str, object], refresh: float | None) -> str:
     return json.dumps(data | stamp, allow_nan=False).replace("<", "\\u003c")
 
 
+@cache
+def read_asset(name: str) -> str:
+    """Read a packaged page asset once."""
+    return (Path(__file__).with_name("page_assets") / name).read_text(encoding="utf-8")
+
+
 def _inline(
     template: str,
     title: str,
@@ -2755,7 +2760,7 @@ def _inline(
         "__CHARTS_JS__": read_asset("charts.js"),
         "__TITLE__": escape(title),
         "__DATA__": payload,
-        "<!--view-heading-->": heading,
+        "<!--page-heading-->": heading,
         "<!--metric-tabs-->": "".join(
             f'<a href="#{key}" data-s="{key}">{label}</a>' for key, label in sections
         ),

@@ -33,8 +33,11 @@ its HTTPS origin.
 
 `src/etude/server/http.py` serves HTTP. `store.py` owns ingest and committed
 snapshots, and `pages.py` renders the live pages. `schema.py` applies Alembic
-revisions from `migrations/`. Live pages and offline reports share the packaged
-charts and styles in `server/static/`.
+revisions from `migrations/`. Create a fresh development database if it was
+initialized before the `observation_store` revision. Live pages and offline
+reports share the packaged charts and styles in `src/etude/page_assets/`.
+The server commands in `src/etude/cli.py` are the only entry points into
+`etude.server` from the rest of the package.
 
 The baseline serves one shared workspace. Put an authentication proxy or
 private network in front of it for team access, including for report refresh.
@@ -146,7 +149,7 @@ queue, placement and spend. Later phases add users, provenance and spaces.
 - **Server (attempt-scoped `ServerGrant`, with optional signed `storage_root`):**
   - `POST /api/observations` — coalesced `AttemptObservation`: `phase`,
     `started_at`, `progress_idle_seconds`, `clocks`, `tally`, `outcome`, `cause`,
-    `exit_code`, display `ServerContext` and incremental sanitized console tail.
+    `exit_code`, display `AttemptContext` and incremental sanitized console tail.
     The worker measures idle time with its monotonic clock from the first
     tracking report in `etude-result.json` or the latest clock or tally change.
     Postgres derives `last_progress_at` on its own clock and uses it with the last

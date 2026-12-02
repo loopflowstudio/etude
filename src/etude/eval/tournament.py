@@ -77,11 +77,10 @@ from etude.eval.records import (
 from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
 from etude.identity import run_address
-from etude.observations import ServerSigner
+from etude.observations import ServerSigner, print_server
 from etude.publisher import publish_local
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations
-from etude.server.links import print_server
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
 

@@ -31,11 +31,11 @@ from etude.errors import explain, sanitize
 from etude.local_files import open_directory, open_regular_file
 from etude.observations import (
     MAX_FILE_BYTES,
+    AttemptContext,
     AttemptObservation,
     BlockObservation,
     ConsoleObservation,
     ObjectObservation,
-    ServerContext,
     ServerGrantTarget,
     ServerSigner,
     evaluation_file,
@@ -574,7 +574,7 @@ def publish_local(
     attempt = secrets.token_hex(16)
     started_at = datetime.now(UTC)
     storage_root = root.as_uri() if loopback(signer.origin) else storage_root
-    context = ServerContext(
+    context = AttemptContext(
         machine=socket.gethostname(),
         hardware=None,
         max_attempts=1,

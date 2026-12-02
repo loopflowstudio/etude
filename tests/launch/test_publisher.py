@@ -16,9 +16,9 @@ from etude.carriage import publication
 from etude.launch.schemas import Finished
 from etude.launch.worker.attempts import AttemptJournal, open_evidence, publish_attempt
 from etude.observations import (
+    AttemptContext,
     AttemptObservation,
     BlockObservation,
-    ServerContext,
     ServerGrantTarget,
 )
 from etude.publisher import AttemptPublisher, EvidencePublisher
@@ -118,7 +118,7 @@ def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_p
         ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
-            context=ServerContext(
+            context=AttemptContext(
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -143,7 +143,7 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
         ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
-            context=ServerContext(
+            context=AttemptContext(
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -189,7 +189,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
     outputs = journal / "outputs"
     outputs.mkdir(parents=True)
     result = outputs / RESULT
-    context = ServerContext(
+    context = AttemptContext(
         machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
     )
     with _receiver() as receiver:
@@ -273,7 +273,7 @@ def test_bucketless_publisher_skips_evaluation_blocks(
         ServerGrantTarget(
             origin=origin,
             token="t",
-            context=ServerContext(
+            context=AttemptContext(
                 machine="ssh", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -307,7 +307,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
         target = ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
-            context=ServerContext(
+            context=AttemptContext(
                 machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
@@ -360,7 +360,7 @@ def _evaluation(tmp_path: Path) -> tuple[Path, Path, ServerGrantTarget]:
     target = ServerGrantTarget(
         origin="http://127.0.0.1:1",
         token="t",
-        context=ServerContext(
+        context=AttemptContext(
             machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
         ),
         storage_root=(tmp_path / "bucket").as_uri(),

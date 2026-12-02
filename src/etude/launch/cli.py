@@ -96,7 +96,7 @@ def status(
     """Show where runs stand, as of the controller loop's last pass."""
     from etude.launch import remote_controller
     from etude.launch.listing import resolve_runs, show_runs
-    from etude.server.links import print_server
+    from etude.observations import print_server
 
     if address := remote_controller.selected():
         args = ["status", *(runs or [])]

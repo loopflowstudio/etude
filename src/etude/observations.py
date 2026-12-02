@@ -9,8 +9,8 @@ import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated, Literal, Self
-from urllib.parse import unquote, urlsplit
+from typing import Annotated, Literal, Self, TextIO
+from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 
@@ -167,6 +167,15 @@ def configured_origin() -> str | None:
         ) from None
 
 
+def run_path(address: str) -> str:
+    return "/runs/" + quote(address, safe="/@=")
+
+
+def print_server(run: str, *, origin: str | None, file: TextIO | None = None) -> None:
+    if origin:
+        print(f"server: {origin}{run_path(run)}", file=file, flush=True)
+
+
 class ServerSigner(Record):
     origin: ServerOrigin
     secret: bytes = Field(repr=False, exclude=True)
@@ -187,7 +196,7 @@ class ServerSigner(Record):
         run: str,
         attempt: str,
         expires: int,
-        context: ServerContext,
+        context: AttemptContext,
         storage_root: StorageRoot | None,
     ) -> ServerGrantTarget:
         grant = ServerGrant(
@@ -205,7 +214,7 @@ class ServerSigner(Record):
         )
 
 
-class ServerContext(Record):
+class AttemptContext(Record):
     machine: str
     hardware: str | None
     max_attempts: int
@@ -250,7 +259,7 @@ class AttemptObservation(Record):
     exit_code: int | None
     clocks: dict[str, float]
     tally: Tally | None
-    context: ServerContext
+    context: AttemptContext
     console: ConsoleObservation | None
     progress_idle_seconds: float | None = Field(default=None, ge=0, le=2**31 - 1)
     awaiting_delivery: bool = False
@@ -272,7 +281,7 @@ class AttemptObservation(Record):
 class ServerGrantTarget(Record):
     origin: ServerOrigin
     token: str = Field(repr=False)
-    context: ServerContext
+    context: AttemptContext
     storage_root: StorageRoot | None = None
 
     def place(self, session: Path, attempt: str) -> None:

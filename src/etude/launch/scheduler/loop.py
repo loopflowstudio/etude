@@ -123,7 +123,7 @@ from etude.launch.storage.s3 import longest_grant
 from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
 from etude.observations import (
-    ServerContext,
+    AttemptContext,
     ServerGrantTarget,
     ServerSigner,
     loopback,
@@ -2631,7 +2631,7 @@ class Scheduler:
             attempt=attempt.id,
             expires=int(expires.timestamp()),
             storage_root=root,
-            context=ServerContext(
+            context=AttemptContext(
                 machine=session.machine,
                 hardware=str(session.hardware) if session.hardware else None,
                 attempt_number=attempt.number,

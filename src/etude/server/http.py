@@ -45,14 +45,14 @@ class EtudeServer(ThreadingHTTPServer):
         address: tuple[str, int],
         store: ServerStore,
         secret: bytes,
-        audience: str | None,
+        origin: str | None,
     ) -> None:
         self.store = store
-        self.secret, self.audience = secret, audience
+        self.secret, self.origin = secret, origin
         super().__init__(address, _ServerHandler)
         self.allows_file_roots = ip_address(str(self.server_address[0])).is_loopback
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
-        self.origin = f"http://{host}:{self.server_port}"
+        self.listen_origin = f"http://{host}:{self.server_port}"
 
     def handle_error(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
@@ -69,7 +69,7 @@ def serve(server: EtudeServer) -> None:
 
     previous = signal.signal(signal.SIGTERM, stop_server)
     try:
-        print(server.origin + "/", flush=True)
+        print(server.listen_origin + "/", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
@@ -168,7 +168,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            grant = ServerGrant.verify(token, self.server.secret, self.server.audience)
+            grant = ServerGrant.verify(token, self.server.secret, self.server.origin)
             if (
                 grant.storage_root
                 and grant.storage_root.startswith("file://")

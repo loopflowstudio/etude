@@ -1,9 +1,9 @@
 // Visible tabs refresh the rail and the page from one observation.
 (() => {
-  const hasRail = Boolean(document.getElementById("view-rail"));
-  const {id, dataset: {version, refresh}} = document.querySelector("[data-refresh]:not(#view-rail)")
-    || document.getElementById("view-rail");
-  const railOnly = id === "view-rail";
+  const hasRail = Boolean(document.getElementById("experiment-rail"));
+  const {id, dataset: {version, refresh}} = document.querySelector("[data-refresh]:not(#experiment-rail)")
+    || document.getElementById("experiment-rail");
+  const railOnly = id === "experiment-rail";
   const error = document.getElementById("status-error");
   const path = railOnly || version ? location.pathname : location.pathname.replace(/\/$/, "") + "/status";
 
@@ -76,8 +76,8 @@
 
       if (hasRail) {
         const nav = next.nextElementSibling;
-        if (nav?.id !== "view-rail") throw new Error("Missing navigation");
-        replace(document.getElementById("view-rail"), nav);
+        if (nav?.id !== "experiment-rail") throw new Error("Missing navigation");
+        replace(document.getElementById("experiment-rail"), nav);
       }
       const current = document.getElementById(id);
       if (version) {

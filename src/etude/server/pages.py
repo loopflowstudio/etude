@@ -12,10 +12,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
-from etude.observations import ConsoleObservation
-from etude.page import render_overview, render_run
-from etude.server.links import run_path
-from etude.server.markup import read_asset, table
+from etude.observations import ConsoleObservation, run_path
+from etude.page import read_asset, render_overview, render_run
+from etude.server.markup import table
 from etude.server.projection import RunDetail, RunRow, display_state
 from etude.server.reports import ReportSummary
 from etude.server.store import Snapshot
@@ -364,7 +363,7 @@ def _rail(section: str, opened: str) -> str:
         current = ' aria-current="location"' if path == section else ""
         nav.append(f'<a href="{path}"{current}>{label}</a>')
     return (
-        f'<nav id="view-rail" aria-label="Etude Server" data-refresh="{_REFRESH * 1000}">'
+        f'<nav id="experiment-rail" aria-label="Etude Server" data-refresh="{_REFRESH * 1000}">'
         f'<div class="rail-pages">{"".join(nav)}</div>'
         f'<div class="rail-group"><h2>Open experiments</h2>{opened}</div>'
         "</nav>"
@@ -478,7 +477,7 @@ def _breadcrumbs(experiment: str | None, *, run: str | None = None, report: bool
 def _shell(html: str, rail: str, breadcrumbs: str = "") -> str:
     # Both document templates put body tags outside escaped author content.
     opening = (
-        f'<body>{rail}<div class="view-body"><p id="status-error" role="status"></p>{breadcrumbs}'
+        f'<body>{rail}<div class="server-body"><p id="status-error" role="status"></p>{breadcrumbs}'
     )
     closing = f"</div><script>{read_asset('refresh_status.js')}</script></body>"
     return html.replace("<body>", opening, 1).replace("</body>", closing, 1)

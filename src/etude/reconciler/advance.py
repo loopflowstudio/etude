@@ -37,7 +37,7 @@ from etude.launch.listing import show_quote
 from etude.launch.records import Standing
 from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
-from etude.observations import ServerSigner
+from etude.observations import ServerSigner, print_server
 from etude.reconciler.declarations import (
     asked,
     format_known_run,
@@ -50,7 +50,6 @@ from etude.reconciler.diagnostics import declaration
 from etude.reconciler.experiment import ExperimentFile
 from etude.reconciler.smoke import smoke_file
 from etude.run import RunListing
-from etude.server.links import print_server
 from etude.spec import Job, RunRequest, Smoke, Until
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import Storage

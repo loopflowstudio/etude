@@ -52,10 +52,10 @@ from etude.launch.worker.courier import run as run_in_pod
 from etude.observations import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
+    AttemptContext,
     AttemptObservation,
     BlockObservation,
     ObjectObservation,
-    ServerContext,
     ServerGrant,
     ServerGrantTarget,
     evidence_file,
@@ -315,7 +315,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
         target = ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
-            context=ServerContext(
+            context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
@@ -533,7 +533,7 @@ def report() -> Report:
                 origin=origin,
                 token=token,
                 storage_root=grant.storage_root,
-                context=ServerContext(
+                context=AttemptContext(
                     machine="pod",
                     hardware=None,
                     max_attempts=1,
@@ -819,7 +819,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
                     attempt=attempt,
                     exp=int(time.time()) + 60,
                 ).sign(secret),
-                context=ServerContext(
+                context=AttemptContext(
                     machine="pod",
                     hardware=None,
                     max_attempts=2,
@@ -980,7 +980,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             origin=origin,
             token=grant.sign(secret),
             storage_root=storage_root,
-            context=ServerContext(
+            context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -1317,7 +1317,7 @@ def report() -> Report:
             release.set()
 
 
-def test_hosted_view_serves_health_while_startup_reconciles(
+def test_server_serves_health_while_startup_reconciles(
     postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entered, release = threading.Event(), threading.Event()
@@ -1373,7 +1373,7 @@ def test_hosted_retry_closes_only_with_its_own_outcome(
         ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
-            context=ServerContext(
+            context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         ).place(session, "retry")
@@ -1431,7 +1431,7 @@ def test_a_run_with_refused_evidence_still_finishes(
         ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
-            context=ServerContext(
+            context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
@@ -1486,7 +1486,7 @@ def test_an_evaluation_with_a_refused_block_never_reads_as_finished(
         ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
-            context=ServerContext(
+            context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
             storage_root=(tmp_path / "bucket").as_uri(),
@@ -1760,7 +1760,7 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
             assert response.code == 500 and b"broken report declaration" in response.read()
 
 
-def test_hosted_view_suppresses_aborted_client_tracebacks(
+def test_server_suppresses_aborted_client_tracebacks(
     postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     reply = _ServerHandler.send_response
@@ -1895,7 +1895,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
             exit_code=None,
             clocks={"steps": 3},
             tally=None,
-            context=ServerContext(
+            context=AttemptContext(
                 machine="bench",
                 hardware="L4",
                 max_attempts=3,
@@ -2069,7 +2069,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
             exit_code=None,
             clocks=clocks,
             tally=None,
-            context=ServerContext(
+            context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=2, until=until, source=None, config=None
             ),
             console=None,
@@ -2171,7 +2171,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
             exit_code=None,
             clocks={"steps": 1500},
             tally=None,
-            context=ServerContext(
+            context=AttemptContext(
                 machine="bench",
                 hardware=None,
                 max_attempts=1,
@@ -2456,7 +2456,7 @@ while not Path({str(finish)!r}).exists():
             "/runs/" + address + "?tab=files",
         ):
             join = "&" if "?" in page_path else "?"
-            assert 'id="view-rail"' in _get(origin + page_path + join + "observe=1")
+            assert 'id="experiment-rail"' in _get(origin + page_path + join + "observe=1")
         polls = sql_log.read_bytes()[mark:].decode()
         assert "run_charts" not in polls and "run_files" not in polls
         mark = sql_log.stat().st_size
@@ -2555,7 +2555,7 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
             target = ServerGrantTarget(
                 origin=origin,
                 token=grant.sign(secret),
-                context=ServerContext(
+                context=AttemptContext(
                     machine="bench",
                     hardware=None,
                     max_attempts=1,
@@ -3014,7 +3014,7 @@ def test_first_contact_fences_a_known_attempt_even_with_skewed_clocks(
                 exit_code=None,
                 clocks={},
                 tally=None,
-                context=ServerContext(
+                context=AttemptContext(
                     machine="host",
                     hardware=None,
                     max_attempts=1,

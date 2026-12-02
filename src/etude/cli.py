@@ -748,10 +748,9 @@ def continue_run(
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
-    from etude.observations import configured_origin
+    from etude.observations import configured_origin, print_server
     from etude.reconciler.source import open_source
     from etude.run import RunListing
-    from etude.server.links import print_server
     from etude.storage import DirectoryStorage
 
     scheduler = launch_cli.default()
