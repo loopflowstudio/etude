@@ -217,7 +217,8 @@ environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` together wherever you run or
-launch experiments, injecting the secret from your secret store. For remote
+launch experiments, injecting the secret from your secret store. Everyone who publishes shares
+this one secret, so removing a person means rotating it everywhere. For remote
 workers, set `ETUDE_SERVER_URL` to the reachable HTTPS origin. Set it on a shared
 server as well to restrict grants to that origin. Each attempt receives a private
 signed token scoped to its run and attempt. Job child processes never receive
@@ -293,8 +294,10 @@ the experiment report. The first visit and visits after new evidence arrives
 build from a Postgres snapshot and registered evaluation tables fetched from
 storage by exact key, including baselines named by `Report(include=...)`. The
 server verifies each table's byte length and SHA256 before caching it, with
-zero bucket `LIST` calls. A build also refreshes changed experiment panels in
-the background; use **Refresh report** after editing `report()`. Unchanged
+zero bucket `LIST` calls. The server renders the experiment declarations
+installed with it (`--experiments PATH`), not your local copy: an edit to
+`report()` reaches the server when you redeploy or update that path, after which
+**Refresh report** rebuilds at once. Unchanged
 tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
