@@ -12,8 +12,10 @@ from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import cli
 from etude.launch.errors import ProviderRejected
+from etude.launch.executor import Execution
 from etude.launch.provisioner.machines import Allocation, Bill
-from etude.launch.records import MachineTemplate, Offer, OnDemand, Session, Storage
+from etude.launch.records import Machine, MachineTemplate, Offer, OnDemand, Session, Storage
+from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation
 from etude.spec import Job
 from tests.launch.fake import bench
@@ -46,6 +48,22 @@ def test_bills_cover_only_their_hours_and_do_not_change_admission(tmp_path: Path
     # Idle time between completion and server cleanup belongs to the rental.
     assert b.scheduler.rentals()[0].usd == Decimal("1.6")
     assert next(r for r in b.store.rentals() if r.machine == held.machine).cap_usd == Decimal(2)
+
+
+def test_a_host_without_provider_credentials_keeps_estimates_quietly(tmp_path: Path) -> None:
+    b = bench(tmp_path)
+    b.scheduler.rent("l4", hours=1)
+    b.run(7200)
+
+    def uncredentialed(held: Machine | OnDemand) -> Execution:
+        raise LauncherError("RUNPOD_API_KEY is not set")
+
+    other_host = Scheduler(b.store, {"runpod": uncredentialed}, clock=b.clock)
+    other_host.bill()
+    machine = b.store.rentals()[0].machine
+    assert [d for d in other_host.diagnostics(machine=machine) if d.operation == "billing"] == []
+    b.scheduler.bill()
+    assert len(b.service.billing_requests) == 1
 
 
 def test_wait_bills_hourly_while_status_and_cancel_never_bill(

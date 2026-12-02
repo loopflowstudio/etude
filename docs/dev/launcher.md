@@ -402,8 +402,9 @@ no run is active belongs to the rental.
 Limits use estimates because bills arrive after each hour. Late bills correct
 costs while preserving admission decisions. `server.loop` and `Scheduler.wait`
 call `Scheduler.bill()` after `tick()`. Each scheduler sweeps unsettled rentals
-at most once an hour. A provider timeout leaves the estimate in place.
-Unexpected billing errors are recorded as diagnostics.
+at most once an hour. A provider timeout, or a host without that provider's
+credentials, leaves the estimate in place. Unexpected billing errors are
+recorded as diagnostics.
 
 RunPod counts consecutive hours from the first charge, so an image pull can
 span an hour boundary. A deleted rental with uncovered time settles on the
