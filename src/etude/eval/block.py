@@ -121,6 +121,10 @@ class Block(Record):
     def name(self) -> str:
         return _name(self.written_ns, self.writer)
 
+    def match_rank(self, record: MatchRecord) -> str:
+        """Portable ordering of seals for one match in one run, greatest first."""
+        return f"{int(record.state == 'done')}{self.name}"
+
     @property
     def summed(self) -> tuple[Rollup, ...]:
         """The rollups with partial totals in this block."""

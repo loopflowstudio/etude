@@ -747,8 +747,15 @@ def _table(block: StoredBlock, digest: str | None) -> RowTable:
     return RowTable.model_validate_json(body)
 
 
-def _order(record: CheckpointRecord) -> tuple[int, int]:
-    return record.ordinal, record.wall_ms or 0
+def _order(record: CheckpointRecord) -> tuple[int, int, int, str, str, str]:
+    return (
+        record.ordinal,
+        record.attempt_number or 0,
+        record.wall_ms or 0,
+        record.role,
+        record.name,
+        record.artifact.sha256 or "",
+    )
 
 
 def _hours(

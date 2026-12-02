@@ -593,6 +593,12 @@ and print `server:` links.
   lines as runs. To select one repetition in Python, use `state.run(uid)`
   or `read(source, experiment, run, uid=uid)`.
   `etude.train.read.lines(data)` maps each run key to its learner-line key.
+- **Evaluation after retries.** Reports keep sealed results when a replacement
+  starts and show its current outcome when it arrives. Historical seats resolve
+  the retained checkpoint they played by key and digest, even if a later
+  checkpoint reused its ordinal. `CheckpointRecord.attempt_number` records
+  the producer's allocation when available. Coverage credits the same sealed
+  play as the report.
 - **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and

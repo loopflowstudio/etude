@@ -172,7 +172,7 @@ with evaluating(
   gave reads as null. A rollup that cannot sum a match (a sum of text, an
   expression DuckDB rejects) fails the match. Each block keeps its matches'
   partial totals in `card_deals.parquet`; `statsdb` adds a new block's to the
-  totals it holds, and a match two blocks hold counts once, from the later.
+  totals it holds. A match contributes the partial totals of its winning seal.
   A run keeps the rollups its first block had: resuming with others is
   refused (`eval_run_rollups_conflict`).
 
@@ -432,14 +432,16 @@ the experiment, beside Etude's own:
 `runs` (with its display `name` and the tournament it was held for), `players` (`kind` `model` or
 `code`, `name` the latest its seats give and `names` every one, with a
 `config.KEY` column per scalar config key, dotted when nested), `matches`
-(`newest = 1` marks the record that counts: of a match's done records in its
-environment, the latest), `seats`,
+(`newest = 1` marks the latest successful winner in its environment, using
+`run` to break equal record times), `seats` (including the checkpoint key and
+artifact digest recorded by that play),
 `groups`, `tournaments` (with any `conflict` among its eval runs), `schedule`
 (every match a tournament calls for, with its seating and checkpoint) and
-`training_checkpoints` (every checkpoint a training run under the source
-recorded, with its `at`, joined to players by `checkpoint` and the `artifact` digest) and
-`blobs` (each blob's `sha256` and size, by run and match; a converted run's
-artifacts name no match), and one table per rollup.
+`training_checkpoints` (each producer's retained checkpoint versions, including
+checkpoints that share an ordinal). Evaluation joins a player to its producer
+when its checkpoint key and artifact digest identify one run. `blobs` holds
+each blob's `sha256` and size by run and match. A converted run's artifacts
+have a null match. Each rollup adds a table.
 The `run` join key holds a run UID when available and the full stored address
 for historical declarations without a UID.
 
@@ -456,10 +458,10 @@ for digest, evidence in read_blobs(db, bucket, named):
 ```
 
 The database is kept in a file under `ETUDE_HOME/statsdb`, one per
-experiment and store. Opening it lists the store once and reads only what
-arrived since it was last opened, so a query never waits on every result
-being read again: a new block costs its index and one file per table and
-rollup, and never its blobs. Catch-up fetches each chunk of new blocks
+experiment and store. Opening it lists the store once. It reconciles each
+eval run's outcome and the checkpoint descriptors by presence and version.
+A new block costs one read for the index and one per table and rollup.
+`read_blobs` fetches the packs separately. Catch-up fetches each chunk of new blocks
 concurrently and commits and checkpoints as it goes, publishing an empty schema
 first on a cold start so an interrupted first open resumes from the last
 committed chunk. Private generations (`rebuild=True` or catch-up while a reader

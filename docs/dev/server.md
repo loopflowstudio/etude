@@ -145,13 +145,15 @@ the greatest accepted number owns console, liveness, mutable files and outcome.
 A lower number may add immutable sealed evidence and fill what that evidence
 needs when it is missing: the run's or a declared member's declaration,
 environment and tournament records, its own writer record and unseen
-checkpoint descriptors. It never replaces an accepted record or moves the
-current checkpoint at a reused ordinal. A current declaration can add clocks
+checkpoint descriptors. A current declaration can add clocks
 while retaining the identity of committed evidence. Training readers order
 writers by the allocation number recorded on each `RunWriter`. Legacy writers
 come first in start order. Curves stay consistent across host clocks and
-delivery orders. When two attempts both finish a match, scores, seats, blobs
-and provenance all come from the block with the greater portable name.
+delivery orders. The checkpoint descriptor records the allocation that saved
+it. At a reused ordinal, selection uses the greatest producer allocation,
+with wall time ordering older records without a number. Historical eval seats
+can resolve any retained descriptor by checkpoint key and digest. Coverage
+and report rows use the same winning seal for each match.
 File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers
@@ -273,6 +275,8 @@ The scope includes the experiment, its `Report.include` experiments and the
 run and checkpoint records needed to resolve relative seats. A saved report
 records the revisions of its inputs. The next visit after any input changes
 builds again and retains the last successful page if that build fails.
+Only the current allocation's outcome can close a run in the report. Registering
+a replacement clears the previous outcome while preserving its sealed results.
 Chart projections have their own revisions, so a panel refresh leaves saved
 reports that include that experiment cached.
 An explicit refresh returns 404 while waiting for run files, 500 on a

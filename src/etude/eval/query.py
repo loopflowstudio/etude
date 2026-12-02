@@ -6,10 +6,10 @@ beside Etude's own tables:
 
 | table | columns |
 |---|---|
-| `runs` | run (UID or historical address), name, experiment, environment (identity), environment_name, environment_config, tournament, state (`finished` or `failed` from its `outcome.json`; null while it has not ended, so its results are partial) |
+| `runs` | run (UID or historical address), name, experiment, environment (identity), environment_name, environment_config, tournament, state (`finished`, `failed` or `stopped` from the current `outcome.json`; null while results are partial) |
 | `players` | player (its key, encoded), name (the latest its seats give), names (every one, the latest first), kind (`model`, `composition` or `code`), checkpoint (its key), artifact (digest), uri, config, seated_at, lines, and `config.KEY` per scalar config key |
 | `matches` | run, match, config, games, seed, state, retry, error, wall_ms, execution (result provenance), newest (of the match's done records in its environment, 1 for the latest recorded, the one that counts; null for a failure) |
-| `seats` | run, match, seat, player, name (what the record calls it), the version that played: commit, source (digest), at (where its checkpoint stood, or null) and line (the learner it belongs to, or null) |
+| `seats` | run, match, seat, player, name (what the record calls it), the version that played: commit, source (digest), checkpoint (key), artifact (digest), at (where its checkpoint stood) and line (its learner) |
 | `groups` | run, match, group, seat |
 | `tournaments` | tournament, format (`benchmark` or `round_robin`), environment, conflict |
 | `schedule` | tournament, match, seating, checkpoint (its key, the one held) and the seating's tags of a benchmark's match; no checkpoint for a seating of fixed players |
@@ -21,10 +21,10 @@ A tournament is assembled from the experiment's eval runs naming it in their
 `tournament.json`. `schedule` holds every match it calls for, held or not.
 When its eval runs disagree, `conflict` names how (`tournament_conflict`,
 `seating_conflict`) and it has no schedule.
-`training_checkpoints` holds every checkpoint the experiment's training runs
-recorded, read from their stored JSON, so a model joins to where its
-run's clocks stood by checkpoint key and artifact digest. A seat may say where
-its checkpoint stood itself
+`training_checkpoints` holds each producer's retained checkpoint versions,
+including distinct checkpoints that share an ordinal. A model joins to where
+its run's clocks stood by checkpoint key and artifact digest when those name
+one producer. A seat may say where its checkpoint stood itself
 (`etude.eval.records.CheckpointRef.at`): `players.seated_at` lists every distinct
 `at` match records give it, the latest record's first, and `players.lines` every
 learner they say it belongs to (`CheckpointRef.line`), and `players.names` every
@@ -34,10 +34,10 @@ played it: the latest done record holding it, `matches.newest = 1`
 
 The database is a DuckDB file under `ETUDE_HOME/statsdb`, one per experiment
 and store, derived from the store and never the authority. Opening it lists
-the store once and reads only the files it has not read before: an eval
-run's blocks (`etude.eval.block`), tournament and checkpoint files are
-written once, so nothing already held is read again. A block costs one read
-of its index and one of each table and rollup; its blobs are read only by
+the store once. An eval run's sealed blocks (`etude.eval.block`) and tournament
+files are read once.
+Checkpoint descriptors and the current outcome follow the listing's file versions.
+A block costs one read of its index and one of each table and rollup. Its blobs are read only by
 `read_blobs`. Within one run, success wins over failure, then the greater
 portable block name wins. The match record, seats, blobs, tables and rollups
 all follow that choice. Rollups add and remove only the affected partials.
@@ -85,7 +85,7 @@ import numpy.typing as npt
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from etude.cache import lock_file
-from etude.carriage import EVAL_BLOCK_INDEX, EVAL_BLOCK_PACK, EVAL_BLOCKS
+from etude.carriage import CHECKPOINTS, EVAL_BLOCK_INDEX, EVAL_BLOCK_PACK, EVAL_BLOCKS
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError
 from etude.eval.block import (
@@ -142,7 +142,7 @@ NUMERIC = ("BOOLEAN", "BIGINT", "DOUBLE")
 # Keys and coordinates of an author table's rows: never a value.
 KEYS = ("seat", "group", "game", "run", "match")
 # A kept database of another schema is deleted and read again from its store.
-SCHEMA = 18
+SCHEMA = 19
 # New blocks ingested per transaction and checkpoint during catch-up.
 _CATCH_UP_CHUNK = 64
 # Bounded object fetch pool, inside botocore's default 10-connection pool.
@@ -340,6 +340,12 @@ class _RunDeclaration:
     kind: str | None
 
 
+@dataclass(frozen=True)
+class _ListedFile:
+    key: str
+    version: str | None
+
+
 @dataclass
 class _Ingested:
     """The run declarations and object names already represented in one database."""
@@ -348,12 +354,17 @@ class _Ingested:
     runs: dict[str, _RunDeclaration]
     environments: set[str]
     seen: dict[str, set[str]]
+    outcomes: dict[str, _ListedFile]
+    checkpoints: dict[str, str | None]
 
     @classmethod
     def read(cls, db: duckdb.DuckDBPyConnection) -> _Ingested:
         seen: dict[str, set[str]] = defaultdict(set)
         for run, name in db.execute("select run, name from kept.seen").fetchall():
             seen[run].add(name)
+        runs = db.execute(
+            "select run, name, kind, outcome_key, outcome_version from kept.runs"
+        ).fetchall()
         return cls(
             declarations={
                 folder: _RunFolder(run, experiment) if run is not None else None
@@ -361,17 +372,69 @@ class _Ingested:
                     "select folder, run, experiment from kept.declarations"
                 ).fetchall()
             },
-            runs={
-                run: _RunDeclaration(name, kind)
-                for run, name, kind in db.execute(
-                    "select run, name, kind from kept.runs"
-                ).fetchall()
-            },
+            runs={run: _RunDeclaration(name, kind) for run, name, kind, _, _ in runs},
             environments={
                 run for (run,) in db.execute("select run from kept.environments").fetchall()
             },
             seen=seen,
+            outcomes={
+                run: _ListedFile(key, version)
+                for run, _, _, key, version in runs
+                if key is not None
+            },
+            checkpoints=dict(db.execute("select key, version from kept.checkpoints").fetchall()),
         )
+
+
+def _new_files(kept: _Ingested, run: str, names: Iterable[str]) -> Iterator[str]:
+    if kept.runs[run].kind == KIND:
+        return (name for name in names if name not in _OUTCOME_FILES and name not in kept.seen[run])
+    # Older eval declarations could lack a kind. Refuse per-match layouts there too.
+    return (name for name in names if per_file(name))
+
+
+@dataclass
+class _SnapshotFiles:
+    outcomes: dict[str, _ListedFile] = field(default_factory=dict)
+    checkpoints: dict[str, tuple[_RunFolder, str | None]] = field(default_factory=dict)
+
+    def checkpoint_changes(self, kept: Mapping[str, str | None]) -> Iterator[str]:
+        yield from kept.keys() - self.checkpoints.keys()
+        for key, (_, version) in self.checkpoints.items():
+            if key not in kept or kept[key] != version:
+                yield key
+
+    @classmethod
+    def read(cls, listing: RunListing, allowed: frozenset[str], kept: _Ingested) -> _SnapshotFiles:
+        """Read the mutable file inventory without fetching any bytes."""
+        found = cls()
+        for _, folders in sorted(listing.folders.items()):
+            for folder in folders:
+                owner = kept.declarations.get(folder)
+                if owner is None or owner.experiment not in allowed:
+                    continue
+                run = owner.run
+                if kept.runs[run].kind == KIND:
+                    if run not in kept.environments:
+                        continue
+                    for name in _OUTCOME_FILES:
+                        key = folder + name
+                        if key not in listing.objects:
+                            continue
+                        previous = found.outcomes.get(run)
+                        if previous is None or (
+                            name == "outcome.json"
+                            and previous.key.rsplit("/", 1)[-1] == "state.json"
+                        ):
+                            found.outcomes[run] = _ListedFile(key, listing.objects[key])
+                        break
+                else:
+                    for name in listing.names_in(folder):
+                        directory, _, leaf = name.partition("/")
+                        if directory == CHECKPOINTS and "/" not in leaf and leaf.endswith(".json"):
+                            key = folder + name
+                            found.checkpoints[key] = owner, listing.objects[key]
+        return found
 
 
 def _needs_catch_up(
@@ -402,8 +465,14 @@ def _needs_catch_up(
                 if folder + _ENVIRONMENT_FILE in listing.objects:
                     return True
                 continue
-            if any(name not in kept.seen[run] for name in listing.names_in(folder)):
+            if next(_new_files(kept, run, listing.names_in(folder)), None) is not None:
                 return True
+    files = _SnapshotFiles.read(listing, allowed, kept)
+    if (
+        files.outcomes != kept.outcomes
+        or next(files.checkpoint_changes(kept.checkpoints), None) is not None
+    ):
+        return True
     return (
         db.execute(
             "select 1 from kept.rollups r cross join kept.blocks b"
@@ -437,7 +506,8 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
         "create table kept.declarations (folder VARCHAR PRIMARY KEY, run VARCHAR, experiment VARCHAR)"
     )
     db.execute(
-        "create table kept.runs (run VARCHAR PRIMARY KEY, name VARCHAR, experiment VARCHAR, kind VARCHAR, state VARCHAR)"
+        "create table kept.runs (run VARCHAR PRIMARY KEY, name VARCHAR, experiment VARCHAR,"
+        " kind VARCHAR, state VARCHAR, outcome_key VARCHAR, outcome_version VARCHAR)"
     )
     # Files of the experiment's runs already read, by run and name within its folder.
     db.execute("create table kept.seen (run VARCHAR, name VARCHAR)")
@@ -448,7 +518,9 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
         "create table kept.players (run VARCHAR, match VARCHAR, seat BIGINT,"
         " player VARCHAR, name VARCHAR, player_json JSON)"
     )
-    db.execute("create table kept.match_blocks (run VARCHAR, match VARCHAR, block VARCHAR)")
+    db.execute(
+        "create table kept.match_blocks (run VARCHAR, match VARCHAR, block VARCHAR, rank VARCHAR)"
+    )
     db.execute("create index match_blocks_identity on kept.match_blocks(run, match)")
     # Where each blob's bytes lie: its pack's key in the store, and their range.
     db.execute(
@@ -475,17 +547,22 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
     db.execute("create index matches_identity on matches(run, match)")
     db.execute(
         "create table seats (run VARCHAR, match VARCHAR, seat BIGINT, player VARCHAR,"
-        ' name VARCHAR, commit VARCHAR, source VARCHAR, "at" JSON, line VARCHAR)'
+        ' name VARCHAR, commit VARCHAR, source VARCHAR, "at" JSON, line VARCHAR,'
+        " checkpoint VARCHAR, artifact VARCHAR)"
     )
     db.execute('create table "groups" (run VARCHAR, match VARCHAR, "group" VARCHAR, seat BIGINT)')
     db.execute(
-        "create table training_checkpoints (run VARCHAR, experiment VARCHAR, ordinal BIGINT,"
-        ' checkpoint VARCHAR, artifact VARCHAR, wall_ms BIGINT, "at" JSON)'
+        "create table kept.checkpoints (key VARCHAR, version VARCHAR, run VARCHAR, experiment VARCHAR,"
+        ' ordinal BIGINT, checkpoint VARCHAR, artifact VARCHAR, wall_ms BIGINT, "at" JSON)'
     )
     db.execute(
-        "create view kept.checkpoint_producers as select checkpoint, artifact, run, experiment,"
-        ' max(ordinal) as ordinal, arg_max("at", ordinal) as "at" from training_checkpoints'
-        " where artifact is not null group by checkpoint, artifact, run, experiment"
+        'create view training_checkpoints as select run, experiment, ordinal, checkpoint, artifact, wall_ms, "at"'
+        " from kept.checkpoints qualify row_number() over (partition by run, checkpoint, artifact"
+        ' order by ordinal desc, wall_ms desc nulls last, "at" desc, key) = 1'
+    )
+    db.execute(
+        'create view kept.checkpoint_producers as select checkpoint, artifact, run, experiment, ordinal, "at"'
+        " from training_checkpoints where artifact is not null"
         " qualify count(*) over (partition by checkpoint, artifact) = 1"
     )
 
@@ -501,19 +578,7 @@ class _EvalSlice:
     blocks: list[tuple[str, str]]
     seen: list[str]
     tournament_key: str | None = None
-    outcome: tuple[str, str] | None = None
     old: list[str] = field(default_factory=list)
-
-
-@dataclass
-class _TrainingSlice:
-    """One chunk's portion of a training run's newly arrived files."""
-
-    run: str
-    name: str
-    experiment: str
-    checkpoints: list[tuple[str, str]]
-    seen: list[str]
 
 
 @dataclass
@@ -524,13 +589,10 @@ class _Chunk:
     runs: list[tuple[_RunFolder, _RunDeclaration]] = field(default_factory=list)
     environments: list[tuple[str, str]] = field(default_factory=list)
     evals: list[_EvalSlice] = field(default_factory=list)
-    trainings: list[_TrainingSlice] = field(default_factory=list)
     weight: int = 0
 
     def has_work(self) -> bool:
-        return bool(
-            self.declarations or self.runs or self.environments or self.evals or self.trainings
-        )
+        return bool(self.declarations or self.runs or self.environments or self.evals)
 
 
 def _map_pool[T, R](
@@ -676,8 +738,8 @@ def _catch_up(
     """Read what arrived in `storage` since the last open, in committed, checkpointed chunks.
 
     Each chunk fetches its objects concurrently before opening its DuckDB
-    transaction, then commits its rows and `kept.seen` names and checkpoints so
-    an interrupted in-place catch-up resumes from the last committed chunk.
+    transaction, commits its rows and `kept.seen` names, and checkpoints the
+    database so an interrupted catch-up resumes from the last committed chunk.
     In-place catch-up updates summary tables on every eval chunk so the database
     stays complete after each commit; private generations run `_summaries` once
     at the end before publishing. Taking in a block is a fixed number of
@@ -720,22 +782,23 @@ def _catch_up(
                     continue  # an eval run counts once its environment arrives
                 # One run may be copied to several places; a file's name is the same in each.
                 located = _located(listing, folders)
-                new = sorted(located.keys() - kept.seen[run])
+                new = sorted(_new_files(kept, run, located))
                 if not new:
                     continue
                 if eval_run:
                     chunk = _queue_eval(db, flush, chunk, owner, kept.runs[run].name, located, new)
+                    kept.seen[run].update(new)
                 else:
-                    chunk = _queue_training(
-                        db, flush, chunk, owner, kept.runs[run].name, located, new
-                    )
-                kept.seen[run].update(new)
+                    _refuse_unconverted(db, run, kept.runs[run].name, new)
         if chunk.has_work():
             flush(chunk)
         _backfill_rollups(db, storage, pool, listing, allowed, kept)
-    if not per_chunk_summaries and (created or eval_changed):
-        with _transaction(db):
-            _summaries(db)
+        if not per_chunk_summaries and (created or eval_changed):
+            with _transaction(db):
+                _summaries(db)
+        files = _SnapshotFiles.read(listing, allowed, kept)
+        _reconcile_outcomes(db, storage, pool, kept.outcomes, files.outcomes)
+        _reconcile_checkpoints(db, storage, pool, kept, files)
 
 
 @contextmanager
@@ -869,8 +932,6 @@ def _queue_eval(
         else:
             other.append(name)
 
-    outcome_name = next((name for name in _OUTCOME_FILES if name in located), None)
-    outcome = (located[outcome_name], outcome_name) if outcome_name is not None else None
     tournament_key = located[TOURNAMENT_FILE] + TOURNAMENT_FILE if has_tournament else None
 
     def append_eval(target: _Chunk, piece: list[tuple[str, str]], first: bool, last: bool) -> None:
@@ -889,48 +950,11 @@ def _queue_eval(
                 blocks=piece,
                 seen=seen,
                 tournament_key=tournament_key if first else None,
-                outcome=outcome if last else None,
                 old=old if last else [],
             )
         )
 
     return _pack_chunks(blocks, chunk, flush, append_eval)
-
-
-def _queue_training(
-    db: duckdb.DuckDBPyConnection,
-    flush: Callable[[_Chunk], None],
-    chunk: _Chunk,
-    owner: _RunFolder,
-    name: str,
-    located: Mapping[str, str],
-    new: Sequence[str],
-) -> _Chunk:
-    """Slice one training run's new files across chunks, flushing each full chunk."""
-    old = [name for name in new if per_file(name)]
-    if old:
-        _refuse_unconverted(db, owner.run, name, old)
-    checkpoints = [
-        (name, located[name] + name)
-        for name in new
-        if name.startswith("checkpoints/") and name.endswith(".json")
-    ]
-    checkpoint_names = {name for name, _ in checkpoints}
-    other = [name for name in new if name not in checkpoint_names]
-
-    def append_training(
-        target: _Chunk, piece: list[tuple[str, str]], _first: bool, last: bool
-    ) -> None:
-        seen = [name for name, _ in piece]
-        if last:
-            seen.extend(other)
-        target.trainings.append(
-            _TrainingSlice(
-                run=owner.run, name=name, experiment=owner.experiment, checkpoints=piece, seen=seen
-            )
-        )
-
-    return _pack_chunks(checkpoints, chunk, flush, append_training)
 
 
 def _flush_chunk(
@@ -950,11 +974,6 @@ def _flush_chunk(
                 json_keys.append(part.tournament_key)
             for place, block_name in part.blocks:
                 json_keys.append(place + file_key(block_name, EVAL_BLOCK_INDEX))
-            if part.outcome is not None:
-                json_keys.append(part.outcome[0] + part.outcome[1])
-        for training in chunk.trainings:
-            for _, key in training.checkpoints:
-                json_keys.append(key)
         fetched = _fetch_all(pool, storage, json_keys)
 
         parsed: dict[tuple[str, str], Block] = {}
@@ -980,7 +999,8 @@ def _flush_chunk(
                 )
             for owner, declaration in chunk.runs:
                 db.execute(
-                    "insert into kept.runs values (?, ?, ?, ?, null) on conflict do nothing",
+                    "insert into kept.runs (run, name, experiment, kind) values (?, ?, ?, ?)"
+                    " on conflict do nothing",
                     [owner.run, declaration.name, owner.experiment, declaration.kind],
                 )
             eval_changed = False
@@ -1021,10 +1041,6 @@ def _flush_chunk(
                         block_names,
                         experiment=part.experiment,
                     )
-                if part.outcome is not None:
-                    place, name = part.outcome
-                    _ended(db, part.run, fetched[place + name])
-                    eval_changed = True
                 if part.old:
                     _refuse_unconverted(db, part.run, part.name, part.old)
                 if part.seen:
@@ -1034,35 +1050,39 @@ def _flush_chunk(
                         {"run": "VARCHAR", "name": "VARCHAR"},
                         [[part.run, name] for name in part.seen],
                     )
-            for training in chunk.trainings:
-                _training_checkpoints(
-                    db,
-                    training.run,
-                    training.name,
-                    training.experiment,
-                    training.checkpoints,
-                    fetched,
-                )
-                if training.seen:
-                    _put(
-                        db,
-                        "kept.seen",
-                        {"run": "VARCHAR", "name": "VARCHAR"},
-                        [[training.run, name] for name in training.seen],
-                    )
             if summarize and eval_changed:
                 _summaries(db)
         return eval_changed
 
 
-def _ended(db: duckdb.DuckDBPyConnection, run: str, raw: bytes) -> None:
-    """Record how the eval run last ended, from its `outcome.json`.
-
-    Read when it first arrives and again whenever the run delivers new files:
-    a resumed run seals new blocks before it writes its end again.
-    """
-    ended = RunOutcome.model_validate_json(raw)
-    db.execute("update kept.runs set state = ? where run = ?", [ended.state, run])
+def _reconcile_outcomes(
+    db: duckdb.DuckDBPyConnection,
+    storage: Storage,
+    pool: ThreadPoolExecutor | None,
+    kept: Mapping[str, _ListedFile],
+    current: Mapping[str, _ListedFile],
+) -> None:
+    """Only the outcome present in this snapshot can close an eval run."""
+    changed = (
+        run for run in sorted(kept.keys() | current.keys()) if kept.get(run) != current.get(run)
+    )
+    for batch in itertools.batched(changed, _CATCH_UP_CHUNK):
+        fetched = _fetch_all(pool, storage, [current[run].key for run in batch if run in current])
+        rows = [
+            [run, file.key, file.version, RunOutcome.model_validate_json(fetched[file.key]).state]
+            if (file := current.get(run)) is not None
+            else [run, None, None, None]
+            for run in batch
+        ]
+        with _transaction(db, checkpoint=True):
+            stage(db, "_outcomes", {"run": "VARCHAR", "key": "VARCHAR", "version": "VARCHAR",
+                                    "state": "VARCHAR"}, rows)  # fmt: skip
+            db.execute(
+                "update kept.runs r set state = o.state, outcome_key = o.key, outcome_version = o.version"
+                " from _outcomes o where r.run = o.run"
+            )
+            db.execute("update runs r set state = o.state from _outcomes o where r.run = o.run")
+            db.execute("drop table _outcomes")
 
 
 def _refuse_unconverted(
@@ -1076,39 +1096,39 @@ def _refuse_unconverted(
     refuse_unconverted(display, old, (name for (name,) in replaced))
 
 
-def _training_checkpoints(
+def _reconcile_checkpoints(
     db: duckdb.DuckDBPyConnection,
-    run: str,
-    name: str,
-    experiment: str,
-    checkpoints: Sequence[tuple[str, str]],
-    fetched: Mapping[str, bytes],
+    storage: Storage,
+    pool: ThreadPoolExecutor | None,
+    kept: _Ingested,
+    files: _SnapshotFiles,
 ) -> None:
-    """Take in a training run's prefetched checkpoint files."""
-    rows: list[list[object]] = []
-    for _, key in checkpoints:
-        stored = CheckpointRecord.model_validate_json(fetched[key])
-        rows.append(
-            [run, experiment, stored.ordinal,
-             stored.model_copy(update={"experiment": experiment, "run": name}).key,
-             stored.artifact.sha256, stored.wall_ms, json.dumps(stored.at)]
-        )  # fmt: skip
-    if not rows:
-        return
-    stage(
-        db,
-        "_arrived_checkpoints",
-        {"run": "VARCHAR", "experiment": "VARCHAR", "ordinal": "BIGINT", "checkpoint": "VARCHAR",
-         "artifact": "VARCHAR", "wall_ms": "BIGINT", "at": "VARCHAR"},
-        rows,
-    )  # fmt: skip
-    # One run copied to several places records each checkpoint once.
-    db.execute(
-        "insert into training_checkpoints select a.* from _arrived_checkpoints a anti join"
-        " training_checkpoints t on t.run = a.run and t.ordinal = a.ordinal"
-        " qualify row_number() over (partition by a.ordinal) = 1"
-    )
-    db.execute("drop table _arrived_checkpoints")
+    """Track every visible descriptor by version, including copies at the same ordinal."""
+    current = files.checkpoints
+    changed = sorted(files.checkpoint_changes(kept.checkpoints))
+    for batch in itertools.batched(changed, _CATCH_UP_CHUNK):
+        fetched = _fetch_all(pool, storage, [key for key in batch if key in current])
+        rows: list[list[object]] = []
+        for key, body in fetched.items():
+            owner, version = current[key]
+            stored = CheckpointRecord.model_validate_json(body).model_copy(
+                update={"experiment": owner.experiment, "run": kept.runs[owner.run].name}
+            )
+            rows.append(
+                [key, version, owner.run, owner.experiment, stored.ordinal, stored.key,
+                 stored.artifact.sha256, stored.wall_ms, _canonical(stored.at)]
+            )  # fmt: skip
+        with _transaction(db, checkpoint=True):
+            db.execute(
+                "delete from kept.checkpoints where key in (select unnest(?))", [list(batch)]
+            )
+            _put(
+                db, "kept.checkpoints",
+                {"key": "VARCHAR", "version": "VARCHAR", "run": "VARCHAR", "experiment": "VARCHAR",
+                 "ordinal": "BIGINT", "checkpoint": "VARCHAR", "artifact": "VARCHAR",
+                 "wall_ms": "BIGINT", "at": "VARCHAR"},
+                rows,
+            )  # fmt: skip
 
 
 def _block(
@@ -1210,17 +1230,16 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
         "_arrived_matches",
         {"record": "BIGINT", "match": "VARCHAR", "config": "VARCHAR", "games": "BIGINT",
          "seed": "BIGINT", "state": "VARCHAR", "retry": "BOOLEAN", "error": "VARCHAR", "wall_ms": "BIGINT",
-         "execution": "VARCHAR"},
+         "execution": "VARCHAR", "rank": "VARCHAR"},
         [[index, record.match.key, json.dumps(as_config(record.match.config)), record.match.games,
           record.match.seed, record.state, record.retry, record.error, record.wall_ms,
-          json.dumps(record.execution)]
+          json.dumps(record.execution), block.match_rank(record)]
          for index, record in enumerate(records)],
     )  # fmt: skip
     db.execute(
         "create temp table _taken as select a.*, b.block as prior_block from _arrived_matches a"
-        f" left join matches m on m.run = {quote(run)} and m.match = a.match"
-        " left join kept.match_blocks b on b.run = m.run and b.match = m.match"
-        f" where m.match is null or (a.state = 'done', {quote(block.name)}) > (m.state = 'done', b.block)"
+        f" left join kept.match_blocks b on b.run = {quote(run)} and b.match = a.match"
+        " where b.match is null or a.rank > b.rank"
     )
     if db.execute("select 1 from _taken where prior_block is not null limit 1").fetchone():
         _discard_results(db, run)
@@ -1229,7 +1248,7 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
                 f"delete from {table} t using _taken a where t.run = {quote(run)} and t.match = a.match"
             )
     db.execute(
-        f"insert into kept.match_blocks select {quote(run)}, match, {quote(block.name)} from _taken"
+        f"insert into kept.match_blocks select {quote(run)}, match, {quote(block.name)}, rank from _taken"
     )
     # `newest` is ranked once everything has arrived (`_summaries`).
     db.execute(
@@ -1241,12 +1260,14 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
         "_arrived_players",
         {"record": "BIGINT", "seat": "BIGINT", "player": "VARCHAR", "name": "VARCHAR",
          "player_json": "VARCHAR", "commit": "VARCHAR", "source": "VARCHAR", "at": "VARCHAR",
-         "line": "VARCHAR"},
+         "line": "VARCHAR", "checkpoint": "VARCHAR", "artifact": "VARCHAR"},
         [
             [index, seat, player.key, player.name, player.model_dump_json(),
              player.version.commit, player.version.source,
              _canonical(checkpoint.at) if checkpoint is not None and checkpoint.at else None,
-             checkpoint.line if checkpoint is not None else None]
+             checkpoint.line if checkpoint is not None else None,
+             str(checkpoint.key) if checkpoint is not None else None,
+             checkpoint.artifact.sha256 if checkpoint is not None else None]
             for index, record in enumerate(records)
             for seat, player in enumerate(record.match.players)
             for checkpoint in (player_checkpoint(player),)
@@ -1257,7 +1278,8 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
         " from _arrived_players s join _taken a using (record)"
     )
     db.execute(
-        f'insert into seats select {quote(run)}, match, seat, player, name, "commit", source, "at", line'
+        f'insert into seats select {quote(run)}, match, seat, player, name, "commit", source, "at",'
+        " line, checkpoint, artifact"
         " from _arrived_seats order by record, seat"
     )
     db.execute(

@@ -44,11 +44,11 @@ from etude.cache import Cache, Content
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.eval.block import Block
-from etude.eval.query import _open_statsdb, read_blobs
-from etude.eval.records import Environment, Rollup, Version
+from etude.eval.block import Block, file_key
+from etude.eval.query import _open_statsdb, read_blobs, statsdb
+from etude.eval.records import Environment, Match, Rollup, Version, checkpoint_player
 from etude.eval.result import Result, Row
-from etude.eval.tournament import _open_evaluation
+from etude.eval.tournament import StoredRuns, _open_evaluation
 from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_executor
 from etude.launch.records import Storage as Place
@@ -76,6 +76,7 @@ from etude.observations import (
 from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
 from etude.records import (
     RESULT,
+    ArtifactRef,
     Clock,
     Continuation,
     RunCounters,
@@ -85,7 +86,7 @@ from etude.records import (
     RunWriter,
 )
 from etude.report import Matches, Report
-from etude.run import RunFiles
+from etude.run import RunFiles, RunListing
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
 from etude.server.http import EtudeServer, _ServerHandler
@@ -105,7 +106,7 @@ from tests.launch.fake import open_database
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, released, tracked_repository
 from tests.launch.test_worker_attempts import local
-from tests.run.storage import CountedClient
+from tests.run.storage import CountedClient, MeasuredStorage
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
@@ -3814,6 +3815,258 @@ def test_eval_projections_take_the_same_winning_block(
         assert all(
             receipt[0] in _get(origin + f"/runs/{uid}?tab=files") for receipt in blocks.values()
         )
+
+
+def _seal_lab_match(
+    base: Path, run: RunRecord, env: Environment, match: Match, *, time_ms: int, score: int | None
+) -> tuple[str, bytes, dict[str, bytes]]:
+    with _open_evaluation(
+        env, experiment="lab", run=run.id, directory=base, matches=(match,), assigned=False
+    ) as evaluation:
+        if score is None:
+            with pytest.raises(EtudeError, match="match_failed"):
+                evaluation.fail(match, ValueError("no result"))
+        else:
+            evaluation.store(match, Result(tables={"plays": [{"seat": 0, "score": score}]}))
+    root = base / run.id
+    (root / "run.json").write_text(run.model_dump_json())
+    (index,) = root.glob("blocks/*/block.json")
+    block = Block.model_validate_json(index.read_bytes())
+    (record,) = block.matches
+    block = block.model_copy(
+        update={"written_ns": time_ms, "matches": (record.model_copy(update={"wall_ms": time_ms}),)}
+    )
+    sealed = index.parent.rename(index.parent.with_name(block.name))
+    body = block.model_dump_json().encode()
+    (sealed / index.name).write_bytes(body)
+    return (
+        file_key(block.name, index.name),
+        body,
+        {file_key(block.name, name): (sealed / name).read_bytes() for name in block.files},
+    )
+
+
+@pytest.mark.parametrize("delivery", ["original_first", "replacement_first", "forwarded"])
+def test_checkpoint_attribution_keeps_reused_ordinals(
+    postgres: str, tmp_path: Path, delivery: str
+) -> None:
+    env = Environment(name="duel", files="0" * 64)
+    source = DirectoryStorage(tmp_path / "offline")
+    train = RunRecord(id="lab/train@0", uid="trainer", experiment="lab", kind="training")
+    evaluate = RunRecord(id="lab/eval@0", uid="eval", experiment="lab", kind="evaluation")
+    old, replacement = (
+        CheckpointRecord(
+            run=train.name, experiment="lab", ordinal=1, attempt_number=number, wall_ms=3 - number,
+            artifact=ArtifactRef(uri=f"file:///{name}/weights.pt", sha256=str(number) * 64, size_bytes=1),
+            at={"steps": number},
+        )
+        for number, name in ((1, "old"), (2, "replacement"))
+    )  # fmt: skip
+    match = Match(players=(checkpoint_player(old.ref), pair(tmp_path)[0]))
+    evaluation = _seal_lab_match(source.root, evaluate, env, match, time_ms=10, score=17)
+    new_eval = evaluate.model_copy(update={"uid": "new-eval", "id": "lab/eval-new@0"})
+    new_match = match.model_copy(update={"players": (checkpoint_player(replacement.ref), match.players[1])})  # fmt: skip
+    assert new_match.key == match.key
+    new_seal = _seal_lab_match(source.root, new_eval, env, new_match, time_ms=20, score=18)
+    secret = secrets.token_bytes()
+    with (
+        _live_server(postgres, None, secret) as origin,
+        ConnectionPool(postgres, open=False) as connections,
+    ):
+
+        def publish(run: RunRecord, number: int, *, root: Path | None = None) -> str:
+            assert run.uid
+            token = ServerGrant(
+                origin=origin, run=run.id, run_uid=run.uid, attempt=f"a{number}", attempt_number=number,
+                exp=int(time.time()) + 120, storage_root=root.as_uri() if root else None,
+            ).sign(secret)  # fmt: skip
+            assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
+            return token
+
+        def descriptor(token: str, folder: str, key: str, value: CheckpointRecord) -> None:
+            body = value.model_dump_json().encode()
+            source.put(f"{folder}/{train.id}/{key}", body)
+            assert _post(origin, token, key, body) == 200
+
+        def attribution(*, ambiguous: bool = False) -> None:
+            with connections.connection() as db:
+                listing = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            for listed, rebuild in (
+                (listing, False),
+                (listing, True),
+                (RunListing.read(source), False),
+            ):
+                with _open_statsdb("lab", listed, rebuild=rebuild,
+                                   cache_suffix="rebuilt" if rebuild else "") as stats:  # fmt: skip
+                    assert stats.execute("""
+                        SELECT s.checkpoint,s.artifact,t.run,t.ordinal,t."at"
+                        FROM seats s
+                        LEFT JOIN kept.checkpoint_producers t USING (checkpoint,artifact)
+                        WHERE s.run='eval' AND s.seat=0
+                    """).fetchall() == [
+                        (old.key, old.artifact.sha256, None, None, None) if ambiguous else
+                        (old.key, old.artifact.sha256, train.uid, 1, '{"steps":1.0}')
+                    ]  # fmt: skip
+                    assert stats.execute(
+                        "SELECT count(*) FROM training_checkpoints"
+                    ).fetchone() == (3 if ambiguous else 2,)
+                    assert stats.execute("""
+                        SELECT p.artifact FROM seats s JOIN players p USING (player)
+                        WHERE s.run='eval' AND s.seat=0
+                    """).fetchone() == (replacement.artifact.sha256,)
+                selected = next(
+                    run for run in read_all(listed) if run.file and run.file.uid == train.uid
+                )
+                assert [item.artifact.sha256 for item in selected.checkpoints] == [
+                    replacement.artifact.sha256
+                ]
+
+        for run, seal in ((evaluate, evaluation), (new_eval, new_seal)):
+            token = publish(run, 1, root=source.root / run.id)
+            assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
+            assert _post_block(origin, token, *seal) == (200, "")
+        order = (1, 2) if delivery == "original_first" else (2, 1)
+        latest = ""
+        for number in order:
+            folder = f"allocation-{number}"
+            source.put(f"{folder}/{train.id}/run.json", train.model_dump_json().encode())
+            sender = 2 if delivery == "forwarded" else number
+            token = publish(train, sender) if sender != 2 or not latest else latest
+            if sender == 2:
+                latest = token
+            descriptor(token, folder, f"checkpoints/{number}.json", (old, replacement)[number - 1])
+            with connections.connection() as db:
+                listing = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            _open_statsdb("lab", listing).close()
+            statsdb("lab", source).close()
+        # Copy the original descriptor and replay its receipt from the replacement.
+        descriptor(latest, "allocation-2", "checkpoints/1.json", old)
+        descriptor(latest, "allocation-2", "checkpoints/copy.json", old)
+        attribution()
+        page = _get(origin + "/runs/trainer?tab=checkpoints")
+        assert "weights.pt</td><td>steps 2" in page and "weights.pt</td><td>steps 1" not in page
+
+        independent = train.model_copy(update={"uid": "independent"})
+        source.put(f"independent/{train.id}/run.json", independent.model_dump_json().encode())
+        descriptor(publish(independent, 1), "independent", "checkpoints/1.json", old)
+        attribution(ambiguous=True)
+
+
+def test_eval_outcome_catches_up_without_reading_sealed_blocks(
+    postgres: str, tmp_path: Path
+) -> None:
+    env = Environment(name="duel", files="0" * 64)
+    run = RunRecord(id="lab/eval@0", uid="eval", experiment="lab", kind="evaluation")
+    base = tmp_path / "offline"
+    root = base / run.id
+    seal = _seal_lab_match(base, run, env, Match(players=pair(tmp_path)), time_ms=10, score=17)
+    offline = DirectoryStorage(base)
+    secret = secrets.token_bytes()
+    with (
+        _live_server(postgres, None, secret) as origin,
+        ConnectionPool(postgres, open=False) as connections,
+    ):
+        first = ServerGrant(
+            origin=origin, run=run.id, run_uid="eval", attempt="a1", attempt_number=1,
+            exp=int(time.time()) + 120, storage_root=root.as_uri(),
+        )  # fmt: skip
+        token = first.sign(secret)
+        assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
+        assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
+        assert _post_block(origin, token, *seal) == (200, "")
+        assert _post(origin, token, "outcome.json", (root / "outcome.json").read_bytes()) == 200
+
+        def check(state: str | None, *, warmed: bool) -> None:
+            with connections.connection() as db:
+                snapshot = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            hosted = MeasuredStorage(snapshot.storage)
+            stored = MeasuredStorage(offline)
+            for version in (
+                RunListing(hosted, snapshot.objects, folders=snapshot.folders),
+                RunListing.read(stored),
+            ):
+                with _open_statsdb("lab", version) as stats:
+                    assert stats.execute("SELECT state FROM runs").fetchone() == (state,)
+                    assert stats.execute("SELECT score FROM plays").fetchone() == (17,)
+                if warmed:
+                    measured = hosted if version.scoped is False else stored
+                    assert [key.rsplit("/", 1)[-1] for key in measured.got] == (
+                        ["outcome.json"] if state else []
+                    )
+                with _open_statsdb("lab", version, rebuild=True, cache_suffix="rebuilt") as stats:
+                    assert stats.execute("SELECT state FROM runs").fetchone() == (state,)
+                    assert stats.execute("SELECT score FROM plays").fetchone() == (17,)
+
+        check("finished", warmed=False)
+        token = first.model_copy(update={"attempt": "a2", "attempt_number": 2}).sign(secret)
+        setup = AttemptObservation(
+            producer_seq=1, phase="setting_up", started_at=None, finished_at=None,
+            outcome=None, cause=None, exit_code=None, clocks={}, tally=None, console=None,
+            context=AttemptContext(
+                machine="host", hardware=None, max_attempts=2, until=None, source=None, config=None,
+            ),
+        )  # fmt: skip
+        assert _post(origin, token, None, setup.model_dump_json().encode()) == 200
+        assert '<span class="pill">setting up</span>' in _get(origin + "/runs/eval")
+        assert offline.delete(run.id + "/outcome.json")
+        check(None, warmed=True)
+        running = setup.model_copy(
+            update={"producer_seq": 2, "phase": "running", "started_at": datetime.now(UTC)}
+        )
+        assert _post(origin, token, None, running.model_dump_json().encode()) == 200
+        for state in ("failed", "stopped"):
+            body = json.dumps({"state": state, "counters": {}}).encode()
+            assert _post(origin, token, "outcome.json", body) == 200
+            offline.put(run.id + "/outcome.json", body)
+            assert f'<span class="pill">{state}</span>' in _get(origin + "/runs/eval")
+            check(state, warmed=True)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_coverage_credits_the_same_seal_as_the_score(
+    postgres: str, tmp_path: Path, reverse: bool
+) -> None:
+    env = Environment(name="duel", files="0" * 64)
+    match = Match(players=pair(tmp_path))
+    a = RunRecord(id="lab/a@0", uid="run-a", experiment="lab", kind="evaluation")
+    b = a.model_copy(update={"id": "lab/b@0", "uid": "run-b"})
+    order = [(a, 10, 10), (b, 20, 20), (a, 30, 30), (a, 40, None)]
+    if reverse:
+        order.reverse()
+    offline = DirectoryStorage(tmp_path / "offline")
+    secret = secrets.token_bytes()
+    with (
+        _live_server(postgres, None, secret) as origin,
+        ConnectionPool(postgres, open=False) as connections,
+    ):
+        for index, (run, time_ms, score) in enumerate(order):
+            assert run.uid
+            # Physical discovery order follows the receipt order, independently of seal order.
+            base = offline.root / str(index)
+            sealed = _seal_lab_match(base, run, env, match, time_ms=time_ms, score=score)
+            token = ServerGrant(
+                origin=origin, run=run.id, run_uid=run.uid, attempt=f"attempt-{time_ms}",
+                attempt_number=time_ms, exp=int(time.time()) + 120,
+                storage_root=(base / run.id).as_uri(),
+            ).sign(secret)  # fmt: skip
+            assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
+            assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
+            assert _post_block(origin, token, *sealed) == (200, "")
+            with connections.connection() as db:
+                listing = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            _open_statsdb("lab", listing).close()
+            statsdb("lab", offline).close()
+        for listed in (listing, RunListing.read(offline)):
+            coverage = (
+                StoredRuns.read("lab", listed).environment_results(env.identity).plan([match])
+            )
+            (delivered,) = coverage.delivered
+            assert delivered.run == "run-a" and not (coverage.failed or coverage.new)
+            for rebuild in (False, True):
+                with _open_statsdb("lab", listed, rebuild=rebuild) as stats:
+                    assert stats.execute("""
+                        SELECT run, score FROM plays JOIN matches USING (run,match) WHERE newest=1
+                    """).fetchall() == [(delivered.run, 30)]
 
 
 def test_a_scheduler_resume_keeps_its_server_address_across_buckets(

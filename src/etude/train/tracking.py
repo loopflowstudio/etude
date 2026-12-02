@@ -765,6 +765,7 @@ class TrainingRun(Run):
                 if self._inherited is not None and self._inherited.line
                 else self.name,
                 ordinal=ordinal,
+                attempt_number=self._writer_record.attempt_number,
                 role=role,
                 artifact=reference,
                 at=at,

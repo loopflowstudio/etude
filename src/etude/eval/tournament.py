@@ -463,18 +463,24 @@ class _EnvironmentResults:
         default_factory=dict
     )
 
-    def include(self, run: str, records: Sequence[MatchRecord]) -> None:
-        for key, record in outcomes(records).items():
+    def include(self, run: str, blocks: Iterable[Block]) -> None:
+        winners: dict[Digest, tuple[str, MatchRecord]] = {}
+        for block in blocks:
+            for key, record in outcomes(block.matches).items():
+                rank = block.match_rank(record)
+                if key not in winners or rank > winners[key][0]:
+                    winners[key] = rank, record
+            for record in block.matches:
+                for player in record.match.players:
+                    for checkpoint in player_checkpoints(player):
+                        self.checkpoints_by_key.setdefault(checkpoint.key, {}).setdefault(
+                            (checkpoint.artifact.sha256, checkpoint.artifact.size_bytes), checkpoint
+                        )
+        for key, (_, record) in winners.items():
             found = _RecordedMatch(run, record)
             prior = self.matches.get(key)
             if prior is None or found.order > prior.order:
                 self.matches[key] = found
-        for record in records:
-            for player in record.match.players:
-                for checkpoint in player_checkpoints(player):
-                    self.checkpoints_by_key.setdefault(checkpoint.key, {}).setdefault(
-                        (checkpoint.artifact.sha256, checkpoint.artifact.size_bytes), checkpoint
-                    )
 
     def plan(self, matches: Iterable[Match]) -> Played:
         """Validate and partition exactly the requested matches by their stored outcomes."""
@@ -520,7 +526,6 @@ class StoredRuns:
     def __init__(self, experiment: str, folders: Iterable[_Folder]) -> None:
         self.experiment = experiment
         self.folders = tuple(folders)
-        self._records: dict[tuple[str, str], list[MatchRecord]] = {}
         self._blocks: dict[str, dict[str, Block]] = {}
         self._by_environment: dict[str, _EnvironmentResults] = {}
 
@@ -552,36 +557,26 @@ class StoredRuns:
             ended[each.name] = ended.get(each.name, False) or "outcome.json" in each.names
         return ended
 
-    def records(self, each: _Folder) -> list[MatchRecord]:
-        """The match records of a folder's blocks, read the first time they are asked for."""
-        key = (store_identity(each.place), each.folder)
-        if key not in self._records:
-            self._records[key] = [
-                record
-                for block in run_blocks(
-                    each.place,
-                    each.folder,
-                    each.name,
-                    each.names,
-                    self._blocks.setdefault(each.run, {}),
-                    experiment=self.experiment,
-                )
-                for record in block.matches
-            ]
-        return self._records[key]
+    def _sealed(self, each: _Folder) -> list[Block]:
+        return run_blocks(
+            each.place, each.folder, each.name, each.names,
+            self._blocks.setdefault(each.run, {}), experiment=self.experiment,
+        )  # fmt: skip
 
     def environment_results(self, environment: str) -> _EnvironmentResults:
         """Standing outcomes and checkpoints across every eval run in `environment`, cached once."""
         cached = self._by_environment.get(environment)
         if cached is not None:
             return cached
-        records: dict[str, list[MatchRecord]] = {}
+        sealed: dict[str, dict[str, Block]] = {}
         for each in self.folders:
             if each.environment == environment:
-                records.setdefault(each.run, []).extend(self.records(each))
+                sealed.setdefault(each.run, {}).update(
+                    (block.name, block) for block in self._sealed(each)
+                )
         cached = _EnvironmentResults()
-        for run, held_records in records.items():
-            cached.include(run, held_records)
+        for run, blocks in sealed.items():
+            cached.include(run, blocks.values())
         self._by_environment[environment] = cached
         return cached
 
@@ -630,7 +625,7 @@ class StoredRuns:
         for folder in added:
             cached = self._by_environment.get(folder.environment)
             if cached is not None:
-                cached.include(folder.run, self.records(folder))
+                cached.include(folder.run, self._sealed(folder))
         self.folders += added
 
 
@@ -850,16 +845,15 @@ def scores(
             ),
             named as (
                 select checkpoint, artifact, min(name) as name
-                from players where checkpoint is not null group by checkpoint, artifact
+                from seats where checkpoint is not null group by checkpoint, artifact
             )
             select s.seating, t.run, t.experiment, s.checkpoint, coalesce(n.name, s.checkpoint), t.ordinal, t."at",
                 r.match, sum(r._value), sum(r._per), count(*)
             from r join _held using (run, match)
             join schedule s on s.tournament = ? and s.match = r.match
-            left join seats h on h.run = r.run and h.match = r.match and h.seat = 0
-            left join players p on p.player = h.player and p.checkpoint = s.checkpoint
-            left join named n on n.checkpoint = s.checkpoint and n.artifact = p.artifact
-            left join kept.checkpoint_producers t on t.checkpoint = s.checkpoint and t.artifact = p.artifact
+            left join seats h on h.run = r.run and h.match = r.match and h.seat = 0 and h.checkpoint = s.checkpoint
+            left join named n on n.checkpoint = h.checkpoint and n.artifact = h.artifact
+            left join kept.checkpoint_producers t on t.checkpoint = h.checkpoint and t.artifact = h.artifact
             where s.checkpoint is not null
             group by s.seating, t.run, t.experiment, s.checkpoint, n.name, t.ordinal, t."at",
                 r.match

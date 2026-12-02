@@ -22,7 +22,7 @@ from pydantic import (
 )
 
 from etude.carriage import checkpoint_file_name, within
-from etude.records import ArtifactRef, Name, Record
+from etude.records import ArtifactRef, Count, Name, Record
 
 __all__ = ("CheckpointRef", "CheckpointRecord", "PolicyKey")
 
@@ -261,6 +261,8 @@ class CheckpointRecord(Record):
     role: Name = "policy"
     policy: PolicyKey | None = None
     ordinal: int = Field(ge=1)
+    # The allocation that saved this checkpoint, even when another delivers the descriptor.
+    attempt_number: Count | None = Field(default=None, exclude_if=lambda number: number is None)
     artifact: ArtifactRef
     # A stored file's key relative to the run folder. None for older records
     # (beside this record) and references to files outside the tracked folder.

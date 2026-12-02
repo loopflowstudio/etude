@@ -67,7 +67,7 @@ def upgrade() -> None:
             key text NOT NULL, sha256 text NOT NULL, body bytea NOT NULL,
             attempt_number bigint NOT NULL, modified_at timestamptz NOT NULL,
             writer text, seq_first bigint, seq_last bigint, level bigint,
-            checkpoint_ordinal bigint,
+            checkpoint_ordinal bigint, checkpoint_attempt bigint,
             PRIMARY KEY (run_uid, key)
         )
     """)
@@ -76,7 +76,7 @@ def upgrade() -> None:
         WHERE writer IS NOT NULL
     """)
     op.execute("""
-        CREATE INDEX run_checkpoint_ordinals ON run_files(run_uid,checkpoint_ordinal,attempt_number)
+        CREATE INDEX run_checkpoint_ordinals ON run_files(run_uid,checkpoint_ordinal,checkpoint_attempt)
         WHERE checkpoint_ordinal IS NOT NULL
     """)
     # Keep competing descriptors as evidence while projecting the latest allocation's ordinal.
@@ -86,7 +86,7 @@ def upgrade() -> None:
         WHERE f.checkpoint_ordinal IS NULL OR NOT EXISTS (
             SELECT 1 FROM run_files c WHERE c.run_uid=f.run_uid
                 AND c.checkpoint_ordinal=f.checkpoint_ordinal
-                AND c.attempt_number>f.attempt_number
+                AND c.checkpoint_attempt>f.checkpoint_attempt
         )
     """)
     op.execute("""

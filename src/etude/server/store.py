@@ -234,7 +234,7 @@ def _report_files(
     for uid, key, digest, at, body in db.execute(
         f"""SELECT uid,key,sha256,modified_at,
                    CASE WHEN NOT starts_with(key,'artifacts/') THEN body END
-            FROM runs JOIN projected_run_files ON projected_run_files.run_uid=runs.uid
+            FROM runs JOIN run_files ON run_files.run_uid=runs.uid
             WHERE experiment=ANY(%s) AND job IS NOT NULL
               AND (NOT (key='outcome.json' OR right(key,13)='/outcome.json')
                    OR attempt_number=latest_attempt_number) {keys}""",
@@ -402,7 +402,7 @@ class _RunFile:
     block: BlockFile | None
     objects: dict[str, Content | None]
     writer: RunWriter | None
-    checkpoint_ordinal: int | None
+    checkpoint: CheckpointRecord | None
 
     def can_fill(self, grant: ServerGrant, name: str) -> bool:
         writer = self.writer
@@ -421,7 +421,7 @@ class _RunFile:
         objects: dict[str, Content | None] = {}
         record = None
         writer = None
-        ordinal = None
+        checkpoint = None
         if block:
             try:
                 columns = decode(body)
@@ -445,8 +445,8 @@ class _RunFile:
             if not member and record.uid is not None and record.uid != grant.run_uid:
                 raise EtudeError("server_run_uid_mismatch", 422)
         elif name.startswith("checkpoints/"):
-            ordinal = CheckpointRecord.model_validate_json(body).ordinal
-            if ordinal > 2**63 - 1:
+            checkpoint = CheckpointRecord.model_validate_json(body)
+            if checkpoint.ordinal > 2**63 - 1:
                 raise EtudeError("server_checkpoint_ordinal_out_of_range", 422)
         elif name == "outcome.json":
             RunOutcome.model_validate_json(body)
@@ -472,7 +472,7 @@ class _RunFile:
             writer = RunWriter.model_validate_json(body)
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
-        return cls(member, record, block, objects, writer, ordinal)
+        return cls(member, record, block, objects, writer, checkpoint)
 
 
 def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
@@ -833,6 +833,10 @@ class ServerStore:
                 if file.record is not None:
                     assert old[2] is not None
                     _check_declaration(RunRecord.model_validate_json(old[2]), file.record)
+            checkpoint = file.checkpoint
+            allocation = (checkpoint.attempt_number or 0) if checkpoint else None
+            if allocation is not None and allocation > number:
+                raise EtudeError("server_checkpoint_attempt_mismatch", 422)
             if objects:
                 db.execute(
                     """INSERT INTO run_objects(run_uid,key,storage_root,sha256,size_bytes,
@@ -876,11 +880,11 @@ class ServerStore:
             db.execute(
                 """
                 INSERT INTO run_files(run_uid,key,sha256,body,attempt_number,modified_at,
-                                      writer,seq_first,seq_last,level,checkpoint_ordinal)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                      writer,seq_first,seq_last,level,checkpoint_ordinal,checkpoint_attempt)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(run_uid,key) DO UPDATE SET sha256=excluded.sha256,body=excluded.body,
                     attempt_number=excluded.attempt_number,modified_at=excluded.modified_at,
-                    checkpoint_ordinal=excluded.checkpoint_ordinal
+                    checkpoint_ordinal=excluded.checkpoint_ordinal,checkpoint_attempt=excluded.checkpoint_attempt
                 """,
                 (
                     uid,
@@ -893,7 +897,8 @@ class ServerStore:
                     block.first if block else None,
                     block.last if block else None,
                     block.level if block else None,
-                    file.checkpoint_ordinal,
+                    checkpoint.ordinal if checkpoint else None,
+                    allocation,
                 ),
             )
             kind = run.kind

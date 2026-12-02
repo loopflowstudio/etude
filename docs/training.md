@@ -165,6 +165,8 @@ tournament seat. In non-strict mode, a recording failure warns and returns `None
 
 A checkpoint records every clock's current coordinate. Roles distinguish
 policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`.
+`CheckpointRecord.attempt_number` identifies the allocation that saved it,
+when Etude assigned an allocation.
 `CheckpointRecord.ref` names the saved player independent of its byte location;
 `PolicyKey(experiment=..., job=..., seed=..., role=...)` selects its lineage.
 
