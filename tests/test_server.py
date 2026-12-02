@@ -2477,6 +2477,151 @@ def test_training_reports_close_only_with_the_current_writers_outcome(
         check(True, [1, 3], [7, 9])
 
 
+@pytest.mark.parametrize("copy", ["a", "z"])
+@pytest.mark.parametrize(("number", "replacement_first"), [(2, False), (2, True), (1, True)])
+def test_training_reports_keep_clocks_across_copies_and_receipt_order(
+    postgres: str, tmp_path: Path, copy: str, number: int, replacement_first: bool
+) -> None:
+    source = tmp_path / "stored"
+    address, uid = "lab/train@0", "training"
+    original, current = (DirectoryStorage(source / part / address) for part in ("m", copy))
+    steps = Clock(name="steps", kind="step", meaning="training steps")
+    updates = Clock(name="updates", kind="step", meaning="optimizer updates")
+    first = RunRecord(id=address, uid=uid, experiment="lab", attempt_number=1, clocks=(steps,))
+    extended = first.model_copy(update={"clocks": (steps, updates)})
+    restored = first.model_copy(
+        update={"attempt_number": number, "job_name": "Restored trial" if number > 1 else None}
+    )
+    secret = secrets.token_bytes()
+
+    with (
+        _live_server(postgres, None, secret) as origin,
+        psycopg.connect(postgres, autocommit=True) as db,
+    ):
+        latest = ServerGrant(
+            origin=origin, run=address, run_uid=uid, attempt=f"a{number}", attempt_number=number,
+            exp=int(time.time()) + 120, storage_root=current.root.as_uri(),
+        )  # fmt: skip
+        earliest = (
+            latest.model_copy(
+                update={
+                    "attempt": "a1",
+                    "attempt_number": 1,
+                    "storage_root": original.root.as_uri(),
+                }
+            )
+            if number > 1
+            else latest
+        )
+
+        def publish(root: DirectoryStorage, grant: ServerGrant, key: str, body: bytes) -> None:
+            root.put(key, body)
+            assert _post(origin, grant.sign(secret), key, body) == 200
+
+        def declaration(root: DirectoryStorage, grant: ServerGrant, record: RunRecord) -> None:
+            publish(root, grant, "run.json", record.model_dump_json().encode())
+
+        def point(
+            root: DirectoryStorage, grant: ServerGrant, step: int, **clocks: int
+        ) -> RunWriter:
+            writer = RunWriter(
+                writer=f"{step:012x}", started_ms=step, host=root.name,
+                attempt_number=grant.attempt_number,
+            )  # fmt: skip
+            publish(root, grant, f"metrics/{writer.writer}.json", writer.model_dump_json().encode())
+            builder = Builder(("steps", *clocks))
+            builder.add(step, {"steps": step, **clocks}, {"loss": step + 7})
+            publish(
+                root, grant, tail_key(0, writer.writer), encode(builder.columns(writer.writer, 0))
+            )
+            return writer
+
+        def retained() -> tuple[int, int, int, str, str, int, str | None, str]:
+            row = db.execute(
+                """SELECT accepted_rev,projection_rev,latest_attempt_number,storage_root,state,
+                          attempt_number,run_clock,sha256
+                   FROM runs JOIN run_files ON runs.uid=run_files.run_uid
+                   WHERE uid=%s AND key='run.json'""",
+                (uid,),
+            ).fetchone()
+            assert row is not None
+            return row
+
+        report_url = origin + "/experiments/lab/report"
+        if replacement_first:
+            declaration(current, latest, restored)
+            writer = point(current, latest, 3)
+            declaration(original, earliest, first)
+            point(original, earliest, 1, updates=1)
+        else:
+            declaration(original, earliest, extended)
+            point(original, earliest, 1, updates=1)
+            declaration(current, latest, restored)
+            writer = point(current, latest, 3)
+
+        outcome = RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer)
+        publish(current, latest, "outcome.json", outcome.model_dump_json().encode())
+        if replacement_first:
+            assert "updates" not in _training(_get(report_url)).training.series
+            before = retained()
+            declaration(original, earliest, extended)
+            after = retained()
+            assert after[:2] == (before[0] + 1, before[1] + 1)
+            assert after[2:7] == before[2:7]
+            (trace,) = _training(_get(report_url)).training.series["updates"]["loss"]
+            assert (trace.x, trace.mean) == ([1], [8])
+
+        before = retained()
+        assert before[2:7] == (number, latest.storage_root, "finished", number, "steps")
+        reordered = restored.model_copy(
+            update={"clocks": (updates, steps.model_copy(update={"meaning": "renamed"}))}
+        )
+        sql_log = tmp_path / "sql.log"
+        for grant, record in ((latest, restored), (earliest, extended), (latest, reordered)):
+            mark = sql_log.stat().st_size
+            assert (
+                _post(origin, grant.sign(secret), "run.json", record.model_dump_json().encode())
+                == 200
+            )
+            statements = sql_log.read_bytes()[mark:].decode()
+            assert statements.count("FOR UPDATE") == 1
+            assert statements.count("FROM run_files") == 1
+            assert retained() == before
+
+        measured = MeasuredStorage(DirectoryStorage(source))
+        (located,) = RunListing.read(measured).declarations
+        assert located.file.clocks == (steps, updates)
+        assert located.file.job_name == restored.job_name
+        assert sorted(measured.got) == sorted(f"{part}/{address}/run.json" for part in ("m", copy))
+
+        output = tmp_path / "report"
+        assert main(["report", "--experiment", "lab", "--source", str(source),
+                     "--out", str(output)]) == 0  # fmt: skip
+        for page in (
+            _training(_get(origin + f"/runs/{uid}?tab=charts")),
+            _training(_get(report_url)),
+            _training((output / "lab.html").read_text()),
+        ):
+            (step_trace,) = page.training.series["steps"]["loss"]
+            (update_trace,) = page.training.series["updates"]["loss"]
+            assert (step_trace.x, step_trace.mean) == ([1, 3], [8, 10])
+            assert (update_trace.x, update_trace.mean) == ([1], [8])
+
+        conflict = (
+            restored.model_copy(
+                update={"clocks": (steps, updates.model_copy(update={"kind": "time"}))}
+            )
+            .model_dump_json()
+            .encode()
+        )
+        for grant in (latest, earliest):
+            assert _post(origin, grant.sign(secret), "run.json", conflict) == 409
+        assert retained() == before
+        current.put("run.json", conflict)
+        with pytest.raises(EtudeError, match="run_clock_conflict: updates"):
+            RunListing.read(DirectoryStorage(source)).declarations
+
+
 @pytest.mark.parametrize("parent_first", [False, True])
 def test_overview_updates_a_continuation_link_and_estimates_its_end(
     postgres: str, tmp_path: Path, parent_first: bool

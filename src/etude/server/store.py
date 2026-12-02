@@ -487,8 +487,7 @@ class _RunFile:
 
 
 def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
-    """A replacement can extend the declaration while preserving its scientific identity."""
-    clocks = {clock.name: clock.kind for clock in record.clocks}
+    """Check the scientific identity shared by the run's declarations."""
     if (
         (prior.uid is not None and record.uid is not None and prior.uid != record.uid)
         or prior.experiment != record.experiment
@@ -496,7 +495,6 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
         or prior.job != record.job
         or prior.members != record.members
         or prior.continues != record.continues
-        or any(clocks.get(clock.name) != clock.kind for clock in prior.clocks)
         or resume_conflicts(
             config=record.config_json,
             seed=record.seed,
@@ -791,7 +789,8 @@ class ServerStore:
             fill = not run.current and file.can_fill(grant, name)
             if not immutable(key) and not (run.current or fill):
                 raise EtudeError("superseded_attempt", 409)
-            _check_member(db, uid, file.member, file.record)
+            record = file.record
+            _check_member(db, uid, file.member, record)
             outcome = file.outcome
             evaluation = bool(file.member) or run.kind == "evaluation"
             writer_key = (
@@ -800,7 +799,7 @@ class ServerStore:
                 else None
             )
             producer = outcome.attempt_number if outcome is not None and evaluation else None
-            old: tuple[str, int, bytes | None] | None = None
+            old: tuple[str, int] | None = None
             if writer_key is not None:
                 retained = db.execute(
                     """SELECT previous.sha256,previous.attempt_number,writer.body
@@ -818,7 +817,7 @@ class ServerStore:
                 elif number > 1:
                     raise EtudeError("server_block_prerequisites_pending", 409)
                 if prior_digest is not None:
-                    old = (prior_digest, prior_attempt, None)
+                    old = (prior_digest, prior_attempt)
             if outcome is not None:
                 if producer is not None and producer > number:
                     raise EtudeError("server_outcome_attempt_mismatch", 422)
@@ -832,11 +831,36 @@ class ServerStore:
                     required.append(folder + "run.json")
                 if seal.requires_tournament:
                     required.append(folder + "tournament.json")
-            elif fill and file.record is None:
+            elif fill and record is None:
                 required = [folder + "run.json"]
-            if required:
+            file_number = number
+            if record is not None:
+                previous = db.execute(
+                    "SELECT sha256,attempt_number,body,modified_at "
+                    "FROM run_files WHERE run_uid=%s AND key=%s",
+                    (uid, key),
+                ).fetchone()
+                if previous is not None:
+                    prior_digest, prior_number, prior_body, prior_modified = previous
+                    if digest == prior_digest:
+                        return
+                    prior = RunRecord.model_validate_json(prior_body)
+                    _check_declaration(prior, record)
+                    merged = prior.with_clocks(record.clocks)
+                    if not run.current:
+                        # A late declaration only contributes its axes.
+                        record = merged
+                        file_number, modified = prior_number, prior_modified
+                    elif merged.clocks != record.clocks:
+                        record = record.model_copy(update={"clocks": merged.clocks})
+                    if record == prior:
+                        return
+                    if record is not file.record:
+                        body = record.model_dump_json().encode()
+                        digest = sha256(body).hexdigest()
+            elif required:
                 rows = {
-                    stored_key: (digest, attempt, None)
+                    stored_key: (digest, attempt)
                     for stored_key, digest, attempt in db.execute(
                         """SELECT key,sha256,attempt_number FROM run_files
                            WHERE run_uid=%s AND key=ANY(%s)""",
@@ -849,9 +873,8 @@ class ServerStore:
                     raise EtudeError("server_block_requires_evaluation", 422)
                 old = rows.get(key)
             elif writer_key is None:
-                previous_body = "body" if file.record is not None and run.current else "NULL"
                 old = db.execute(
-                    f"SELECT sha256,attempt_number,{previous_body} FROM run_files WHERE run_uid=%s AND key=%s",
+                    "SELECT sha256,attempt_number FROM run_files WHERE run_uid=%s AND key=%s",
                     (uid, key),
                 ).fetchone()
             recovered = run.current and bool(objects)
@@ -872,9 +895,6 @@ class ServerStore:
                     return
                 if immutable(key):
                     raise EtudeError("server_evidence_conflict", 409)
-                if file.record is not None:
-                    assert old[2] is not None
-                    _check_declaration(RunRecord.model_validate_json(old[2]), file.record)
             checkpoint = file.checkpoint
             allocation = (checkpoint.attempt_number or 0) if checkpoint else None
             if allocation is not None and allocation > number:
@@ -933,7 +953,7 @@ class ServerStore:
                     key,
                     digest,
                     body,
-                    number,
+                    file_number,
                     modified,
                     block.writer if block else None,
                     block.first if block else None,
@@ -944,7 +964,7 @@ class ServerStore:
                 ),
             )
             kind = run.kind
-            if (record := file.record) and not file.member:
+            if record is not None and not file.member:
                 kind = record.kind
                 db.execute(
                     "UPDATE runs SET experiment=%s,job=%s,kind=%s WHERE uid=%s",

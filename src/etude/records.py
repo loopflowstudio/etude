@@ -16,7 +16,7 @@ from __future__ import annotations
 import fcntl
 import os
 import secrets
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraint
 
 from etude.cache import Content
 from etude.carriage import within
+from etude.errors import EtudeError
 from etude.spec import Job, Param, Smoke, SourcePosition
 
 __all__ = ("Record", "ArtifactRef", "Clock", "SourceKey")
@@ -279,6 +280,16 @@ class RunRecord(Record):
         if self.submission is not None and self.config is not None:
             raise ValueError("launched_config_belongs_to_spec")
         return self
+
+    def with_clocks(self, clocks: Iterable[Clock]) -> Self:
+        """Add compatible axes, keeping the declared default and labels."""
+        merged = {clock.name: clock for clock in self.clocks}
+        for clock in clocks:
+            if merged.setdefault(clock.name, clock).kind != clock.kind:
+                raise EtudeError("run_clock_conflict", 409, detail=clock.name)
+        if len(merged) == len(self.clocks):
+            return self
+        return type(self).model_validate({**dict(self), "clocks": tuple(merged.values())})
 
     @property
     def source_key(self) -> SourceKey:

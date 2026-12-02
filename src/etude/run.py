@@ -504,16 +504,10 @@ def declare_clock(files: RunFiles, clock: Clock) -> RunRecord:
         prior = files.run_file()
         if prior is None:
             raise ValueError("run declaration is missing")
-        known = next((item for item in prior.clocks if item.name == clock.name), None)
-        if known is not None:
-            if known.kind != clock.kind:
-                raise EtudeError("run_clock_conflict", 409, detail=clock.name)
-            return prior
-        updated = RunRecord.model_validate_json(
-            prior.model_copy(update={"clocks": (*prior.clocks, clock)}).model_dump_json()
-        )
-        with files.lock:
-            DirectoryStorage(files.root).put("run.json", updated.model_dump_json().encode())
+        updated = prior.with_clocks((clock,))
+        if updated is not prior:
+            with files.lock:
+                DirectoryStorage(files.root).put("run.json", updated.model_dump_json().encode())
         return updated
 
 
@@ -807,7 +801,16 @@ class RunListing:
                     run_key(file),
                     folder if file.kind == "evaluation" else "",
                 )
-                found.setdefault(key, (file, []))[1].append(folder)
+                if (prior := found.get(key)) is None:
+                    found[key] = file, [folder]
+                    continue
+                retained, copies = prior
+                copies.append(folder)
+                if file.uid is not None:
+                    merged = retained.with_clocks(file.clocks)
+                    if file.attempt_number > retained.attempt_number:
+                        merged = file.model_copy(update={"clocks": merged.clocks})
+                    found[key] = merged, copies
         attempts = _attempt_numbers(allocations)
         return [
             LocatedRun(
