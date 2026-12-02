@@ -1941,10 +1941,10 @@ class Scheduler:
                 continue
             session = self._store.rented_session(rental.machine)
             try:
-                machines = self._service(session)
-            except (LauncherError, StorageUnavailable):
-                continue  # this host holds no credentials for that provider; the estimate stands
-            try:
+                try:
+                    machines = self._service(session)
+                except (LauncherError, StorageUnavailable):
+                    continue  # a host can leave bills estimated without provider access
                 with self._provider_poll(provider):
                     bill = machines.bill(session, now)
             except (ProviderUnavailable, StorageUnavailable):

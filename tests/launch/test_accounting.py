@@ -66,6 +66,22 @@ def test_a_host_without_provider_credentials_keeps_estimates_quietly(tmp_path: P
     assert len(b.service.billing_requests) == 1
 
 
+def test_unexpected_billing_setup_failure_is_diagnosed(tmp_path: Path) -> None:
+    b = bench(tmp_path)
+    machine = b.scheduler.rent("l4", hours=1)
+
+    def broken_service(held: Machine | OnDemand) -> Execution:
+        raise ValueError("invalid billing configuration")
+
+    other_host = Scheduler(b.store, {"runpod": broken_service}, clock=b.clock)
+    other_host.bill()
+
+    (cost,) = other_host.rentals()
+    assert cost.estimated
+    (diagnostic,) = [d for d in other_host.diagnostics(machine=machine) if d.operation == "billing"]
+    assert "invalid billing configuration" in diagnostic.message
+
+
 def test_wait_bills_hourly_while_status_and_cancel_never_bill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
