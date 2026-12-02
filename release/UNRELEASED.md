@@ -620,12 +620,17 @@ and print `server:` links.
   Supply read-only S3/R2 credentials on the server host to serve bucket-backed evaluation
   reports.
 - **Evaluation SQL.** The `run` columns join by UID, or by the full address
-  for historical records. Use `runs.name` for display. The local `statsdb`
-  cache rebuilds from storage the first time it opens.
+  for historical records. Use `runs.name` for display. When one run seals a
+  match twice, success comes first and the latest portable block name breaks
+  ties. The same block supplies scores, seats, blobs and rollups. The local
+  `statsdb` cache rebuilds from storage the first time it opens.
 - **Bucket delivery and liveness.** The greatest accepted allocation number
   owns live status and mutable files. Older attempts can still send sealed
-  evidence after a retry begins. A bucket courier publishes live curves, run
-  metadata, attempt state and console during uploads; evaluation blocks and outcomes follow bucket delivery. A successful
+  evidence and fill its missing prerequisites after a retry begins.
+  Training curves follow the original writer's allocation across host clock
+  changes and delivery by another attempt. A bucket courier publishes live
+  curves, run metadata, attempt state and console during uploads. Evaluation
+  blocks and outcomes follow bucket delivery. A successful
   exit shows **delivering** while uploads finish, **finished** once closing
   evidence commits, and **delivery unconfirmed** after 10 silent minutes. A
   failed or stopped outcome refines an exit-0 finish from the same attempt.

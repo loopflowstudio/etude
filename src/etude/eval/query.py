@@ -1,7 +1,7 @@
 """Querying an experiment's eval runs: `statsdb` opens its database; `compare` asks one question.
 
 `statsdb` gives one table per author table, holding the rows of every eval
-run of the experiment (a match's rows from the latest file holding them),
+run of the experiment (each match's rows from its winning sealed block),
 beside Etude's own tables:
 
 | table | columns |
@@ -38,12 +38,11 @@ the store once and reads only the files it has not read before: an eval
 run's blocks (`etude.eval.block`), tournament and checkpoint files are
 written once, so nothing already held is read again. A block costs one read
 of its index and one of each table and rollup; its blobs are read only by
-`read_blobs`. A rollup's totals are added to as blocks arrive (`_rollup`),
-never summed again from earlier blocks or raw rows.
-A failed match's record is replaced by the done record that follows it
-(`etude.eval.records.outcomes`). An
-eval run still kept a file per match raises `eval_run_not_converted`. The few tables that summarize the rest
-(`runs`, `players`, `tournaments`, `schedule`) are rebuilt from what the
+`read_blobs`. Within one run, success wins over failure, then the greater
+portable block name wins. The match record, seats, blobs, tables and rollups
+all follow that choice. Rollups add and remove only the affected partials.
+An eval run still kept a file per match raises `eval_run_not_converted`. The
+summary tables (`runs`, `players`, `tournaments`, `schedule`) are rebuilt from what the
 database holds whenever something arrives. Etude's bookkeeping lives in the
 `kept` schema, out of `show tables`.
 
@@ -143,7 +142,7 @@ NUMERIC = ("BOOLEAN", "BIGINT", "DOUBLE")
 # Keys and coordinates of an author table's rows: never a value.
 KEYS = ("seat", "group", "game", "run", "match")
 # A kept database of another schema is deleted and read again from its store.
-SCHEMA = 17
+SCHEMA = 18
 # New blocks ingested per transaction and checkpoint during catch-up.
 _CATCH_UP_CHUNK = 64
 # Bounded object fetch pool, inside botocore's default 10-connection pool.
@@ -444,11 +443,13 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
     db.execute("create table kept.seen (run VARCHAR, name VARCHAR)")
     db.execute("create table kept.environments (run VARCHAR, environment JSON)")
     db.execute("create table kept.tournament_runs (run VARCHAR, held JSON)")
-    db.execute("create table kept.players (player VARCHAR, name VARCHAR, player_json JSON)")
-    # The block each author table's rows of a match came from: the latest holding them.
+    # The portable player records of the winning seats.
     db.execute(
-        'create table kept.table_files ("table" VARCHAR, run VARCHAR, match VARCHAR, file VARCHAR)'
+        "create table kept.players (run VARCHAR, match VARCHAR, seat BIGINT,"
+        " player VARCHAR, name VARCHAR, player_json JSON)"
     )
+    db.execute("create table kept.match_blocks (run VARCHAR, match VARCHAR, block VARCHAR)")
+    db.execute("create index match_blocks_identity on kept.match_blocks(run, match)")
     # Where each blob's bytes lie: its pack's key in the store, and their range.
     db.execute(
         "create table kept.blobs (run VARCHAR, sha256 VARCHAR, pack VARCHAR, start BIGINT,"
@@ -1202,11 +1203,7 @@ def _qualified(db: duckdb.DuckDBPyConnection, experiment: str, original: Block) 
 
 
 def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
-    """Hold the block's standing record of each match (`outcomes`), unless one held is done.
-
-    So across the run's blocks, in the order they are read, a done record
-    replaces a failure and the first done one stays; newer failures update the retry decision.
-    """
+    """Select winners once. Successful plays win, then the portable seal order breaks ties."""
     records = list(outcomes(block.matches).values())
     stage(
         db,
@@ -1220,15 +1217,20 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
          for index, record in enumerate(records)],
     )  # fmt: skip
     db.execute(
-        "create or replace temp table _taken as select a.* from _arrived_matches a"
+        "create temp table _taken as select a.*, b.block as prior_block from _arrived_matches a"
         f" left join matches m on m.run = {quote(run)} and m.match = a.match"
-        " where m.match is null or (m.state <> 'done' and a.state = 'done')"
-        " or (m.state = 'failed' and a.state = 'failed' and a.wall_ms > m.wall_ms)"
+        " left join kept.match_blocks b on b.run = m.run and b.match = m.match"
+        f" where m.match is null or (a.state = 'done', {quote(block.name)}) > (m.state = 'done', b.block)"
     )
-    for table in ("matches", "seats", '"groups"', "blobs"):
-        db.execute(
-            f"delete from {table} t using _taken a where t.run = {quote(run)} and t.match = a.match"
-        )
+    if db.execute("select 1 from _taken where prior_block is not null limit 1").fetchone():
+        _discard_results(db, run)
+        for table in ("matches", "seats", '"groups"', "blobs", "kept.players", "kept.match_blocks"):
+            db.execute(
+                f"delete from {table} t using _taken a where t.run = {quote(run)} and t.match = a.match"
+            )
+    db.execute(
+        f"insert into kept.match_blocks select {quote(run)}, match, {quote(block.name)} from _taken"
+    )
     # `newest` is ranked once everything has arrived (`_summaries`).
     db.execute(
         f"insert into matches select {quote(run)}, match, config, games, seed, state, retry, error, wall_ms,"
@@ -1258,12 +1260,9 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
         f'insert into seats select {quote(run)}, match, seat, player, name, "commit", source, "at", line'
         " from _arrived_seats order by record, seat"
     )
-    # Every player a held match seats, as first given under each name.
     db.execute(
-        "insert into kept.players select s.player, s.name, s.player_json from _arrived_seats s"
-        " anti join kept.players k on k.player = s.player and k.name = s.name"
-        " qualify row_number() over (partition by s.player, s.name order by s.record, s.seat) = 1"
-        " order by s.record, s.seat"
+        f"insert into kept.players select {quote(run)}, match, seat, player, name, player_json"
+        " from _arrived_seats"
     )
     stage(
         db,
@@ -1310,20 +1309,18 @@ def _canonical(value: object) -> str:
 
 
 def _stage_rows(
-    db: duckdb.DuckDBPyConnection, run: str, path: Path, *, players: bool = False
+    db: duckdb.DuckDBPyConnection, run: str, block: str, path: Path, *, players: bool = False
 ) -> None:
-    """Read a block's rows under the listing's run and qualified match identities."""
+    """Read a block's winning rows under the listing's run and qualified match identities."""
     # Portable rows carry the run address. Join them to their discovered run identity.
     db.execute(
-        f"create or replace temp table _arrived as select * replace ({quote(run)} as run)"
-        f" from read_parquet({quote(path)})"
+        "create temp table _arrived as"
+        f" select a.* replace (b.run as run, b.match as match) from read_parquet({quote(path)}) a"
+        " left join _qualified_matches q on a.match = q.stored"
+        " join kept.match_blocks b on coalesce(q.qualified, a.match) = b.match"
+        f" where b.run = {quote(run)} and b.block = {quote(block)}"
     )
-    if not db.execute("select 1 from _qualified_matches limit 1").fetchone():
-        return
-    db.execute(
-        "update _arrived set match = q.qualified from _qualified_matches q where match = q.stored"
-    )
-    if not players:
+    if not players or not db.execute("select 1 from _qualified_players limit 1").fetchone():
         return
     columns = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
     if columns.get("player") == "VARCHAR":
@@ -1343,17 +1340,9 @@ def _stage_rows(
         )
 
 
-def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, file: str, path: Path) -> None:
-    """Add one block's rows of a table, keeping each match's rows from the latest block holding them.
-
-    Blocks holding one match may arrive in either order; their names order by
-    their zero-padded seal time.
-    """
-    _stage_rows(db, run, path)
-    db.execute(
-        f'delete from _arrived using kept.table_files f where f."table" = {quote(table)} and f.run = _arrived.run'
-        f" and f.match = _arrived.match and f.file > {quote(file)}"
-    )
+def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, block: str, path: Path) -> None:
+    """Add this block's winning score rows."""
+    _stage_rows(db, run, block, path)
     arrived = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
     if db.execute(f"select 1 from kept.rollups where name = {quote(table)}").fetchone():
         raise EtudeError("rollup_name_conflict", 409) from ValueError(table)
@@ -1361,34 +1350,16 @@ def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, file: str, path:
         db.execute(f'create table "{table}" as select * from _arrived')
     else:
         _widen(db, f'"{table}"', arrived)
-        db.execute(
-            f'delete from "{table}" t using (select distinct run, match from _arrived) a'
-            " where t.run = a.run and t.match = a.match"
-        )
         db.execute(f'insert into "{table}" by name select * from _arrived')
-    db.execute(
-        "delete from kept.table_files f using (select distinct run, match from _arrived) a"
-        f' where f."table" = {quote(table)} and f.run = a.run and f.match = a.match'
-    )
-    db.execute(
-        f"insert into kept.table_files select distinct {quote(table)}, run, match, {quote(file)} from _arrived"
-    )
     db.execute("drop table _arrived")
 
 
-def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, path: Path) -> None:
-    """Add one block's partial totals of a rollup into its held totals, table `rollup.name`.
-
-    Partials are held per match (`kept.NAME`), so a match an earlier block
-    also holds has that block's partials taken off as the later's are added:
-    it counts once, from the latest block. Nothing earlier is summed again.
-    """
+def _rollup(
+    db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, block: str, path: Path
+) -> None:
+    """Add winning partial totals and retain them per match for possible replacement."""
     name = rollup.name
-    _stage_rows(db, run, path, players=True)
-    db.execute(
-        f'delete from _arrived using kept.table_files f where f."table" = {quote(name)} and f.run = _arrived.run'
-        f" and f.match = _arrived.match and f.file > {quote(file)}"
-    )
+    _stage_rows(db, run, block, path, players=True)
     arrived = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
     if arrived.get("opponents") == "VARCHAR":
         # Sealed comma-joined by etude 0.3.0 or earlier (`Rollup`): one element, unsplit.
@@ -1404,18 +1375,46 @@ def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, 
         db.execute(f'create table "{name}" as select * exclude (match) from _arrived where false')
     _widen(db, f'kept."{name}"', arrived)
     _widen(db, f'"{name}"', {c: kind for c, kind in arrived.items() if c != "match"})
+    _apply_rollup(db, rollup, sign=1)
+    db.execute(f'insert into kept."{name}" by name select * from _arrived')
+    db.execute("drop table _arrived")
+
+
+def _discard_results(db: duckdb.DuckDBPyConnection, run: str) -> None:
+    """Remove displaced rows, including tables the winning block never produced."""
+    for (table,) in db.execute(
+        "select distinct unnest(cast(b.held->'tables' as VARCHAR[])) from kept.blocks b"
+        f" semi join _taken a on b.run = {quote(run)} and b.block = a.prior_block"
+    ).fetchall():
+        db.execute(
+            f'delete from "{table}" t using _taken a where t.run = {quote(run)} and t.match = a.match'
+        )
+    for name, encoded in db.execute(
+        "select r.name, r.rollup from kept.rollups r join duckdb_tables() t"
+        " on t.schema_name = 'kept' and t.table_name = r.name"
+    ).fetchall():
+        db.execute(
+            f'create temp table _arrived as select p.* from kept."{name}" p'
+            f" semi join _taken a on p.run = {quote(run)} and p.match = a.match"
+        )
+        _apply_rollup(db, Rollup.model_validate_json(encoded), sign=-1)
+        db.execute(
+            f'delete from kept."{name}" p using _arrived a where p.run = a.run and p.match = a.match'
+        )
+        db.execute("drop table _arrived")
+
+
+def _apply_rollup(db: duckdb.DuckDBPyConnection, rollup: Rollup, *, sign: int) -> None:
+    """Apply `_arrived` partials to the touched groups of one summary."""
+    name = rollup.name
     keys = ["run", *rollup.by]
     totals = [ROLLUP_ROWS, *rollup.sums]
     matched = " and ".join(f't."{c}" is not distinct from d."{c}"' for c in keys)
     listed = ", ".join(f'"{c}"' for c in keys)
     db.execute(
         f"create or replace temp table _delta as select {listed},"
-        + ", ".join(f'sum("{c}") as "{c}"' for c in totals)
-        + f" from (select * exclude (match) from _arrived union all by name"
-        f" select {listed}, "
-        + ", ".join(f'-p."{c}" as "{c}"' for c in totals)
-        + f' from kept."{name}" p semi join (select distinct run, match from _arrived) a'
-        f" on p.run = a.run and p.match = a.match) group by {listed}"
+        + ", ".join(f'{sign} * sum("{c}") as "{c}"' for c in totals)
+        + f" from _arrived group by {listed}"
     )
     db.execute(
         f'update "{name}" t set '
@@ -1426,20 +1425,7 @@ def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, 
         f'insert into "{name}" by name select * from _delta d'
         f' where not exists (select 1 from "{name}" t where {matched})'
     )
-    db.execute(f'delete from "{name}" where {ROLLUP_ROWS} = 0')
-    db.execute(
-        f'delete from kept."{name}" p using (select distinct run, match from _arrived) a'
-        " where p.run = a.run and p.match = a.match"
-    )
-    db.execute(f'insert into kept."{name}" by name select * from _arrived')
-    db.execute(
-        "delete from kept.table_files f using (select distinct run, match from _arrived) a"
-        f' where f."table" = {quote(name)} and f.run = a.run and f.match = a.match'
-    )
-    db.execute(
-        f"insert into kept.table_files select distinct {quote(name)}, run, match, {quote(file)} from _arrived"
-    )
-    db.execute("drop table _arrived")
+    db.execute(f'delete from "{name}" t using _delta d where {matched} and t.{ROLLUP_ROWS} = 0')
     db.execute("drop table _delta")
 
 
@@ -1761,7 +1747,12 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
         scheduled += schedule
     # Players of matches not yet held, so every scheduled player has a name.
     players: dict[str, list[Player]] = {}
-    for (text,) in db.execute("select player_json from kept.players order by rowid").fetchall():
+    player_order = f"{_NEWEST_FIRST}, p.match, p.seat"
+    for (text,) in db.execute(
+        "select p.player_json from kept.players p join matches m using (run, match)"
+        f" qualify row_number() over (partition by p.player, p.name order by {player_order}) = 1"
+        f" order by {player_order}"
+    ).fetchall():
         player = _PLAYER.validate_json(text)
         players.setdefault(player.key, []).append(player)
     for each in scheduled:
@@ -1844,7 +1835,7 @@ def _seat_values(db: duckdb.DuckDBPyConnection, column: str) -> defaultdict[str,
     found: defaultdict[str, list[str]] = defaultdict(list)
     for identity, value in db.execute(
         f"select s.player, s.{column} from seats s join matches m using (run, match)"
-        f" where s.{column} is not null order by {_NEWEST_FIRST}"
+        f" where s.{column} is not null order by {_NEWEST_FIRST}, s.match, s.seat"
     ).fetchall():
         if value not in found[identity]:
             found[identity].append(value)

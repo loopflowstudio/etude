@@ -95,6 +95,7 @@ class EvalRun(Run):
         environment: Environment,
         matches: Sequence[Match],
         assigned: bool,
+        attempt_number: int | None = None,
         progress: _Report | None = None,
         outputs: str | None = None,
     ) -> None:
@@ -107,7 +108,9 @@ class EvalRun(Run):
         self.matches = tuple(matches)
         self.rollups = rollups
         self.id = secrets.token_hex(6)
-        self.writer = _writer(self.address, self.id, assigned=assigned)
+        self.writer = _writer(
+            self.address, self.id, assigned=assigned, attempt_number=attempt_number
+        )
         self._failed: set[str] = set()
         self.db: duckdb.DuckDBPyConnection = duckdb.connect()
         try:
@@ -382,13 +385,17 @@ _REPORT_SECONDS = 15.0
 _PACE_MATCHES = 50
 
 
-def _writer(address: str, writer: str, *, assigned: bool) -> RunWriter:
+def _writer(
+    address: str, writer: str, *, assigned: bool, attempt_number: int | None = None
+) -> RunWriter:
+    allocation = os.environ.get("ETUDE_ATTEMPT_NUMBER") if assigned else None
     return RunWriter(
         writer=writer,
         run=address,
         started_ms=_now_ms(),
         host=socket.gethostname(),
         attempt=os.environ.get("ETUDE_ATTEMPT") if assigned else None,
+        attempt_number=int(allocation) if allocation is not None else attempt_number,
         commit=os.environ.get("ETUDE_COMMIT") if assigned else None,
     )
 

@@ -73,9 +73,13 @@ def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
     raise ValueError("invalid server evidence key")
 
 
-def evaluation_prerequisite(member: str, name: str) -> bool:
-    """Portable records a superseded evaluation attempt can still supply."""
-    return name in ("environment.json", "tournament.json") or bool(member and name == "run.json")
+def evidence_prerequisite(name: str) -> bool:
+    """Portable records a superseded attempt may fill if still missing."""
+    return (
+        name in ("run.json", "environment.json", "tournament.json")
+        or _WRITER_RECORD.fullmatch(name) is not None
+        or name.startswith("checkpoints/")
+    )
 
 
 def loopback(origin: str) -> bool:

@@ -40,9 +40,9 @@ from etude.observations import (
     ServerSigner,
     evaluation_file,
     evaluation_object,
-    evaluation_prerequisite,
     evidence_file,
     evidence_member,
+    evidence_prerequisite,
     loopback,
     member_folder,
 )
@@ -293,7 +293,7 @@ class EvidencePublisher:
         blocked_outcome = False
         failure = None
         for key in keys:
-            if self.superseded and key != "run.json" and not self._historical(key):
+            if self.superseded and not self._historical(key):
                 continue
             if stopping is not None and stopping():
                 break
@@ -317,7 +317,7 @@ class EvidencePublisher:
         return FilesSent(pending, blocked_outcome, failure)
 
     def _historical(self, key: str) -> bool:
-        return immutable(key) or evaluation_prerequisite(*evidence_member(key))
+        return immutable(key) or evidence_prerequisite(evidence_member(key)[1])
 
 
 def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:

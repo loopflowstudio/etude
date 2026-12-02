@@ -275,6 +275,7 @@ def _open_evaluation(
             environment=environment,
             matches=matches,
             assigned=assigned,
+            attempt_number=allocation.attempt_number if server is not None and allocation else None,
             progress=progress,
             outputs=str(outputs)
             if outputs is not None

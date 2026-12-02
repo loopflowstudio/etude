@@ -322,12 +322,15 @@ class TrainingRun(Run):
         self._began = time.monotonic()
         # Its first durable row says where this attempt's rows supersede
         # earlier attempts' (`first_row`); one that logs nothing replaces nothing.
+        allocation = os.environ.get("ETUDE_ATTEMPT_NUMBER")
         self._writer_record = RunWriter(
             writer=self._writer_id,
             run=self.address,
             started_ms=started_ms,
             host=socket.gethostname(),
             attempt=os.environ.get("ETUDE_ATTEMPT"),
+            attempt_number=int(allocation) if allocation is not None else None,
+            first_row=True,
             pod=os.environ.get("RUNPOD_POD_ID"),
             commit=os.environ.get("ETUDE_COMMIT"),
             until=None if self._until_clock is None else f"{self._until_clock}={self._until_value}",
@@ -1030,7 +1033,7 @@ class TrainingRun(Run):
                     stream.flush()
                     if not self._writer_record.resumed_at:
                         self._writer_record = self._writer_record.model_copy(
-                            update={"resumed_at": dict(row.clocks), "first_row": True}
+                            update={"resumed_at": dict(row.clocks)}
                         )
                         self._save("metrics", self._writer_id, self._writer_record)
                     builder.add(row.wall_ms, row.clocks, row.values)

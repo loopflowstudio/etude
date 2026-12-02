@@ -636,8 +636,7 @@ def outcomes(records: Iterable[MatchRecord]) -> dict[Digest, MatchRecord]:
     """Each match's record that stands among `records`, by match key, in the order given.
 
     A done record replaces a failed one; of several done, the first stands, and
-    of failures, the latest retry decision stands. `etude.eval.query.statsdb` keeps the same
-    rule across the blocks of a run, in the order it reads them.
+    of failures, the latest retry decision stands.
     """
     found: dict[Digest, MatchRecord] = {}
     for record in records:

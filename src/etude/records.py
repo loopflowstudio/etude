@@ -341,8 +341,9 @@ class RunWriter(Record):
     run: str | None = None
     started_ms: int
     host: str
-    # The launcher's RunAttempt, when it started this process.
+    # The allocation that started this writer, even when another delivers its files.
     attempt: str | None = None
+    attempt_number: Count | None = Field(default=None, exclude_if=lambda number: number is None)
     pod: str | None = None
     commit: str | None = None
     until: str | None = None  # absolute launch target, retained across manual resumes

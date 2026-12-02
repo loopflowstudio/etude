@@ -1,7 +1,9 @@
 """Read runs back from their files, in a directory or a bucket, with no server.
 
 The files are the record, so this reader is the reference for what they mean.
-A run's rows are one set across the processes that wrote them. For one metric
+A run's rows are one set across the processes that wrote them, ordered by
+allocation and, within it, by writer start. Legacy writers precede numbered
+allocations in start order. For one metric
 against one clock: a row counts when it gives that clock; an earlier process's
 rows count strictly before a later attempt's first logged value on that clock.
 Historical writers with checkpoint-based resume coordinates keep their old
@@ -120,7 +122,7 @@ class RunData(Arrays):
     eval_folder: str | None = None
     # In ordinal order, one per ordinal: a later attempt continues its run's ordinals.
     checkpoints: tuple[CheckpointRecord, ...]
-    # Every process that wrote to this run, in start order.
+    # Every process that wrote to this run, in allocation and writer order.
     writers: tuple[RunWriter, ...]
     # Latest modification in this run's listed folders, when the source supplied dates.
     last_write: datetime | None = None
@@ -203,7 +205,7 @@ class RunData(Arrays):
 
     @cached_property
     def blocks(self) -> tuple[StoredBlock, ...]:
-        """The stored blocks of every process that wrote rows, in the order the processes started.
+        """The stored blocks of every process that wrote rows, in write order.
 
         Read from storage the first time it is used, keeping the metrics `read_all` was given.
         """
@@ -250,14 +252,14 @@ class RunData(Arrays):
         attempt leaves the previous position intact.
         """
         positions = {attempt.writer: dict(attempt.resumed_at) for attempt in self.writers}
-        starts = self.writer_starts
+        order = _writer_order(self.writers, self.writer_starts)
         for block in self.blocks:
             position = positions.setdefault(block.header.writer, {})
             for column in block.header.clocks:
                 if column.last is not None:
                     position[column.name] = column.last
         reached: dict[str, float] = {}
-        for writer in sorted(positions, key=lambda writer: starts[writer]):
+        for writer in sorted(positions, key=order.__getitem__):
             reached.update(positions[writer])
         return reached
 
@@ -626,13 +628,22 @@ def _writer_starts(
 ) -> dict[str, int]:
     """When each writer started: its attempt's `started_ms`, else its blocks' earliest wall time.
 
-    `blocks` gives each block's writer and first wall time. A block's place in
-    write order is its writer's start, then its sequence.
+    `blocks` gives each block's writer and first wall time.
     """
     unrecorded: dict[str, int] = {}
     for writer, wall_first in blocks:
         unrecorded[writer] = min(unrecorded.get(writer, wall_first), wall_first)
     return unrecorded | {attempt.writer: attempt.started_ms for attempt in writers}
+
+
+def _writer_order(
+    writers: Iterable[RunWriter], starts: dict[str, int]
+) -> dict[str, tuple[int, int, str]]:
+    """Sort legacy evidence before numbered attempts, including across a host clock change."""
+    allocations = {writer.writer: writer.attempt_number for writer in writers}
+    return {
+        writer: (allocations.get(writer) or 0, start, writer) for writer, start in starts.items()
+    }
 
 
 def _stretches(
@@ -651,7 +662,7 @@ def _stretches(
         blocks_by_writer.setdefault(attempt.writer, [])
     # Historical writers may have a cutoff even without any logged rows.
     starts = _writer_starts(writers, ((block.writer, block.wall_first) for block in placed))
-    ordered = sorted(blocks_by_writer, key=starts.__getitem__)
+    ordered = sorted(blocks_by_writer, key=_writer_order(writers, starts).__getitem__)
     # Work backwards so each writer sees the earliest cutoff of all later writers.
     cutoffs: dict[str, float | None] = {}
     cutoff: float | None = None
@@ -751,14 +762,15 @@ def _hours(
     checkpoint an attempt resumed from is unknown.
     """
     done: list[CheckpointRecord] = []
+    by_start = sorted(writers, key=lambda writer: writer.started_ms)
     for record in records:
         if record.wall_ms is None:
             done.append(record)
             continue
         at = dict(record.at)
-        began = [a for a in writers if a.started_ms <= record.wall_ms]
+        began = [a for a in by_start if a.started_ms <= record.wall_ms]
         if began and not continued:
-            at.setdefault(HOURS_SINCE_START, (record.wall_ms - writers[0].started_ms) / 3_600_000)
+            at.setdefault(HOURS_SINCE_START, (record.wall_ms - began[0].started_ms) / 3_600_000)
         if began and RUNNING_HOURS not in at:
             attempt = began[-1]
             if not attempt.resumed_at:
@@ -1019,7 +1031,8 @@ def _records(storage: Storage, keys: Collection[tuple[str, str]]) -> _Records:
                 folder_of.setdefault(attempt.writer, folder)
         except ValidationError:
             continue
-    ordered = tuple(sorted(writers.values(), key=lambda attempt: attempt.started_ms))
+    order = _writer_order(writers.values(), {w.writer: w.started_ms for w in writers.values()})
+    ordered = tuple(writers[name] for name in sorted(writers, key=order.__getitem__))
     return _Records(checkpoints=checkpoints, writers=ordered, folder_of=folder_of)
 
 
@@ -1194,5 +1207,6 @@ def _blocks(
                 for key in sorted(storage.keys(folder + "metrics/"))
             ]
     starts = _writer_starts(writers, ((b.header.writer, b.header.wall_first) for b in blocks))
-    blocks.sort(key=lambda block: (starts[block.header.writer], block.header.first))
+    order = _writer_order(writers, starts)
+    blocks.sort(key=lambda block: (order[block.header.writer], block.header.first))
     return tuple(blocks)

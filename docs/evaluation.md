@@ -116,6 +116,11 @@ and reports keep the original tournament and match identifiers. A group's
 any job omits it); the scheduler adds the machine's setup window on top of the
 hours.
 
+If two attempts seal the same match in one run, queries and reports prefer a
+successful play and break ties by the latest portable block name. The chosen
+play supplies its seats, scores, blobs and rollups. A table it omitted stays
+empty for that match.
+
 Tournaments in the same experiment and environment share matches. A queued or
 running worker records its own tournament. When another tournament covers the
 whole schedule, the controller can record it after submitting launches or
