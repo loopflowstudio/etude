@@ -11,7 +11,7 @@ from typing import Self
 
 from pydantic import Json
 
-from etude.observations import AttemptObservation
+from etude.push import AttemptObservation
 from etude.records import Continuation, Tally
 from etude.report import Report
 from etude.server.markup import table

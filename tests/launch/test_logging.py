@@ -56,7 +56,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.main import work
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.spec import RunRequest
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock, FakeService, bench, open_database

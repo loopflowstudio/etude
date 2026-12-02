@@ -14,23 +14,23 @@ from etude import publisher
 from etude.block_file import tail_key
 from etude.carriage import publication
 from etude.launch.schemas import Finished
-from etude.launch.worker.attempts import AttemptJournal, open_files, publish_attempt
-from etude.observations import (
+from etude.launch.worker.attempts import AttemptJournal, publish_attempt
+from etude.publisher import AttemptPublisher
+from etude.push import (
     AttemptContext,
     AttemptObservation,
     SealedBlock,
     ServerGrantTarget,
 )
-from etude.publisher import AttemptPublisher, FilePublisher
 from etude.records import RESULT, RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
 
 
 class _Receiver(ThreadingHTTPServer):
-    """A view that is restarting when the attempt ends: it refuses its first final observations."""
+    """Record the attempts and evidence accepted by the three push routes."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
-        self.refused = 0
+        self.unavailable_finishes = 0
         self.offline = False
         self.observations: list[AttemptObservation] = []
         self.evidence: list[str] = []
@@ -48,8 +48,10 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/api/attempts":
             observation = AttemptObservation.model_validate_json(body)
-            if self.server.offline or observation.phase == "done" and self.server.refused < 2:
-                self.server.refused += 1
+            closing_offline = observation.phase == "done" and self.server.unavailable_finishes > 0
+            if closing_offline:
+                self.server.unavailable_finishes -= 1
+            if self.server.offline or closing_offline:
                 self.send_response(503)
                 self.end_headers()
                 return
@@ -118,6 +120,7 @@ def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_p
         ).model_dump_json()
     )
     with _receiver() as receiver:
+        receiver.unavailable_finishes = 2
         ServerGrantTarget(
             origin=f"http://127.0.0.1:{receiver.server_port}",
             token="t",
@@ -150,8 +153,6 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
-        evidence = open_files(session, "a", address)
-        assert evidence is not None
 
         journal = session / "attempts" / "a"
         journal.mkdir(parents=True)
@@ -172,10 +173,8 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
         (root / "group").symlink_to(outside, target_is_directory=True)
         (root / "environment.json").symlink_to(outside / "member" / "run.json")
 
-        assert AttemptPublisher(evidence, AttemptJournal(journal).read)._publish(final=False) == (
-            False,
-            None,
-        )
+        with publish_attempt(session, "a", address, threading.Event(), None):
+            pass
         assert receiver.evidence == ["run.json", block]
 
 
@@ -200,7 +199,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
             origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
         )
         journal_read = AttemptJournal(journal).read
-        attempt = AttemptPublisher(FilePublisher(tmp_path / "track", lambda: target), journal_read)
+        attempt = AttemptPublisher(tmp_path / "track", lambda: target, journal_read)
 
         def observe() -> None:
             attempt._observe(journal_read())
@@ -229,16 +228,16 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         tick += 1
         observe()
         assert receiver.observations[-1] == armed
-        attempt.heartbeat = 0
+        tick += 60
         observe()
         heartbeat = receiver.observations[-1]
         assert heartbeat.producer_seq > armed.producer_seq
-        assert heartbeat.progress_idle_seconds == 61
+        assert heartbeat.progress_idle_seconds == 121
         (journal / "log").write_text("Still working\n")
         observe()
         console = receiver.observations[-1]
         assert console.console and console.console.body == "Still working"
-        assert console.progress_idle_seconds == 61
+        assert console.progress_idle_seconds == 121
 
         result.write_text(RunProgress(writers=(writer,), clocks={"steps": 1}).model_dump_json())
         observe()
@@ -312,8 +311,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
                 machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
-        evidence = FilePublisher(root, lambda: target)
-        attempt = AttemptPublisher(evidence, AttemptJournal(journal).read, courier=True)
+        attempt = AttemptPublisher(root, lambda: target, AttemptJournal(journal).read, courier=True)
         assert attempt._publish(final=False) == (False, None)
         assert receiver.evidence == ["run.json"]
         assert attempt._publish(final=True) == (False, None)
@@ -374,19 +372,14 @@ def test_a_refused_evaluation_block_keeps_the_successful_exit_visible(tmp_path: 
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
         receiver.replies[index] = [(409, "server_block_pack_mismatch")]
-        receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
-        evidence = FilePublisher(root, lambda: target)
-        # Nothing is left in flight, so the publisher keeps its ordinary cadence.
-        assert AttemptPublisher(evidence, AttemptJournal(session / "attempts" / "a").read)._publish(
-            final=False
-        ) == (False, None)
         target.place(session, "a")
         with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
             pass
         final = receiver.observations[-1]
         assert final.phase == "done" and final.console and "Scored" in final.console.body
         assert final.outcome == "succeeded"
+        assert receiver.posted.count(index) == 1 and index not in receiver.evidence
         assert "outcome.json" in receiver.evidence
 
 
@@ -404,10 +397,10 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
     with _receiver() as receiver:
         if bad == "refused":
             receiver.replies[folder + "/block.json"] = [(422, "server_block_objects_mismatch")]
-        receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            FilePublisher(root, lambda: target),
+            root,
+            lambda: target,
             AttemptJournal(session / "attempts" / "a").read,
         )
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
@@ -441,7 +434,6 @@ def test_superseded_attempt_stops_publishing(tmp_path: Path) -> None:
     session, root, target = _evaluation(tmp_path)
     with _receiver() as receiver:
         receiver.replies["run.json"] = [(409, "superseded_attempt")]
-        receiver.refused = 2
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         target.place(session, "a")
         with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
@@ -455,10 +447,10 @@ def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Pa
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
         receiver.replies[index] = [(409, "server_block_objects_undelivered"), (200, "")]
-        receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            FilePublisher(root, lambda: target),
+            root,
+            lambda: target,
             AttemptJournal(session / "attempts" / "a").read,
         )
         assert attempt._publish(final=False) == (True, None)

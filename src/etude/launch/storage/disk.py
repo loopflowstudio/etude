@@ -28,8 +28,8 @@ from etude.launch.storage.files import (
     write_bytes,
 )
 from etude.launch.usage import Transfer
-from etude.observations import ServerGrantTarget
 from etude.out import MEMBERSHIP, OutFiles
+from etude.push import ServerGrantTarget
 
 
 class DirectoryJournal:

@@ -22,7 +22,7 @@ SHARED = (
     "storage",
     "records",
     "checkpoints",
-    "observations",
+    "push",
     "publisher",
 )
 

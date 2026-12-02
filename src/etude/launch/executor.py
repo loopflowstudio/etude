@@ -33,7 +33,7 @@ from etude.launch.records import (
 from etude.launch.schemas import Observation, Packet, Work
 from etude.launch.startup import ProcessStart
 from etude.launch.storage.disk import DirectoryJournal
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
 

@@ -1,4 +1,4 @@
-"""Attempt-scoped authority and portable run evidence shared by publisher and receiver."""
+"""Etude Server push protocol: attempt grants, evidence keys and request bodies."""
 
 from __future__ import annotations
 

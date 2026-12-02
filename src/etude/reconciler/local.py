@@ -33,8 +33,8 @@ from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import TrainingRunSummary, load_job_function
 from etude.launch import client
-from etude.observations import ServerSigner, configured_origin, print_server
 from etude.publisher import publish_local
+from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
     format_known_run,
     read_training_jobs,

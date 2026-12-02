@@ -16,7 +16,7 @@ from psycopg import OperationalError
 
 from etude.cache import ContentMismatch
 from etude.errors import EtudeError, LauncherError, explain
-from etude.observations import (
+from etude.push import (
     MAX_BLOCK_REQUEST_BYTES,
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,

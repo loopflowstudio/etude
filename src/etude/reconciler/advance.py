@@ -37,7 +37,7 @@ from etude.launch.listing import show_quote
 from etude.launch.records import Standing
 from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
-from etude.observations import ServerSigner, print_server
+from etude.push import ServerSigner, print_server
 from etude.reconciler.declarations import (
     asked,
     format_known_run,

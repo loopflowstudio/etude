@@ -54,7 +54,7 @@ from etude.launch.ssh import (
 )
 from etude.launch.storage.files import write
 from etude.launch.usage import Usage
-from etude.observations import ServerOrigin, configured_origin
+from etude.push import ServerOrigin, configured_origin
 from etude.records import RunRecord
 from etude.spec import Job, Record, RunRequest, expand_runs
 

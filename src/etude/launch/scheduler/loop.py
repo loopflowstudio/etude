@@ -122,7 +122,7 @@ from etude.launch.storage.download import StoredContentMismatch
 from etude.launch.storage.s3 import longest_grant
 from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
-from etude.observations import (
+from etude.push import (
     AttemptContext,
     ServerGrantTarget,
     ServerSigner,

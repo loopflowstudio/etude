@@ -56,7 +56,7 @@ from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write_bytes
 from etude.launch.storage.s3 import Bucket
 from etude.launch.worker import remote as remote_worker
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
 from tests.launch.counting import job_text

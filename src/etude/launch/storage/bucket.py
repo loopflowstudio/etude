@@ -47,8 +47,8 @@ from etude.launch.storage.files import select_output
 from etude.launch.storage.s3 import Bucket, Grant, Version
 from etude.launch.storage.transport import attribute
 from etude.launch.usage import Transfer
-from etude.observations import ServerGrantTarget
 from etude.out import MEMBERSHIP, OutFiles, recovery
+from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
 # How long a link lasts where no rental bounds it: a session on a machine you

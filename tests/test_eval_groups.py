@@ -38,8 +38,8 @@ from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, ho
 from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
-from etude.observations import ServerSigner
 from etude.page import build as build_page
+from etude.push import ServerSigner
 from etude.reconciler.advance import Pass, advance
 from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission

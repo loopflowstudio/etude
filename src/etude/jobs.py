@@ -90,8 +90,8 @@ from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_typ
 from etude.experiment_file import git_checkout
 from etude.identity import SAFE_NAME, run_address, stored_owner
 from etude.launch.records import Standing, Status
-from etude.observations import ServerSigner
 from etude.out import MEMBERSHIP, OutFile, OutFiles, OutMember
+from etude.push import ServerSigner
 from etude.records import ArtifactRef, Continuation, Record, RunRecord
 from etude.run import RunListing, as_storage, declare, destinations, under
 from etude.spec import (

@@ -464,7 +464,7 @@ one run, have the job `raise SystemExit(75)` once at an update (guard it with a
 marker file in the lab): exit 75 is a planned stop and retries on the local pool.
 To check a replayed or conflicting push, read the attempt's grant from
 `home/sessions/*/.server/<attempt>.json` without printing its `token`, read the
-stored `observation` from `attempts`, and POST it to `/api/observations` with
+stored `observation` from `attempts`, and POST it to `/api/attempts` with
 `Authorization: Bearer TOKEN`. An identical replay returns 200, and a changed body
 or an older `producer_seq` returns 409. Reports render in JavaScript, so read them
 in the browser, not with curl. Stop the server by its lab port:

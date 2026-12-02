@@ -21,7 +21,7 @@ from etude.launch.remote_controller import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.records import RunRecord
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts, query_plan

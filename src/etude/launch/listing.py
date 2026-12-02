@@ -17,7 +17,7 @@ from etude.launch.records import (
 from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import line
-from etude.observations import print_server
+from etude.push import print_server
 from etude.records import RunRecord
 
 

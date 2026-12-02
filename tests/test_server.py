@@ -58,10 +58,11 @@ from etude.launch.ssh import AddRequest, StartRequest
 from etude.launch.ssh_boot import handle_add
 from etude.launch.storage.s3 import Grant, PostForm
 from etude.launch.storage.transport import HTTPReply
-from etude.launch.worker.attempts import _attempt, open_files, publish_attempt
+from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.observations import (
+from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
+from etude.push import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptContext,
@@ -73,7 +74,6 @@ from etude.observations import (
     ServerGrantTarget,
     run_file,
 )
-from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
 from etude.records import (
     ArtifactRef,
     Clock,
@@ -2851,10 +2851,10 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
             root.mkdir(parents=True)
             record = RunRecord(id=run, experiment="lab", kind="training")
             (root / "run.json").write_text(record.model_dump_json())
-            sender = open_files(session, attempt, run)
-            assert sender is not None
-            assert sender.publish(("run.json",)).failure is None
-            assert "Waiting for an attempt observation" in _get(origin + "/runs/" + attempt)
+            with publish_attempt(session, attempt, run, threading.Event(), None):
+                pass
+            assert "setting up" in _get(origin + "/runs/" + attempt)
+            assert "run.json" in _get(origin + "/runs/" + attempt + "?tab=files")
 
 
 def test_group_results_and_edited_report_survive_restart(

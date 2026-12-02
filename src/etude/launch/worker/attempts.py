@@ -63,8 +63,8 @@ from etude.launch.schemas import Finished, Packet, Work, read_progress
 from etude.launch.storage.files import append_usage, digest, write
 from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
-from etude.observations import ConsoleObservation, ServerGrantTarget
-from etude.publisher import AttemptPublisher, AttemptState, FilePublisher
+from etude.publisher import AttemptPublisher, AttemptState
+from etude.push import ConsoleObservation, ServerGrantTarget
 from etude.records import (
     RESULT,
     Cause,
@@ -704,7 +704,14 @@ class AttemptJournal:
         )
 
 
-def open_files(session: Path, attempt: str, run: str) -> FilePublisher | None:
+def start_publisher(
+    session: Path,
+    attempt: str,
+    run: str,
+    *,
+    courier: bool = False,
+    halt: threading.Event | None = None,
+) -> AttemptPublisher | None:
     private = session / ".server" / (attempt + ".json")
     try:
         target = ServerGrantTarget.model_validate_json(private.read_bytes())
@@ -719,23 +726,10 @@ def open_files(session: Path, attempt: str, run: str) -> FilePublisher | None:
     except (OSError, RuntimeError) as error:
         print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
         return None
-    return FilePublisher(track / run, lambda: target)
-
-
-def start_publisher(
-    session: Path,
-    attempt: str,
-    run: str,
-    *,
-    courier: bool = False,
-    halt: threading.Event | None = None,
-) -> AttemptPublisher | None:
-    files = open_files(session, attempt, run)
-    if files is None:
-        return None
     journal = AttemptJournal(session / "attempts" / attempt)
     publisher = AttemptPublisher(
-        files,
+        track / run,
+        lambda: target,
         journal.read,
         courier=courier,
         # The run marker follows work preparation and the worker accepting the attempt.

@@ -500,7 +500,7 @@ def server_run(
         raise ValueError("set ETUDE_SERVER_SECRET before starting the server")
     from contextlib import closing
 
-    from etude.observations import configured_origin
+    from etude.push import configured_origin
 
     origin = configured_origin()
     try:
@@ -748,7 +748,7 @@ def continue_run(
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
-    from etude.observations import configured_origin
+    from etude.push import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
     from etude.storage import DirectoryStorage

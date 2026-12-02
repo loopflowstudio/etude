@@ -18,7 +18,7 @@ from etude.launch.records import BootstrapLinks
 from etude.launch.schemas import Packet
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 
 
 class ProcessStart:

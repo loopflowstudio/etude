@@ -16,7 +16,7 @@ from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet, Work
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.reconciler.declarations import read_training_jobs
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until

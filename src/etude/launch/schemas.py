@@ -19,7 +19,7 @@ from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
-from etude.observations import ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.records import Cause, Outcome, RunProgress, RunUid, RunWriter, Tally, read_result
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 

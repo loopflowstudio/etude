@@ -31,8 +31,9 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 
 ## Push protocol
 
-All three routes require a bearer grant. Local file roots require a loopback
-grant origin and listener.
+`etude.push` defines the grants, evidence keys and request bodies shared by the
+publisher and server. All three routes require a bearer grant. Local file roots
+require a loopback grant origin and listener.
 
 | Route | Body |
 | --- | --- |

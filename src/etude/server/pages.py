@@ -12,8 +12,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
-from etude.observations import AttemptObservation, run_path
 from etude.page import read_asset, render_overview, render_run
+from etude.push import AttemptObservation, run_path
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow
 from etude.server.reports import ReportSummary
