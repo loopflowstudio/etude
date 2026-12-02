@@ -236,16 +236,14 @@ def _schema(db: sqlite3.Connection) -> tuple[dict[str, frozenset[tuple[object, .
     return columns, indexes
 
 
-_ADDITIVE = re.compile(
-    r"^(CREATE TABLE|CREATE INDEX|ALTER TABLE \w+ ADD COLUMN|UPDATE)\b", re.IGNORECASE
-)
+_ADDITIVE = re.compile(r"^(CREATE TABLE|CREATE INDEX|ALTER TABLE \w+ ADD COLUMN)\b", re.IGNORECASE)
 
 
 def additive(migration: Migration, before: Sequence[Migration]) -> bool:
     """Whether a file holding `before` stays readable by their etude once this is applied.
 
     Existing schema and values survive. New columns can be left out by older
-    writers, even when a migration populates them on existing rows.
+    writers.
     """
     if migration.breaks is not None:
         return False
@@ -262,42 +260,8 @@ def additive(migration: Migration, before: Sequence[Migration]) -> bool:
             for statement in _statements(predecessor):
                 db.execute(statement)
         old_columns, old_indexes = _schema(db)
-        existing = {
-            (table, column[0]) for table, columns in old_columns.items() for column in columns
-        }
-
-        def backfill(
-            action: int,
-            table: str | None,
-            column: str | None,
-            schema: str | None,
-            trigger: str | None,
-        ) -> int:
-            if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
-                return sqlite3.SQLITE_OK
-            if (
-                action == sqlite3.SQLITE_UPDATE
-                and schema == "main"
-                and trigger is None
-                and (table, column) in added
-            ):
-                return sqlite3.SQLITE_OK
-            return sqlite3.SQLITE_DENY
-
         for statement in _statements(migration):
-            if not _code(statement).upper().startswith("UPDATE "):
-                db.execute(statement)
-                continue
-            expanded, _ = _schema(db)
-            added = {(table, column[0]) for table, items in expanded.items() for column in items}
-            added -= existing
-            db.set_authorizer(backfill)
-            try:
-                db.execute(statement)
-            except sqlite3.DatabaseError:
-                return False
-            finally:
-                db.set_authorizer(None)
+            db.execute(statement)
         new_columns, new_indexes = _schema(db)
         for table, columns in old_columns.items():
             if not columns <= new_columns.get(table, frozenset()):

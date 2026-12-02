@@ -245,7 +245,7 @@ def test_additive_upgrade_preserves_open_writer_and_backup(
         assert backup.execute("SELECT count(*) FROM migrations").fetchone()[0] == len(known)
 
 
-def test_upgrade_gives_existing_runs_distinct_identities(
+def test_upgrade_leaves_historical_runs_readable_without_identifying_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = migrations()
@@ -268,7 +268,8 @@ def test_upgrade_gives_existing_runs_distinct_identities(
     store = open_home(tmp_path)
     try:
         one, two = (store.run(name) for name in ("a", "b"))
-        assert one.uid and two.uid and one.uid != two.uid
+        assert one.uid is None and two.uid is None
+        uid = store.identify_run("a")
         assert one.launch.spec == two.launch.spec == spec
         with closing(sqlite3.connect(path)) as writer, writer:
             # An older controller may still insert a row without knowing about the UID.
@@ -278,7 +279,7 @@ def test_upgrade_gives_existing_runs_distinct_identities(
             )
         assert store.run("legacy").uid is None
         assert upgrade(tmp_path).applied == ()
-        assert store.run("a").uid == one.uid
+        assert store.run("a").uid == uid and store.run("b").uid is None
     finally:
         store.close()
 
@@ -362,7 +363,7 @@ def test_previous_release_worker_journal_decodes() -> None:
         ("UPDATE runs SET queued=0;", False),
         (
             "ALTER TABLE runs ADD COLUMN note TEXT; UPDATE runs SET note=lower(hex(randomblob(16)));",
-            True,
+            False,
         ),
         ("ALTER TABLE runs ADD COLUMN note TEXT; UPDATE runs SET note='new',queued=0;", False),
     ],
