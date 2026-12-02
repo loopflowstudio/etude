@@ -55,7 +55,7 @@ class Allocation(Record):
 
 class Bill(Record):
     usd: Decimal
-    through: datetime  # end of the contiguous interval covered by provider charges
+    through: datetime  # Billed coverage ends here. A final bill returns through=now.
 
 
 class MachineRequest(Record):

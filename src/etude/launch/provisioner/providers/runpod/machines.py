@@ -26,6 +26,8 @@ from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
 from etude.launch.storage.s3 import Bucket
 
+_LEDGER_LAG = timedelta(hours=6)
+
 
 class RunPodMachines:
     safeguards = Safeguards(machine_timer=True)
@@ -167,6 +169,11 @@ class RunPodMachines:
         if session.provider_id is None or session.claimed_at is None:
             return None
         rows = self._api.bills(session.provider_id, session.claimed_at, now)
+        if session.ended_at is not None:
+            # The worker can end hours before the pod stops accruing charges.
+            last_hour_end = rows[-1].hour + timedelta(hours=1) if rows else session.ended_at
+            if now >= max(session.ended_at, last_hour_end) + _LEDGER_LAG:
+                return Bill(usd=sum((row.usd for row in rows), Decimal(0)), through=now)
         if not rows:
             return None
         # Image pulls can span a clock boundary before RunPod charges for the pod.

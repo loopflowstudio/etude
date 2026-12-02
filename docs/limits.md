@@ -77,10 +77,11 @@ failure recovery requires.
   scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
-  `etude server run`), at most once an hour; without a loop, costs stay
-  estimated (`~`). On RunPod, a deleted rental's bill closes six hours after
-  deletion—hourly billing rows RunPod publishes later are not fetched for that
-  rental.
+  `etude server run`), at most once an hour per process. An estimated (`~`)
+  RunPod bill for a deleted rental closes on a sweep at least six hours after
+  the later of the recorded session end and the end of the last published
+  billing hour. Settlement stops billing polls for that rental, so rows
+  published after settlement are omitted.
 - `etude launch` targeting an on-demand renews its five-minute reservation
   before each source archive upload. If one upload outlasts the lease, the
   launch fails before renting, even for a label with no spending limit.

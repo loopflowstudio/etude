@@ -391,9 +391,8 @@ default allows startup through the rental deadline. The machine timer runs
 independently once armed. RunPod cannot run that timer while an image is pulling;
 EC2 and Lambda arm theirs on the host, before the image is pulled.
 
-The charged hourly price replaces the quote after creation. Machine acquisition and rental records
-hold billed dollars and the end of their last contiguous billed clock hour,
-bounded by the rental's end (`min(deleted_at or now, deadline)`).
+The charged hourly price replaces the quote after creation. Rental records
+hold billed dollars and the end of the time covered by provider charges.
 Spend combines those bills with an estimate for uncovered time. `~` marks a
 figure containing an estimate. `machines` shows the billed and estimated
 parts, and warns if a bill exceeds the rental cap. Run shares split each
@@ -405,15 +404,16 @@ evidence without changing admission decisions. Billing stays outside
 `Scheduler.tick()`: `Scheduler.bill()` sweeps unsettled rentals at most once an
 hour per process and is called only by `server.loop` and `Scheduler.wait`, so
 one-shot commands (`status`, `cancel`, `terminate`, `smoke`) make zero billing
-calls. RunPod billing reads the `Session` (`provider_id`, `claimed_at`,
-`ended_at`) from SQLite rather than `receipt.json` in storage. For live RunPod
-rentals, contiguous hours count from the first charged hour (covering `:56–:59`
-starts and multi-hour image pulls) and stop at any interior gap. Once a deleted
-RunPod rental is six hours past `ended_at`, its bill closes with whatever rows
-RunPod has published, settling `rentals(billed_usd, billed_through)` without
-`~` and stopping further billing calls. A provider request times out after
-fifteen seconds and leaves estimates intact; non-provider, non-storage errors
-during billing are recorded as diagnostics rather than silently ignored.
+calls. RunPod billing uses the `Session` fields `provider_id`, `claimed_at`,
+and `ended_at` from SQLite. Contiguous hours count from the first charged hour
+(covering `:56–:59` starts and multi-hour image pulls) and stop at the first
+missing hour. An unsettled, deleted rental's bill closes on a sweep at least
+six hours after the later of `ended_at` and the end of the last published
+billing hour. If there are no rows, the clock starts at `ended_at`. Closing
+sums all published rows and stores `billed_through = now`, which settles the
+estimate and stops billing polls for that rental. A provider request times out
+after fifteen seconds and leaves estimates intact. Unexpected billing errors
+are recorded as diagnostics.
 Storage charges are excluded.
 
 ## The run promise

@@ -509,10 +509,12 @@ and unlabelled runs fall outside the total.
 `run`, `status`, `machines` and `limits` show positive costs below one cent.
 A live run's estimate can fall when the scheduler learns that its attempt
 finished earlier. Idle cleanup after the last active attempt appears in
-`etude machines` as part of the rental's cost. On RunPod, live rentals count
-billed hours from the first charged hour, and a deleted rental's bill closes
-six hours after deletion from whatever hourly rows RunPod has published—settling
-its cost in `etude machines --all` and `etude limits` without `~`.
+`etude machines` as part of the rental's cost. RunPod bills count contiguous
+hours from the first charged hour. For a deleted rental with an estimate left,
+Etude closes the bill on a sweep at least six hours after the later of the
+recorded session end and the end of the last published billing hour. That sweep
+totals all published hours and clears `~` from `etude machines --all` and
+`etude limits`.
 
 The scheduler reserves dollars before source preparation. Admitted runs take
 over the reservation. An abandoned preparation expires after five minutes.

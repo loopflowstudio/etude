@@ -9,16 +9,17 @@ $ uv run etude machines --all
 l4-41840a01c3b1  l4  deleted, NVIDIA L4 with at least 6 vCPUs, 48 GB, rented, ended 2026-12-02 09:04 UTC, $0.1400 billed
 ```
 
-Deleted RunPod rentals now close and settle instead of staying estimated (`~`)
-and re-polling the RunPod billing API on every scheduler pass.
+Etude now settles estimated RunPod bills for deleted rentals and reduces
+background provider requests.
 
-- **RunPod bills close six hours after deletion.** Live RunPod rentals count
-  contiguous billed hours from the first charged hour (covering `:56–:59`
-  starts and multi-hour image pulls). Six hours after deletion, Etude closes
-  the rental's bill from whatever hourly rows RunPod has published, settling
-  `etude machines --all` and `etude limits` without `~` and stopping further
-  billing requests. RunPod billing reads session metadata from SQLite instead
-  of fetching `receipt.json` from storage.
+- **RunPod bills settle after a six-hour grace period.** RunPod bills count
+  contiguous hours from the first charged hour, including starts near the
+  hour and multi-hour image pulls. For a deleted rental whose bill is still
+  estimated, the grace period starts at the later of the recorded session
+  end and the end of the last published billing hour. A sweep after the grace
+  period totals all published hours, clears `~` from `etude machines --all` and
+  `etude limits`, and stops polling that rental. RunPod billing uses session
+  metadata from SQLite and makes zero storage reads.
 - **Billing runs only in loops, at most hourly.** Provider billing moved out of
   `Scheduler.tick()` into an hourly sweep in `etude server run` and
   `etude wait`. One-shot commands (`status`, `cancel`, `terminate`, `smoke`)
