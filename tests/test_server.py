@@ -33,6 +33,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import boto3  # type: ignore[import-untyped]
+import duckdb
 import psycopg
 import pytest
 from moto import mock_aws
@@ -1325,6 +1326,133 @@ def report() -> Report:
             ) in zip(revised, original, strict=True)
         )
         assert "Revised loss" in _get(origin)
+
+
+def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipe = tmp_path / "lab.py"
+    recipe.write_text("""from etude.report import Curve, Matches, Report, Score, Series
+
+def report() -> Report:
+    return Report(
+        score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
+        evals=(Curve(title="Future ladder", matches=Matches(tournament="future")),
+               Curve(title="Score vs heuristic")),
+        ml=(Series(title="Total loss", keys=("loss",)),),
+        labels={"small": "Small model", "large": "Large model"},
+    )
+""")
+    root = tmp_path.resolve() / "runs"
+    secret = secrets.token_bytes()
+    matches: list[tuple[Match, int]] = []
+    heuristic = pair(tmp_path)[1].model_copy(update={"name": "heuristic"})
+    with _live_server(postgres, recipe, secret) as origin:
+
+        def token(address: str, uid: str, folder: Path | None = None) -> str:
+            return ServerGrant(
+                origin=origin, run=address, run_uid=uid, attempt="a", attempt_number=1,
+                exp=int(time.time()) + 60, storage_root=folder.as_uri() if folder else None,
+            ).sign(secret)  # fmt: skip
+
+        def cards(html: str) -> dict[str, list[dict[str, object]]]:
+            return {
+                card.split('"', 1)[0]: json.loads(card.split('<script type="application/json">', 1)[1].split('</script>', 1)[0])
+                for card in html.split('data-experiment="')[1:]
+                if '<div class="card-charts">' in card.split('</article>', 1)[0]
+            }  # fmt: skip
+
+        for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
+            address = f"{experiment}/{job}@0"
+            with open_run(
+                experiment=experiment, run=f"{job}@0", job=job, seed=0, clocks=["steps"],
+                directory=root,
+            ) as run:  # fmt: skip
+                for step in (1, 2):
+                    run.log({"loss": 3 - step}, steps=step)
+                    if experiment == "lab":
+                        weights = run.out / f"weights-{step}"
+                        weights.write_text(f"{job}-{step}")
+                        mark = run.checkpoint(weights, steps=step)
+                        assert mark is not None
+                        matches.append(
+                            (
+                                Match(players=(checkpoint_player(mark), heuristic)),
+                                int(job == "large" or step == 2),
+                            )
+                        )
+            folder = root / address
+            grant = token(address, _run_uid(folder))
+            for path in sorted(folder.rglob("*")):
+                key = path.relative_to(folder).as_posix()
+                if path.is_file() and run_file(key):
+                    assert _post(origin, grant, key, path.read_bytes()) == 200
+
+        report_url = origin + "/experiments/lab/report"
+        _get(report_url)
+        home = origin + "/"
+        initial = cards(_get(home))
+        assert [p["title"] for p in initial["lab"]] == ["Total loss"] * 2
+        assert [p["title"] for p in initial["training"]] == ["loss"]
+
+        env = Environment(name="duel", files="0" * 64)
+        address = "lab/eval@0"
+        with _open_evaluation(env, experiment="lab", run=address, directory=root,
+                              matches=[match for match, _ in matches], assigned=False) as evaluation:  # fmt: skip
+            for match, won in matches:
+                evaluation.store(match, Result(tables={"plays": [{"seat": 0, "won": won}]}))
+        folder = root / address
+        grant = token(address, _run_uid(folder), folder)
+        for key in ("run.json", "environment.json"):
+            assert _post(origin, grant, key, (folder / key).read_bytes()) == 200
+        for index in folder.glob("blocks/*/block.json"):
+            block = Block.model_validate_json(index.read_bytes())
+            objects = {
+                file_key(block.name, name): index.with_name(name).read_bytes()
+                for name in block.files
+            }
+            assert _post_block(
+                origin, grant, file_key(block.name, index.name), index.read_bytes(), objects
+            ) == (200, "")
+
+        def version(html: str) -> str:
+            return html.split('data-version="', 1)[1].split('"', 1)[0]
+
+        poll = home + "?observe=1"
+        before = version(_get(poll))
+        assert cards(_get(home)) == initial
+        _get(report_url)
+
+        def unexpected_read(*args: object, **kwargs: object) -> None:
+            raise AssertionError("Experiment cards must read only their Postgres projection")
+
+        with monkeypatch.context() as reading:
+            reading.setattr(duckdb, "connect", unexpected_read)
+            reading.setattr(postgres_store, "read_artifact", unexpected_read)
+            html = _get(home)
+            updated = cards(html)
+            log = tmp_path / "sql.log"
+            offset = log.stat().st_size
+            observation = _get(poll)
+            sql = log.read_bytes()[offset:].decode()
+        assert version(observation) == version(html) != before
+        assert "Last push" in observation and "application/json" not in observation
+        assert sql.count(": SELECT") == 4 and "SELECT experiment,built_at,NULL FROM reports" in sql
+        assert all(blob not in sql for blob in ("card_chart", "html", "run_charts", "run_files"))
+        assert "NULL AS headline" in sql
+        assert updated["training"] == initial["training"]
+        assert sorted(updated["lab"], key=lambda panel: str(panel["curves"])) == [
+            {
+                "title": "Score vs heuristic",
+                "clock": "steps",
+                "range": [0, 1],
+                "reference": 0.5,
+                "curves": {
+                    "Score vs heuristic": {"owner": label, "x": [1, 2], "mean": values, "last": 1}
+                },
+            }
+            for label, values in (("Large model · 1 run", [1, 1]), ("Small model · 1 run", [0, 1]))
+        ]
 
 
 def test_server_serves_health_while_startup_reconciles(

@@ -643,8 +643,9 @@ and print `server:` links.
   no exit reads **no end recorded**.
 - **Continuations, pace and reports.** Run Overview shows mean pace, **Ends
   about** ETA and a parent link when an `etude continue` run has one
-  matching parent. Reports draw baselines from `Report(include=...)` and
-  rebuild on the next visit when
+  matching parent. Experiment cards show the primary evaluation curve after
+  its report builds and fall back to the primary training curve. Reports draw
+  baselines from `Report(include=...)` and rebuild on the next visit when
   inputs change, retaining the last successful report on error. Startup
   reconciles charts in the background. **Refresh report** redraws the
   experiment's charts after a panel edit.

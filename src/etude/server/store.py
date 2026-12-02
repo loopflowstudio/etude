@@ -68,6 +68,7 @@ from etude.server.projection import (
 )
 from etude.server.reports import (
     ReportBuilds,
+    ReportCard,
     ReportSummary,
     declaration_commit,
     render_report,
@@ -1035,10 +1036,11 @@ class ServerStore:
         report = render_report(page, file, commit)
         with self.pool.connection() as db:
             db.execute(
-                """INSERT INTO reports(experiment,html,built_at,declaration,headline,runs_label,dependencies,evidence)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                """INSERT INTO reports(experiment,html,built_at,declaration,headline,card_chart,runs_label,dependencies,evidence)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
-                   declaration=excluded.declaration,headline=excluded.headline,runs_label=excluded.runs_label,
+                   declaration=excluded.declaration,headline=excluded.headline,card_chart=excluded.card_chart,
+                   runs_label=excluded.runs_label,
                    dependencies=excluded.dependencies,evidence=excluded.evidence
                    WHERE reports.built_at<=excluded.built_at""",
                 (
@@ -1047,6 +1049,7 @@ class ServerStore:
                     started,
                     report.declaration,
                     report.headline,
+                    report.card_chart,
                     report.runs_label,
                     list(evidence.experiments),
                     Jsonb(evidence.revisions),
@@ -1071,20 +1074,30 @@ class Snapshot:
         )
         return tuple(row[0] for row in rows)
 
-    def rows(self, experiment: str | None) -> list[RunRow]:
-        # Cards need downsampled headlines; the experiment table only needs their latest values.
-        # Definitions are shared across a report, but only like clocks can share a chart.
-        panel = "headline,NULL AS latest" if experiment is None else "NULL AS headline,latest"
+    def rows(self, experiment: str | None, *, observe: bool = False) -> list[RunRow]:
+        # Only the full cards render downsampled headlines. The experiment table needs the latest values.
+        headline = "headline" if experiment is None and not observe else "NULL AS headline"
+        latest = "latest" if experiment is not None else "NULL AS latest"
         where = "" if experiment is None else "WHERE experiment=%s"
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
                 f"""SELECT uid,address,experiment,first_push_at,job,state,last_push_at AS received,
                        last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
-                       panel_order AS "order",panel_definition || ':' || run_clock AS definition,{panel}
+                       published_rev AS revision,panel_order AS "order",
+                       panel_definition || ':' || run_clock AS definition,{headline},{latest}
                     FROM runs {where} ORDER BY experiment,address,first_push_at,uid""",
                 () if experiment is None else (experiment,),
             )
             return [RunRow.model_validate(row) for row in rows]
+
+    def report_cards(self, *, observe: bool) -> dict[str, ReportCard]:
+        chart = "NULL" if observe else "card_chart"
+        return {
+            name: ReportCard(at, data)
+            for name, at, data in self.db.execute(
+                f"SELECT experiment,built_at,{chart} FROM reports"
+            )
+        }
 
     def report_index(self) -> dict[str, ReportSummary]:
         return {

@@ -106,6 +106,7 @@ def upgrade() -> None:
             built_at timestamptz NOT NULL,
             declaration text NOT NULL,
             headline text,
+            card_chart text,
             runs_label text NOT NULL,
             dependencies text[] NOT NULL,
             evidence jsonb NOT NULL

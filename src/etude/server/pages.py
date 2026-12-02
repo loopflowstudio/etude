@@ -94,25 +94,46 @@ class Pages:
             )
         return _document(address, heading + _attempt_panel(chart, tab))
 
-    def experiments(self) -> str:
-        rows = self.snapshot.rows(None)
+    def experiments(self, *, observe: bool) -> str:
+        rows = self.snapshot.rows(None, observe=observe)
+        reports = self.snapshot.report_cards(observe=observe)
         now = self.snapshot.now
-        if not rows:
-            return _live_status("<p>Waiting for runs on the server.</p>")
         opened: list[str] = []
         completed: list[str] = []
+        selections = []
         for name, members in groupby(rows, lambda r: r.experiment):
             runs = list(members)
             panel = _headline_panel(runs)
+            selections.append((name, panel))
             totals = Counter(r.display_state(now) for r in runs)
             dots = [_run_dot(run, now) for run in runs]
-            panels = [r.headline for r in runs if r.headline and (r.definition, r.order) == panel]
+            chart = None
+            if not observe:
+                report = reports.get(name)
+                chart = report.chart if report else None
+                if chart is None:
+                    panels = [
+                        r.headline for r in runs if r.headline and (r.definition, r.order) == panel
+                    ]
+                    if panels:
+                        chart = "[" + ",".join(panels) + "]"
             age = _age(max(r.received for r in runs), now)
             cards = opened if name in self.open_experiments else completed
-            cards.append(_card(name, panels, dots, totals, "Last push " + age))
-        return _live_status(
-            _experiment_cards("Open", opened) + _experiment_cards("Completed", completed)
+            cards.append(_card(name, chart, dots, totals, "Last push " + age))
+        inputs = json.dumps(
+            (
+                [(r.uid, r.revision) for r in rows],
+                selections,
+                self.open_experiments,
+                sorted((name, report.built.isoformat()) for name, report in reports.items()),
+            )
         )
+        body = (
+            _experiment_cards("Open", opened) + _experiment_cards("Completed", completed)
+            if rows
+            else "<p>Waiting for runs on the server.</p>"
+        )
+        return _live_status(body, version=sha256(inputs.encode()).hexdigest()[:12])
 
     def reports(self, files: Mapping[str, Path]) -> str:
         return _reports(
@@ -213,7 +234,7 @@ class Pages:
         section = "/"
         breadcrumbs = ""
         if route == "/":
-            title, status = "Experiments", self.experiments()
+            title, status = "Experiments", self.experiments(observe=observe)
         elif route == "/reports":
             title, status = "Reports", self.reports(files)
             section = route
@@ -385,8 +406,9 @@ def _list_page(title: str, status: str, rail: str, section: str, breadcrumbs: st
     return _shell(_document(title, body), rail, breadcrumbs)
 
 
-def _live_status(body: str) -> str:
-    return f'<div id="experiment-status" data-refresh="{_REFRESH * 1000}">{body}</div>'
+def _live_status(body: str, *, version: str | None = None) -> str:
+    token = f' data-version="{version}"' if version else ""
+    return f'<div id="experiment-status" data-refresh="{_REFRESH * 1000}"{token}>{body}</div>'
 
 
 def _run_dot(run: RunRow, now: datetime) -> str:
@@ -400,14 +422,15 @@ def _run_dot(run: RunRow, now: datetime) -> str:
     )
 
 
-def _card(name: str, panels: list[str], dots: list[str], counts: Counter[str], footer: str) -> str:
+def _card(name: str, data: str | None, dots: list[str], counts: Counter[str], footer: str) -> str:
     totals = " · ".join(f"{count} {escape(state)}" for state, count in sorted(counts.items()))
     chart = ""
-    if panels:
-        data = ",".join(panels).replace("<", "\\u003c")
-        chart = f'<div class="card-charts"><script type="application/json">[{data}]</script></div>'
+    if data is not None:
+        data = data.replace("<", "\\u003c")
+        chart = f'<div class="card-charts"><script type="application/json">{data}</script></div>'
     return (
-        f'<article class="card experiment-card"><h3><a href="/experiments/{quote(name)}">{escape(name)}</a></h3>'
+        f'<article class="card experiment-card" data-experiment="{escape(name)}">'
+        f'<h3><a href="/experiments/{quote(name)}">{escape(name)}</a></h3>'
         f'{chart}<div class="run-dots">{"".join(dots)}</div>'
         f"<p>{totals}</p><footer>{footer}</footer></article>"
     )

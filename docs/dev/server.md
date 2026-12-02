@@ -65,7 +65,7 @@ through the shared cache. These paths make zero bucket listing requests.
 | `run_files` | Validated run files and sealed training metrics |
 | `run_objects` | Evaluation object locators and fingerprints |
 | `run_charts` | Projected training series |
-| `reports` | Cached HTML and input revisions |
+| `reports` | Cached HTML, evaluation card chart and input revisions |
 
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, and `schema.py` applies Alembic revisions from
@@ -74,6 +74,8 @@ receiving run after ingest and reconciles charts at startup. A custom report
 loads the trusted Python declarations under `--experiments` on the server.
 Report builds release the Postgres snapshot before fetching registered tables
 or opening DuckDB. A failed rebuild retains the last successful report.
+Experiment cards read the cached chart from Postgres. Polls read its build
+timestamp with the run summaries and load the chart when that version changes.
 
 ## Deferred
 

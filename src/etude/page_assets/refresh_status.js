@@ -80,14 +80,22 @@
         replace(document.getElementById("experiment-rail"), nav);
       }
       const current = document.getElementById(id);
-      if (version) {
+      if (version && next.dataset.version !== version) {
+        location.reload();
+        navigating = true;
+        return;
+      }
+      if (version && !charts) {
         current.textContent = next.textContent;
-        if (next.dataset.version !== version) {
-          location.reload();
-          navigating = true;
-          return;
-        }
       } else if (!railOnly) {
+        if (version) {
+          // A matching card observation carries fresh run status. Keep its mounted charts.
+          const cards = new Map([...next.querySelectorAll(".experiment-card")].map(card => [card.dataset.experiment, card]));
+          for (const card of current.querySelectorAll(".experiment-card")) {
+            const chart = card.querySelector(".card-charts");
+            if (chart) cards.get(card.dataset.experiment)?.querySelector("h3").after(chart);
+          }
+        }
         const curves = next.querySelector(".run-curves");
         const keep = mounted && curves && curves.dataset.generation === mounted.dataset.generation;
         if (keep) curves.replaceWith(mounted);
@@ -96,7 +104,7 @@
         const scroll = oldOutput?.scrollTop;
         replace(current, next);
         if (experimentTabs) rememberSelection();
-        if (charts && !keep) draw();
+        if (charts && !version && !keep) draw();
         const tail = next.querySelector("#retained-output");
         if (tail) tail.scrollTop = follow ? tail.scrollHeight : scroll;
       }

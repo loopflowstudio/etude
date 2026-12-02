@@ -585,7 +585,7 @@ function drawExperimentCurves(root) {
       plot.setAttribute("aria-label", latest.join(", "));
       figure.append(caption, plot);
       host.appendChild(figure);
-      line(plot, lines, {compact: true, height: detail ? 156 : 116, xLabel: panel.clock, log: panel.log});
+      line(plot, lines, {compact: true, height: detail ? 156 : 116, xLabel: panel.clock, log: panel.log, range: panel.range, ref: panel.reference});
     }
   }
 }

@@ -52,6 +52,7 @@ class _RunStatus(RunLink):
     progress: AttemptProgress | None
     run_clock: str | None
     latest: str | None
+    revision: int
 
     def display_state(self, now: datetime) -> str:
         if self.state in ("running", "setting_up") and now - self.received >= _SILENT:
@@ -87,7 +88,6 @@ class RunRow(_RunStatus):
 
 
 class RunDetail(_RunStatus):
-    revision: int
     evidence_revision: int
     error: str | None
     payload: str | None

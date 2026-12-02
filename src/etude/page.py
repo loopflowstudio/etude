@@ -355,18 +355,33 @@ class Page(Record):
         clocks = [c.name for c in self.training.clocks]
         return self.report.clock if self.report.clock in clocks else clocks[0]
 
+    def _evaluation_panels(self, curve: int) -> tuple[CardPanel, ...]:
+        if not self.scores:
+            return ()
+        panel = self.report.evals[curve]
+        assert isinstance(panel, Curve)
+        resolved = self.panel_selections[curve]
+        selection = (
+            next(_selection_choices(self.selections), None)
+            if resolved.control
+            else resolved.selection
+        )
+        if selection is None:
+            return ()
+        return _evaluation_panels(self, panel, self._curve_score(curve), selection)
+
     def headline(self) -> str | None:
         """Latest evaluated value per job or external line, else a training metric per run."""
         curve = self._primary_curve()
-        if self.scores and curve is not None:
-            score = self._curve_score(curve)
-            resolved = self.panel_selections[curve]
-            selection = resolved.selection
-            if resolved.control:
-                selection = next(_selection_choices(self.selections), None)
-            if selection is not None and (values := _latest_evaluated(self, score, selection)):
-                measure = self.scores[score]
-                return f"{measure.table}.{measure.value} {_value_range(values)}"
+        if curve is not None and (panels := self._evaluation_panels(curve)):
+            values = [
+                trace.last
+                for panel in panels
+                for trace in panel.curves.values()
+                if trace.last is not None
+            ]
+            measure = self.scores[self._curve_score(curve)]
+            return f"{measure.table}.{measure.value} {_value_range(values)}"
 
         if self.training.clocks:
             clock = self._report_clock()
@@ -401,12 +416,15 @@ def _mark_key(player: Placement | Point) -> _MarkKey:
 @dataclass(frozen=True)
 class _Evaluated:
     value: float
+    x: float | None
     whole: bool = False
     config: str | None = None
 
 
-def _latest_evaluated(page: Page, score: int, selection: int) -> list[float]:
-    """Apply the default curve selection, aligning seed checkpoints before taking the latest."""
+def _evaluation_panels(
+    page: Page, panel: Curve, score: int, selection: int
+) -> tuple[CardPanel, ...]:
+    """Draw the default selection, aligning all seeds at each checkpoint."""
     external = [p for p in page.players if p.placed and p.run is None]
     clocks = dict.fromkeys(k for p in external for k in p.at)
     clock = next(
@@ -414,36 +432,79 @@ def _latest_evaluated(page: Page, score: int, selection: int) -> list[float]:
         page.report.clock if page.report.clock in clocks else next(iter(clocks), None),
     )
     values = _scored_marks(page, score, selection, clock)
+    if not values:
+        return ()
     lines: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
     for player in external:
-        if clock and clock in player.at:
+        if clock is not None and clock in player.at:
             lines[player.line or ""][player.at[clock]] = _mark_key(player)
 
     runs: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
+    saved: dict[_MarkKey, float] = {}
     for mark in page.training.checkpoints:
-        runs[mark.run][mark.align] = (mark.run, mark.ordinal)
+        saved_key = (mark.run, mark.ordinal)
+        runs[mark.run][mark.align] = saved_key
+        if clock is None:
+            saved[saved_key] = float(mark.ordinal)
+        elif clock in mark.at:
+            saved[saved_key] = mark.at[clock]
 
     # One external line has one member. A job needs every seed at a position,
     # except where its seating explicitly chose one seed for the whole job.
-    groups = [[runs[name] for name in job.runs] for job in page.training.jobs]
-    groups.extend([marks] for marks in lines.values())
-    latest = []
-    for members in groups:
+    labels = page.report.labels
+    groups: list[tuple[str, list[dict[float, _MarkKey]]]] = []
+    for job in page.training.jobs:
+        label = labels.get(job.name)
+        if label is None and job.launch in labels:
+            label = labels[job.launch] + job.name[len(job.launch) :]
+        if label is not None and job.label.startswith(job.name):
+            label += job.label[len(job.name) :]
+        groups.append((job.label if label is None else label, [runs[name] for name in job.runs]))
+    for line, marks in sorted(lines.items(), key=lambda item: (not item[0], item[0])):
+        name = line or "checkpoints with no job"
+        groups.append((labels.get(name, name), [marks]))
+
+    measure = page.scores[score]
+    panels = []
+    for label, members in groups:
         by_position: dict[float, list[_Evaluated]] = defaultdict(list)
         for marks in members:
             for position, key in marks.items():
-                if key in values:
-                    by_position[position].append(values[key])
-        for position in sorted(by_position, reverse=True):
-            seeds = by_position[position]
-            whole = [v.value for v in seeds if v.whole]
+                if (scored := values.get(key)) is not None:
+                    by_position[position].append(
+                        replace(scored, x=saved.get(key)) if scored.x is None else scored
+                    )
+        points: list[tuple[float, float | None]] = []
+        for seeds in by_position.values():
+            whole = [v for v in seeds if v.whole]
+            xs = [v.x for v in whole or seeds if v.x is not None]
+            if not xs:
+                continue
+            value = None
             if whole:
-                latest.append(fmean(whole))
-                break
-            if len(seeds) == len(members) and len({v.config for v in seeds}) == 1:
-                latest.append(fmean(v.value for v in seeds))
-                break
-    return latest
+                value = fmean(v.value for v in whole)
+            elif len(seeds) == len(members) and len({v.config for v in seeds}) == 1:
+                value = fmean(v.value for v in seeds)
+            points.append((fmean(xs), value))
+        points.sort(key=lambda point: point[0])
+        if (last := next((y for _, y in reversed(points) if y is not None), None)) is None:
+            continue
+        # Keep the final scored checkpoint even when later checkpoints await other seeds.
+        while points[-1][1] is None:
+            points.pop()
+        if len(points) > BUCKETS:
+            points = [points[i * (len(points) - 1) // (BUCKETS - 1)] for i in range(BUCKETS)]
+        trace = Trace(owner=label, x=[x for x, _ in points], mean=[y for _, y in points], last=last)
+        panels.append(
+            CardPanel(
+                title=panel.title,
+                clock=clock or "checkpoint",
+                range=measure.range,
+                reference=measure.reference,
+                curves={panel.title: trace},
+            )
+        )
+    return tuple(panels)
 
 
 def _scored_marks(
@@ -459,7 +520,9 @@ def _scored_marks(
                 and not p.split
                 and p.value is not None
             ):
-                values[_mark_key(p)] = _Evaluated(p.value, whole=p.whole)
+                values[_mark_key(p)] = _Evaluated(
+                    p.value, p.at.get(clock) if clock else None, whole=p.whole
+                )
         return values
 
     cells = [
@@ -505,7 +568,11 @@ def _scored_marks(
             else len(subjects)
         )
         if same_position == 1:
-            values[key] = _Evaluated(by_subject[first].value, config=player.config)
+            values[key] = _Evaluated(
+                by_subject[first].value,
+                player.at.get(clock) if clock else None,
+                config=player.config,
+            )
     return values
 
 
@@ -1112,15 +1179,22 @@ def read_report(file: Path, accepted: ReportDeclaration | None) -> ReportDeclara
     return ReportDeclaration(report=loaded.report, sources=loaded.sources)
 
 
-class Headline(Record):
-    """One run's card curves and latest metrics, ranked across runs on the report clock."""
+class CardPanel(Record):
+    """Curves that can share an axis on an experiment card."""
 
-    order: int
     title: str
     clock: str
     unit: str = ""
     log: bool = False
+    range: tuple[float, float] | None = None
+    reference: float | None = None
     curves: dict[str, Trace]
+
+
+class Headline(CardPanel):
+    """One run's card curves and latest metrics, ranked across runs on the report clock."""
+
+    order: int
 
     def latest(self) -> list[str]:
         """Latest value of each drawable metric, labelled for the run table."""

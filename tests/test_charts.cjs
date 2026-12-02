@@ -97,6 +97,24 @@ test("experiment card captions name the metric once and keep its clock, units an
   }
 });
 
+test("an evaluation card plots the jobs together against the score reference and range", () => {
+  const {browser, document, plots} = chartBrowser();
+  const host = document.createElement("div"), data = document.createElement("script");
+  const title = "Score vs heuristic";
+  data.textContent = JSON.stringify([["Small model", [0, 0.75]], ["Large model", [0.25, 1]]].map(([owner, mean]) => ({
+    title, clock: "steps", range: [0, 1], reference: 0.5,
+    curves: {[title]: {owner, x: [1, 2], mean, last: mean[1]}},
+  })));
+  host.classList = {contains: () => false};
+  host.querySelector = () => data;
+  browser.drawExperimentCurves({querySelectorAll: () => [host]});
+  assert.equal(plots.length, 1);
+  const [{options, values}] = plots;
+  assert.deepEqual(Array.from(options.series.slice(1), series => series.label), ["Small model", "Large model", "reference"]);
+  assert.deepEqual(Array.from(options.scales.y.range()), [0, 1]);
+  assert.deepEqual(Array.from(values, series => Array.from(series)), [[1, 2], [0, 0.75], [0.25, 1], [0.5, 0.5]]);
+});
+
 test("single-series headers show the logged endpoint and grouped seeds keep their mean", () => {
   const data = page([], [], {
     jobs: [{name: "a", label: "Solo", runs: ["a"]}, {name: "b", label: "Pair", runs: ["b1", "b2"]}],
@@ -850,4 +868,42 @@ test("a visible run updates dates in place and reloads only when its content cha
   await tick();
   assert.equal(navigations, 1);
   assert.equal(tick, undefined); // A slow navigation must finish before another check.
+});
+
+test("a card observation updates status, keeping its chart until the report changes", async () => {
+  const chart = {};
+  const card = {dataset: {experiment: "lab"}, querySelector: () => chart};
+  const updated = {dataset: {experiment: "lab"}, querySelector: () => ({after: plot => { updated.chart = plot; }})};
+  const status = cards => ({
+    id: "experiment-status", dataset: {version: "old", refresh: "5000"},
+    querySelectorAll: () => cards, querySelector: () => null,
+    contains: () => false, replaceWith: next => { visible = next; }, scrollTo() {},
+  });
+  const initial = status([card]), next = status([updated]);
+  let visible = initial, tick, redraws = 0, reloads = 0;
+  const error = {};
+  const document = {
+    querySelector: () => visible,
+    getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
+    createElement: () => ({content: {firstElementChild: next}}),
+  };
+  const browser = vm.createContext({
+    document, URLSearchParams, window: {addEventListener() {}},
+    location: {pathname: "/", search: "", reload: () => reloads++},
+    drawExperimentCurves: () => redraws++,
+    fetch: async path => { assert.equal(path, "/?observe=1"); return {ok: true, text: async () => ""}; },
+    setTimeout: callback => { tick = callback; },
+  });
+  vm.runInContext(fs.readFileSync("src/etude/page_assets/refresh_status.js", "utf8"), browser);
+
+  await tick();
+  assert.equal(visible, next);
+  assert.equal(updated.chart, chart);
+  assert.equal(redraws, 1);
+  assert.equal(reloads, 0);
+  assert.equal(error.textContent, "");
+
+  next.dataset.version = "report-built";
+  await tick();
+  assert.equal(reloads, 1);
 });

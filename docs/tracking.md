@@ -260,7 +260,8 @@ attempts stop publishing.
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
-| `/status` | The experiment list used to refresh `/` |
+| `/?observe=1` | Current card status and the version of the charts shown on `/` |
+| `/status` | The experiment list with its charts |
 | `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
@@ -279,10 +280,11 @@ Machine inventory and spending live on the controller (`etude machines` and
 `etude limits`); the server shows each attempt's assigned machine and reported
 hardware without reading `launcher.sqlite`.
 
-**Experiments.** Each card at `/` shows the first drawable ML series in report
-order (or each run's first drawable ungrouped metric when no authored series
-has data), with hover readouts and run-state dots showing push and progress
-ages. Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
+**Experiments.** Each card at `/` shows the primary evaluation curve once its
+report builds. Until then it shows the first drawable ML series in report order,
+or each run's first drawable ungrouped metric when no authored series has data.
+Cards include hover readouts and run-state dots showing push and progress ages.
+Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
 **Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
 copy the URL to share that selection. Click a command to copy it for your
 terminal.

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from etude.page import Page, read_asset, render
+from etude.report import Curve
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,13 @@ class ReportSummary:
 @dataclass(frozen=True)
 class ServedReport(ReportSummary):
     html: str
+    card_chart: str | None
+
+
+@dataclass(frozen=True)
+class ReportCard:
+    built: datetime
+    chart: str | None
 
 
 class ReportBuilds:
@@ -109,8 +117,16 @@ def render_report(page: Page, file: Path | None, commit: str | None) -> ServedRe
             if file and commit and declaration_commit(file) == commit
             else "Working tree"
         )
+    card_chart = None
+    for i, panel in enumerate(page.report.evals):
+        if isinstance(panel, Curve) and (panels := page._evaluation_panels(i)):
+            card_chart = (
+                "[" + ",".join(p.model_dump_json(exclude_defaults=True) for p in panels) + "]"
+            )
+            break
     return ServedReport(
         html=html,
+        card_chart=card_chart,
         built=datetime.now(UTC),
         declaration=declaration,
         headline=page.headline(),
