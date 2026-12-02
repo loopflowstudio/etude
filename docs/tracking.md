@@ -252,10 +252,9 @@ resumes, even after moving to another bucket. Runs with the same address from
 different checkouts or records directories are separate runs on the server:
 the experiment lists each under its address with its first publication time
 and machine, and each link opens its own run. A run whose link has received no
-evidence yet says so. Retries are ordered by the controller's attempt number,
-not by which one reached the server first, so a late message from an older
-attempt adds its sealed evidence without taking over the console, progress or
-outcome.
+evidence yet says so. The controller's attempt number orders launched retries
+even when pushes arrive out of order. Once a replacement pushes, earlier
+attempts stop publishing.
 
 | Path | What you see |
 | --- | --- |
@@ -319,25 +318,13 @@ installed with it (`--experiments PATH`), not your local copy: an edit to
 tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
-**Liveness, delivery and outages.** Visible pages poll every 5 seconds,
-updating timestamps in place and reloading only when run details or chart
-inputs change. The run page waits for the first push. Its live status follows
-the greatest accepted attempt number.
+**Liveness and outages.** Visible pages poll every 5 seconds, updating
+timestamps in place and reloading when run details or chart inputs change.
+The run page waits for the first push. The latest accepted attempt owns the
+live stream, and the server rejects pushes from superseded attempts. A
+successful exit reads **finished**. A failed or stopped outcome from the
+same attempt can refine the process exit.
 
-- **Finished and evidence delivery.** A successful exit reads **finished**.
-  A failed or stopped outcome from the same attempt refines an exit-0 finish.
-  If the outcome file arrives before the closing observation, the run page and
-  experiment report show **Evidence delivery unconfirmed** beside the results
-  received so far. When a closing observation reports delivery in progress,
-  the run page shows **Evidence delivery pending**. After 10 minutes without
-  a push, it reads **Evidence delivery unconfirmed**. A refused metric
-  block or evaluation seal takes precedence and shows **Evidence incomplete**.
-  The notice clears once every attempt that reached the server has confirmed
-  its evidence selection, whatever its outcome, and all known gaps are filled.
-  A replacement's confirmation covers only its own files: an earlier attempt
-  that stopped without confirming keeps **Evidence delivery unconfirmed**
-  on the finished run until that attempt's receipt arrives. A compacted metric block can fill a gap by
-  covering the missing sequences.
 - **Stalled and silent runs.** Once a training writer registers or evaluation
   reports its initial match tally, a running attempt reads **stalled** after 10
   minutes with unchanged clocks or tally while heartbeats keep arriving
@@ -349,23 +336,21 @@ the greatest accepted attempt number.
   weights and `out/` stay in canonical storage. Evaluation `*.parquet` tables
   and `blobs.zip` stay in the run's bucket (or local run directory on a
   loopback server) without a 32 MiB cap and are registered by exact key, byte
-  length and SHA256. Metric blocks above 32 MiB are also registered by exact
-  key. The server verifies their length and SHA256 before adding them to the
-  charts. It reads 1 byte of each evaluation object directly from storage
+  length and SHA256. Training metric blocks are pushed inline. The server
+  reads 1 byte of each evaluation object directly from storage
   before committing the seal. If storage cannot be read, the run notes
   the error until the current attempt publishes a block whose objects pass
   the storage probe or a newer attempt starts. A run without a shared bucket
   pushing to an HTTPS server publishes curves, console and state and notes
-  that its evaluation tables remain on its machine. Large metric blocks
-  without shared storage remain available in the offline report.
+  that its evaluation tables remain on its machine.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for
   up to 5 seconds within its remaining delivery allowance. If a machine exits
   before a push succeeds, the bucket remains the portable scientific record and
   can be read with `etude report`. Projection errors keep the last complete
-  chart visible beside the error; a training push after editing or repairing
-  `report()` renders that run and queues siblings for background refresh.
+  chart visible beside the error. Use **Refresh report** to redraw the
+  experiment's charts after editing or repairing `report()`.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.

@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 
-from etude.block_file import NAME, parse
+from etude.block_file import NAME
 from etude.cache import Content
 from etude.carriage import within
 from etude.errors import EtudeError, LauncherError
@@ -63,7 +63,7 @@ def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
     """Split a group-relative key. The receiver checks membership against the root declaration."""
     root_file = evaluation_object if object_key else evidence_file
     member_file = evaluation_object if object_key else evaluation_file
-    if root_file(key) or object_key and NAME.fullmatch(key):
+    if root_file(key):
         return "", key
     parts = key.split("/")
     for count in (1, 2):
@@ -71,28 +71,6 @@ def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
         if member_folder(folder) and member_file(name):
             return folder, name
     raise ValueError("invalid server evidence key")
-
-
-def required_evidence(key: str) -> bool:
-    """Whether this key is a result seal whose absence makes the run incomplete."""
-    if block := parse(key):
-        return block.first <= block.last
-    if key.endswith("/block.json"):
-        try:
-            _, name = evidence_member(key)
-        except ValueError:
-            return False
-        return bool(_EVAL_INDEX.fullmatch(name))
-    return False
-
-
-def evidence_prerequisite(name: str) -> bool:
-    """Portable records a superseded attempt may fill if still missing."""
-    return (
-        name in ("run.json", "environment.json", "tournament.json")
-        or _WRITER_RECORD.fullmatch(name) is not None
-        or name.startswith("checkpoints/")
-    )
 
 
 def loopback(origin: str) -> bool:
@@ -259,7 +237,7 @@ class ConsoleObservation(Record):
 
 
 class ObjectObservation(Content):
-    """A sealed training block or an evaluation object at the signed storage root."""
+    """An evaluation object at the signed storage root."""
 
     key: str
     size_bytes: int = Field(ge=1, le=2**63 - 1)
@@ -277,24 +255,6 @@ class BlockObservation(Record):
     requires_tournament: bool = False
 
 
-class EvidenceGap(Record):
-    key: str
-    refused: bool = False
-
-    @model_validator(mode="after")
-    def _check_key(self) -> Self:
-        if not required_evidence(self.key):
-            raise ValueError("only a result seal can be missing evidence")
-        return self
-
-
-class EvidenceDelivery(Record):
-    """The publisher's closing selection and the seals still missing from it."""
-
-    selected: bool
-    missing: tuple[EvidenceGap, ...] = ()
-
-
 class AttemptObservation(Record):
     producer_seq: int = Field(ge=1, le=2**63 - 1)
     phase: Literal["setting_up", "running", "done"]
@@ -308,15 +268,12 @@ class AttemptObservation(Record):
     context: AttemptContext
     console: ConsoleObservation | None
     progress_idle_seconds: float | None = Field(default=None, ge=0, le=2**31 - 1)
-    delivery: EvidenceDelivery | None = None
 
     @model_validator(mode="after")
     def _check_phase(self) -> Self:
         done = self.phase == "done"
         if (self.finished_at is not None) != done or (self.outcome is not None) != done:
             raise ValueError("a finished attempt needs both its time and its outcome")
-        if self.delivery is not None and not done:
-            raise ValueError("only an ended attempt can confirm delivery")
         if self.phase == "running" and self.started_at is None:
             raise ValueError("a running attempt needs its claim time")
         if self.console and self.console.complete and not done:

@@ -620,9 +620,8 @@ and print `server:` links.
   keys, byte lengths and SHA256 digests.
   Each sealed block commits only after the server confirms its objects are
   readable in storage; reports fetch each table by exact key with SHA256
-  verification and local caching (zero bucket `LIST` calls). A block can
-  arrive after its attempt has been superseded. A current attempt can move a
-  block's locator by re-sending it from a verified copy in its new bucket.
+  verification and local caching (zero bucket `LIST` calls). A replay keeps
+  the block's original locators.
   Supply read-only S3/R2 credentials on the server host to serve bucket-backed evaluation
   reports.
 - **Evaluation SQL.** The `run` columns join by UID, or by the full address
@@ -631,20 +630,11 @@ and print `server:` links.
   ties. The same block supplies scores, seats, blobs and rollups. The local
   `statsdb` cache rebuilds from storage the first time it opens.
 - **Bucket delivery and liveness.** The greatest accepted allocation number
-  owns live status and mutable files. Older attempts can still send sealed
-  evidence and fill its missing prerequisites after a retry begins.
-  Training curves follow the original writer's allocation across host clock
-  changes and delivery by another attempt. A bucket courier publishes live
-  curves, run metadata, attempt state and console during uploads. Evaluation
-  blocks, metric blocks above 32 MiB and outcomes follow bucket delivery.
-  The server receives large metric blocks by exact key with length and SHA256
-  verification. A successful exit reads **finished**, alongside **Evidence
-  incomplete** if a required seal was refused. A finish without a closing
-  observation shows **Evidence delivery unconfirmed**. The notice clears once
-  every attempt the server saw confirms its own selection and every known gap
-  has been filled by the original seal or a covering metric block. Pending delivery
-  becomes unconfirmed after 10 silent minutes. A failed or stopped outcome
-  refines an exit-0 finish from the same attempt.
+  owns the live stream. The server rejects pushes from superseded attempts.
+  A bucket courier publishes live curves, run metadata, attempt state and
+  console during uploads. Evaluation blocks and outcomes follow bucket
+  delivery. A successful exit reads **finished**. A failed or stopped outcome
+  can refine the process exit for the same attempt.
   Once tracking or evaluation reports progress, 10 minutes with unchanged clocks
   or tally while heartbeats continue reads **stalled**; 10 silent minutes with
   no exit reads **no end recorded**.
@@ -653,8 +643,8 @@ and print `server:` links.
   matching parent. Reports draw baselines from `Report(include=...)` and
   rebuild on the next visit when
   inputs change, retaining the last successful report on error. Startup
-  reconciles charts in the background, and a training push after a panel edit
-  or repair refreshes siblings in the background.
+  reconciles charts in the background. **Refresh report** redraws the
+  experiment's charts after a panel edit.
 
 ### Upgrade
 

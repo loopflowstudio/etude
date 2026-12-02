@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from html import escape
 from math import isfinite
-from typing import Literal, Self
+from typing import Self
 
 from pydantic import Json
 
@@ -19,7 +19,6 @@ from etude.spec import Record, Until, number
 from etude.train.read import RunData
 
 _SILENT = timedelta(minutes=10)
-type DeliveryState = Literal["pending", "unconfirmed", "incomplete"]
 
 
 class RunPace(Record):
@@ -30,11 +29,6 @@ class RunPace(Record):
 class RunLink(Record):
     uid: str
     address: str
-
-
-class RunDelivery(RunLink):
-    state: str
-    delivery: DeliveryState
 
 
 class AttemptProgress(Record):
@@ -108,18 +102,7 @@ class RunDetail(_RunStatus):
     kind: str | None
     files: tuple[str, ...]
     storage_root: str | None
-    delivery: DeliveryState | None
     block_error: str | None
-
-
-def delivery_message(delivery: DeliveryState | None, *, idle: timedelta | None = None) -> str:
-    if delivery == "incomplete":
-        return "Evidence incomplete"
-    if delivery == "pending" and idle is not None and idle < _SILENT:
-        return "Evidence delivery pending"
-    if delivery in ("pending", "unconfirmed"):
-        return "Evidence delivery unconfirmed"
-    return ""
 
 
 def _format_position(clocks: dict[str, float], preferred: str | None, target: Until | None) -> str:

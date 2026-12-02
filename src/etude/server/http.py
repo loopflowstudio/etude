@@ -13,7 +13,6 @@ from types import FrameType
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
-from pydantic import TypeAdapter
 
 from etude.cache import ContentMismatch
 from etude.errors import EtudeError, LauncherError, explain
@@ -23,7 +22,6 @@ from etude.observations import (
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
     BlockObservation,
-    ObjectObservation,
     ServerGrant,
     evidence_member,
 )
@@ -39,7 +37,6 @@ from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
-_BLOCK = TypeAdapter(BlockObservation | ObjectObservation)
 
 
 class EtudeServer(ThreadingHTTPServer):
@@ -207,7 +204,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 if len(data) != size:
                     raise EtudeError("incomplete_observation", 422)
                 if is_block:
-                    self.server.store.accept_block(grant, _BLOCK.validate_json(data))
+                    self.server.store.accept_block(
+                        grant, BlockObservation.model_validate_json(data)
+                    )
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)

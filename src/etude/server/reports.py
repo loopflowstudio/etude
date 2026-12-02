@@ -7,12 +7,9 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from html import escape
 from pathlib import Path
 
-from etude.observations import run_path
 from etude.page import Page, read_asset, render
-from etude.server.projection import RunDelivery, delivery_message
 
 
 @dataclass(frozen=True)
@@ -98,20 +95,13 @@ def stale_report(html: str) -> str:
     return html.replace("<body>", f'<body><p role="status">{notice}</p>', 1)
 
 
-def render_report(
-    page: Page, file: Path | None, commit: str | None, *, delivery: tuple[RunDelivery, ...]
-) -> ServedReport:
+def render_report(page: Page, file: Path | None, commit: str | None) -> ServedReport:
     control = (
         '<button id="refresh-report">Refresh report</button> '
         '<span id="refresh-status" role="status"></span>'
         f"<script>{read_asset('refresh_report.js')}</script>"
     )
-    notices = "".join(
-        f'<li><a href="{run_path(run.uid)}">{escape(run.address)}</a> · '
-        f"{escape(run.state.replace('_', ' '))} · {delivery_message(run.delivery)}</li>"
-        for run in delivery
-    )
-    html = render(page, heading=control + (f'<ul role="status">{notices}</ul>' if notices else ""))
+    html = render(page, heading=control)
     declaration = "Default"
     if page.origin:
         declaration = (

@@ -141,21 +141,10 @@ rows, evidence, projections and `/runs/UID` links; the address is display,
 declaration checks and storage layout, and two UIDs may share it. The grant
 also signs the attempt's allocation number (`RunAttempt.number`, or the local
 parent's durable count under the run-directory claim). Under the run row lock
-the greatest accepted number owns console, liveness, mutable files and outcome.
-A lower number may add immutable sealed evidence and fill what that evidence
-needs when it is missing: the run's or a declared member's declaration,
-environment and tournament records, its own writer record and unseen
-checkpoint descriptors. Clock definitions merge by name across every
-declaration of a UID, whichever allocation or copy sent it, so retained rows
-keep their axes; a known clock redeclared with a different kind is a
-conflict. The current declaration owns every other field. Training readers order
-writers by the allocation number recorded on each `RunWriter`. Legacy writers
-come first in start order. Curves stay consistent across host clocks and
-delivery orders. The checkpoint descriptor records the allocation that saved
-it. At a reused ordinal, selection uses the greatest producer allocation,
-with wall time ordering older records without a number. Historical eval seats
-can resolve any retained descriptor by checkpoint key and digest. Coverage
-and report rows use the same winning seal for each match.
+the greatest accepted number owns the live stream. A push from a lower
+number returns 409 and ends that publisher. Postgres retains the accepted
+declaration bytes and the sealed results it received before the replacement.
+Coverage and report rows use the same winning seal for each match.
 File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers
@@ -177,39 +166,19 @@ queue, placement and spend. Later phases add users, provenance and spaces.
     Postgres derives `last_progress_at` on its own clock and uses it with the last
     push to distinguish `stalled` from `no end recorded`. A replacement attempt
     starts with no progress timestamp. A successful exit reads `finished`.
-    The publisher's closing observation carries its evidence selection and
-    any retryable or refused seals. Postgres retains that delivery fact on
-    the signed attempt and resolves it against admitted seals, including a
-    metric block that covers the same writer and sequences. The run page,
-    poll and report use the same projection. A successful run's evidence is
-    complete when every attempt the server has seen confirms its own
-    selection and every known gap is resolved; a replacement's receipt never
-    accounts for its predecessor's files. An allocation number the server
-    never saw is not flagged. A refusal shows **Evidence incomplete**. A successful
-    outcome received without its closing observation leaves delivery
-    unconfirmed. On the run page, delivery in progress becomes unconfirmed
-    after ten minutes of silence.
   - `POST /api/observations/file` — allowlisted portable evidence (`run.json`,
     `outcome.json`, writer records, sealed `.tail`/`.blk` metric blocks,
     checkpoint *descriptors* with URI and SHA256; never model weights or
     Parquet bytes).
-  - `POST /api/observations/block` — a metric block above the inline limit
-    carries its exact key, byte length and SHA256 under the signed storage root.
-    The server reads and verifies it through the shared cache outside the run
-    lock. Postgres retains only its locator and coverage metadata. The same
-    endpoint accepts a sealed eval block as a
+  - `POST /api/observations/block` — a sealed evaluation block as a
     `BlockObservation`: the exact `block.json` text with its `key`, `sha256`
     and `modified_at`, and each `blocks/NAME/*.parquet` and
     `blocks/NAME/blobs.zip` it names (`key`, `sha256`, `size_bytes`,
     `modified_at`) under the grant's signed `storage_root`. The server checks
-    the objects against the index's own file list (422 on mismatch), probes
-    storage outside the run lock, then takes the lock once to commit the
-    index and its `run_objects` rows together. One lookup reads the prior
-    file receipt and the prerequisites, including the root declaration for a
-    group member. The publisher retries while a declaration, environment or
-    required tournament record is missing. When the current attempt re-sends a
-    sealed block from a new root, the server verifies every replacement against
-    the retained SHA256 and byte length before it changes the locators together.
+    the objects against the index's file list, probes storage outside the run
+    lock, then commits the index and its object rows together. The publisher
+    retries while the block's declarations are arriving. An accepted block
+    keeps its original locators on replay, with no new storage read.
 - **Standalone SDK (`track()`, Phase 3):** will use the same HTTP push protocol
   with a scoped project/run token for schedulers and notebooks that run outside
   the Etude CLI.
@@ -249,10 +218,10 @@ queue, placement and spend. Later phases add users, provenance and spaces.
 - Read-only and strictly key-addressed via Postgres metadata (zero `LIST`
   operations), using credentials from the server's environment.
 - Touched only for: (1) one-byte range probes when committing `block.json`, (2)
-  verified, locally cached reads of oversized metric blocks and registered
-  `*.parquet` tables for reports, plus `ROLLUP.parquet` digestion (Phase 1), (3)
-  single-replay HTTP Range reads from `blobs.zip`, and (4) ad-hoc DuckDB SQL
-  queries over raw `TABLE.parquet` and optional post-run Parquet compaction.
+  verified, locally cached reads of registered `*.parquet` tables for reports,
+  plus `ROLLUP.parquet` digestion (Phase 1), (3) single-replay HTTP Range reads
+  from `blobs.zip`, and (4) ad-hoc DuckDB SQL queries over raw `TABLE.parquet`
+  and optional post-run Parquet compaction.
 
 ## Custom dashboards: static-bundle applets
 
@@ -306,20 +275,14 @@ directory and SSH work. In bucket sessions the courier starts bootstrap
 publishers after storing the start receipt and spawning the worker. Each
 session publisher waits for its attempt to start, including for work placed
 through the inbox. It then streams state, console, metadata and sealed training
-metrics from disk. Evaluation blocks, oversized training blocks and outcomes
-follow successful bucket delivery. Local CLI commands use the same publisher,
-with progress from the job's output directory and a short-lived grant signed
-in the parent process.
-The final flush sends the root outcome and confirms which required seals arrived.
+metrics from disk. Evaluation blocks and outcomes follow successful bucket
+delivery. Local CLI commands use the same publisher, with progress from the
+job's output directory and a short-lived grant signed in the parent process.
+The final flush retries within five seconds and the remaining delivery
+allowance. Use `etude report` to read the bucket after a missed push.
 
-The publisher signs the allocation number. The server registers it under the
-run's row lock and uses the greatest number it has accepted. An older attempt
-can still send sealed evidence even if its first push follows a retry. The
-server refuses a second attempt ID at the same number.
-
-Ingest projects the receiving run and queues a background refresh for
-siblings with changed panels or unfinished projections. Startup reconciles
-projections in the background. **Refresh report** reconciles synchronously.
+Ingest projects the receiving run. Startup reconciles charts in the
+background. **Refresh report** reconciles the experiment's charts synchronously.
 
 ## Baseline status and phased roadmap
 

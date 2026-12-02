@@ -33,7 +33,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import ValidationError
 
-from etude.cache import Artifact, Cache, Content, ContentMismatch, Fetched
+from etude.cache import Artifact, Cache, Content, Fetched
 from etude.carriage import immutable
 from etude.deadline import call, remaining
 from etude.errors import EtudeError
@@ -764,28 +764,6 @@ def probe_artifact(storage: Storage, key: str) -> bool:
     return len(storage.get_range(key, 0, 1)) == 1
 
 
-def verify_artifact(storage: Storage, key: str, content: Content) -> None:
-    """Check a new locator against retained content without reusing cached bytes."""
-    source = _Object(storage, key) if isinstance(storage, S3Storage) else _StoredFile(storage, key)
-    if not content.size_bytes:
-        if Content.of(source.read(0, None, None).body) != content:
-            raise ContentMismatch("download length or SHA256 mismatch")
-        return
-    digest = hashlib.sha256()
-    etag = None
-    for start in range(0, content.size_bytes, 8 * 1024**2):
-        end = min(start + 8 * 1024**2 - 1, content.size_bytes - 1)
-        last = end == content.size_bytes - 1
-        # Include the first byte past the expected EOF. A matching prefix is insufficient.
-        received = source.read(start, end + int(last), etag)
-        if len(received.body) != end - start + 1:
-            raise ContentMismatch("download length or SHA256 mismatch")
-        etag = received.etag
-        digest.update(received.body)
-    if digest.hexdigest() != content.sha256:
-        raise ContentMismatch("download length or SHA256 mismatch")
-
-
 def read_artifact(
     storage: Storage,
     key: str,
@@ -793,7 +771,6 @@ def read_artifact(
     *,
     start: int = 0,
     length: int | None = None,
-    verify_location: bool = False,
 ) -> bytes:
     """Read a known object through the cache, verifying both digest and length."""
     if isinstance(storage, S3Storage):
@@ -801,14 +778,12 @@ def read_artifact(
             *storage._object(key, content=content),
             start=start,
             length=length,
-            verify_location=verify_location,
         )
     return Cache().read(
         Artifact(location=storage.uri(key), sha256=content.sha256, size_bytes=content.size_bytes),
         _StoredFile(storage, key),
         start=start,
         length=length,
-        verify_location=verify_location,
     )
 
 

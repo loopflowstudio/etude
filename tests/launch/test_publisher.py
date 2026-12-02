@@ -385,8 +385,7 @@ def test_a_refused_evaluation_block_keeps_the_successful_exit_visible(tmp_path: 
             pass
         final = receiver.observations[-1]
         assert final.phase == "done" and final.console and "Scored" in final.console.body
-        assert final.outcome == "succeeded" and final.delivery and final.delivery.selected
-        assert [(gap.key, gap.refused) for gap in final.delivery.missing] == [(index, True)]
+        assert final.outcome == "succeeded"
         assert "outcome.json" in receiver.evidence
 
 
@@ -423,10 +422,7 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
         ]
         assert "outcome.json" in receiver.evidence
         final = receiver.observations[-1]
-        assert final.phase == "done" and final.delivery and final.delivery.selected
-        assert [(gap.key, gap.refused) for gap in final.delivery.missing] == [
-            (folder + "/block.json", True)
-        ]
+        assert final.phase == "done"
         assert final.console and final.console.complete and "Scored" in final.console.body
         # A refused block is not sent again until its files change.
         posted = len(receiver.posted)
@@ -438,31 +434,19 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
         receiver.replies.clear()
         assert attempt._publish(final=True) == (False, None)
         assert receiver.evidence[-1] == folder + "/block.json"
-        repaired = receiver.observations[-1].delivery
-        assert repaired and repaired.selected and not repaired.missing
 
 
-def test_superseded_attempt_finishes_sending_its_sealed_blocks(tmp_path: Path) -> None:
+def test_superseded_attempt_stops_publishing(tmp_path: Path) -> None:
     session, root, target = _evaluation(tmp_path)
-    index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
         receiver.replies["run.json"] = [(409, "superseded_attempt")]
-        receiver.replies[index] = [(409, "server_block_objects_undelivered"), (200, "")]
         receiver.refused = 2
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         target.place(session, "a")
         with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
             pass
-        assert receiver.evidence == [index]
-        assert "outcome.json" not in receiver.posted
-        # The old publisher reports the gap and then its repair even after a replacement starts.
-        receipts = [observation.delivery for observation in receiver.observations]
-        assert any(
-            receipt and [(gap.key, gap.refused) for gap in receipt.missing] == [(index, False)]
-            for receipt in receipts
-        )
-        confirmation = receipts[-1]
-        assert confirmation and confirmation.selected and not confirmation.missing
+        assert receiver.posted == ["run.json"]
+        assert not receiver.evidence and not receiver.observations
 
 
 def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Path) -> None:

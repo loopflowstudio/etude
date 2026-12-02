@@ -63,9 +63,8 @@ failure recovery requires.
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
-  signed allocation number orders the attempts. The greatest accepted number
-  owns live status and mutable files. Earlier attempts can still contribute
-  sealed evidence, including after an outage delays their first push.
+  greatest accepted allocation number owns the live stream. The server
+  rejects all pushes from earlier attempts.
   Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
   HTTP redirects. Pushed files are capped at 32 MiB and
   exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.
@@ -95,9 +94,6 @@ failure recovery requires.
   (console output does not count as progress, and a job that seals less often
   than every 10 minutes reads **stalled** between seals). After 10 minutes
   without a push, an attempt with no recorded exit reads **no end recorded**.
-  A finished run shows **Evidence delivery unconfirmed** beside its exit if
-  the closing observation never arrived or delivery was still pending when
-  the publisher went silent.
 - Time/dollar caps bound admitted rental allocations, not provider bills.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2
