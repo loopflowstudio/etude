@@ -289,7 +289,8 @@ pace), assigned machine and last push, beside the first two report panels with
 data, checkpoints and console tail. Mean pace divides the change in the
 displayed clock between the first and latest sealed training rows by their
 elapsed seconds. A continued run (`etude continue`) shows
-**Continued from PARENT at CLOCK VALUE** with a link to its parent; both runs
+**Continued from PARENT at CLOCK VALUE**, linked to the exact parent run once
+that run has published (another run sharing its name never takes the link); both runs
 belong to one learner line while the child adds its own sealed points toward
 its target. **Charts** shows all recorded series, counters and diagnostics in
 `ml` then `perf` order, followed by ungrouped metrics. **Console** shows the
