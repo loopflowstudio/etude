@@ -94,7 +94,8 @@ from etude.train.records import RowTable
 
 _storage_lock = Lock()
 
-# Read unresolved delivery facts through the partial index, even on a live poll.
+# Read unresolved gaps through the partial index. Only the current attempt
+# can confirm the selection for a finished run.
 _EVIDENCE_STATE = """coalesce((
     SELECT CASE WHEN bool_or(gaps.delivery @> '{"missing":[{"refused":true}]}'::jsonb)
                 THEN 'incomplete'
@@ -103,8 +104,12 @@ _EVIDENCE_STATE = """coalesce((
     FROM attempts AS gaps WHERE gaps.run_uid=runs.uid
       AND gaps.delivery->'missing' <> '[]'::jsonb
     HAVING count(*)>0
-), CASE WHEN runs.state='finished' AND attempts.delivery->'selected'='false'::jsonb
-         THEN 'pending' END)"""
+), CASE WHEN runs.state='finished' THEN
+    CASE attempts.delivery->'selected'
+         WHEN 'true'::jsonb THEN NULL
+         WHEN 'false'::jsonb THEN 'pending'
+         ELSE 'unconfirmed' END
+END)"""
 
 
 @lru_cache(maxsize=32)

@@ -325,12 +325,15 @@ the greatest accepted attempt number.
 
 - **Finished and evidence delivery.** A successful exit reads **finished**.
   A failed or stopped outcome from the same attempt refines an exit-0 finish.
-  The run page shows **Evidence delivery pending** beside the exit while the
-  publisher confirms delivery. After 10 minutes without a push it reads
-  **Evidence delivery unconfirmed**. If a sealed metric block or evaluation seal was
-  refused, the run page and experiment report show **Evidence incomplete**
-  beside the results received so far. The notice clears when that seal arrives,
-  including when a compacted metric block covers the missing sequences.
+  If the outcome file arrives before the closing observation, the run page and
+  experiment report show **Evidence delivery unconfirmed** beside the results
+  received so far. When a closing observation reports delivery in progress,
+  the run page shows **Evidence delivery pending**. After 10 minutes without
+  a push, it reads **Evidence delivery unconfirmed**. A refused metric
+  block or evaluation seal takes precedence and shows **Evidence incomplete**.
+  The notice clears once the current attempt confirms its evidence selection
+  and all known gaps are filled. A compacted metric block can fill a gap by
+  covering the missing sequences.
 - **Stalled and silent runs.** Once a training writer registers or evaluation
   reports its initial match tally, a running attempt reads **stalled** after 10
   minutes with unchanged clocks or tally while heartbeats keep arriving

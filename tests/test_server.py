@@ -70,6 +70,8 @@ from etude.observations import (
     AttemptObservation,
     BlockObservation,
     ConsoleObservation,
+    EvidenceDelivery,
+    EvidenceGap,
     ObjectObservation,
     ServerGrant,
     ServerGrantTarget,
@@ -1533,6 +1535,142 @@ def test_refused_optional_files_leave_the_result_complete(
         assert "<code>outcome.json</code>" in files and "artifacts/" not in files
     err = capsys.readouterr().err
     assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
+
+
+def test_finished_evidence_needs_confirmation_from_the_current_attempt(postgres: str) -> None:
+    secret = secrets.token_bytes()
+    uid, address = "evidence", "lab/coin@0"
+    record = RunRecord(
+        uid=uid,
+        id=address,
+        experiment="lab",
+        kind="training",
+        attempt_number=1,
+        clocks=(Clock(name="steps", kind="step", meaning="Steps"),),
+    )
+    writer = RunWriter(writer="0123456789ab", started_ms=1, host="bench", attempt_number=1)
+    now = datetime.now(UTC)
+    running = AttemptObservation(
+        producer_seq=1,
+        phase="running",
+        started_at=now,
+        finished_at=None,
+        outcome=None,
+        cause=None,
+        exit_code=None,
+        clocks={},
+        tally=None,
+        context=AttemptContext(
+            machine="bench", hardware=None, max_attempts=2, until=None, source=None, config=None
+        ),
+        console=None,
+    )
+    confirmed = running.model_copy(
+        update={
+            "producer_seq": 2,
+            "phase": "done",
+            "finished_at": now,
+            "outcome": "succeeded",
+            "exit_code": 0,
+            "delivery": EvidenceDelivery(selected=True),
+        }
+    )
+    run_path = f"/runs/{uid}"
+    report_path = "/experiments/lab/report"
+    unconfirmed = "Evidence delivery unconfirmed"
+
+    def issue(origin: str, number: int) -> str:
+        return ServerGrant(
+            origin=origin,
+            run=address,
+            run_uid=uid,
+            attempt=f"a{number}",
+            attempt_number=number,
+            exp=int(time.time()) + 60,
+        ).sign(secret)
+
+    def send_block(origin: str, token: str, seq: int, loss: float) -> None:
+        rows = Builder(("steps",))
+        rows.add(seq + 2, {"steps": seq + 1}, {"loss": loss})
+        assert (
+            _post(
+                origin,
+                token,
+                tail_key(seq, writer.writer),
+                encode(rows.columns(writer.writer, seq)),
+            )
+            == 200
+        )
+
+    def send_writer(origin: str, token: str, record: RunWriter) -> None:
+        assert (
+            _post(origin, token, f"metrics/{record.writer}.json", record.model_dump_json().encode())
+            == 200
+        )
+
+    def check_finish(origin: str, notice: str, losses: list[float]) -> str:
+        run = _get(origin + run_path)
+        poll = _get(origin + run_path + "?observe=1")
+        report = _get(origin + report_path)
+        assert '<span class="pill">finished</span>' in run
+        assert '-finished"' in poll
+        for page in (run, poll, report):
+            if notice:
+                assert notice in page
+            else:
+                assert "Evidence delivery" not in page and "Evidence incomplete" not in page
+        if notice:
+            assert f"finished · {notice}" in report
+        assert _training(report).training.series["steps"]["loss"][0].mean == losses
+        charts = _get(origin + run_path + "?tab=charts")
+        assert _training(charts).training.series["steps"]["loss"][0].mean == losses
+        return report
+
+    with _live_server(postgres, None, secret) as origin:
+        token = issue(origin, 1)
+        assert _post(origin, token, None, running.model_dump_json().encode()) == 200
+        assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
+        send_writer(origin, token, writer)
+        send_block(origin, token, 0, 7.0)
+        outcome = RunOutcome(state="finished", counters=RunCounters(), writer=writer.writer)
+        assert _post(origin, token, "outcome.json", outcome.model_dump_json().encode()) == 200
+        report = check_finish(origin, unconfirmed, [7.0])
+        with psycopg.connect(postgres) as db:
+            built = db.execute("SELECT built_at FROM reports WHERE experiment='lab'").fetchone()
+        assert built is not None
+        assert _get(origin + report_path) == report
+
+    with _live_server(postgres, None, secret) as origin:
+        assert check_finish(origin, unconfirmed, [7.0]) == report
+        with psycopg.connect(postgres) as db:
+            assert (
+                db.execute("SELECT built_at FROM reports WHERE experiment='lab'").fetchone()
+                == built
+            )
+        token = issue(origin, 1)
+        send_block(origin, token, 1, 9.0)
+        check_finish(origin, unconfirmed, [7.0, 9.0])
+        assert _post(origin, token, None, confirmed.model_dump_json().encode()) == 200
+        check_finish(origin, "", [7.0, 9.0])
+
+        replacement = issue(origin, 2)
+        assert _post(origin, replacement, None, running.model_dump_json().encode()) == 200
+        current = RunWriter(writer="abcdef012345", started_ms=10, host="bench", attempt_number=2)
+        send_writer(origin, replacement, current)
+        outcome = RunOutcome(state="finished", counters=RunCounters(), writer=current.writer)
+        assert _post(origin, replacement, "outcome.json", outcome.model_dump_json().encode()) == 200
+        assert _post(origin, token, None, confirmed.model_dump_json().encode()) == 409
+        check_finish(origin, unconfirmed, [7.0, 9.0])
+
+        # A late predecessor can report and repair its own missing seal.
+        gap = EvidenceGap(key=tail_key(2, writer.writer), refused=True)
+        refused = confirmed.model_copy(
+            update={"producer_seq": 3, "delivery": EvidenceDelivery(selected=True, missing=(gap,))}
+        )
+        assert _post(origin, token, None, refused.model_dump_json().encode()) == 200
+        check_finish(origin, "Evidence incomplete", [7.0, 9.0])
+        send_block(origin, token, 2, 11.0)
+        check_finish(origin, unconfirmed, [7.0, 9.0, 11.0])
 
 
 @pytest.mark.parametrize(
