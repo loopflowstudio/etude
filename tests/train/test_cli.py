@@ -35,8 +35,16 @@ EVAL_READERS = tuple(
         # recognises experiment files as `etude launch` does (`etude.experiment_file`).
         (
             ["report", "{directory}/pilot.py", "--source", "{directory}"],
-            39,  # shared experiment reader, declaration diagnostics and packaged page assets
-            ("boto3", "duckdb", "psycopg", *EVAL_READERS, "etude.jobs", "etude.train.tracking"),
+            37,  # shared experiment reader and page assets outside the server package
+            (
+                "boto3",
+                "duckdb",
+                "psycopg",
+                *EVAL_READERS,
+                "etude.jobs",
+                "etude.server",
+                "etude.train.tracking",
+            ),
         ),
         (
             ["sync", "--directory", "{directory}"],
