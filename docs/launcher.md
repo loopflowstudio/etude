@@ -509,7 +509,12 @@ and unlabelled runs fall outside the total.
 `run`, `status`, `machines` and `limits` show positive costs below one cent.
 A live run's estimate can fall when the scheduler learns that its attempt
 finished earlier. Idle cleanup after the last active attempt appears in
-`etude machines` as part of the rental's cost.
+`etude machines` as part of the rental's cost. RunPod bills count contiguous
+hours from the first charged hour. For a deleted rental with an estimate left,
+Etude closes the bill on a sweep at least six hours after the later of the
+recorded session end and the end of the last published billing hour. That sweep
+totals all published hours and clears `~` from `etude machines --all` and
+`etude limits`.
 
 The scheduler reserves dollars before source preparation. Admitted runs take
 over the reservation. An abandoned preparation expires after five minutes.
@@ -608,6 +613,13 @@ between. A machine rented by hand with `etude rent` is kept and does not hold
 changes state, then back off to every 10 seconds while active state is steady,
 so a finished or cancelled run can take up to 10 seconds to notice; an idle
 server loop caps its backoff at 4 seconds so newly queued runs start promptly.
+
+`etude wait` and `etude server run` also refresh bills at most once an hour
+per process. One-shot commands read retained costs. Queued jobs reuse offers
+for 60 seconds. Explicit `availability`, `--quote`, `rent` and `launch` fetch
+fresh offers. If background polling receives HTTP 429, it pauses for that
+provider account for one minute. Repeated refusals double the pause
+up to 30 minutes. A successful background request resets it.
 
 ## Fetching a run's files
 

@@ -49,7 +49,7 @@ from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import run as run_courier
 from etude.spec import Job
-from tests.launch.fake import Clock, open_database
+from tests.launch.fake import Clock, claimed_session, open_database
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
 OFFER: dict[str, object] = {
@@ -279,7 +279,8 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     market.delete_pending = False
     assert machine.end("session") is not None and market.instances == {}
     assert market.counts == {"GET": 4, "DELETE": 2}
-    assert machine.bill("session", datetime.now(UTC)) is None
+    now = datetime.now(UTC)
+    assert machine.bill(claimed_session("session", allocation.id, now), now) is None
     assert market.counts == {"GET": 4, "DELETE": 2}  # deletion is not settlement
 
 

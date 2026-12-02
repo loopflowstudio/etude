@@ -2,6 +2,29 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Settled RunPod bills and quieter provider polling
+
+```text
+$ uv run etude machines --all
+l4-41840a01c3b1  l4  deleted, NVIDIA L4 with at least 6 vCPUs, 48 GB, rented, ended 2026-12-02 09:04 UTC, $0.1400 billed
+```
+
+RunPod billing now uses the pod ID and timestamps in SQLite, saving a storage
+read per request. Coverage starts at the first charged hour and stops at a gap.
+For a deleted rental still marked `~`, Etude totals all published charges once
+six hours have passed since both the recorded end and the last billed hour.
+The rental then shows its final cost and polling stops. Existing databases
+already have the fields needed to settle these bills.
+
+`etude server run` and `etude wait` refresh bills at most hourly per process.
+One-shot commands such as `status` and `cancel` use retained costs. Queued
+work reuses an offer for 60 seconds while explicit quotes and rentals stay
+fresh. A background HTTP 429 pauses offers and billing for that provider
+account for one minute, doubling on repeated refusals up to 30 minutes.
+
+See [Queue, launch and wait](../docs/launcher.md#queue-launch-and-wait) and
+[Limits](../docs/limits.md).
+
 ## Overlapping tournaments and report pooling
 
 ```python

@@ -27,7 +27,7 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -43,7 +43,7 @@ from etude.identity import SAFE_NAME, resume_conflicts, run_address
 from etude.launch import source
 from etude.launch.commands import ProviderKind
 from etude.launch.database import Database
-from etude.launch.errors import LaunchError, ProviderUnavailable, Refused
+from etude.launch.errors import LaunchError, ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.executor import Execution, ProviderService
 from etude.launch.logging import bounded
 from etude.launch.provisioner.machines import (
@@ -142,6 +142,10 @@ _JOB_LOG_SECONDS = 30.0
 _LOG_SECONDS = 30.0
 _PACE_MIN = 1.0
 _PACE_MAX = 10.0
+_BILL_INTERVAL = timedelta(hours=1)
+_OFFER_TTL = timedelta(seconds=60)
+_RATE_LIMIT_INITIAL = timedelta(minutes=1)
+_RATE_LIMIT_MAX = timedelta(minutes=30)
 
 
 @dataclass(frozen=True)
@@ -318,6 +322,9 @@ class Scheduler:
         }
         self._reached: dict[tuple[str, str, str | None], Execution] = {}
         self._trouble: dict[str, PlacementWait] = {}
+        self._billed_at: datetime | None = None
+        self._offers: dict[MachineTemplate, tuple[datetime, Offer]] = {}
+        self._provider_quiet: dict[str, tuple[datetime, timedelta]] = {}
         # By attempt: how much of a running job's log was stored when last fetched, and when.
         self._job_logs: dict[str, tuple[int, datetime]] = {}
         self._grants: dict[str, float] = {}  # by storage: a storage never changes once added
@@ -1447,6 +1454,7 @@ class Scheduler:
         while True:
             remaining()
             self.tick()
+            self.bill()
             statuses = [self.read(run) for run in runs]
             active = statuses if runs else self._unfinished_statuses()
             unfinished = not all(status.done for status in statuses) if runs else bool(active)
@@ -1824,7 +1832,6 @@ class Scheduler:
                         self._trouble.pop(supply.name, None)
                         continue
         self._store.expire_launches(self._clock)
-        self._bills(self._clock())
 
     def _tick_supply(self, supply: Supply, now: datetime) -> None:
         for session in self._store.unsettled_sessions():
@@ -1915,24 +1922,64 @@ class Scheduler:
         machine = self._store.machine(rental.machine)
         return has_unbilled_time(rental, machine, now)
 
-    def _bills(self, now: datetime) -> None:
+    def bill(self) -> None:
+        """Refresh unsettled bills from a scheduling loop, at most once an hour."""
+        now = self._clock()
+        if self._billed_at is not None and now - self._billed_at < _BILL_INTERVAL:
+            return
+        self._billed_at = now
+        hour = now.replace(minute=0, second=0, microsecond=0)
         for rental in self._store.rentals():
+            if rental.billed_through is not None and rental.billed_through >= hour:
+                continue
             machine = self._store.machine(rental.machine)
             if machine.provider_id is None or not has_unbilled_time(rental, machine, now):
                 continue
-            if rental.billed_through is not None and rental.billed_through >= now.replace(
-                minute=0, second=0, microsecond=0
-            ):
+            provider = machine.provider
+            assert provider is not None  # a confirmed rental belongs to a provider account
+            if self._quiet_until(provider) is not None:
                 continue
+            session = self._store.rented_session(rental.machine)
             try:
-                session = self._store.rented_session(rental.machine)
-                bill = self._service(session).bill(session.id, now)
-                if bill is not None and (
-                    rental.billed_through is None or bill.through > rental.billed_through
-                ):
-                    self._store.record_bill(session, bill.usd, bill.through)
-            except Exception:  # unavailable billing leaves an estimate
+                try:
+                    machines = self._service(session)
+                except (LauncherError, StorageUnavailable):
+                    continue  # a host can leave bills estimated without provider access
+                with self._provider_poll(provider):
+                    bill = machines.bill(session, now)
+            except (ProviderUnavailable, StorageUnavailable):
+                continue  # the next sweep can replace the estimate
+            except Exception as error:
+                self._diagnose("billing", "billing failed", error, session=session.id)
                 continue
+            if bill is not None and (
+                rental.billed_through is None or bill.through > rental.billed_through
+            ):
+                try:
+                    self._store.record_bill(session, bill.usd, bill.through)
+                except Stale:
+                    continue  # the session changed during the provider request
+
+    def _quiet_until(self, provider: str) -> datetime | None:
+        quiet = self._provider_quiet.get(provider)
+        return quiet[0] if quiet is not None and self._clock() < quiet[0] else None
+
+    @contextmanager
+    def _provider_poll(self, provider: str) -> Iterator[None]:
+        """Only a successful provider request resets the backoff shared by offers and bills."""
+        try:
+            yield
+        except ProviderRejected as error:
+            if error.status == 429 and self._quiet_until(provider) is None:
+                prior = self._provider_quiet.get(provider)
+                delay = _RATE_LIMIT_INITIAL if prior is None else min(2 * prior[1], _RATE_LIMIT_MAX)
+                until = self._clock() + delay
+                self._provider_quiet[provider] = (until, delay)
+                self._diagnose(
+                    "provider rate limit", f"{provider} polling paused until {until}", error
+                )
+            raise
+        self._provider_quiet.pop(provider, None)
 
     def _plan(self, supply: Supply, now: datetime) -> None:
         """Send waiting runs to free slots of running machines, free owned machines, or new rentals.
@@ -1999,7 +2046,7 @@ class Scheduler:
                     if now - refused.refused_at < pause:
                         self._trouble[supply.name] = PlacementWait(_refused(refused))
                         return
-                offer = self._rentable(supply)
+                offer = self._rentable(supply, background=True)
                 if offer is None:
                     return
                 plan_price = offer.usd_per_hour or Decimal(0)
@@ -2106,9 +2153,23 @@ class Scheduler:
         )
         return None
 
-    def _offer(self, ondemand: OnDemand) -> Offer:
-        """Value each fresh offer at the account's current conversion."""
-        offer = self._reach(ondemand).offer()
+    def _background_offer(self, ondemand: OnDemand) -> Offer:
+        provider = ondemand.template.provider
+        until = self._quiet_until(provider)
+        if until is not None:
+            raise ProviderUnavailable(f"{provider} polling paused until {until}")
+        template = ondemand.template.model_copy(update={"image": None})
+        cached = self._offers.get(template)
+        if cached is not None and self._clock() - cached[0] < _OFFER_TTL:
+            return cached[1]
+        with self._provider_poll(provider):
+            offer = self._reach(ondemand).offer()
+        self._offers[template] = (self._clock(), offer)
+        return offer
+
+    def _offer(self, ondemand: OnDemand, *, background: bool = False) -> Offer:
+        """Value even a cached provider offer at the account's current conversion."""
+        offer = self._background_offer(ondemand) if background else self._reach(ondemand).offer()
         if not offer.available or offer.unit == "usd":
             return offer
         account = self._store.find_provider(ondemand.template.provider)
@@ -2130,6 +2191,7 @@ class Scheduler:
         manual: bool = False,
         additional: int = 0,
         offer: Offer | None = None,
+        background: bool = False,
     ) -> Offer | None:
         """What the on-demand would rent now, if `refusal` allows one more machine.
 
@@ -2140,7 +2202,8 @@ class Scheduler:
         problem = refusal(ondemand, in_use, None, manual=manual)
         if problem is None:
             try:
-                offer = offer if offer is not None else self._offer(ondemand)
+                if offer is None:
+                    offer = self._offer(ondemand, background=background)
             except Exception as trouble:  # noqa: BLE001
                 # No price, no rental: the runs stay queued, and status says why.
                 name = type(trouble).__name__

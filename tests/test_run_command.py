@@ -686,7 +686,9 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     assert b.service.most_live == 1
     assert len(delivered) == 2
     assert all(item.status.rental_ended for item in b.scheduler.standing("attached"))
-    assert (counts.provider, counts.bucket, counts.ssh) == (38, 32, 0)
+    billing_requests = 1 if mode == "launch-wait" else 0
+    assert len(b.service.billing_requests) == billing_requests
+    assert (counts.provider, counts.bucket, counts.ssh) == (20 + billing_requests, 32, 0)
     if mode == "launch-wait":
         return
     assert output.count("attached/base@0 | log of ") == 1

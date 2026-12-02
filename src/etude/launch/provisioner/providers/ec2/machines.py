@@ -12,8 +12,8 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
-    Bill,
     MachineRequest,
+    Machines,
     Safeguards,
     check_creation,
 )
@@ -46,7 +46,7 @@ class Intent(Record):
         )
 
 
-class EC2Machines:
+class EC2Machines(Machines):
     owned = False
     safeguards = Safeguards(machine_timer=True)
 
@@ -251,6 +251,3 @@ class EC2Machines:
         if self.api.volumes_remain(session_id):
             return None
         return datetime.now(UTC)
-
-    def bill(self, session_id: str, now: datetime) -> Bill | None:
-        return None
