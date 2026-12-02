@@ -39,11 +39,11 @@ from etude.identity import resume_conflicts, run_address
 from etude.observations import (
     MAX_FILE_BYTES,
     AttemptObservation,
-    BlockObservation,
+    BlockReceipt,
     ServerGrant,
     evaluation_file,
-    evidence_member,
     member_folder,
+    split_run_key,
 )
 from etude.page import (
     DEFAULT_REPORT,
@@ -283,7 +283,7 @@ def _report_listing(
                 nested.model_copy(update={"uid": identity}),
             )
         for key, entry in evidence.items():
-            member, _ = evidence_member(key, object_key=isinstance(entry.value, _RunObject))
+            member, _ = split_run_key(key, object_key=isinstance(entry.value, _RunObject))
             if not member or member in members:
                 entries[root + key] = entry
         entries[root + "run.json"] = declaration
@@ -431,7 +431,7 @@ class _RunFile:
 
     @classmethod
     def read(cls, grant: ServerGrant, key: str, digest: str, body: bytes) -> _RunFile:
-        member, name = evidence_member(key)
+        member, name = split_run_key(key)
         block = parse(name)
         objects: dict[str, Content | None] = {}
         record = None
@@ -477,7 +477,7 @@ class _RunFile:
             folder = key.rsplit("/", 1)[0]
             for file in index.files:
                 object_key = f"{folder}/{file}"
-                if evidence_member(object_key, object_key=True)[0] != member:
+                if split_run_key(object_key, object_key=True)[0] != member:
                     raise EtudeError("invalid_server_object", 422)
                 objects[object_key] = index.pack if file == EVAL_BLOCK_PACK else None
         else:
@@ -620,25 +620,25 @@ class ServerStore:
     def accept_file(
         self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
-        _, name = evidence_member(key)
+        _, name = split_run_key(key)
         if name.startswith("blocks/"):
             raise EtudeError("server_block_needs_objects", 422)
         self._accept(grant, _RunFile.read(grant, key, digest, body), key, digest, modified, body)
 
-    def accept_block(self, grant: ServerGrant, observation: BlockObservation) -> None:
+    def accept_block(self, grant: ServerGrant, receipt: BlockReceipt) -> None:
         """Probe new evaluation objects outside the lock, then commit the whole seal."""
-        key = observation.key
-        _, name = evidence_member(key)
-        body = observation.body.encode()
+        key = receipt.key
+        _, name = split_run_key(key)
+        body = receipt.body.encode()
         if (
             not (name.startswith("blocks/") and evaluation_file(name))
             or len(body) > MAX_FILE_BYTES
-            or sha256(body).hexdigest() != observation.sha256
+            or sha256(body).hexdigest() != receipt.sha256
         ):
             raise EtudeError("invalid_server_block", 422)
-        file = _RunFile.read(grant, key, observation.sha256, body)
-        objects = {item.key: item for item in observation.objects}
-        if len(objects) != len(observation.objects) or objects.keys() != file.objects.keys():
+        file = _RunFile.read(grant, key, receipt.sha256, body)
+        objects = {item.key: item for item in receipt.objects}
+        if len(objects) != len(receipt.objects) or objects.keys() != file.objects.keys():
             raise EtudeError("server_block_objects_mismatch", 422)
         for object_key, pack in file.objects.items():
             obj = objects[object_key]
@@ -669,9 +669,7 @@ class ServerStore:
                     self._block_failed(grant, error)
         # A replay keeps the committed index and object locations. The lock still
         # fences attempts that were replaced while the object store was being read.
-        self._accept(
-            grant, file, key, observation.sha256, observation.modified_at, body, seal=observation
-        )
+        self._accept(grant, file, key, receipt.sha256, receipt.modified_at, body, seal=receipt)
 
     def _block_failed(self, grant: ServerGrant, error: Exception) -> NoReturn:
         reason = " ".join(explain(error).splitlines())
@@ -709,7 +707,7 @@ class ServerStore:
         modified: datetime,
         body: bytes,
         *,
-        seal: BlockObservation | None = None,
+        seal: BlockReceipt | None = None,
     ) -> None:
         """Retain one validated file, and a block's objects with its index, under the run lock."""
         block = file.block

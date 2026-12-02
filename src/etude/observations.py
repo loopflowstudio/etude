@@ -50,7 +50,7 @@ def evaluation_object(key: str) -> bool:
     return bool(_EVAL_OBJECT.fullmatch(key))
 
 
-def evidence_file(key: str) -> bool:
+def run_file(key: str) -> bool:
     """Portable evidence relative to a run root."""
     return evaluation_file(key) or bool(
         NAME.fullmatch(key)
@@ -59,9 +59,9 @@ def evidence_file(key: str) -> bool:
     )
 
 
-def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
+def split_run_key(key: str, *, object_key: bool = False) -> tuple[str, str]:
     """Split a group-relative key. The receiver checks membership against the root declaration."""
-    root_file = evaluation_object if object_key else evidence_file
+    root_file = evaluation_object if object_key else run_file
     member_file = evaluation_object if object_key else evaluation_file
     if root_file(key):
         return "", key
@@ -238,7 +238,7 @@ class ConsoleObservation(Record):
     complete: bool
 
 
-class ObjectObservation(Content):
+class BlockObject(Content):
     """An evaluation object at the signed storage root."""
 
     key: str
@@ -246,14 +246,14 @@ class ObjectObservation(Content):
     modified_at: AwareDatetime
 
 
-class BlockObservation(Record):
+class BlockReceipt(Record):
     """A sealed evaluation block: its `block.json` and every object it names, committed together."""
 
     key: str
     sha256: str
     modified_at: AwareDatetime
     body: str = Field(max_length=MAX_FILE_BYTES)
-    objects: tuple[ObjectObservation, ...]
+    objects: tuple[BlockObject, ...]
     requires_tournament: bool = False
 
 

@@ -21,9 +21,9 @@ from etude.observations import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
-    BlockObservation,
+    BlockReceipt,
     ServerGrant,
-    evidence_member,
+    split_run_key,
 )
 from etude.server.pages import (
     EXPERIMENT_ROUTE,
@@ -163,9 +163,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
             return self._respond(refresh=True)
-        is_file = self.path == "/api/observations/file"
-        is_block = self.path == "/api/observations/block"
-        if not (is_file or is_block) and self.path != "/api/observations":
+        is_file = self.path == "/api/files"
+        is_block = self.path == "/api/blocks"
+        if not (is_file or is_block) and self.path != "/api/attempts":
             return self._reply(404)
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
@@ -204,9 +204,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 if len(data) != size:
                     raise EtudeError("incomplete_observation", 422)
                 if is_block:
-                    self.server.store.accept_block(
-                        grant, BlockObservation.model_validate_json(data)
-                    )
+                    self.server.store.accept_block(grant, BlockReceipt.model_validate_json(data))
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)
@@ -217,7 +215,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             key = self.headers.get("X-Etude-Key", "")
             digest = self.headers.get("X-Etude-Sha256", "")
             modified = datetime.fromisoformat(self.headers.get("X-Etude-Modified-At", ""))
-            evidence_member(key)
+            split_run_key(key)
             if modified.utcoffset() is None:
                 raise EtudeError("invalid_server_file", 422)
             body = self.rfile.read(size)

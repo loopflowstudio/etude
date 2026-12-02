@@ -77,7 +77,13 @@ from etude.launch.storage.s3 import (
     read_version,
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
-from etude.launch.worker.attempts import input_path, remove_tree, seed_out, start_publisher
+from etude.launch.worker.attempts import (
+    input_path,
+    remove_tree,
+    reset_outcomes,
+    seed_out,
+    start_publisher,
+)
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.publisher import AttemptPublisher
 from etude.records import RESULT, read_result
@@ -452,15 +458,19 @@ class Courier:
             if not target.exists():
                 self._runs.setdefault(entry.work.run, _Folder(entry.access, self._send))
                 try:
-                    # One work's files, so its run's usage counts them.
-                    with attribute(run=entry.work.run, attempt=attempt):
-                        self.fetch(entry.fetch)  # files precede executable work
-                    self.restore(entry.restore, [entry.work])
-                    self.initialize_out(entry.work)
-                except StoredContentMismatch as error:
-                    # Permanent: hand the work over so its setup fails and says why,
-                    # rather than asking for the same wrong bytes until the deadline.
-                    _diagnose("input verification", error, attempt)
+                    restored = False
+                    try:
+                        # One work's files, so its run's usage counts them.
+                        with attribute(run=entry.work.run, attempt=attempt):
+                            self.fetch(entry.fetch)
+                        self.restore(entry.restore, [entry.work])
+                        restored = True
+                    except StoredContentMismatch as error:
+                        # Hand over permanent input failures for the worker to report.
+                        _diagnose("input verification", error, attempt)
+                    reset_outcomes(self._track_root.resolve() / entry.work.run, entry.work)
+                    if restored:
+                        self.initialize_out(entry.work)
                 except (StorageUnavailable, OSError, ValueError) as error:
                     self._inbox = before  # the same inbox still contains un-applied work
                     _diagnose("source fetch", error, attempt)
@@ -864,6 +874,7 @@ def _serve(
                 courier.fetch(bootstrap.fetch)
             courier.restore(bootstrap.restore, packet.work)
             for work in packet.work:
+                reset_outcomes(courier._track_root.resolve() / work.run, work)
                 courier.initialize_out(work)
         write_log("source fetch", "completed")
         packet.place(home, bootstrap.server_grants)

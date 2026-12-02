@@ -58,7 +58,7 @@ from etude.launch.ssh import AddRequest, StartRequest
 from etude.launch.ssh_boot import handle_add
 from etude.launch.storage.s3 import Grant, PostForm
 from etude.launch.storage.transport import HTTPReply
-from etude.launch.worker.attempts import AttemptJournal, _attempt, open_evidence, publish_attempt
+from etude.launch.worker.attempts import _attempt, open_files, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
 from etude.observations import (
@@ -66,22 +66,20 @@ from etude.observations import (
     MAX_OBSERVATION_BYTES,
     AttemptContext,
     AttemptObservation,
-    BlockObservation,
+    BlockObject,
+    BlockReceipt,
     ConsoleObservation,
-    ObjectObservation,
     ServerGrant,
     ServerGrantTarget,
-    evidence_file,
+    run_file,
 )
 from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
 from etude.records import (
-    RESULT,
     ArtifactRef,
     Clock,
     Continuation,
     RunCounters,
     RunOutcome,
-    RunProgress,
     RunRecord,
     RunWriter,
 )
@@ -231,7 +229,7 @@ def _post(
     origin: str, token: str, key: str | None, body: bytes, *, length: int | None = None
 ) -> int:
     request = Request(
-        origin + ("/api/observations/file" if key else "/api/observations"),
+        origin + ("/api/files" if key else "/api/attempts"),
         data=body,
         headers={
             "Authorization": "Bearer " + token,
@@ -258,13 +256,13 @@ def _post_block(
     objects: Mapping[str, bytes],
 ) -> tuple[int, str]:
     now = datetime.now(UTC)
-    observation = BlockObservation(
+    observation = BlockReceipt(
         key=key,
         sha256=sha256(body).hexdigest(),
         modified_at=now,
         body=body.decode(),
         objects=tuple(
-            ObjectObservation(
+            BlockObject(
                 key=name, sha256=sha256(data).hexdigest(), size_bytes=len(data), modified_at=now
             )
             for name, data in objects.items()
@@ -273,11 +271,9 @@ def _post_block(
     return _receipt(origin, token, observation)
 
 
-def _receipt(
-    origin: str, token: str, observation: BlockObservation | ObjectObservation
-) -> tuple[int, str]:
+def _receipt(origin: str, token: str, observation: BlockReceipt | BlockObject) -> tuple[int, str]:
     request = Request(
-        origin + "/api/observations/block",
+        origin + "/api/blocks",
         data=observation.model_dump_json().encode(),
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
     )
@@ -327,7 +323,17 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
     bucket = "https://journals.s3.amazonaws.com"
     form = PostForm(url=bucket, fields={})
     address = "lab/coin@0"
-    work = _work(address, "replacement", "echo ran")
+    member = "lab/matches@0"
+    prefix = f"runs/{address}/"
+    keys = ("run.json", "outcome.json", member + "/outcome.json")
+    transport.objects[prefix + "run.json"] = (
+        RunRecord(id=address, experiment="lab", kind="evaluation", members=(member,))
+        .model_dump_json()
+        .encode()
+    )
+    for key in keys[1:]:
+        transport.objects[prefix + key] = b'{"state":"finished","counters":{}}'
+    work = _work(address, "replacement", "echo ran").model_copy(update={"resumes": True})
     post = ServerStore.accept_observation
     replacement = threading.Event()
 
@@ -370,8 +376,9 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
             Bootstrap(
                 packet=Packet(session="s", deadline=None, delivery_seconds=5, work=(work,)),
                 out=Grant(prefix="sessions/s/out/", form=form),
-                runs={address: Grant(prefix=f"runs/{address}/", form=form)},
+                runs={address: Grant(prefix=prefix, form=form)},
                 inbox_url=bucket + "/sessions/s/inbox.json",
+                restore={f"{address}/{key}": f"{bucket}/{prefix}{key}" for key in keys},
                 server_grants={work.attempt: target},
             )
             .model_dump_json()
@@ -386,6 +393,10 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
                 send=send,
             )
         assert released.is_set()
+        root = tmp_path / "track" / address
+        assert (root / "run.json").is_file()
+        assert (root / member).is_dir()
+        assert all(not (root / key).exists() for key in keys[1:])
         assert not replacement.is_set()
         assert not (tmp_path / "sessions/s/attempts").exists()
         run = _get(origin + "/runs/fixture")
@@ -429,7 +440,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
         finally:
             file_queries[key] = sql_log.read_bytes()[offset:].decode()
 
-    def block_sql(view: ServerStore, grant: ServerGrant, observation: BlockObservation) -> None:
+    def block_sql(view: ServerStore, grant: ServerGrant, observation: BlockReceipt) -> None:
         offset = sql_log.stat().st_size
         try:
             accept_block(view, grant, observation)
@@ -1037,7 +1048,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
                 (writer_path,) = (
                     path
                     for path in (root / "metrics").glob("*.json")
-                    if evidence_file(f"metrics/{path.name}")
+                    if run_file(f"metrics/{path.name}")
                 )
                 writers = (RunWriter.model_validate_json(writer_path.read_bytes()),)
                 (sealed,) = (root / "metrics").glob("*.blk")
@@ -1090,9 +1101,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             *(("outcome.json",) if job == "trained" else ()),
         ):
             (path,) = (
-                path
-                for path in root.glob(pattern)
-                if evidence_file(path.relative_to(root).as_posix())
+                path for path in root.glob(pattern) if run_file(path.relative_to(root).as_posix())
             )
             key = path.relative_to(root).as_posix()
             assert key in posts and key in keys and f"<code>{key}</code>" in files
@@ -1143,7 +1152,7 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
             )
             for path in sorted(root.rglob("*")):
                 key = path.relative_to(root).as_posix()
-                if path.is_file() and evidence_file(key):
+                if path.is_file() and run_file(key):
                     mark = sql_log.stat().st_size
                     assert _post(origin, grant.sign(secret), key, path.read_bytes()) == 200
                     mark = None
@@ -1272,7 +1281,7 @@ def report() -> Report:
             keys.extend(
                 path.relative_to(root).as_posix()
                 for path in sorted((root / "metrics").iterdir())
-                if evidence_file(path.relative_to(root).as_posix())
+                if run_file(path.relative_to(root).as_posix())
             )
             for key in (*keys, "outcome.json"):
                 assert _post(origin, token, key, (root / key).read_bytes()) == 200
@@ -1333,32 +1342,34 @@ def test_server_serves_health_while_startup_reconciles(
 
 
 @pytest.mark.parametrize("restored_writer", [None, "abcdef123456"], ids=["legacy", "other-writer"])
-def test_hosted_retry_closes_only_with_its_own_outcome(
+def test_courier_inbox_retry_closes_only_with_its_own_outcome(
     postgres: str, tmp_path: Path, restored_writer: str | None
 ) -> None:
     secret = secrets.token_bytes()
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/new"
     journal = session / "attempts/retry"
-    outputs = journal / "outputs"
-    outputs.mkdir(parents=True)
+    (session / "work").mkdir(parents=True)
     root = session.parent.parent / "track" / run
-    root.mkdir(parents=True)
-    (root / "run.json").write_text('{"id":"lab/coin@0","experiment":"lab","kind":"training"}')
     outcome = root / "outcome.json"
-    outcome.write_text(
-        RunOutcome(state="failed", counters=RunCounters(), writer=restored_writer).model_dump_json()
+    transport = BucketTransport()
+    bucket = "https://journals.s3.amazonaws.com"
+    form = PostForm(url=bucket, fields={})
+    prefix = f"runs/{run}/"
+    inbox = "sessions/new/inbox.json"
+    inherited = RunOutcome(state="failed", counters=RunCounters(), writer=restored_writer)
+    transport.objects[prefix + "outcome.json"] = inherited.model_dump_json().encode()
+    transport.objects[prefix + "run.json"] = (
+        RunRecord(id=run, experiment="lab", kind="training", uid="fixture")
+        .model_dump_json()
+        .encode()
     )
-    claimed = datetime.now(UTC).replace(microsecond=0)
-    modified = claimed.timestamp() + (1 if restored_writer else -1)
-    os.utime(outcome, (modified, modified))
-    (journal / "claim").write_text(claimed.isoformat())
-    writer = RunWriter(writer="0123456789ab", started_ms=0, host="pod")
-    (root / "metrics").mkdir()
-    (root / "metrics" / f"{writer.writer}.json").write_text(writer.model_dump_json())
-    (outputs / RESULT).write_text(RunProgress(writers=(writer,)).model_dump_json())
-
-    with _live_server(postgres, None, secret) as origin:
+    courier = Courier(
+        session, Grant(prefix="sessions/new/out/", form=form), f"{bucket}/{inbox}", transport
+    )
+    work = _work(run, "retry", "true").model_copy(update={"resumes": True, "run_uid": "fixture"})
+    with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
+        lifecycle.callback(courier.close_publishers)
         grant = ServerGrant(
             origin=origin,
             run=run,
@@ -1367,26 +1378,45 @@ def test_hosted_retry_closes_only_with_its_own_outcome(
             attempt="retry",
             exp=int(time.time()) + 60,
         )
-        ServerGrantTarget(
+        target = ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
             context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
-        ).place(session, "retry")
-        with publish_attempt(session, "retry", run, threading.Event(), None):
-            pass
-        url = f"{origin}/runs/{grant.run_uid}"
-        assert '<span class="pill">running</span>' in _get(url)
-        assert "<code>outcome.json</code>" not in _get(url + "?tab=files")
-        outcome.write_text(
-            RunOutcome(
-                state="finished", counters=RunCounters(), writer=writer.writer
-            ).model_dump_json()
         )
+        transport.objects[inbox] = (
+            Inbox(
+                work=(
+                    Delivery(
+                        work=work,
+                        server_grant=target,
+                        access=Grant(prefix=prefix, form=form),
+                        restore={
+                            f"{run}/{key}": f"{bucket}/{prefix}{key}"
+                            for key in ("run.json", "outcome.json")
+                        },
+                    ),
+                )
+            )
+            .model_dump_json()
+            .encode()
+        )
+        courier.bring_in()
+        assert (session / "work/retry.json").is_file()
+        assert (root / "run.json").is_file() and not outcome.exists()
+        assert transport.objects[prefix + "outcome.json"] == inherited.model_dump_json().encode()
+
+        journal.mkdir(parents=True)
+        claimed = datetime.now(UTC).replace(microsecond=0)
+        (journal / "claim").write_text(claimed.isoformat())
+        (journal / "run").write_text(run)
+        url = f"{origin}/runs/{grant.run_uid}"
+        _wait_for(lambda: '-running"' in _get(url + "?observe=1"))
+        assert "<code>outcome.json</code>" not in _get(url + "?tab=files")
+        outcome.write_text(RunOutcome(state="finished", counters=RunCounters()).model_dump_json())
         os.utime(outcome, (claimed.timestamp(), claimed.timestamp()))
-        with publish_attempt(session, "retry", run, threading.Event(), None):
-            pass
+        courier.carry_out(final=True)
         assert '<span class="pill">finished</span>' in _get(url)
         assert "<code>outcome.json</code>" in _get(url + "?tab=files")
 
@@ -1546,7 +1576,7 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
 
         files, charts = version("files"), version("charts")
         metric_key = tail_key(0, "0123456789ab")
-        locator = ObjectObservation(
+        locator = BlockObject(
             key=metric_key,
             sha256="0" * 64,
             size_bytes=MAX_FILE_BYTES + 1,
@@ -2054,7 +2084,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
     keys = ["run.json"] + [
         path.relative_to(root).as_posix()
         for path in sorted((root / "metrics").iterdir())
-        if evidence_file(path.relative_to(root).as_posix())
+        if run_file(path.relative_to(root).as_posix())
     ]
 
     def observe(until: Until | None, clocks: dict[str, float]) -> AttemptObservation:
@@ -2155,7 +2185,7 @@ def test_training_results_follow_writer_time(
                 assert run.checkpoint(weights, {"steps": float(max(rows))}) is not None
         storage = DirectoryStorage(root)
         (writer_key,) = [key for key in storage.keys("metrics/") if key.endswith(".json")
-                        and evidence_file(key)]  # fmt: skip
+                        and run_file(key)]  # fmt: skip
         writer = RunWriter.model_validate_json(storage.get(writer_key))
         assert writer.attempt == f"a{number}"
         start = number * 1000
@@ -2170,7 +2200,7 @@ def test_training_results_follow_writer_time(
             descriptor.model_copy(update={"wall_ms": start + 1}).model_dump_json().encode(),
         )
         keys[number] = ["run.json", writer_key, *(
-            key for key in sorted(storage.keys("")) if evidence_file(key)
+            key for key in sorted(storage.keys("")) if run_file(key)
             and key != writer_key and key.startswith(("checkpoints/", "metrics/"))
         )]  # fmt: skip
 
@@ -2676,8 +2706,9 @@ while not Path({str(finish)!r}).exists():
         )
         assert scheduler.launch(replacement) == (address,)
         assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
+        assert not (declaration.parent / "outcome.json").exists()
         assert _post(origin, token, None, old[0].encode()) == 409
-        assert _post(origin, token, "run.json", original_record) == 200
+        assert _post(origin, token, "run.json", original_record) == 409
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT body FROM run_files WHERE key='run.json'").fetchone() == (
                 declaration.read_bytes(),
@@ -2777,14 +2808,9 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
             root.mkdir(parents=True)
             record = RunRecord(id=run, experiment="lab", kind="training")
             (root / "run.json").write_text(record.model_dump_json())
-            sender = open_evidence(session, attempt, run)
+            sender = open_files(session, attempt, run)
             assert sender is not None
-            assert (
-                sender.publish(
-                    ("run.json",), AttemptJournal(session / "attempts" / attempt).read()
-                ).failure
-                is None
-            )
+            assert sender.publish(("run.json",)).failure is None
             assert "Waiting for an attempt observation" in _get(origin + "/runs/" + attempt)
 
 

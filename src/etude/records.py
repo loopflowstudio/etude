@@ -279,9 +279,10 @@ class RunRecord(Record):
         return self.id.removeprefix(self.experiment + "/")
 
 
-def clear_outcomes(root: Path, record: RunRecord) -> None:
+def clear_outcomes(root: Path, record: RunRecord | None) -> None:
     """Remove the inherited ends before this run or group starts again."""
-    for folder in (root, *(root / member for member in record.members or ())):
+    members = record.members if record is not None else None
+    for folder in (root, *(root / member for member in members or ())):
         with suppress(FileNotFoundError), open_directory(folder) as directory:
             for name in OUTCOME_FILES:
                 with suppress(FileNotFoundError):

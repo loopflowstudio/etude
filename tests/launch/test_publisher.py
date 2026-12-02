@@ -14,14 +14,14 @@ from etude import publisher
 from etude.block_file import tail_key
 from etude.carriage import publication
 from etude.launch.schemas import Finished
-from etude.launch.worker.attempts import AttemptJournal, open_evidence, publish_attempt
+from etude.launch.worker.attempts import AttemptJournal, open_files, publish_attempt
 from etude.observations import (
     AttemptContext,
     AttemptObservation,
-    BlockObservation,
+    BlockReceipt,
     ServerGrantTarget,
 )
-from etude.publisher import AttemptPublisher, EvidencePublisher
+from etude.publisher import AttemptPublisher, FilePublisher
 from etude.records import RESULT, RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
 
 
@@ -38,7 +38,7 @@ class _Receiver(ThreadingHTTPServer):
         # Replies queued for a file or block index key before it is accepted.
         self.replies: dict[str, list[tuple[int, str]]] = {}
         self.posted: list[str] = []  # Every file and block index key posted, accepted or not.
-        self.blocks: list[BlockObservation] = []  # Every block posted, accepted or not.
+        self.blocks: list[BlockReceipt] = []  # Every block posted, accepted or not.
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -46,7 +46,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path == "/api/observations":
+        if self.path == "/api/attempts":
             observation = AttemptObservation.model_validate_json(body)
             if self.server.offline or observation.phase == "done" and self.server.refused < 2:
                 self.server.refused += 1
@@ -56,9 +56,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.observations.append(observation)
             if observation.phase == "done":
                 self.server.final_evidence = tuple(self.server.evidence)
-        else:
-            if self.path == "/api/observations/block":
-                self.server.blocks.append(BlockObservation.model_validate_json(body))
+        elif self.path in ("/api/files", "/api/blocks"):
+            if self.path == "/api/blocks":
+                self.server.blocks.append(BlockReceipt.model_validate_json(body))
             key = self.headers["X-Etude-Key"] or json.loads(body)["key"]
             self.server.posted.append(key)
             if queued := self.server.replies.get(key):
@@ -69,6 +69,9 @@ class _Handler(BaseHTTPRequestHandler):
                     self.wfile.write(code.encode())
                     return
             self.server.evidence.append(key)
+        else:
+            self.send_error(404)
+            return
         self.send_response(200)
         self.end_headers()
 
@@ -147,7 +150,7 @@ def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Pat
                 machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
-        evidence = open_evidence(session, "a", address)
+        evidence = open_files(session, "a", address)
         assert evidence is not None
 
         journal = session / "attempts" / "a"
@@ -197,9 +200,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
             origin=f"http://127.0.0.1:{receiver.server_port}", token="t", context=context
         )
         journal_read = AttemptJournal(journal).read
-        attempt = AttemptPublisher(
-            EvidencePublisher(tmp_path / "track", lambda: target), journal_read
-        )
+        attempt = AttemptPublisher(FilePublisher(tmp_path / "track", lambda: target), journal_read)
 
         def observe() -> None:
             attempt._observe(journal_read())
@@ -311,7 +312,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
                 machine="local", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
-        evidence = EvidencePublisher(root, lambda: target)
+        evidence = FilePublisher(root, lambda: target)
         attempt = AttemptPublisher(evidence, AttemptJournal(journal).read, courier=True)
         assert attempt._publish(final=False) == (False, None)
         assert receiver.evidence == ["run.json"]
@@ -375,7 +376,7 @@ def test_a_refused_evaluation_block_keeps_the_successful_exit_visible(tmp_path: 
         receiver.replies[index] = [(409, "server_block_pack_mismatch")]
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
-        evidence = EvidencePublisher(root, lambda: target)
+        evidence = FilePublisher(root, lambda: target)
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
         assert AttemptPublisher(evidence, AttemptJournal(session / "attempts" / "a").read)._publish(
             final=False
@@ -406,7 +407,7 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            EvidencePublisher(root, lambda: target),
+            FilePublisher(root, lambda: target),
             AttemptJournal(session / "attempts" / "a").read,
         )
         # Nothing is left in flight, so the publisher keeps its ordinary cadence.
@@ -457,7 +458,7 @@ def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Pa
         receiver.refused = 2  # The view is not restarting.
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            EvidencePublisher(root, lambda: target),
+            FilePublisher(root, lambda: target),
             AttemptJournal(session / "attempts" / "a").read,
         )
         assert attempt._publish(final=False) == (True, None)

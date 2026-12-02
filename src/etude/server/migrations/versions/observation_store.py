@@ -13,6 +13,7 @@ def upgrade() -> None:
             address text NOT NULL,
             experiment text NOT NULL,
             kind text,
+            -- Non-NULL once the run declaration has arrived.
             job text,
             latest_attempt_number bigint NOT NULL DEFAULT 0,
             -- The latest attempt's signed bucket root; NULL when its pool has no shared storage.

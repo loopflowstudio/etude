@@ -64,7 +64,7 @@ from etude.launch.storage.files import append_usage, digest, write
 from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
 from etude.observations import ConsoleObservation, ServerGrantTarget
-from etude.publisher import AttemptPublisher, AttemptState, EvidencePublisher
+from etude.publisher import AttemptPublisher, AttemptState, FilePublisher
 from etude.records import (
     RESULT,
     Cause,
@@ -704,7 +704,7 @@ class AttemptJournal:
         )
 
 
-def open_evidence(session: Path, attempt: str, run: str) -> EvidencePublisher | None:
+def open_files(session: Path, attempt: str, run: str) -> FilePublisher | None:
     private = session / ".server" / (attempt + ".json")
     try:
         target = ServerGrantTarget.model_validate_json(private.read_bytes())
@@ -719,7 +719,7 @@ def open_evidence(session: Path, attempt: str, run: str) -> EvidencePublisher | 
     except (OSError, RuntimeError) as error:
         print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
         return None
-    return EvidencePublisher(track / run, lambda: target)
+    return FilePublisher(track / run, lambda: target)
 
 
 def start_publisher(
@@ -730,14 +730,15 @@ def start_publisher(
     courier: bool = False,
     halt: threading.Event | None = None,
 ) -> AttemptPublisher | None:
-    evidence = open_evidence(session, attempt, run)
-    if evidence is None:
+    files = open_files(session, attempt, run)
+    if files is None:
         return None
     journal = AttemptJournal(session / "attempts" / attempt)
     publisher = AttemptPublisher(
-        evidence,
+        files,
         journal.read,
         courier=courier,
+        # The run marker follows work preparation and the worker accepting the attempt.
         claimed=(journal.path / "run").exists if courier else None,
         halted=None
         if halt is None
@@ -766,6 +767,14 @@ def publish_attempt(
         )
 
 
+def reset_outcomes(root: Path, work: Work) -> None:
+    """Clear the assigned run's inherited outcomes before exposing the attempt."""
+    prior = RunRecord.read(root)
+    if prior is not None and work.run_uid is not None and prior.uid not in (None, work.run_uid):
+        raise ValueError("run identity changed before resuming")
+    clear_outcomes(root, prior)
+
+
 def _attempt(session: Path, packet: Packet, work: Work) -> None:
     home = session / "attempts" / work.attempt
     stop = session / "stop" / work.attempt
@@ -775,11 +784,8 @@ def _attempt(session: Path, packet: Packet, work: Work) -> None:
         return  # no time left: the launcher decides what that means
     home.mkdir(parents=True, exist_ok=True)
     try:
-        root = (session.parent.parent / "track").resolve() / work.run
-        if (prior := RunRecord.read(root)) is not None:
-            if work.run_uid is not None and prior.uid not in (None, work.run_uid):
-                raise ValueError("run identity changed before resuming")
-            clear_outcomes(root, prior)
+        if not (session / "courier-claim").exists():
+            reset_outcomes((session.parent.parent / "track").resolve() / work.run, work)
     except (OSError, ValueError) as error:
         (home / "log").write_text("run declaration failed: " + explain(error) + "\n")
         return _finish(home, "lost", "setup_failed")

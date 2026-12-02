@@ -32,18 +32,18 @@ from etude.observations import (
     MAX_FILE_BYTES,
     AttemptContext,
     AttemptObservation,
-    BlockObservation,
+    BlockObject,
+    BlockReceipt,
     ConsoleObservation,
-    ObjectObservation,
     ServerGrantTarget,
     ServerSigner,
     evaluation_file,
     evaluation_object,
-    evidence_file,
     loopback,
     member_folder,
+    run_file,
 )
-from etude.records import Cause, Outcome, RunOutcome, RunProgress, RunRecord, Tally, read_result
+from etude.records import Cause, Outcome, RunProgress, RunRecord, Tally, read_result
 from etude.spec import Until
 
 _Version = tuple[int, int, int]  # inode, mtime_ns and size of one local file
@@ -82,7 +82,7 @@ class AttemptState:
     console: ConsoleObservation | None = None
 
 
-class EvidencePublisher:
+class FilePublisher:
     """Send one attempt's sealed evidence, remembering each acknowledged version."""
 
     def __init__(self, root: Path, target: Callable[[], ServerGrantTarget]) -> None:
@@ -104,12 +104,7 @@ class EvidencePublisher:
             print("Etude Server: " + failure, file=sys.stderr, flush=True)
         self._failed = failure is not None
 
-    def _send(
-        self,
-        key: str,
-        root_outcome: bytes | None,
-        state: AttemptState,
-    ) -> None:
+    def _send(self, key: str, root_outcome: bytes | None) -> None:
         remaining()
         if key.endswith("/block.json") and not key.startswith("checkpoints/"):
             return self._send_block(key)
@@ -121,7 +116,7 @@ class EvidencePublisher:
             if self._refused.get(key) == (version,):
                 raise _Refused("refused earlier")
             try:
-                if not self._send_open(key, stream, info, root_outcome, state):
+                if not self._send_open(key, stream, info, root_outcome):
                     return
             except _Refused as error:
                 self._refuse(key, (version,), error)
@@ -156,7 +151,7 @@ class EvidencePublisher:
                 body = index[1].read(MAX_FILE_BYTES + 1)
                 if len(body) > MAX_FILE_BYTES:
                     raise _Refused("evaluation block index exceeds Etude Server limit")
-                block = BlockObservation(
+                receipt = BlockReceipt(
                     key=key,
                     sha256=sha256(body).hexdigest(),
                     modified_at=datetime.fromtimestamp(stats[0].st_mtime, UTC),
@@ -169,8 +164,8 @@ class EvidencePublisher:
                     in _names((self.root / folder).parents[1]),
                 )
                 self.post(
-                    "/api/observations/block",
-                    block.model_dump_json().encode(),
+                    "/api/blocks",
+                    receipt.model_dump_json().encode(),
                     {"Content-Type": "application/json"},
                 )
             except _Refused as error:
@@ -189,27 +184,18 @@ class EvidencePublisher:
         stream: BinaryIO,
         info: os.stat_result,
         root_outcome: bytes | None,
-        state: AttemptState,
     ) -> bool:
-        """Post the open file; False when this version is not the attempt's to send."""
+        """Post the file if its contents match any required delivery snapshot."""
         body = b"" if info.st_size > MAX_FILE_BYTES else stream.read(MAX_FILE_BYTES + 1)
         if info.st_size > MAX_FILE_BYTES or len(body) > MAX_FILE_BYTES:
             raise _Refused("evidence exceeds Etude Server inline limit")
         modified = datetime.fromtimestamp(info.st_mtime, UTC)
-        if key == "outcome.json":
-            if root_outcome is not None and body != root_outcome:
-                return False  # The local outcome advanced after delivery selected its blocks.
-            outcome = RunOutcome.model_validate_json(body)
-            # A restored root may still hold a previous attempt's outcome.
-            if outcome.writer is not None:
-                if all(writer.writer != outcome.writer for writer in state.progress.writers):
-                    return False
-            elif state.started_at is None or modified <= state.started_at:
-                return False
+        if key == "outcome.json" and root_outcome is not None and body != root_outcome:
+            return False  # The local outcome advanced after delivery selected its blocks.
         if key == "run.json":
             self.record = RunRecord.model_validate_json(body)
         self.post(
-            "/api/observations/file",
+            "/api/files",
             body,
             {
                 "Content-Type": "application/octet-stream",
@@ -265,7 +251,6 @@ class EvidencePublisher:
     def publish(
         self,
         keys: Iterable[str],
-        state: AttemptState,
         stopping: Callable[[], bool] | None = None,
         *,
         root_outcome: bytes | None = None,
@@ -277,7 +262,7 @@ class EvidencePublisher:
             if stopping is not None and stopping():
                 break
             try:
-                self._send(key, root_outcome, state)
+                self._send(key, root_outcome)
             except FileNotFoundError:
                 # Files can disappear after selection when metrics compact.
                 continue
@@ -293,7 +278,7 @@ class EvidencePublisher:
         return FilesSent(pending, failure)
 
 
-def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
+def _delivered_keys(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
     """The delivered block indexes, then the outcomes that close them."""
     scopes = {"", *members}
     indexes: list[str] = []
@@ -311,14 +296,14 @@ def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -
     return indexes + outcomes
 
 
-def _locate(key: str, stream: BinaryIO, stat: os.stat_result) -> ObjectObservation:
+def _locate(key: str, stream: BinaryIO, stat: os.stat_result) -> BlockObject:
     if not stat.st_size:
         raise _Refused("empty sealed object")
     digest = sha256()
     while piece := stream.read(1024 * 1024):
         remaining()
         digest.update(piece)
-    return ObjectObservation(
+    return BlockObject(
         key=key,
         sha256=digest.hexdigest(),
         size_bytes=stat.st_size,
@@ -337,14 +322,14 @@ def _names(directory: Path) -> list[str]:
 class AttemptPublisher:
     def __init__(
         self,
-        evidence: EvidencePublisher,
+        files: FilePublisher,
         read_state: Callable[[], AttemptState],
         *,
         courier: bool = False,
         claimed: Callable[[], bool] | None = None,
         halted: Callable[[], bool] | None = None,
     ) -> None:
-        self.evidence = evidence
+        self.files = files
         self.read_state = read_state
         self.last: AttemptObservation | None = None
         self.heartbeat = 0.0
@@ -362,10 +347,10 @@ class AttemptPublisher:
         self._tally: Tally | None = None
         self._progress_at: float | None = None
 
-    def _files(self, *, final: bool, delivery: Publication | None) -> Iterator[str]:
+    def _keys(self, *, final: bool, delivery: Publication | None) -> Iterator[str]:
         yield "run.json"
-        record = self.evidence.record
-        root = self.evidence.root
+        record = self.files.record
+        root = self.files.root
         members = tuple(filter(member_folder, record.members)) if record and record.members else ()
         for member in members:
             yield member + "/run.json"
@@ -379,7 +364,7 @@ class AttemptPublisher:
             if record and record.kind == "evaluation":
                 yield from (
                     key
-                    for key in _evaluation_evidence(delivery.keys, members)
+                    for key in _delivered_keys(delivery.keys, members)
                     if final or key != "outcome.json"
                 )
             elif final and "outcome.json" in delivery.keys:
@@ -389,15 +374,13 @@ class AttemptPublisher:
         yield "environment.json"
         yield "tournament.json"
         keys = ["metrics/" + name for name in _names(root / "metrics")]
-        yield from sorted(key for key in keys if key.endswith(".json") and evidence_file(key))
-        if root == self.evidence.root:
-            for block in select(b for k in keys if evidence_file(k) and (b := parse(k))):
+        yield from sorted(key for key in keys if key.endswith(".json") and run_file(key))
+        if root == self.files.root:
+            for block in select(b for k in keys if run_file(k) and (b := parse(k))):
                 yield block.key
             for folder in ("artifacts", "checkpoints"):
                 yield from sorted(
-                    key
-                    for name in _names(root / folder)
-                    if evidence_file(key := folder + "/" + name)
+                    key for name in _names(root / folder) if run_file(key := folder + "/" + name)
                 )
 
     def _local_closing_files(self, root: Path) -> Iterator[str]:
@@ -433,7 +416,7 @@ class AttemptPublisher:
             clocks=progress.clocks,
             tally=progress.tally,
             progress_idle_seconds=0 if self._progress_at is not None else None,
-            context=self.evidence.target.context,
+            context=self.files.target.context,
             console=state.console,
         )
         # The advancing idle duration alone does not trigger a push.
@@ -448,8 +431,8 @@ class AttemptPublisher:
                 else now - self._progress_at,
             }
         )
-        self.evidence.post(
-            "/api/observations",
+        self.files.post(
+            "/api/attempts",
             wire.model_dump_json().encode(),
             {"Content-Type": "application/json"},
         )
@@ -521,7 +504,7 @@ class AttemptPublisher:
                 return
             except (OSError, ValueError, HTTPException) as error:
                 failure = explain(error)
-            self.evidence._diagnose(failure)
+            self.files._diagnose(failure)
             if final and not failure and not pending:
                 return
             delay = min(delay * 2, 30) if failure or pending else 1
@@ -541,9 +524,8 @@ class AttemptPublisher:
         delivery = self._delivery
         if not final and delivery is self._acknowledged:
             delivery = None
-        sent = self.evidence.publish(
-            self._files(final=final, delivery=delivery),
-            state,
+        sent = self.files.publish(
+            self._keys(final=final, delivery=delivery),
             self._stopping,
             root_outcome=None if delivery is None else delivery.outcome,
         )
@@ -593,7 +575,7 @@ def publish_local(
             storage_root=storage_root,
         )
 
-    evidence = EvidencePublisher(root, target)
+    files = FilePublisher(root, target)
 
     def declared() -> bool:
         try:
@@ -601,13 +583,13 @@ def publish_local(
                 body = stream.read(MAX_FILE_BYTES + 1)
             if len(body) <= MAX_FILE_BYTES:
                 record = RunRecord.model_validate_json(body)
-                evidence._diagnose(None)
+                files._diagnose(None)
                 return record.uid == run_uid
         except FileNotFoundError:
             return False
         except (OSError, ValueError):
             pass
-        evidence._diagnose("could not read run.json for publication")
+        files._diagnose("could not read run.json for publication")
         return False
 
     with TemporaryDirectory(prefix="etude-progress-") as directory:
@@ -619,7 +601,7 @@ def publish_local(
             terminal = final
             return terminal or AttemptState(started_at, read_result(outputs))
 
-        publisher = AttemptPublisher(evidence, read_state, claimed=declared)
+        publisher = AttemptPublisher(files, read_state, claimed=declared)
         publisher.start()
         outcome: Outcome
         try:
