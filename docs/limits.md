@@ -63,8 +63,9 @@ failure recovery requires.
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
-  greatest accepted allocation number owns the live stream. The server
-  rejects all pushes from earlier attempts.
+  controller numbers launched attempts. Postgres numbers local CLI attempts
+  on first contact. The greatest accepted number owns the live stream, and
+  the server rejects pushes from earlier attempts.
   Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
   HTTP redirects. Pushed files are capped at 32 MiB and
   exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.

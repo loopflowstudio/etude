@@ -2570,7 +2570,6 @@ class Scheduler:
         # its own state; an unclaimed child still needs the parent's initial out.
         work = Work(
             attempt=attempt.id,
-            attempt_number=attempt.number,
             command=spec.command,
             runtime=spec.runtime,
             prepare=spec.prepare,

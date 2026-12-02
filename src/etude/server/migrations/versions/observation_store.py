@@ -87,7 +87,7 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE attempts (
             run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
-            -- Allocation number signed by the producer.
+            -- Controller allocation or ordering assigned on first local push.
             number bigint NOT NULL,
             attempt_id text NOT NULL,
             producer_seq bigint NOT NULL DEFAULT 0,

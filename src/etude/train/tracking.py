@@ -322,14 +322,12 @@ class TrainingRun(Run):
         self._began = time.monotonic()
         # Its first durable row says where this attempt's rows supersede
         # earlier attempts' (`first_row`); one that logs nothing replaces nothing.
-        allocation = os.environ.get("ETUDE_ATTEMPT_NUMBER")
         self._writer_record = RunWriter(
             writer=self._writer_id,
             run=self.address,
             started_ms=started_ms,
             host=socket.gethostname(),
             attempt=os.environ.get("ETUDE_ATTEMPT"),
-            attempt_number=int(allocation) if allocation is not None else None,
             first_row=True,
             pod=os.environ.get("RUNPOD_POD_ID"),
             commit=os.environ.get("ETUDE_COMMIT"),
@@ -765,7 +763,6 @@ class TrainingRun(Run):
                 if self._inherited is not None and self._inherited.line
                 else self.name,
                 ordinal=ordinal,
-                attempt_number=self._writer_record.attempt_number,
                 role=role,
                 artifact=reference,
                 at=at,

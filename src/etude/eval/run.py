@@ -95,7 +95,6 @@ class EvalRun(Run):
         environment: Environment,
         matches: Sequence[Match],
         assigned: bool,
-        attempt_number: int | None = None,
         progress: _Report | None = None,
         outputs: str | None = None,
     ) -> None:
@@ -108,14 +107,7 @@ class EvalRun(Run):
         self.matches = tuple(matches)
         self.rollups = rollups
         self.id = secrets.token_hex(6)
-        self.writer = _writer(
-            self.address,
-            self.id,
-            assigned=assigned,
-            attempt_number=progress.writer.attempt_number
-            if progress is not None
-            else attempt_number,
-        )
+        self.writer = _writer(self.address, self.id, assigned=assigned)
         self._failed: set[str] = set()
         self.db: duckdb.DuckDBPyConnection = duckdb.connect()
         try:
@@ -307,9 +299,7 @@ def _finish_run(
     *,
     deliver: bool = True,
 ) -> None:
-    run._write_outcome(
-        state, counters=RunCounters(), writer=writer.writer, attempt_number=writer.attempt_number
-    )
+    run._write_outcome(state, counters=RunCounters(), writer=writer.writer)
     if not deliver or run.ship():
         return
     print(
@@ -324,7 +314,6 @@ def _finish_run(
             "failed",
             counters=RunCounters(),
             writer=writer.writer,
-            attempt_number=writer.attempt_number,
         )
     raise RetryRequested(_DELIVERY_FAILED)
 
@@ -401,19 +390,13 @@ _REPORT_SECONDS = 15.0
 _PACE_MATCHES = 50
 
 
-def _writer(
-    address: str, writer: str, *, assigned: bool, attempt_number: int | None = None
-) -> RunWriter:
-    allocation = os.environ.get("ETUDE_ATTEMPT_NUMBER") if assigned else None
+def _writer(address: str, writer: str, *, assigned: bool) -> RunWriter:
     return RunWriter(
         writer=writer,
         run=address,
         started_ms=_now_ms(),
         host=socket.gethostname(),
         attempt=os.environ.get("ETUDE_ATTEMPT") if assigned else None,
-        attempt_number=attempt_number
-        if attempt_number is not None
-        else (int(allocation) if allocation is not None else None),
         commit=os.environ.get("ETUDE_COMMIT") if assigned else None,
     )
 

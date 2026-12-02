@@ -253,7 +253,8 @@ different checkouts or records directories are separate runs on the server:
 the experiment lists each under its address with its first publication time
 and machine, and each link opens its own run. A run whose link has received no
 evidence yet says so. The controller's attempt number orders launched retries
-even when pushes arrive out of order. Once a replacement pushes, earlier
+even when pushes arrive out of order. For local CLI runs, the server numbers
+attempts in the order it first sees them. Once a replacement pushes, earlier
 attempts stop publishing.
 
 | Path | What you see |

@@ -25,10 +25,9 @@ from typing import BinaryIO, NoReturn
 from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
-from etude.carriage import Publication
+from etude.carriage import Publication, open_directory, open_regular_file
 from etude.deadline import call, limit_time, remaining
 from etude.errors import explain, sanitize
-from etude.local_files import open_directory, open_regular_file
 from etude.observations import (
     MAX_FILE_BYTES,
     AttemptContext,
@@ -563,7 +562,6 @@ def publish_local(
     root: Path,
     *,
     run_uid: str,
-    attempt_number: int,
     storage_root: str | None = None,
     until: Until | None = None,
     source: str | None = None,
@@ -590,7 +588,6 @@ def publish_local(
             run=run,
             run_uid=run_uid,
             attempt=attempt,
-            attempt_number=attempt_number,
             expires=int(time.time()) + 3600,
             context=context,
             storage_root=storage_root,
@@ -605,7 +602,7 @@ def publish_local(
             if len(body) <= MAX_FILE_BYTES:
                 record = RunRecord.model_validate_json(body)
                 evidence._diagnose(None)
-                return record.uid == run_uid and record.attempt_number >= attempt_number
+                return record.uid == run_uid
         except FileNotFoundError:
             return False
         except (OSError, ValueError):

@@ -43,7 +43,7 @@ from etude.reconciler.declarations import (
 )
 from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
 from etude.reconciler.source import open_directory
-from etude.records import RunRecord
+from etude.records import RunRecord, clear_outcomes
 from etude.run import LocatedRun, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
@@ -504,29 +504,16 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
     publishing: AbstractContextManager[Path | None] = nullcontext()
-    prior = (
-        RunRecord.allocate_attempt(root, uid=attempt.uid)
-        if attempt.values["ETUDE_RESUME"] == "1"
-        else None
-    )
-    uid = prior.uid if prior is not None else attempt.uid or secrets.token_hex(16)
-    number = prior.attempt_number if prior is not None else 1
-    assert uid is not None
-    attempt = replace(
-        attempt,
-        values={
-            **attempt.values,
-            "ETUDE_RUN_UID": uid,
-            "ETUDE_ATTEMPT_NUMBER": str(number),
-        },
-    )
+    uid = attempt.uid or secrets.token_hex(16)
+    if attempt.values["ETUDE_RESUME"] == "1" and (prior := RunRecord.read(root)) is not None:
+        clear_outcomes(root.resolve(), prior)
+    attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
     if signer is not None:
         publishing = publish_local(
             signer,
             attempt.address,
             base.resolve() / root.relative_to(base),
             run_uid=uid,
-            attempt_number=number,
             until=attempt.until,
             source=attempt.values.get("ETUDE_COMMIT"),
             config=settings.model_dump_json(),

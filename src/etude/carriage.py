@@ -18,22 +18,25 @@ address of it gives its key in the run's folder (`checkpoint_key`). A name is
 never used twice (`taken`), so no key under `checkpoints/` ever holds two
 different files. A checkpoint recorded in place names its key under `out/`.
 
+Local evidence reads and cleanup pin directories without following symbolic links.
 Standard library only, and it imports neither the launcher nor tracking.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
-from collections.abc import Collection, Container, Iterable, Mapping, Sequence
+from collections.abc import Collection, Container, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from errno import EEXIST, ENOTEMPTY
+from errno import EEXIST, ELOOP, ENOTDIR, ENOTEMPTY
 from hashlib import sha256
 from pathlib import Path, PurePath, PurePosixPath
 from stat import S_ISREG
-from typing import Literal
+from typing import BinaryIO, Literal
 
 CHECKPOINTS = "checkpoints"
 
@@ -47,6 +50,44 @@ class RecordMismatch(ValueError):
 STORED = f"{CHECKPOINTS}/.stored"
 # A complete relay preserves an empty out as well as its files.
 OUT_PRESENT = ".out"
+
+
+@contextmanager
+def open_directory(path: Path) -> Iterator[int]:
+    """Pin each directory while opening its child."""
+    anchor, *parts = path.absolute().parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as opened:
+        parent = os.open(anchor, flags)
+        opened.callback(os.close, parent)
+        try:
+            for part in parts:
+                parent = os.open(part, flags, dir_fd=parent)
+                opened.callback(os.close, parent)
+        except OSError as error:
+            if error.errno in (ELOOP, ENOTDIR):
+                raise FileNotFoundError(path) from None
+            raise
+        yield parent
+
+
+@contextmanager
+def open_regular_file(path: Path) -> Iterator[BinaryIO]:
+    """Refuse links and special files on the same open used for the read."""
+    with open_directory(path.parent) as parent:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except OSError as error:
+            if error.errno == ELOOP:
+                raise FileNotFoundError(path) from None
+            raise
+    try:
+        if not S_ISREG(os.fstat(fd).st_mode):
+            raise FileNotFoundError(path)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
 
 
 def checkpoint_file(key: str) -> bool:
@@ -76,7 +117,8 @@ def checkpoint_key(address: str) -> str:
 
 ARTIFACTS = "artifacts"
 # Portable records at a run root, including the historical state.json outcome.
-RUN_FILES = ("run.json", "environment.json", "tournament.json", "state.json", "outcome.json")
+OUTCOME_FILES = ("outcome.json", "state.json")
+RUN_FILES = ("run.json", "environment.json", "tournament.json", *OUTCOME_FILES)
 # An eval run's sealed block is a folder `blocks/WRITTEN.WRITER/`; its index is written last.
 EVAL_BLOCKS = "blocks"
 EVAL_BLOCK_INDEX = "block.json"

@@ -141,11 +141,6 @@ def test_a_reused_folder_rebinds_while_a_visible_copy_keeps_its_run(tmp_path: Pa
             return matches
 
     assert projected(source) == [(original.uid, 1)]
-    assert RunRecord.allocate_attempt(live, uid=original.uid) is not None
-    measured = MeasuredStorage(source)
-    assert projected(measured) == [(original.uid, 1)]
-    assert sorted(measured.got) == ["cards/a/outcome.json", "cards/a/run.json"]
-
     expected = [(original.uid, 1), (replacement.uid, 2)]
     with statsdb("cards", source) as previous:
         shutil.copytree(first, archive)
@@ -200,6 +195,22 @@ def test_a_run_that_has_not_ended_is_partial(tmp_path: Path) -> None:
         "select count(*) from matches join runs using (run) where name = 'b'"
     ).fetchone() == (2,)
     db.close()
+
+
+def test_a_replaced_outcome_rebuilds_the_cache_and_keeps_scores(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "bucket")
+    play_matches(
+        experiment="cards", environment=DUEL, play=play, matches=deals(pair(tmp_path), 1),
+        run="a", directory=tmp_path / "a", storages=[source],
+    )  # fmt: skip
+    with statsdb("cards", source) as before:
+        assert before.sql("select state from runs").fetchone() == ("finished",)
+        source.put("cards/a/outcome.json", b'{"state":"failed","counters":{}}')
+        with statsdb("cards", source) as warm, statsdb("cards", source, rebuild=True) as rebuilt:
+            for db in (warm, rebuilt):
+                assert db.sql("select state from runs").fetchone() == ("failed",)
+                assert db.sql("select count(*) from plays").fetchone() == (4,)
+        assert before.sql("select state from runs").fetchone() == ("finished",)
 
 
 def test_a_match_counts_once_from_the_latest_block_holding_it(tmp_path: Path) -> None:

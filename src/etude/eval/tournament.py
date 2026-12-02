@@ -50,7 +50,7 @@ from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
 from etude.eval.match import KIND
 from etude.eval.pool import Terminated
-from etude.eval.query import estimate
+from etude.eval.query import _CHECKPOINT_PRODUCERS, estimate
 from etude.eval.records import (
     IDENTIFIER,
     TOURNAMENT_FILE,
@@ -79,7 +79,7 @@ from etude.eval.schedule import ordered
 from etude.identity import run_address
 from etude.observations import ServerSigner, print_server
 from etude.publisher import publish_local
-from etude.records import Digest, Record, RunRecord
+from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations, run_key
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
@@ -234,16 +234,10 @@ def _open_evaluation(
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
     publishing: AbstractContextManager[Path | None] = nullcontext()
-    launched = assigned and "ETUDE_ATTEMPT" in os.environ
-    allocation = (
-        RunRecord.allocate_attempt(declared.root, uid=declared.record.uid)
-        if (progress is None and not launched) or server is not None
-        else None
-    )
     if server is not None:
         address = run_address(declared.record.id, experiment)
-        assert allocation is not None and allocation.uid is not None
-        uid = allocation.uid
+        uid = declared.record.uid
+        assert uid is not None
         print_server(uid, origin=server.origin)
         bucket = next(
             (place.uri(address) for place in storages if isinstance(place, S3Storage)), None
@@ -253,7 +247,6 @@ def _open_evaluation(
             address,
             declared.base.resolve() / declared.root.relative_to(declared.base),
             run_uid=uid,
-            attempt_number=allocation.attempt_number,
             storage_root=bucket,
             stops=(Stopped, Terminated),
         )
@@ -276,7 +269,6 @@ def _open_evaluation(
             environment=environment,
             matches=matches,
             assigned=assigned,
-            attempt_number=allocation.attempt_number if allocation is not None else None,
             progress=progress,
             outputs=str(outputs)
             if outputs is not None
@@ -854,7 +846,7 @@ def scores(
             join schedule s on s.tournament = ? and s.match = r.match
             left join seats h on h.run = r.run and h.match = r.match and h.seat = 0 and h.checkpoint = s.checkpoint
             left join named n on n.checkpoint = h.checkpoint and n.artifact = h.artifact
-            left join kept.checkpoint_producers t on t.checkpoint = h.checkpoint and t.artifact = h.artifact
+            left join ({_CHECKPOINT_PRODUCERS}) t on t.checkpoint = h.checkpoint and t.artifact = h.artifact
             where s.checkpoint is not null
             group by s.seating, t.run, t.experiment, s.checkpoint, n.name, t.ordinal, t."at",
                 r.match

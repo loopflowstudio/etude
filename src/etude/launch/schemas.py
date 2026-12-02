@@ -34,7 +34,6 @@ class Work(Record):
     runtime: Runtime | None = None
     prepare: Preparation | None = None
     attempt: str
-    attempt_number: int | None = Field(default=None, ge=1, exclude_if=lambda number: number is None)
     command: str
     limit_seconds: int
     limit_kind: Limit

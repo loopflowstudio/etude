@@ -1821,12 +1821,13 @@ def _saved_checkpoints(
     A run that saved two ordinals under one file name holds one key; it is
     bound to the later.
     """
-    found = db.sql(
-        'select checkpoint, artifact, run, ordinal, "at" from kept.checkpoint_producers'
-    ).fetchall()
+    # Loaded only while building the evaluation report.
+    from etude.eval.query import _CHECKPOINT_PRODUCERS  # noqa: PLC0415
+
+    found = db.sql(_CHECKPOINT_PRODUCERS).fetchall()
     return {
         (key, artifact): _Saved(run, ordinal, _shift_at(json.loads(at), offsets.get(run)))
-        for key, artifact, run, ordinal, at in found
+        for key, artifact, run, _, ordinal, at in found
     }
 
 

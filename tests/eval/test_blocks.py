@@ -116,16 +116,17 @@ def test_blobs_read_from_a_bucket_are_read_once_per_computer(
         bucket = S3Storage("runs", client=client, cache=cache)
         db = statsdb("cards", bucket)
         named = [digest for (digest,) in db.sql("select sha256 from blobs").fetchall()]
-        before = client.requests
+        before, listings = client.requests, client.list_pages
         assert len(dict(read_blobs(db, bucket, named))) == 8
         # All four matches share a pack, read once and kept by cache location.
         assert client.requests == before + 1
         assert len(dict(read_blobs(db, S3Storage("runs", client=client, cache=cache), named))) == 8
         assert client.requests == before + 1
+        assert client.list_pages == listings + 2
         db.close()
 
 
-def test_replays_follow_a_moved_pack_without_rereading_scores(tmp_path: Path) -> None:
+def test_replays_follow_a_moved_run_folder(tmp_path: Path) -> None:
     source = DirectoryStorage(tmp_path / "bucket")
     play_matches(
         experiment="cards", environment=DUEL, play=recorded,
@@ -142,7 +143,7 @@ def test_replays_follow_a_moved_pack_without_rereading_scores(tmp_path: Path) ->
     (source.root / "cards/a").rename(source.root / "moved/cards/a")
     measured = MeasuredStorage(source)
     with statsdb("cards", measured) as db:
-        assert measured.got == ["moved/cards/a/run.json", "moved/cards/a/outcome.json"]
+        assert all(key.startswith("moved/cards/a/") for key in measured.got)
         assert dict(read_blobs(db, measured, [digest])) == before
         assert measured.ranges == 1
     with statsdb("cards", source, rebuild=True) as db:
@@ -350,6 +351,7 @@ def test_a_rollup_is_summed_once_per_block_and_a_new_block_adds_only_its_own_tot
              directory=tmp_path / "a", storages=[bucket], rollups=[WINS])  # fmt: skip
     # Each block: two tables, one rollup and its index.
     assert bucket.uploads == 3 + 3 * 4
+    (tmp_path / "bucket/cards/a/outcome.json").unlink()
     db = statsdb("cards", DirectoryStorage(tmp_path / "bucket"))
     assert totals(db) == from_rows(db) and len(totals(db)) == 4
     db.close()
@@ -359,8 +361,8 @@ def test_a_rollup_is_summed_once_per_block_and_a_new_block_adds_only_its_own_tot
     reading = MeasuredStorage(DirectoryStorage(tmp_path / "bucket"))
     db = statsdb("cards", reading)
     # Two new blocks, each read once: its index, two tables and its partial totals;
-    # and the resumed run's declaration and end, written again.
-    assert (reading.listings, reading.requests) == (1, 2 * 4 + 2)
+    # plus the outcome as this run closes.
+    assert (reading.listings, reading.requests) == (1, 2 * 4 + 1)
     assert sum(key.endswith("/wins.parquet") for key in reading.got) == 2
     assert totals(db) == from_rows(db)
     assert db.sql("select sum(rows) from wins").fetchone() == (5 * 2 * 2,)
@@ -459,6 +461,7 @@ def test_a_rollup_holds_the_card_page_and_a_catch_up_reads_only_the_new_block(
     play_matches(experiment="cards", environment=DUEL, play=play_cards, matches=matches[:3],
              run="a", directory=tmp_path / "a", storages=[DirectoryStorage(tmp_path / "bucket")],
              rollups=[CARDS])  # fmt: skip
+    (tmp_path / "bucket/cards/a/outcome.json").unlink()
     db = statsdb("cards", tmp_path / "bucket")
     assert card_rollup(db) == card_page(db) and len(card_page(db)) == 3 * 2
     # The page's filters select the same games from the rollup alone.
@@ -475,12 +478,9 @@ def test_a_rollup_holds_the_card_page_and_a_catch_up_reads_only_the_new_block(
              rollups=[CARDS])  # fmt: skip
     reading = MeasuredStorage(DirectoryStorage(tmp_path / "bucket"))
     db = statsdb("cards", reading)
-    # The new block's four files and the replacement's declaration and outcome.
-    assert (reading.listings, reading.requests) == (1, 4 + 2)
-    assert {key for key in reading.got if "/blocks/" not in key} == {
-        "cards/a/run.json",
-        "cards/a/outcome.json",
-    }
+    # The new block's four files and the outcome.
+    assert (reading.listings, reading.requests) == (1, 4 + 1)
+    assert {key for key in reading.got if "/blocks/" not in key} == {"cards/a/outcome.json"}
     assert card_rollup(db) == card_page(db)
     db.close()
 
@@ -589,6 +589,7 @@ def test_a_rollup_given_to_statsdb_sums_each_block_once_as_sealing_would(
     sealed = db.sql("select * exclude (run) from card_deals order by all").fetchall()
     db.close()
 
+    (tmp_path / "later-bucket/cards/later/outcome.json").unlink()
     reading = MeasuredStorage(DirectoryStorage(tmp_path / "later-bucket"))
     db = statsdb("cards", reading, rollups=[CARDS])
     assert db.sql("select * exclude (run) from card_deals order by all").fetchall() == sealed

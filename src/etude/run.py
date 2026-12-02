@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from datetime import datetime
@@ -57,7 +57,7 @@ from etude.records import (
     RunSubmission,
     RunWriter,
     Tally,
-    closes_attempt,
+    clear_outcomes,
     lock_records,
 )
 from etude.storage import (
@@ -127,11 +127,8 @@ class Run:
         *,
         counters: RunCounters,
         writer: str,
-        attempt_number: int | None = None,
     ) -> None:
-        outcome = RunOutcome(
-            state=state, counters=counters, writer=writer, attempt_number=attempt_number
-        )
+        outcome = RunOutcome(state=state, counters=counters, writer=writer)
         DirectoryStorage(self.files.root).put("outcome.json", outcome.model_dump_json().encode())
 
 
@@ -413,7 +410,6 @@ def declare(
     out = handed.get("ETUDE_OUT")
     assigned_root = out is not None and Path(out).parent.absolute() == root.absolute()
     uid = handed.get("ETUDE_RUN_UID") if assigned_root else None
-    number = int(handed.get("ETUDE_ATTEMPT_NUMBER", "0")) if assigned_root else 0
     # A job running under an older controller has no assigned UID. That
     # controller's database will issue the identity when it upgrades.
     legacy = assigned_root and bool(handed.get("ETUDE_ATTEMPT")) and uid is None
@@ -434,7 +430,6 @@ def declare(
         id=run_address(address, experiment),
         experiment=experiment,
         namespace="local",
-        attempt_number=number,
         clocks=tuple(inherited_clocks if clocks is None else clocks),
         job=handed.get("ETUDE_JOB"),
         job_name=handed.get("ETUDE_JOB_NAME"),
@@ -461,11 +456,16 @@ def declare(
         validate_resume(prior, config=text, seed=seed)
         if uid is not None and prior.uid not in (None, uid):
             raise run_name_taken(address)
-        if not legacy and (prior.uid is None or number > prior.attempt_number):
-            identified = RunRecord.allocate_attempt(root, uid=uid, number=number)
-            if identified is None:
-                raise ValueError("run declaration is missing")
-            prior = identified
+        with lock_records(root):
+            if not legacy and prior.uid is None:
+                current = RunRecord.read(root)
+                if current is None or (uid is not None and current.uid not in (None, uid)):
+                    raise run_name_taken(address)
+                prior = current
+                if prior.uid is None:
+                    prior = prior.model_copy(update={"uid": uid or secrets.token_hex(16)})
+                    DirectoryStorage(root).put("run.json", prior.model_dump_json().encode())
+            clear_outcomes(root.resolve(), prior)
         return Declared(base, root, prior)
     root.mkdir(parents=True, exist_ok=True)
     declaration = declaration.model_copy(
@@ -588,49 +588,6 @@ def runs(source: Storage | Path | str) -> list[tuple[str, str]]:
 def run_key(record: RunRecord) -> str:
     """Join by the run's UID, with the full address for older declarations."""
     return record.uid or run_address(record.id, record.experiment)
-
-
-_OUTCOME_FILES = ("outcome.json", "state.json")
-
-
-@dataclass(frozen=True)
-class _RunAllocation:
-    run: str
-    number: int
-    members: tuple[str, ...] | None
-
-    @classmethod
-    def from_record(cls, record: RunRecord) -> _RunAllocation:
-        return cls(run_key(record), record.attempt_number, record.members)
-
-
-def _attempt_numbers(folders: Mapping[str, _RunAllocation]) -> dict[str, int]:
-    """The greatest allocation for each run, including across copies of its group."""
-    numbers: dict[str, int] = {}
-    groups: dict[str, str] = {}
-    for folder, allocation in folders.items():
-        run = allocation.run
-        numbers[run] = max(numbers.get(run, 0), allocation.number)
-        for member in allocation.members or ():
-            groups[folder + member + "/"] = run
-    for folder, group in groups.items():
-        if (member_allocation := folders.get(folder)) is not None:
-            run = member_allocation.run
-            numbers[run] = max(numbers[run], numbers[group])
-    return numbers
-
-
-def _evaluation_outcome(candidates: Iterable[bytes], attempt_number: int) -> RunOutcome | None:
-    """Pick a completion for this allocation, preferring one that names its producer."""
-    legacy = None
-    for body in candidates:
-        outcome = RunOutcome.model_validate_json(body)
-        if closes_attempt(attempt_number, outcome.attempt_number):
-            if outcome.attempt_number is not None:
-                return outcome
-            if legacy is None:
-                legacy = outcome
-    return legacy
 
 
 class LocatedRun(Record):
@@ -785,7 +742,6 @@ class RunListing:
     @cached_property
     def declarations(self) -> list[LocatedRun]:
         found: dict[str | tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
-        allocations: dict[str, _RunAllocation] = {}
         folders = [folder for copies in self.folders.values() for folder in copies]
         records = (
             self._executor.map(self.declaration, folders)
@@ -794,7 +750,6 @@ class RunListing:
         )
         for folder, file in zip(folders, records, strict=True):
             if file is not None:
-                allocations[folder] = _RunAllocation.from_record(file)
                 # A tournament name can occur in several independent launches.
                 key = file.uid or (
                     file.experiment,
@@ -804,20 +759,11 @@ class RunListing:
                 if (prior := found.get(key)) is None:
                     found[key] = file, [folder]
                     continue
-                retained, copies = prior
-                copies.append(folder)
-                if file.uid is not None:
-                    merged = retained.with_clocks(file.clocks)
-                    if file.attempt_number > retained.attempt_number:
-                        merged = file.model_copy(update={"clocks": merged.clocks})
-                    found[key] = merged, copies
-        attempts = _attempt_numbers(allocations)
+                prior[1].append(folder)
         return [
             LocatedRun(
                 name=file.name,
-                file=file.model_copy(update={"attempt_number": attempts[run_key(file)]})
-                if attempts[run_key(file)] != file.attempt_number
-                else file,
+                file=file,
                 folders=tuple(folders),
                 last_write=self._last_write(folders),
                 partial=self._partial,

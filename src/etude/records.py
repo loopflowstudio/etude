@@ -15,19 +15,17 @@ from __future__ import annotations
 
 import fcntl
 import os
-import secrets
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
 
 from etude.cache import Content
-from etude.carriage import within
+from etude.carriage import OUTCOME_FILES, open_directory, within
 from etude.errors import EtudeError
 from etude.spec import Job, Param, Smoke, SourcePosition
 
@@ -169,8 +167,6 @@ class RunRecord(Record):
     schema_version: Literal[2] = 2
     id: str
     uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
-    # Last allocation recorded in this run directory, including before a resumed recipe starts.
-    attempt_number: Count = Field(default=0, exclude_if=lambda number: number == 0)
     experiment: str = ""
     namespace: str = "local"
     source_kind: str = "run"
@@ -198,44 +194,6 @@ class RunRecord(Record):
             return cls.model_validate_json((root / "run.json").read_bytes())
         except FileNotFoundError:
             return None
-
-    @classmethod
-    def allocate_attempt(
-        cls, root: Path, *, uid: str | None, number: int | None = None
-    ) -> Self | None:
-        """Advance an existing declaration under its directory claim.
-
-        A local resume allocates the next number. A worker records the number
-        already allocated by its controller. A new run is claimed by declare().
-        """
-        if not (root / "run.json").is_file():
-            return None
-        with lock_records(root) as directory:
-            prior = cls.read(root)
-            if prior is None:
-                return None
-            if uid is not None and prior.uid not in (None, uid):
-                raise ValueError("run identity changed before allocating its attempt")
-            attempt = prior.attempt_number + 1 if number is None else number
-            if attempt <= prior.attempt_number and prior.uid is not None:
-                return prior
-            updated = prior.model_copy(
-                update={
-                    "uid": prior.uid or uid or secrets.token_hex(16),
-                    "attempt_number": max(attempt, prior.attempt_number),
-                }
-            )
-            with NamedTemporaryFile(mode="w", prefix=".run-", dir=root, delete=False) as stream:
-                partial = Path(stream.name)
-                try:
-                    stream.write(updated.model_dump_json())
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    partial.replace(root / "run.json")
-                    os.fsync(directory)
-                finally:
-                    partial.unlink(missing_ok=True)
-            return updated
 
     @model_validator(mode="before")
     @classmethod
@@ -321,6 +279,15 @@ class RunRecord(Record):
         return self.id.removeprefix(self.experiment + "/")
 
 
+def clear_outcomes(root: Path, record: RunRecord) -> None:
+    """Remove the inherited ends before this run or group starts again."""
+    for folder in (root, *(root / member for member in record.members or ())):
+        with suppress(FileNotFoundError), open_directory(folder) as directory:
+            for name in OUTCOME_FILES:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=directory)
+
+
 class RunCounters(Record):
     """What the client could not deliver as chartable rows, reported by the client."""
 
@@ -338,13 +305,6 @@ class RunOutcome(Record):
     # Retained evidence may not identify its writer; it cannot establish that
     # a later attempt ended. New completions always name the writer.
     writer: Writer | None = None
-    # Evaluation groups share the allocation of the process that played them.
-    attempt_number: Count | None = Field(default=None, exclude_if=lambda number: number is None)
-
-
-def closes_attempt(current: int, producer: int | None) -> bool:
-    """An outcome of unknown allocation can close the original attempt."""
-    return current <= 1 if producer is None else producer == current
 
 
 class RunWriter(Record):
@@ -361,7 +321,6 @@ class RunWriter(Record):
     host: str
     # The allocation that started this writer, even when another delivers its files.
     attempt: str | None = None
-    attempt_number: Count | None = Field(default=None, exclude_if=lambda number: number is None)
     pod: str | None = None
     commit: str | None = None
     until: str | None = None  # absolute launch target, retained across manual resumes

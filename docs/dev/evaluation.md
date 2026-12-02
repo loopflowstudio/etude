@@ -458,12 +458,11 @@ for digest, evidence in read_blobs(db, bucket, named):
 ```
 
 The database is kept in a file under `ETUDE_HOME/statsdb`, one per
-experiment and store. Opening it lists the store once. Declaration versions
-identify folder bindings and current allocations. A folder that changes UID
-or the disappearance of a run's last copy triggers a rebuild. Outcomes and
-checkpoint descriptors follow the current listing. A new block costs one
+experiment and store. Opening it lists the store once. If a tracked folder
+disappears or changes identity, or a retained outcome or checkpoint descriptor
+changes, Etude rebuilds the database from storage. A new block costs one
 read for the index and one per table and rollup.
-`read_blobs` finds the current pack key for each seal and verifies the replay bytes.
+`read_blobs` finds packs in the current listing and verifies the replay bytes.
 Catch-up fetches each chunk of new blocks
 concurrently and commits and checkpoints as it goes, publishing an empty schema
 first on a cold start so an interrupted first open resumes from the last
@@ -471,7 +470,7 @@ committed chunk. Private generations (`rebuild=True` or catch-up while a reader
 holds the current snapshot) update summary tables once at completion and publish
 atomically. A rollup's totals are added to, never summed
 again from earlier blocks. `read_blobs` reads each pack's adjacent blobs in one range,
-kept on this computer, so asking again reads nothing. The store stays the authority: `statsdb(..., rebuild=True)`
+kept on this computer, so asking again fetches no blob bytes. The store stays the authority: `statsdb(..., rebuild=True)`
 reads everything again, and a database from another Etude schema is rebuilt
 automatically. Each connection reads a snapshot. If new blocks arrive while a
 reader holds the current snapshot, catch-up publishes a new one for later readers.

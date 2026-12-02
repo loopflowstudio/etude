@@ -1293,7 +1293,6 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     monkeypatch.setenv("ETUDE_RUN", "evals-test")
     monkeypatch.setenv("ETUDE_RUN_UID", "eval-group")
     monkeypatch.setenv("ETUDE_ATTEMPT", "first")
-    monkeypatch.setenv("ETUDE_ATTEMPT_NUMBER", "1")
     source = tmp_path / "first"
     root = source / address
     monkeypatch.setenv("ETUDE_OUT", str(root / "out"))
@@ -1309,22 +1308,21 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     source, root = next_host, next_host / address
     monkeypatch.setenv("ETUDE_OUT", str(root / "out"))
     monkeypatch.setenv("ETUDE_ATTEMPT", "replacement")
-    monkeypatch.setenv("ETUDE_ATTEMPT_NUMBER", "2")
     outputs = tmp_path / "replacement-outputs"
     outputs.mkdir()
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))
     assert [r.played for r in hold_group(selected, directory=source)] == [0, 1]
     declaration = RunRecord.model_validate_json((root / "run.json").read_bytes())
-    assert declaration.members == (address, gauntlet.address) and declaration.attempt_number == 2
+    assert declaration.members == (address, gauntlet.address) and declaration.uid == "eval-group"
     progress = RunProgress.model_validate_json((outputs / "etude-result.json").read_bytes())
     assert progress.tally and progress.tally.done == progress.tally.total == 2
     (writer,) = progress.writers
     assert (writer.run, writer.attempt) == (address, "replacement")
     outcome = RunOutcome.model_validate_json((root / "outcome.json").read_bytes())
-    assert (outcome.writer, outcome.attempt_number) == (writer.writer, 2)
+    assert outcome.writer == writer.writer
     for member in declaration.members:
         outcome = RunOutcome.model_validate_json((root / member / "outcome.json").read_bytes())
-        assert outcome.attempt_number == 2
+        assert outcome.state == "finished"
 
     copied = DirectoryStorage(tmp_path / "archive" / "copy")
     assert sync(source, storages=[copied]) == {}

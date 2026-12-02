@@ -125,7 +125,9 @@ class ServerGrant(Record):
     run: str
     run_uid: RunUid
     attempt: str
-    attempt_number: int = Field(ge=1, le=2**63 - 1)
+    attempt_number: int | None = Field(
+        default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
+    )
     exp: int
     storage_root: StorageRoot | None = None
 
@@ -198,7 +200,7 @@ class ServerSigner(Record):
         run: str,
         run_uid: str,
         attempt: str,
-        attempt_number: int,
+        attempt_number: int | None = None,
         expires: int,
         context: AttemptContext,
         storage_root: StorageRoot | None,

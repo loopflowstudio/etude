@@ -139,10 +139,10 @@ evidence. The signed `run_uid` identifies the run from its first push.
 Retries and resumes retain it across storage roots. The UID keys the run's
 rows, evidence, projections and `/runs/UID` links; the address is display,
 declaration checks and storage layout, and two UIDs may share it. The grant
-also signs the attempt's allocation number (`RunAttempt.number`, or the local
-parent's durable count under the run-directory claim). Under the run row lock
-the greatest accepted number owns the live stream. A push from a lower
-number returns 409 and ends that publisher. Postgres retains the accepted
+carries `RunAttempt.number` for a controller launch. A local CLI grant names
+the attempt, and Postgres assigns its number on first contact under the run
+row lock. The greatest accepted number owns the live stream. A push from a
+lower number returns 409 and ends that publisher. Postgres retains the accepted
 declaration bytes and the sealed results it received before the replacement.
 Coverage and report rows use the same winning seal for each match.
 File roots require both a loopback grant origin and a
@@ -258,12 +258,10 @@ The scope includes the experiment, its `Report.include` experiments and the
 run and checkpoint records needed to resolve relative seats. A saved report
 records the revisions of its inputs. The next visit after any input changes
 builds again and retains the last successful page if that build fails.
-Only the current allocation's outcome can close a run in the report. Each
-evaluation outcome records the allocation that produced it; a group member's
-outcome carries its group's allocation, and a training outcome's allocation
-is that of the writer it names. Registering a replacement clears the
-previous outcome while preserving its sealed results, and an earlier
-allocation's outcome republished by a retry never closes the replacement.
+Reports keep sealed results when a replacement starts and use outcomes
+received from the current attempt. Before resuming, the worker clears inherited
+outcomes from the run directory and its declared evaluation members. The
+portable records retain scientific coordinates and writer identity.
 Chart projections have their own revisions, so a panel refresh leaves saved
 reports that include that experiment cached.
 An explicit refresh returns 404 while waiting for run files, 500 on a
@@ -288,7 +286,7 @@ background. **Refresh report** reconciles the experiment's charts synchronously.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); signed attempt ordering for both local CLI (`etude run`/`train`/`eval`) and launched runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
+| **Baseline (`fdba33`)** | One Postgres-backed Etude Server (`src/etude/server/`, `etude server run`/`upgrade`) for both solo and team setups with `ChartIndex` and `etude view` retired; 6-table push store (`runs`, `run_files`, `run_objects`, `run_charts`, `attempts`, `reports`); signed attempt ordering for launches and Postgres-assigned numbers for local CLI runs; offline HMAC `ServerGrant` with signed `storage_root`; one `AttemptPublisher` per attempt; probe-gated BYOB `run_objects` locators with verified cached bucket reads for reports; `last_progress_at` for stall liveness; role-based packaging (base + `[controller]` + `[server]`) and `etude controller` commands. | Target baseline for PR #140. |
 | **Phase 1: Eval rollup digestion & R2-indexed DuckDB** | Digest `ROLLUP.parquet` from the object store by exact key into Postgres summary tables for instant scorecards; add bounded-cache server-side DuckDB for ad-hoc SQL, Range-read replays and post-run Parquet compaction; evict local eval scratch after ack. | Follow-up task (`etude`). |
 | **Phase 2: Controller intent & spend push** | Push controller intent, queue/placement/spend updates, pushed report declarations and controller-side replay (including stored-run publishing) to the server; restore the Machines view from pushed controller state. | Follow-up task (`etude`). |
 | **Phase 3: Standalone SDK push & `etude gate`** | Direct `track()` push with project/run tokens for external schedulers; frozen Control Cohorts, typed metric roles (`objective`, `guard`, `requirement`, `invariant`), noise-calibrated verdicts (`PASS`/`FAIL`/`INVALID`), mid-flight annotations and forecast overlays. | Follow-up task (`etude`). |

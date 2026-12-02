@@ -37,7 +37,7 @@ import numpy.typing as npt
 from pydantic import ConfigDict, PrivateAttr, SkipValidation, ValidationError
 
 from etude.block_file import BlockFile, parse, select
-from etude.carriage import checkpoint_key
+from etude.carriage import OUTCOME_FILES, checkpoint_key
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError
 from etude.identity import run_address, stored_owner
@@ -52,13 +52,10 @@ from etude.records import (
     RunRecord,
     RunWriter,
     SourceKey,
-    closes_attempt,
 )
 from etude.run import (
-    _OUTCOME_FILES,
     LocatedRun,
     RunListing,
-    _evaluation_outcome,
     as_storage,
     run_key,
     under,
@@ -261,14 +258,14 @@ class RunData(Arrays):
         attempt leaves the previous position intact.
         """
         positions = {attempt.writer: dict(attempt.resumed_at) for attempt in self.writers}
-        order = _writer_order(self.writers, self.writer_starts)
+        starts = self.writer_starts
         for block in self.blocks:
             position = positions.setdefault(block.header.writer, {})
             for column in block.header.clocks:
                 if column.last is not None:
                     position[column.name] = column.last
         reached: dict[str, float] = {}
-        for writer in sorted(positions, key=order.__getitem__):
+        for writer in sorted(positions, key=lambda writer: (starts[writer], writer)):
             reached.update(positions[writer])
         return reached
 
@@ -645,16 +642,6 @@ def _writer_starts(
     return unrecorded | {attempt.writer: attempt.started_ms for attempt in writers}
 
 
-def _writer_order(
-    writers: Iterable[RunWriter], starts: dict[str, int]
-) -> dict[str, tuple[int, int, str]]:
-    """Sort legacy evidence before numbered attempts, including across a host clock change."""
-    allocations = {writer.writer: writer.attempt_number for writer in writers}
-    return {
-        writer: (allocations.get(writer) or 0, start, writer) for writer, start in starts.items()
-    }
-
-
 def _stretches(
     placed: Sequence[_Placed], writers: Sequence[RunWriter], clock: str
 ) -> list[list[_Extent]]:
@@ -671,7 +658,7 @@ def _stretches(
         blocks_by_writer.setdefault(attempt.writer, [])
     # Historical writers may have a cutoff even without any logged rows.
     starts = _writer_starts(writers, ((block.writer, block.wall_first) for block in placed))
-    ordered = sorted(blocks_by_writer, key=_writer_order(writers, starts).__getitem__)
+    ordered = sorted(blocks_by_writer, key=lambda writer: (starts[writer], writer))
     # Work backwards so each writer sees the earliest cutoff of all later writers.
     cutoffs: dict[str, float | None] = {}
     cutoff: float | None = None
@@ -756,10 +743,9 @@ def _table(block: StoredBlock, digest: str | None) -> RowTable:
     return RowTable.model_validate_json(body)
 
 
-def _order(record: CheckpointRecord) -> tuple[int, int, int, str, str, str]:
+def _order(record: CheckpointRecord) -> tuple[int, int, str, str, str]:
     return (
         record.ordinal,
-        record.attempt_number or 0,
         record.wall_ms or 0,
         record.role,
         record.name,
@@ -1047,8 +1033,7 @@ def _records(storage: Storage, keys: Collection[tuple[str, str]]) -> _Records:
                 folder_of.setdefault(attempt.writer, folder)
         except ValidationError:
             continue
-    order = _writer_order(writers.values(), {w.writer: w.started_ms for w in writers.values()})
-    ordered = tuple(writers[name] for name in sorted(writers, key=order.__getitem__))
+    ordered = tuple(sorted(writers.values(), key=lambda writer: (writer.started_ms, writer.writer)))
     return _Records(checkpoints=checkpoints, writers=ordered, folder_of=folder_of)
 
 
@@ -1117,30 +1102,23 @@ def _training_outcome(
     folders: Sequence[str],
     keys: Collection[tuple[str, str]],
     records: _Records,
-    attempt_number: int,
 ) -> RunOutcome | None:
     ended = {
         folder: name
         for folder in folders
-        for name in reversed(_OUTCOME_FILES)
+        for name in reversed(OUTCOME_FILES)
         if (folder, name) in keys
     }
     latest = records.writers[-1] if records.writers else None
-    if latest is not None:
-        attempt_number = max(attempt_number, latest.attempt_number or 0)
     # Prefer the latest writer's folder, while checking other copies if its outcome is stale.
     preferred = records.folder_of[latest.writer] if latest is not None else None
     if preferred is not None and preferred in ended:
         ended[preferred] = ended.pop(preferred)
     for folder in reversed(ended):
         outcome = RunOutcome.model_validate_json(storage.get(folder + ended[folder]))
-        producer = None
-        if latest is not None:
-            if outcome.writer == latest.writer:
-                producer = latest.attempt_number
-            elif outcome.writer is not None or len(records.writers) != 1:
-                continue
-        if closes_attempt(attempt_number, producer):
+        if latest is None or outcome.writer == latest.writer:
+            return outcome
+        if outcome.writer is None and len(records.writers) == 1:
             return outcome
     return None
 
@@ -1168,19 +1146,18 @@ def _read(
     if run_file is not None and run_file.kind == "evaluation":
         eval_folder = folders[0]
         ordered_folders = sorted(folders)
-        outcome = _evaluation_outcome(
+        key = next(
             (
-                storage.get(folder + name)
-                for name in _OUTCOME_FILES
+                folder + name
+                for name in OUTCOME_FILES
                 for folder in ordered_folders
                 if (folder, name) in keys
             ),
-            run_file.attempt_number,
+            None,
         )
+        outcome = RunOutcome.model_validate_json(storage.get(key)) if key is not None else None
     else:
-        outcome = _training_outcome(
-            storage, folders, keys, records, run_file.attempt_number if run_file else 0
-        )
+        outcome = _training_outcome(storage, folders, keys, records)
     writers = records.writers
     data = RunData(
         experiment=experiment,
@@ -1261,6 +1238,7 @@ def _blocks(
                 for key in sorted(storage.keys(folder + "metrics/"))
             ]
     starts = _writer_starts(writers, ((b.header.writer, b.header.wall_first) for b in blocks))
-    order = _writer_order(writers, starts)
-    blocks.sort(key=lambda block: (order[block.header.writer], block.header.first))
+    blocks.sort(
+        key=lambda block: (starts[block.header.writer], block.header.writer, block.header.first)
+    )
     return tuple(blocks)

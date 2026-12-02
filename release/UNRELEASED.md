@@ -596,9 +596,9 @@ and print `server:` links.
 - **Evaluation after retries.** Reports keep sealed results when a replacement
   starts and show its current outcome when it arrives. Historical seats resolve
   the retained checkpoint they played by key and digest, even if a later
-  checkpoint reused its ordinal. `CheckpointRecord.attempt_number` records
-  the producer's allocation when available. Coverage credits the same sealed
-  play as the report.
+  checkpoint reused its ordinal. The checkpoint list shows the latest save
+  by wall time for each ordinal. Coverage credits the same sealed play as the
+  report.
 - **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
@@ -628,9 +628,12 @@ and print `server:` links.
   for historical records. Use `runs.name` for display. When one run seals a
   match twice, success comes first and the latest portable block name breaks
   ties. The same block supplies scores, seats, blobs and rollups. The local
-  `statsdb` cache rebuilds from storage the first time it opens.
-- **Bucket delivery and liveness.** The greatest accepted allocation number
-  owns the live stream. The server rejects pushes from superseded attempts.
+  `statsdb` cache rebuilds from storage if a tracked folder disappears or
+  changes identity, or a retained outcome or checkpoint descriptor changes.
+- **Bucket delivery and liveness.** The controller numbers launched attempts,
+  and Postgres numbers local CLI attempts on first contact. The greatest
+  accepted number owns the live stream. The server rejects pushes from
+  superseded attempts.
   A bucket courier publishes live curves, run metadata, attempt state and
   console during uploads. Evaluation blocks and outcomes follow bucket
   delivery. A successful exit reads **finished**. A failed or stopped outcome
