@@ -1111,6 +1111,10 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
         files = _get(url + "?tab=files")
         state = "failed" if job == "crashed" else "finished"
         assert f'<span class="pill">{state}</span>' in files
+        with psycopg.connect(postgres) as db:
+            assert db.execute(
+                "SELECT delivery FROM attempts WHERE run_uid=%s AND number=1", (grant.run_uid,)
+            ).fetchone() == ({"selected": True, "missing": []},)
         if not writers:
             assert not posts
             return
@@ -1537,7 +1541,7 @@ def test_refused_optional_files_leave_the_result_complete(
     assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
 
 
-def test_finished_evidence_needs_confirmation_from_the_current_attempt(postgres: str) -> None:
+def test_finished_evidence_waits_for_the_current_attempt(postgres: str) -> None:
     secret = secrets.token_bytes()
     uid, address = "evidence", "lab/coin@0"
     record = RunRecord(
@@ -1659,7 +1663,7 @@ def test_finished_evidence_needs_confirmation_from_the_current_attempt(postgres:
         send_writer(origin, replacement, current)
         outcome = RunOutcome(state="finished", counters=RunCounters(), writer=current.writer)
         assert _post(origin, replacement, "outcome.json", outcome.model_dump_json().encode()) == 200
-        assert _post(origin, token, None, confirmed.model_dump_json().encode()) == 409
+        assert _post(origin, token, None, confirmed.model_dump_json().encode()) == 200
         check_finish(origin, unconfirmed, [7.0, 9.0])
 
         # A late predecessor can report and repair its own missing seal.
@@ -1671,6 +1675,168 @@ def test_finished_evidence_needs_confirmation_from_the_current_attempt(postgres:
         check_finish(origin, "Evidence incomplete", [7.0, 9.0])
         send_block(origin, token, 2, 11.0)
         check_finish(origin, unconfirmed, [7.0, 9.0, 11.0])
+
+
+def test_resumed_run_waits_for_its_predecessors_receipt(postgres: str, tmp_path: Path) -> None:
+    secret = secrets.token_bytes()
+    uid, address = "resumed", "lab/coin@0"
+    source = tmp_path / "track"
+    root = source / address
+    (root / "metrics").mkdir(parents=True)
+    run_path = f"/runs/{uid}"
+    report_path = "/experiments/lab/report"
+    now = datetime.now(UTC)
+    unconfirmed = "Evidence delivery unconfirmed"
+
+    def issue(origin: str, number: int) -> str:
+        return ServerGrant(
+            origin=origin, run=address, run_uid=uid, attempt=f"a{number}",
+            attempt_number=number, exp=int(time.time()) + 60,
+        ).sign(secret)  # fmt: skip
+
+    def send(origin: str, token: str, key: str, body: bytes) -> None:
+        (root / key).write_bytes(body)
+        assert _post(origin, token, key, body) == 200
+
+    def seal(writer: RunWriter, seq: int, step: int, loss: float) -> tuple[str, bytes]:
+        rows = Builder(("steps",))
+        rows.add(step + 1, {"steps": step}, {"loss": loss})
+        return tail_key(seq, writer.writer), encode(rows.columns(writer.writer, seq))
+
+    def finish_observation(machine: str, step: int) -> bytes:
+        return AttemptObservation(
+            producer_seq=2, phase="done", started_at=now, finished_at=now,
+            outcome="succeeded", cause=None, exit_code=0, clocks={"steps": step}, tally=None,
+            context=AttemptContext(machine=machine, hardware=None, max_attempts=2,
+                                   until=None, source=None, config=None),
+            console=ConsoleObservation(position=20, body=machine, gaps=False, complete=True),
+            progress_idle_seconds=0, delivery=EvidenceDelivery(selected=True),
+        ).model_dump_json().encode()  # fmt: skip
+
+    def check_finish(origin: str, notice: bool, losses: list[float]) -> str:
+        page = _get(origin + run_path)
+        poll = _get(origin + run_path + "?observe=1")
+        report = _get(origin + report_path)
+        assert '<span class="pill">finished</span>' in page and '-finished"' in poll
+        for html in (page, poll, report):
+            if notice:
+                assert unconfirmed in html
+            else:
+                assert "Evidence delivery" not in html and "Evidence incomplete" not in html
+        assert _training(report).training.series["steps"]["loss"][0].mean == losses
+        assert "replacement host" in page and "original host" not in page
+        return report
+
+    with _live_server(postgres, None, secret) as origin:
+        for number, writer_id, loss in ((1, "0123456789ab", 7.0), (2, "abcdef012345", 11.0)):
+            token = issue(origin, number)
+            record = RunRecord(
+                uid=uid, id=address, experiment="lab", kind="training", attempt_number=number,
+                clocks=(Clock(name="steps", kind="step", meaning="Steps"),),
+            )  # fmt: skip
+            writer = RunWriter(writer=writer_id, started_ms=number, host="bench",
+                               attempt_number=number)  # fmt: skip
+            send(origin, token, "run.json", record.model_dump_json().encode())
+            send(origin, token, f"metrics/{writer_id}.json", writer.model_dump_json().encode())
+            send(origin, token, *seal(writer, 0, 2 * number - 1, loss))
+            ending = RunOutcome(state="finished", counters=RunCounters(), writer=writer_id)
+            send(origin, token, "outcome.json", ending.model_dump_json().encode())
+            if number == 1:
+                missing_key, missing_body = seal(writer, 1, 2, 9.0)
+                (root / missing_key).write_bytes(missing_body)
+                assert unconfirmed in _get(origin + run_path)
+        current = finish_observation("replacement host", 3)
+        assert _post(origin, issue(origin, 2), None, current) == 200
+        cached = check_finish(origin, True, [7.0, 11.0])
+        with psycopg.connect(postgres) as db:
+            built = db.execute("SELECT built_at FROM reports WHERE experiment='lab'").fetchone()
+        assert built is not None
+
+    output = tmp_path / "offline"
+    assert (
+        main(["report", "--experiment", "lab", "--source", str(source), "--out", str(output)]) == 0
+    )
+    expected = _training((output / "lab.html").read_text()).training.series["steps"]["loss"][0].mean
+    assert expected == [7.0, 9.0, 11.0]
+
+    with _live_server(postgres, None, secret) as origin, psycopg.connect(postgres) as db:
+        assert check_finish(origin, True, [7.0, 11.0]) == cached
+        assert db.execute("SELECT built_at FROM reports WHERE experiment='lab'").fetchone() == built
+        original = issue(origin, 1)
+        assert _post(origin, original, missing_key, missing_body) == 200
+        check_finish(origin, True, [7.0, 9.0, 11.0])
+        details = """SELECT latest_attempt_number,state,machine,last_push_at,last_progress_at,
+                            attempt_progress,outcome_attempt,file_state,observation
+                     FROM runs JOIN attempts ON run_uid=uid AND number=latest_attempt_number
+                     WHERE uid=%s"""
+        before = db.execute(details, (uid,)).fetchone()
+        receipt = finish_observation("original host", 2)
+        assert _post(origin, original, None, receipt) == 200
+        assert db.execute(details, (uid,)).fetchone() == before
+        repaired = check_finish(origin, False, [7.0, 9.0, 11.0])
+        assert (
+            _training(_get(origin + run_path + "?tab=charts"))
+            .training.series["steps"]["loss"][0]
+            .mean
+            == expected
+        )
+        assert _post(origin, original, None, receipt) == 200
+        assert _get(origin + report_path) == repaired
+
+
+@pytest.mark.parametrize("first", ["failed", "stopped", "unseen"])
+def test_clean_retry_has_no_evidence_notice(
+    postgres: str, tmp_path: Path, first: Literal["failed", "stopped", "unseen"]
+) -> None:
+    secret = secrets.token_bytes()
+    uid, address = "retry", "lab/coin@0"
+    now = datetime.now(UTC)
+    declaration = RunRecord(uid=uid, id=address, experiment="lab", kind="training")
+    context = AttemptContext(
+        machine="bench", hardware=None, max_attempts=2, until=None, source=None, config=None
+    )
+    run_path = f"/runs/{uid}"
+    report_path = "/experiments/lab/report"
+
+    with _live_server(postgres, None, secret) as origin:
+        old, current = (
+            ServerGrant(
+                origin=origin,
+                run=address,
+                run_uid=uid,
+                attempt=f"a{number}",
+                attempt_number=number,
+                exp=int(time.time()) + 60,
+            ).sign(secret)  # fmt: skip
+            for number in (1, 2)
+        )
+        if first != "unseen":
+            # The first worker reached Etude Server but sealed nothing before setup ended.
+            target = ServerGrantTarget(origin=origin, token=old, context=context)
+            ended = publisher.AttemptState(now, RunProgress(), now, first, exit_code=1)
+            original = publisher.AttemptPublisher(
+                publisher.EvidencePublisher(tmp_path, lambda: target), lambda: ended
+            )
+            assert original._publish(final=True) == (False, None)
+            assert original.last and original.last.delivery == EvidenceDelivery(selected=True)
+
+        body = declaration.model_dump_json().encode()
+        assert _post(origin, current, "run.json", body) == 200
+        finished = AttemptObservation(
+            producer_seq=1, phase="done", started_at=now, finished_at=now, outcome="succeeded",
+            cause=None, exit_code=0, clocks={}, tally=None, context=context, console=None,
+            delivery=EvidenceDelivery(selected=True),
+        )  # fmt: skip
+        assert _post(origin, current, None, finished.model_dump_json().encode()) == 200
+        for path in (run_path, run_path + "?observe=1", report_path):
+            page = _get(origin + path)
+            assert "Evidence delivery" not in page and "Evidence incomplete" not in page
+
+        if first == "unseen":
+            # A duplicate declaration is still first contact for this allocation.
+            assert _post(origin, old, "run.json", body) == 200
+            for path in (run_path, run_path + "?observe=1", report_path):
+                assert "Evidence delivery unconfirmed" in _get(origin + path)
 
 
 @pytest.mark.parametrize(

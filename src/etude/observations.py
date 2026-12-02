@@ -315,8 +315,8 @@ class AttemptObservation(Record):
         done = self.phase == "done"
         if (self.finished_at is not None) != done or (self.outcome is not None) != done:
             raise ValueError("a finished attempt needs both its time and its outcome")
-        if self.delivery is not None and self.outcome != "succeeded":
-            raise ValueError("only a successful attempt can confirm delivery")
+        if self.delivery is not None and not done:
+            raise ValueError("only an ended attempt can confirm delivery")
         if self.phase == "running" and self.started_at is None:
             raise ValueError("a running attempt needs its claim time")
         if self.console and self.console.complete and not done:

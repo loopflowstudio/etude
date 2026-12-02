@@ -448,7 +448,7 @@ class AttemptPublisher:
         yield "outcome.json"
 
     def _observe(self, state: AttemptState, *, delivery: EvidenceDelivery | None = None) -> None:
-        if self.evidence.superseded and (delivery is None or not delivery.missing):
+        if self.evidence.superseded and delivery is None:
             return
         now = time.monotonic()
         progress = state.progress
@@ -563,9 +563,9 @@ class AttemptPublisher:
 
     def _publish(self, final: bool) -> tuple[bool, str | None]:
         state = self.read_state()
-        succeeded = state.outcome == "succeeded"
+        done = state.finished_at is not None
         failure = None
-        if not succeeded or self.last is None or self.last.phase != "done":
+        if not done or self.last is None or self.last.phase != "done":
             try:
                 self._observe(state)
             except (OSError, ValueError, HTTPException) as error:
@@ -586,7 +586,7 @@ class AttemptPublisher:
         if delivery is not None and not (sent.pending or sent.failure or self._stopping()):
             self._acknowledged = delivery
         failure = sent.failure or failure
-        if succeeded and not self._stopping():
+        if done and not self._stopping():
             selected = sent.delivery.selected and (
                 not self.courier or final and canonical is not None
             )

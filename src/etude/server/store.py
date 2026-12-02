@@ -94,22 +94,21 @@ from etude.train.records import RowTable
 
 _storage_lock = Lock()
 
-# Read unresolved gaps through the partial index. Only the current attempt
-# can confirm the selection for a finished run.
-_EVIDENCE_STATE = """coalesce((
-    SELECT CASE WHEN bool_or(gaps.delivery @> '{"missing":[{"refused":true}]}'::jsonb)
-                THEN 'incomplete'
-                WHEN bool_or(gaps.number=runs.latest_attempt_number) THEN 'pending'
-                ELSE 'unconfirmed' END
+# The partial index finds reported gaps. The attempt key covers the separate
+# check for missing confirmations, including attempts with no closing push.
+_EVIDENCE_STATE = """(
+    SELECT CASE
+        WHEN bool_or(gaps.delivery @> '{"missing":[{"refused":true}]}'::jsonb) THEN 'incomplete'
+        WHEN bool_or(gaps.number=runs.latest_attempt_number)
+             OR (runs.state='finished' AND attempts.delivery->'selected'='false'::jsonb) THEN 'pending'
+        WHEN count(*)>0 OR (runs.state='finished' AND EXISTS (
+            SELECT 1 FROM attempts AS unconfirmed WHERE unconfirmed.run_uid=runs.uid
+              AND unconfirmed.delivery->'selected' IS DISTINCT FROM 'true'::jsonb
+        )) THEN 'unconfirmed'
+    END
     FROM attempts AS gaps WHERE gaps.run_uid=runs.uid
       AND gaps.delivery->'missing' <> '[]'::jsonb
-    HAVING count(*)>0
-), CASE WHEN runs.state='finished' THEN
-    CASE attempts.delivery->'selected'
-         WHEN 'true'::jsonb THEN NULL
-         WHEN 'false'::jsonb THEN 'pending'
-         ELSE 'unconfirmed' END
-END)"""
+)"""
 
 
 @lru_cache(maxsize=32)
@@ -409,8 +408,16 @@ def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
         if known != (number, grant.attempt):
             raise EtudeError("server_attempt_conflict", 409)
         return _LockedRun(number == latest, kind)
+    # Even a duplicate file can be the first contact from an older attempt.
+    # Its appearance changes the report's evidence before it sends a receipt.
     db.execute(
-        "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
+        """WITH registered AS (
+               INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)
+               RETURNING run_uid,number
+           )
+           UPDATE runs SET accepted_rev=accepted_rev+1
+           FROM registered WHERE runs.uid=registered.run_uid
+             AND latest_attempt_number>registered.number AND accepted_rev>0""",
         (uid, number, grant.attempt),
     )
     if number > latest:
@@ -609,7 +616,7 @@ def _replay_seal(db: Connection, grant: ServerGrant, seal: _Seal, *, current: bo
 
 def _delivery(observation: AttemptObservation) -> Jsonb | None:
     delivery = observation.delivery
-    if observation.outcome != "succeeded":
+    if observation.phase != "done":
         return None
     if delivery is None:
         delivery = EvidenceDelivery(selected=False)
@@ -682,7 +689,7 @@ class ServerStore:
         with self.pool.connection() as db:
             run = _lock_run(db, grant)
             if not run.current:
-                if observation.delivery is None or not observation.delivery.missing:
+                if observation.delivery is None:
                     raise EtudeError("superseded_attempt", 409)
                 # An older publisher can still account for its own sealed evidence.
                 db.execute(

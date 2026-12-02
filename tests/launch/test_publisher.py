@@ -455,11 +455,14 @@ def test_superseded_attempt_finishes_sending_its_sealed_blocks(tmp_path: Path) -
             pass
         assert receiver.evidence == [index]
         assert "outcome.json" not in receiver.posted
-        # The retryable gap is published even though the attempt cannot send live state.
-        confirmation = receiver.observations[-1].delivery
-        assert confirmation and [(gap.key, gap.refused) for gap in confirmation.missing] == [
-            (index, False)
-        ]
+        # The old publisher reports the gap and then its repair even after a replacement starts.
+        receipts = [observation.delivery for observation in receiver.observations]
+        assert any(
+            receipt and [(gap.key, gap.refused) for gap in receipt.missing] == [(index, False)]
+            for receipt in receipts
+        )
+        confirmation = receipts[-1]
+        assert confirmation and confirmation.selected and not confirmation.missing
 
 
 def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Path) -> None:
