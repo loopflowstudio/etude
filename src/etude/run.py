@@ -85,7 +85,7 @@ class Run:
         self.experiment = experiment
         self.name = name
         self.files = RunFiles(root)
-        record = self.files.run_file()
+        record = RunRecord.read(root)
         self.address = record.id if record is not None else run_address(name, experiment)
         self._destinations = list(targets)
         self.problems: dict[str, str] = {}
@@ -143,9 +143,6 @@ class RunFiles:
         self.tail_age = tail_age
         self.lock = threading.RLock()
 
-    def run_file(self) -> RunRecord | None:
-        return RunRecord.read(self.root)
-
     def _marker(self, destination: str, key: str) -> Path:
         return self.root / ".shipped" / destination / (key.replace("/", "__") + ".sent")
 
@@ -186,7 +183,7 @@ class StorageDestination:
     def ship(self, files: RunFiles, run: str) -> None:
         prefix = run_prefix(run)
         receipt = self.name
-        record = files.run_file()
+        record = RunRecord.read(files.root)
         if record and record.id != run:
             receipt += "-" + sha256(prefix.encode()).hexdigest()
         # Freeze mutable objects together with the permanent-file listing. No
@@ -343,7 +340,7 @@ def sync(
         if root in member_roots:
             continue  # The parent ships these under its own address.
         files = RunFiles(root, tail_age=0.0 if stopped else 60.0)
-        record = files.run_file()
+        record = RunRecord.read(root)
         if (
             record
             and record.kind == "evaluation"
@@ -432,8 +429,7 @@ def declare(
         ):
             raise EtudeError("invalid_run_parents", 422)
         parents = parsed
-    files = RunFiles(root)
-    prior = files.run_file()
+    prior = RunRecord.read(root)
     declaration = RunRecord(
         id=run_address(address, experiment),
         experiment=experiment,
@@ -476,7 +472,7 @@ def declare(
         update={"uid": None if legacy else uid or secrets.token_hex(16)}
     )
     with (
-        lock_records(files.root) as directory_fd,
+        lock_records(root) as directory_fd,
         NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream,
     ):
         stream.write(declaration.model_dump_json())
@@ -501,7 +497,7 @@ def run_name_taken(address: str) -> EtudeError:
 def declare_clock(files: RunFiles, clock: Clock) -> RunRecord:
     """Add an axis atomically across the run's contexts, retaining existing labels."""
     with lock_records(files.root):
-        prior = files.run_file()
+        prior = RunRecord.read(files.root)
         if prior is None:
             raise ValueError("run declaration is missing")
         updated = prior.with_clocks((clock,))

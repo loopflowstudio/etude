@@ -225,8 +225,6 @@ class EvidencePublisher:
                 return False
         if key == "run.json":
             self.record = RunRecord.model_validate_json(body)
-        if self.superseded and not self._historical(key):
-            return True
         self.post(
             "/api/observations/file",
             body,
@@ -293,7 +291,9 @@ class EvidencePublisher:
         missing: dict[str, EvidenceGap] = {}
         failure = None
         for key in keys:
-            if self.superseded and not self._historical(key):
+            if self.superseded and not (
+                immutable(key) or evidence_prerequisite(evidence_member(key)[1])
+            ):
                 continue
             if stopping is not None and stopping():
                 break
@@ -323,13 +323,10 @@ class EvidencePublisher:
             pending, EvidenceDelivery(selected=selected, missing=tuple(missing.values())), failure
         )
 
-    def _historical(self, key: str) -> bool:
-        return immutable(key) or evidence_prerequisite(evidence_member(key)[1])
-
 
 def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
     """The delivered block indexes, then the outcomes that close them."""
-    scopes = {"", *(member for member in members if member_folder(member))}
+    scopes = {"", *members}
     indexes: list[str] = []
     outcomes: list[str] = []
     for key in delivered:
@@ -402,9 +399,7 @@ class AttemptPublisher:
         yield "run.json"
         record = self.evidence.record
         root = self.evidence.root
-        members = tuple(
-            member for member in (record.members or () if record else ()) if member_folder(member)
-        )
+        members = tuple(filter(member_folder, record.members)) if record and record.members else ()
         for member in members:
             yield member + "/run.json"
             yield from (member + "/" + key for key in self._run_files(root / member))
@@ -518,8 +513,15 @@ class AttemptPublisher:
         self._stop.set()
         self._wake.set()
 
-    def finish(self, seconds: float) -> None:
-        until = self._finish_by = time.monotonic() + seconds
+    def finish(self, seconds: float = 5) -> None:
+        """Flush within both the closing allowance and the caller's remaining deadline."""
+        try:
+            allowance = remaining(seconds)
+        except TimeoutError:
+            self.close()
+            return
+        assert allowance is not None
+        until = self._finish_by = time.monotonic() + allowance
         self._wake.set()
         try:
             while self._thread.is_alive() and not self._stopping():
@@ -682,9 +684,4 @@ def publish_local(
             final = AttemptState(
                 started_at, read_result(outputs), finished_at, outcome, exit_code=exit_code
             )
-            try:
-                seconds = remaining(5)
-            except TimeoutError:
-                seconds = 0
-            assert seconds is not None
-            publisher.finish(seconds)
+            publisher.finish()

@@ -72,11 +72,11 @@ from etude.records import (
     Clock,
     Record,
     RunCounters,
+    RunRecord,
     RunWriter,
 )
 from etude.run import (
     Run,
-    RunFiles,
     StorageDestination,
     declare,
     declare_clock,
@@ -1332,7 +1332,7 @@ def _inherited() -> ParentRun | None:
 def seal_runs(directory: Path | str) -> None:
     """Turn the local logs dead processes left in every run under `directory` into blocks."""
     for root in sorted(run_directories(directory)):
-        declared = RunFiles(root).run_file()
+        declared = RunRecord.read(root)
         if declared is not None:
             names = [clock.name for clock in declared.clocks]
             seal_logs(root, [*names, *BUILT_IN_NAMES])

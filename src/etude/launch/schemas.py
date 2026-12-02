@@ -193,28 +193,13 @@ def read_progress(home: Path) -> Progress:
     claim, finished, log = home / "claim", home / "finished.json", home / "log"
     started = datetime.fromisoformat(claim.read_text()) if claim.exists() else None
     if not finished.exists():
-        result = read_result(home / "outputs")
-        return Progress(
-            attempt=home.name,
-            started_at=started,
-            finished_at=None,
-            outcome=None,
-            cause=None,
-            clocks=result.clocks,
-            outputs=(),
-            exit_code=None,
-            tally=result.tally,
-            writers=result.writers,
+        return Progress.running(
+            home.name,
+            started,
+            read_result(home / "outputs"),
             log_bytes=log.stat().st_size if log.exists() else 0,
         )
     return Finished.model_validate_json(finished.read_text()).progress(home.name, started)
-
-
-class ReadLink(Record):
-    """An object to restore, checked against the length storage listed."""
-
-    url: str = Field(repr=False)
-    size_bytes: int = Field(ge=0)
 
 
 class Fetch(Record):

@@ -68,7 +68,6 @@ from etude.server.projection import (
     checkpoint_table,
     mean_pace,
     panel_definition,
-    position,
 )
 from etude.server.reports import (
     ReportBuilds,
@@ -431,20 +430,28 @@ def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
     return _LockedRun(number > latest, kind)
 
 
-def _check_member(db: Connection, uid: str, member: str, record: RunRecord | None = None) -> None:
-    if not member:
-        return
-    root = db.execute(
-        """SELECT convert_from(body,'UTF8')::jsonb FROM run_files
-           WHERE run_uid=%s AND key='run.json'""",
-        (uid,),
-    ).fetchone()
-    if not root:
-        raise EtudeError("server_block_prerequisites_pending", 409)
-    if member not in (root[0].get("members") or ()):
-        raise EtudeError("undeclared_server_member", 409)
-    if record and record.experiment != root[0]["experiment"]:
-        raise EtudeError("server_member_experiment_mismatch", 422)
+@dataclass(frozen=True)
+class _FileReceipt:
+    digest: str
+    attempt: int
+    modified: datetime
+    located: bool
+    body: bytes | None
+
+    @classmethod
+    def read(
+        cls, db: Connection, uid: str, keys: set[str], *, bodies: set[str]
+    ) -> dict[str, _FileReceipt]:
+        # Read metadata and prerequisites together. Only declarations and writers need decoding.
+        return {
+            name: cls(digest, attempt, at, located, data)
+            for name, digest, attempt, at, located, data in db.execute(
+                """SELECT key,sha256,attempt_number,modified_at,body IS NULL,
+                          CASE WHEN key=ANY(%s) THEN body END
+                   FROM run_files WHERE run_uid=%s AND key=ANY(%s)""",
+                (sorted(bodies), uid, sorted(keys | bodies)),
+            )
+        }
 
 
 @dataclass(frozen=True)
@@ -458,6 +465,19 @@ class _RunFile:
     writer: RunWriter | None
     checkpoint: CheckpointRecord | None
     outcome: RunOutcome | None
+
+    def check_member(self, receipts: dict[str, _FileReceipt]) -> None:
+        if not self.member:
+            return
+        root = receipts.get("run.json")
+        if root is None:
+            raise EtudeError("server_block_prerequisites_pending", 409)
+        assert root.body is not None
+        declaration = RunRecord.model_validate_json(root.body)
+        if self.member not in (declaration.members or ()):
+            raise EtudeError("undeclared_server_member", 409)
+        if self.record and self.record.experiment != declaration.experiment:
+            raise EtudeError("server_member_experiment_mismatch", 422)
 
     def can_fill(self, grant: ServerGrant, name: str) -> bool:
         writer = self.writer
@@ -911,7 +931,6 @@ class ServerStore:
             if not immutable(key) and not (run.current or fill):
                 raise EtudeError("superseded_attempt", 409)
             record = file.record
-            _check_member(db, uid, file.member, record)
             outcome = file.outcome
             evaluation = bool(file.member) or run.kind == "evaluation"
             writer_key = (
@@ -919,104 +938,66 @@ class ServerStore:
                 if outcome is not None and outcome.writer is not None and not evaluation
                 else None
             )
-            producer = outcome.attempt_number if outcome is not None and evaluation else None
-            old: tuple[str, int] | None = None
-            located = False
+            folder = file.member + "/" if file.member else ""
+            required: set[str] = set()
+            if seal is not None and block is None:
+                required = {"run.json", folder + "environment.json"}
+                if file.member:
+                    required.add(folder + "run.json")
+                if seal.requires_tournament:
+                    required.add(folder + "tournament.json")
+            elif fill and record is None:
+                required = {folder + "run.json"}
+            bodies = {key} if record is not None else set()
+            if file.member:
+                bodies.add("run.json")
             if writer_key is not None:
-                retained = db.execute(
-                    """SELECT previous.sha256,previous.attempt_number,writer.body
-                       FROM (VALUES (%s::text,%s::text)) AS requested(uid,key)
-                       LEFT JOIN run_files previous
-                         ON previous.run_uid=requested.uid AND previous.key=requested.key
-                       LEFT JOIN run_files writer
-                         ON writer.run_uid=requested.uid AND writer.key=%s""",
-                    (uid, key, writer_key),
-                ).fetchone()
-                assert retained is not None
-                prior_digest, prior_attempt, writer_body = retained
-                if writer_body is not None:
-                    producer = RunWriter.model_validate_json(writer_body).attempt_number
-                elif number > 1:
-                    raise EtudeError("server_block_prerequisites_pending", 409)
-                if prior_digest is not None:
-                    old = (prior_digest, prior_attempt)
+                bodies.add(writer_key)
+            receipts = _FileReceipt.read(db, uid, required | {key}, bodies=bodies)
+            file.check_member(receipts)
+            if required - receipts.keys():
+                raise EtudeError("server_block_prerequisites_pending", 409)
+            if seal is not None and block is None and not evaluation:
+                raise EtudeError("server_block_requires_evaluation", 422)
             if outcome is not None:
+                producer = outcome.attempt_number if evaluation else None
+                if writer_key is not None:
+                    writer = receipts.get(writer_key)
+                    if writer is not None and writer.body is not None:
+                        producer = RunWriter.model_validate_json(writer.body).attempt_number
+                    elif number > 1:
+                        raise EtudeError("server_block_prerequisites_pending", 409)
                 if producer is not None and producer > number:
                     raise EtudeError("server_outcome_attempt_mismatch", 422)
                 if not closes_attempt(number, producer):
                     return  # A replacement can redeliver the file its predecessor wrote.
-            folder = file.member + "/" if file.member else ""
-            required: list[str] = []
-            if seal is not None and block is None:
-                required = ["run.json", folder + "environment.json"]
-                if file.member:
-                    required.append(folder + "run.json")
-                if seal.requires_tournament:
-                    required.append(folder + "tournament.json")
-            elif fill and record is None:
-                required = [folder + "run.json"]
-            file_number = number
-            if record is not None:
-                previous = db.execute(
-                    "SELECT sha256,attempt_number,body,modified_at "
-                    "FROM run_files WHERE run_uid=%s AND key=%s",
-                    (uid, key),
-                ).fetchone()
-                if previous is not None:
-                    prior_digest, prior_number, prior_body, prior_modified = previous
-                    if digest == prior_digest:
-                        return
-                    prior = RunRecord.model_validate_json(prior_body)
-                    _check_declaration(prior, record)
-                    merged = prior.with_clocks(record.clocks)
-                    if not run.current:
-                        # A late declaration only contributes its axes.
-                        record = merged
-                        file_number, modified = prior_number, prior_modified
-                    elif merged.clocks != record.clocks:
-                        record = record.model_copy(update={"clocks": merged.clocks})
-                    if record == prior:
-                        return
-                    if record is not file.record:
-                        body = record.model_dump_json().encode()
-                        digest = sha256(body).hexdigest()
-            elif required:
-                rows = {
-                    stored_key: (digest, attempt, located)
-                    for stored_key, digest, attempt, located in db.execute(
-                        """SELECT key,sha256,attempt_number,body IS NULL FROM run_files
-                           WHERE run_uid=%s AND key=ANY(%s)""",
-                        (uid, [key, *required]),
-                    )
-                }
-                if not rows.keys() >= set(required):
-                    raise EtudeError("server_block_prerequisites_pending", 409)
-                if (
-                    seal is not None
-                    and block is None
-                    and not file.member
-                    and run.kind != "evaluation"
-                ):
-                    raise EtudeError("server_block_requires_evaluation", 422)
-                if key in rows:
-                    prior_digest, prior_attempt, located = rows[key]
-                    old = (prior_digest, prior_attempt)
-            elif writer_key is None:
-                previous = db.execute(
-                    "SELECT sha256,attempt_number,body IS NULL FROM run_files WHERE run_uid=%s AND key=%s",
-                    (uid, key),
-                ).fetchone()
-                if previous is not None:
-                    prior_digest, prior_attempt, located = previous
-                    old = (prior_digest, prior_attempt)
+
+            old = receipts.get(key)
             recovered = run.current and bool(objects)
-            if old:
+            file_number = number
+            if record is not None and old is not None:
+                if digest == old.digest:
+                    return
+                assert old.body is not None
+                prior = RunRecord.model_validate_json(old.body)
+                _check_declaration(prior, record)
+                merged = prior.with_clocks(record.clocks)
+                if not run.current:
+                    # A late declaration only contributes its axes.
+                    record = merged
+                    file_number, modified = old.attempt, old.modified
+                elif merged.clocks != record.clocks:
+                    record = record.model_copy(update={"clocks": merged.clocks})
+                if record == prior:
+                    return
+                if record is not file.record:
+                    body = record.model_dump_json().encode()
+                    digest = sha256(body).hexdigest()
+            elif old is not None:
                 if fill:
                     return
-                if old[0] == digest and (
-                    key.rsplit("/", 1)[-1] != "outcome.json" or old[1] == number
-                ):
-                    if seal is not None and objects and (block is None or located):
+                if old.digest == digest and (outcome is None or old.attempt == number):
+                    if seal is not None and objects and (block is None or old.located):
                         if _replay_seal(db, grant, seal, current=run.current):
                             return
                     if recovered:
@@ -1441,34 +1422,17 @@ class Snapshot:
     def rows(self, experiment: str | None) -> list[RunRow]:
         # Cards need downsampled headlines; the experiment table only needs their latest values.
         # Definitions are shared across a report, but only like clocks can share a chart.
-        panel = "headline,NULL" if experiment is None else "NULL,latest"
+        panel = "headline,NULL AS latest" if experiment is None else "NULL AS headline,latest"
         where = "" if experiment is None else "WHERE experiment=%s"
-        rows = self.db.execute(
-            f"""SELECT experiment,address,job,state,last_push_at,last_progress_at,
-                   reached,attempt_progress,run_clock,machine,panel_order,
-                   panel_definition || ':' || run_clock,{panel},uid,first_push_at
-                FROM runs {where} ORDER BY experiment,address,first_push_at,uid""",
-            () if experiment is None else (experiment,),
-        )
-        return [
-            RunRow(
-                experiment=row[0],
-                address=row[1],
-                job=row[2],
-                state=row[3],
-                received=row[4],
-                last_progress_at=row[5],
-                position=_position(row[6], row[7], row[8]),
-                machine=row[9],
-                order=row[10],
-                definition=row[11],
-                headline=row[12],
-                latest=row[13],
-                uid=row[14],
-                first_push_at=row[15],
+        with self.db.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(
+                f"""SELECT uid,address,experiment,first_push_at,job,state,last_push_at AS received,
+                       last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
+                       panel_order AS "order",panel_definition || ':' || run_clock AS definition,{panel}
+                    FROM runs {where} ORDER BY experiment,address,first_push_at,uid""",
+                () if experiment is None else (experiment,),
             )
-            for row in rows
-        ]
+            return [RunRow.model_validate(row) for row in rows]
 
     def report_index(self) -> dict[str, ReportSummary]:
         return {
@@ -1549,20 +1513,4 @@ class Snapshot:
                         AND attempts.number=runs.latest_attempt_number WHERE runs.uid=%s""",
                 args,
             ).fetchone()
-        if row is None:
-            return None
-        progress = AttemptProgress.model_validate(row["progress"]) if row["progress"] else None
-        row["progress"] = progress
-        row["position"] = position(row["reached"], progress, row["run_clock"])
-        row["payload"] = row["payload"] or None
-        if row["attempt"] is not None:
-            row["attempt"] = AttemptObservation.model_validate_json(row["attempt"])
-        return RunDetail.model_validate(row)
-
-
-def _position(
-    reached: dict[str, float] | None, progress: dict[str, object] | None, run_clock: str | None
-) -> str:
-    """Format the clock facts psycopg decoded from `runs.reached` and `runs.attempt_progress`."""
-    live = AttemptProgress.model_validate(progress) if progress else None
-    return position(reached, live, run_clock)
+        return RunDetail.model_validate(row) if row is not None else None

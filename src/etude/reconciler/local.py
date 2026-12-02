@@ -44,7 +44,7 @@ from etude.reconciler.declarations import (
 from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
 from etude.reconciler.source import open_directory
 from etude.records import RunRecord
-from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
+from etude.run import LocatedRun, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
@@ -285,7 +285,7 @@ def _prepare(
     """
     _, root = run_directory(base, label, identity)
     address = run_address(identity, label)
-    prior = RunFiles(root).run_file()
+    prior = RunRecord.read(root)
     if resume and prior is None:
         if not (start_if_missing or script):
             raise EtudeError("run_not_found", 404, detail=address)

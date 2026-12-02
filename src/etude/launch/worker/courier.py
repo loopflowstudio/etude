@@ -46,7 +46,7 @@ from etude.carriage import (
     save_pointer,
     within,
 )
-from etude.deadline import limit_time, remaining
+from etude.deadline import limit_time
 from etude.errors import explain
 from etude.launch.environment import startup_timeout
 from etude.launch.logging import CLOSED, Console, bounded, log_to, publish, write_log
@@ -747,12 +747,7 @@ class Courier:
         if publisher := self._publishers.get(attempt):
             publisher.delivered(delivery)
             if done or final:
-                try:
-                    allowance = remaining(5)
-                    assert allowance is not None
-                except TimeoutError:
-                    allowance = 0
-                publisher.finish(allowance)
+                publisher.finish()
                 self._publishers.pop(attempt)
         if done:
             self._delivered.add(attempt)

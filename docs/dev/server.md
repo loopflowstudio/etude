@@ -204,11 +204,12 @@ queue, placement and spend. Later phases add users, provenance and spaces.
     `modified_at`) under the grant's signed `storage_root`. The server checks
     the objects against the index's own file list (422 on mismatch), probes
     storage outside the run lock, then takes the lock once to commit the
-    index and its `run_objects` rows together. The server asks the publisher
-    to retry while the declaration, environment or required tournament record
-    is missing. When the current attempt re-sends a sealed block from a new
-    root, the server verifies every replacement against the retained SHA256
-    and byte length before it changes the locators together.
+    index and its `run_objects` rows together. One lookup reads the prior
+    file receipt and the prerequisites, including the root declaration for a
+    group member. The publisher retries while a declaration, environment or
+    required tournament record is missing. When the current attempt re-sends a
+    sealed block from a new root, the server verifies every replacement against
+    the retained SHA256 and byte length before it changes the locators together.
 - **Standalone SDK (`track()`, Phase 3):** will use the same HTTP push protocol
   with a scoped project/run token for schedulers and notebooks that run outside
   the Etude CLI.

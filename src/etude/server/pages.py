@@ -15,7 +15,7 @@ from etude.identity import SAFE_NAME, run_address
 from etude.observations import ConsoleObservation, run_path
 from etude.page import read_asset, render_overview, render_run
 from etude.server.markup import table
-from etude.server.projection import RunDetail, RunLink, RunRow, delivery_message, display_state
+from etude.server.projection import RunDetail, RunLink, RunRow, delivery_message
 from etude.server.reports import ReportSummary
 from etude.server.store import Snapshot
 from etude.spec import number
@@ -58,7 +58,7 @@ class Pages:
         token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
         if tab == "files":
             token += f"-{chart.evidence_revision}"
-        state = display_state(chart.state, chart.received, chart.last_progress_at, now)
+        state = chart.display_state(now)
         token += f"-{chart.attempt_number}-{chart.sequence}-{state}"
         notice = _observation(
             "run",
@@ -102,7 +102,6 @@ class Pages:
                 _overview_facts(chart, state) + _attempt_panel(chart, tab)
                 if tab == "overview"
                 else "",
-                _WAITING_FOR_METRICS,
             )
         return _document(address, heading + _attempt_panel(chart, tab))
 
@@ -117,17 +116,7 @@ class Pages:
             runs = list(members)
             panel = _headline_panel(runs)
             totals = Counter(r.display_state(now) for r in runs)
-            dots = [
-                _run_dot(
-                    r.uid,
-                    r.address,
-                    r.display_state(now),
-                    r.position,
-                    r.machine,
-                    freshness=_freshness(r.received, r.last_progress_at, now),
-                )
-                for r in runs
-            ]
+            dots = [_run_dot(run, now) for run in runs]
             panels = [r.headline for r in runs if r.headline and (r.definition, r.order) == panel]
             age = _age(max(r.received for r in runs), now)
             cards = opened if name in self.open_experiments else completed
@@ -211,7 +200,7 @@ class Pages:
                 detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
         if run and not detail:
             detail = "<p>The selected run is unavailable in this experiment.</p>"
-        return _live_status(_experiment_table(body, detail, "Waiting for the first push."))
+        return _live_status(_experiment_table(body, detail))
 
     def browse(
         self,
@@ -303,9 +292,9 @@ def _waiting_for_push() -> str:
     return _observation("run", "waiting", "No evidence received yet.")
 
 
-def _experiment_table(rows: list[str], detail: str, empty: str) -> str:
+def _experiment_table(rows: list[str], detail: str) -> str:
     columns = ("Run", "State", "Clock", "Latest metric", "Machine")
-    runs = table(columns, rows) if rows else f"<p>{empty}</p>"
+    runs = table(columns, rows) if rows else "<p>Waiting for the first push.</p>"
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
 
 
@@ -406,26 +395,21 @@ def _list_page(title: str, status: str, rail: str, section: str, breadcrumbs: st
             f"<script>{read_asset('vendor/uPlot.iife.min.js')}</script>"
             f"<script>{read_asset('charts.js')}</script>"
         )
-    return _shell(_status_page(title, status), rail, breadcrumbs)
+    body = f'<header class="head"><h1>{escape(title)}</h1></header>{status}'
+    return _shell(_document(title, body), rail, breadcrumbs)
 
 
 def _live_status(body: str) -> str:
     return f'<div id="experiment-status" data-refresh="{_REFRESH * 1000}">{body}</div>'
 
 
-def _run_dot(
-    uid: str,
-    address: str,
-    state: str,
-    position: str | None,
-    machine: str | None,
-    *,
-    freshness: str = "",
-) -> str:
-    facts = (address, state, position, machine, freshness)
+def _run_dot(run: RunRow, now: datetime) -> str:
+    state = run.display_state(now)
+    freshness = _freshness(run.received, run.last_progress_at, now)
+    facts = (run.address, state, run.position, run.machine, freshness)
     label = escape(" · ".join(fact for fact in facts if fact))
     return (
-        f'<a class="run-dot" href="{run_path(uid)}" aria-label="{label}" title="{label}">'
+        f'<a class="run-dot" href="{run_path(run.uid)}" aria-label="{label}" title="{label}">'
         f'<i class="state-dot" aria-hidden="true" data-state="{escape(state)}"></i></a>'
     )
 
@@ -450,13 +434,6 @@ def _experiment_cards(title: str, cards: list[str]) -> str:
         else f"<p>No {title.lower()} experiments.</p>"
     )
     return f'<section class="sec"><h2>{title}</h2>{body}</section>'
-
-
-def _status_page(title: str, status: str) -> str:
-    return _document(
-        title,
-        f'<header class="head"><h1>{escape(title)}</h1></header>{status}',
-    )
 
 
 def _retained_output(body: str, gaps: bool) -> str:
@@ -521,10 +498,10 @@ def _run_tabs(tab: str) -> str:
     return f'<nav class="tabs" aria-label="Run tabs">{links}</nav>'
 
 
-def _chart_page(address: str, payload: str | None, heading: str, side: str, empty: str) -> str:
-    if payload is not None:
+def _chart_page(address: str, payload: str | None, heading: str, side: str) -> str:
+    if payload:
         return render_run(address, payload, heading, side)
-    body = f'<section class="sec" id="charts"><h2>Charts</h2>{empty}</section>'
+    body = f'<section class="sec" id="charts"><h2>Charts</h2>{_WAITING_FOR_METRICS}</section>'
     return _document(address, heading + (render_overview(body, side) if side else body))
 
 

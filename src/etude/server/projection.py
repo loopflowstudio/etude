@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from html import escape
 from math import isfinite
 from typing import Literal, Self
+
+from pydantic import Json
 
 from etude.observations import AttemptObservation
 from etude.records import Continuation, Tally
@@ -36,36 +37,6 @@ class RunDelivery(RunLink):
     delivery: DeliveryState
 
 
-class RunDetail(RunLink):
-    revision: int
-    evidence_revision: int
-    received: datetime
-    last_progress_at: datetime | None
-    error: str | None
-    payload: str | None
-    attempt_number: int
-    sequence: int | None
-    state: str
-    summary: str | None
-    position: str | None
-    run_clock: str | None
-    progress: AttemptProgress | None
-    reached: dict[str, float] | None
-    latest: str | None
-    pace: RunPace | None
-    continuation: Continuation | None
-    parent: RunLink | None
-    attempt: AttemptObservation | None
-    checkpoints: str | None
-    experiment: str
-    kind: str | None
-    files: tuple[str, ...]
-    storage_root: str | None
-    delivery: DeliveryState | None
-    # Why the latest attempt's block could not be read from storage.
-    block_error: str | None
-
-
 class AttemptProgress(Record):
     """Progress reported by the latest attempt."""
 
@@ -78,36 +49,67 @@ class AttemptProgress(Record):
         return cls(clocks=attempt.clocks, tally=attempt.tally, until=attempt.context.until)
 
 
-@dataclass(frozen=True)
-class RunRow:
-    uid: str
-    first_push_at: datetime
+class _RunStatus(RunLink):
     experiment: str
-    address: str
-    job: str | None
     state: str
     received: datetime
     last_progress_at: datetime | None
-    position: str | None
+    reached: dict[str, float] | None
+    progress: AttemptProgress | None
+    run_clock: str | None
+    latest: str | None
+
+    def display_state(self, now: datetime) -> str:
+        if self.state in ("running", "setting_up") and now - self.received >= _SILENT:
+            return "no end recorded"
+        last = self.last_progress_at
+        if self.state == "running" and last is not None and now - last >= _SILENT:
+            return "stalled"
+        return self.state.replace("_", " ")
+
+    @property
+    def position(self) -> str:
+        """Show the evaluation tally or the latest sealed clocks, falling back to live clocks."""
+        live = self.progress
+        if live and live.tally:
+            return str(live.tally)
+        target = live.until if live else None
+        if self.reached:
+            return _format_position(
+                self.reached,
+                self.run_clock,
+                target if target and target.clock in self.reached else None,
+            )
+        return _format_position(live.clocks, self.run_clock, target) if live else ""
+
+
+class RunRow(_RunStatus):
+    first_push_at: datetime
+    job: str | None
     machine: str | None
     order: int | None
     definition: str | None
     headline: str | None
-    latest: str | None
-
-    def display_state(self, now: datetime) -> str:
-        return display_state(self.state, self.received, self.last_progress_at, now)
 
 
-def display_state(
-    state: str, received: datetime, last_progress_at: datetime | None, now: datetime
-) -> str:
-    if now - received >= _SILENT:
-        if state in ("running", "setting_up"):
-            return "no end recorded"
-    if state == "running" and last_progress_at is not None and now - last_progress_at >= _SILENT:
-        return "stalled"
-    return state.replace("_", " ")
+class RunDetail(_RunStatus):
+    revision: int
+    evidence_revision: int
+    error: str | None
+    payload: str | None
+    attempt_number: int
+    sequence: int | None
+    summary: str | None
+    pace: RunPace | None
+    continuation: Continuation | None
+    parent: RunLink | None
+    attempt: Json[AttemptObservation] | None
+    checkpoints: str | None
+    kind: str | None
+    files: tuple[str, ...]
+    storage_root: str | None
+    delivery: DeliveryState | None
+    block_error: str | None
 
 
 def delivery_message(delivery: DeliveryState | None, *, idle: timedelta | None = None) -> str:
@@ -129,24 +131,6 @@ def _format_position(clocks: dict[str, float], preferred: str | None, target: Un
         return f"{target.clock} {number(at)} / {limit}"
     clock = preferred if preferred in clocks else next(iter(clocks), None)
     return f"{clock} {number(clocks[clock])}" if clock else ""
-
-
-def position(
-    reached: dict[str, float] | None, progress: AttemptProgress | None, run_clock: str | None
-) -> str:
-    """Format the effective position of a run.
-
-    Sealed clocks lead once any block has arrived; the live attempt supplies the
-    target and, before the first seal, its own clocks. An evaluation shows its tally.
-    """
-    if progress and progress.tally:
-        return str(progress.tally)
-    until = progress.until if progress else None
-    if reached:
-        return _format_position(
-            reached, run_clock, until if until and until.clock in reached else None
-        )
-    return _format_position(progress.clocks, run_clock, until) if progress else ""
 
 
 def mean_pace(data: RunData, reached: dict[str, float]) -> RunPace | None:

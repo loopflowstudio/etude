@@ -1062,12 +1062,6 @@ class ReportDeclaration(Record):
     report: Report
     sources: SourceVersions
 
-    def encoded(self) -> str:
-        # An omitted ml selects the available defaults. Nested panels need their kind on disk.
-        return self.model_dump_json(
-            include={"sources": True, "report": self.report.model_fields_set}
-        )
-
 
 class _ReportFile:
     """The authored declarations for this build and the sources they used."""

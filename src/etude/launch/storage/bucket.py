@@ -463,19 +463,7 @@ class BucketJournal:
                 progress.append(done)
                 continue
             progress.append(
-                Progress(
-                    attempt=attempt,
-                    started_at=record.started_at,
-                    finished_at=None,
-                    outcome=None,
-                    cause=None,
-                    clocks=record.result.clocks,
-                    outputs=(),
-                    exit_code=None,
-                    tally=record.result.tally,
-                    writers=record.result.writers,
-                    log_bytes=log_bytes,
-                )
+                Progress.running(attempt, record.started_at, record.result, log_bytes=log_bytes)
             )
         return Observation(
             alive=alive,

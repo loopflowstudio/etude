@@ -90,7 +90,7 @@ from etude.records import (
     RunWriter,
 )
 from etude.report import Matches, Report
-from etude.run import RunFiles, RunListing
+from etude.run import RunListing
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
 from etude.server.http import EtudeServer, _ServerHandler
@@ -212,7 +212,7 @@ def _printed_link(output: str) -> str:
 
 
 def _run_uid(root: Path) -> str:
-    record = RunFiles(root).run_file()
+    record = RunRecord.read(root)
     assert record is not None and record.uid is not None
     return record.uid
 
@@ -740,6 +740,7 @@ def report() -> Report:
             assert sorted(key for key, _, _ in committed) == sorted(blocks)
             assert len(block_requests) == len(blocks) + 2 + (not extra_bytes)
             for key, count, statements in committed:
+                assert " ".join(statements.split()).count("FROM run_files WHERE") == 1
                 assert count == len(blocks[key].files)
                 assert statements.count("INSERT INTO run_objects") == 1
                 assert "SELECT projection_rev,key" not in statements
@@ -4426,6 +4427,7 @@ def test_a_late_member_stays_readable_after_moving_its_seal_to_another_bucket(
         assert evidence.publish([declaration, environment, key], state).pending
         assert evidence.publish(["run.json", "environment.json", declaration, environment, key],
                                 state).pending  # fmt: skip
+        assert _post(origin, newer, "unlisted/environment.json", storage.get(environment)) == 409
         assert not evidence.publish([held, key], state).pending
         assert _training(_get(origin + "/experiments/lab/report")).cells
         assert _post_block(

@@ -14,8 +14,7 @@ from etude.eval.query import statsdb
 from etude.eval.records import Code, Match, checkpoint_player
 from etude.experiment import observe
 from etude.jobs import Checkpoints, TrainingJob, checkpoint_inputs_for
-from etude.records import Clock, Continuation, SourceKey
-from etude.run import RunFiles
+from etude.records import Clock, Continuation, RunRecord, SourceKey
 from etude.storage import DirectoryStorage
 from tests.eval.games import play_checkpoint_folder
 from tests.eval.playing import play_matches
@@ -99,7 +98,7 @@ def test_two_models_publish_one_checkpoint_and_read_the_same_record(
         directory=tmp_path / "child-runs",
         clocks=[Clock(name="updates", kind="step", meaning="updates")],
     ) as child:
-        recorded = RunFiles(child.files.root).run_file()
+        recorded = RunRecord.read(child.files.root)
         assert recorded is not None and recorded.start == observed.key
     # A relay keeps all folder members and checks each against its recorded digest.
     files = restore_set(run.files.root)
