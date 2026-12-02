@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from datetime import datetime
@@ -126,11 +126,12 @@ class Run:
         *,
         counters: RunCounters,
         writer: str,
+        attempt_number: int | None = None,
     ) -> None:
-        DirectoryStorage(self.files.root).put(
-            "outcome.json",
-            RunOutcome(state=state, counters=counters, writer=writer).model_dump_json().encode(),
+        outcome = RunOutcome(
+            state=state, counters=counters, writer=writer, attempt_number=attempt_number
         )
+        DirectoryStorage(self.files.root).put("outcome.json", outcome.model_dump_json().encode())
 
 
 class RunFiles:
@@ -598,6 +599,49 @@ def run_key(record: RunRecord) -> str:
     return record.uid or run_address(record.id, record.experiment)
 
 
+_OUTCOME_FILES = ("outcome.json", "state.json")
+
+
+@dataclass(frozen=True)
+class _EvalAllocation:
+    run: str
+    number: int
+    members: tuple[str, ...] | None
+
+    @classmethod
+    def from_record(cls, record: RunRecord) -> _EvalAllocation:
+        return cls(run_key(record), record.attempt_number, record.members)
+
+
+def _eval_attempt_numbers(folders: Mapping[str, _EvalAllocation]) -> dict[str, int]:
+    """The greatest allocation for each run, including across copies of its group."""
+    numbers: dict[str, int] = {}
+    groups: dict[str, str] = {}
+    for folder, allocation in folders.items():
+        run = allocation.run
+        numbers[run] = max(numbers.get(run, 0), allocation.number)
+        for member in allocation.members or ():
+            groups[folder + member + "/"] = run
+    for folder, group in groups.items():
+        if (member_allocation := folders.get(folder)) is not None:
+            run = member_allocation.run
+            numbers[run] = max(numbers[run], numbers[group])
+    return numbers
+
+
+def _evaluation_outcome(candidates: Iterable[bytes], attempt_number: int) -> RunOutcome | None:
+    """Pick a completion for this allocation, preferring one that names its producer."""
+    legacy = None
+    for body in candidates:
+        outcome = RunOutcome.model_validate_json(body)
+        if outcome.closes(attempt_number):
+            if outcome.attempt_number is not None:
+                return outcome
+            if legacy is None:
+                legacy = outcome
+    return legacy
+
+
 class LocatedRun(Record):
     """A declared identity and all copies of its files under one source."""
 
@@ -746,6 +790,7 @@ class RunListing:
     @cached_property
     def declarations(self) -> list[LocatedRun]:
         found: dict[str | tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
+        allocations: dict[str, _EvalAllocation] = {}
         folders = [folder for copies in self.folders.values() for folder in copies]
         records = (
             self._executor.map(self.declaration, folders)
@@ -754,6 +799,8 @@ class RunListing:
         )
         for folder, file in zip(folders, records, strict=True):
             if file is not None:
+                if file.kind == "evaluation":
+                    allocations[folder] = _EvalAllocation.from_record(file)
                 # A tournament name can occur in several independent launches.
                 key = file.uid or (
                     file.experiment,
@@ -761,10 +808,13 @@ class RunListing:
                     folder if file.kind == "evaluation" else "",
                 )
                 found.setdefault(key, (file, []))[1].append(folder)
+        attempts = _eval_attempt_numbers(allocations)
         return [
             LocatedRun(
                 name=file.name,
-                file=file,
+                file=file.model_copy(update={"attempt_number": attempts[run_key(file)]})
+                if file.kind == "evaluation" and attempts[run_key(file)] != file.attempt_number
+                else file,
                 folders=tuple(folders),
                 last_write=self._last_write(folders),
             )

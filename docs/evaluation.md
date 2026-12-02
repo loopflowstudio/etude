@@ -111,7 +111,9 @@ a job that sets `workers=N` groups only with jobs setting the same value. The
 launcher prints one run address for the group. Its directory holds the launch
 declaration, writer and outcome, with the tournaments’ result directories
 beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
-and reports keep the original tournament and match identifiers. A group's
+and reports keep the original tournament and match identifiers. A member's
+results remain visible while its retry is open. The report marks the member
+complete once that retry writes its outcome. A group's
 `max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
 any job omits it); the scheduler adds the machine's setup window on top of the
 hours.

@@ -36,7 +36,7 @@ from etude.experiment import observe
 from etude.page import Drawn, OutsideTournaments, Page, PanelSelection, build
 from etude.reconciler.advance import advance
 from etude.reconciler.experiment import read_experiment
-from etude.records import ArtifactRef, Clock, Continuation, SourceKey
+from etude.records import ArtifactRef, Clock, Continuation, RunRecord, SourceKey
 from etude.report import Matches, Score
 from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.train.tracking import TrainingRun
@@ -892,8 +892,9 @@ def test_a_continued_run_is_one_line_with_the_run_it_continues(
     assert [job.label for job in page.training.jobs] == ["a · 1 seed"]
 
 
+@pytest.mark.parametrize("restored", [False, True], ids=["no-outcome", "restored-outcome"])
 def test_a_running_eval_runs_results_show_and_are_marked_partial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restored: bool
 ) -> None:
     """Blocks delivered before a run ends count; a killed pass keeps them."""
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -907,7 +908,16 @@ def test_a_running_eval_runs_results_show_and_are_marked_partial(
         matches=[Match(players=players, config={"deal": 0}, games=1)],
         directory=runs,
     )  # fmt: skip
-    (runs / "lab/killed" / "outcome.json").unlink()  # as a machine lost before it ended
+    root = runs / "lab/killed"
+    if restored:
+        # Setup registered the retry before a new recipe could overwrite the old outcome.
+        assert not any(
+            "Partial results" in note for note in build(DirectoryStorage(runs), file).notes
+        )
+        allocation = RunRecord.allocate_attempt(root, uid=None)
+        assert allocation is not None and allocation.attempt_number == 2
+    else:
+        (root / "outcome.json").unlink()
     built = build(DirectoryStorage(runs), file)
     assert any("Partial results" in note and "killed" in note for note in built.notes)
     assert built.latest_result_ms is not None

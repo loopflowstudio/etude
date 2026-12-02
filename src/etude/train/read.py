@@ -53,7 +53,15 @@ from etude.records import (
     RunWriter,
     SourceKey,
 )
-from etude.run import LocatedRun, RunListing, as_storage, run_key, under
+from etude.run import (
+    _OUTCOME_FILES,
+    LocatedRun,
+    RunListing,
+    _evaluation_outcome,
+    as_storage,
+    run_key,
+    under,
+)
 from etude.storage import Storage, run_prefix
 from etude.train.block import (
     COUNT,
@@ -1102,6 +1110,28 @@ def _selected(
     return selected
 
 
+def _training_outcome(
+    storage: Storage, folders: Sequence[str], keys: Collection[tuple[str, str]], records: _Records
+) -> RunOutcome | None:
+    ended = {
+        folder: name
+        for folder in folders
+        for name in reversed(_OUTCOME_FILES)
+        if (folder, name) in keys
+    }
+    writers = records.writers
+    left = (records.folder_of[attempt.writer] for attempt in reversed(writers))
+    folder = next((folder for folder in left if folder in ended), next(reversed(ended), None))
+    if folder is None:
+        return None
+    outcome = RunOutcome.model_validate_json(storage.get(folder + ended[folder]))
+    # A writerless legacy completion is conclusive for a single attempt.
+    if writers and outcome.writer != writers[-1].writer:
+        if outcome.writer is not None or len(writers) != 1:
+            return None
+    return outcome
+
+
 def _read(
     storage: Storage,
     experiment: str,
@@ -1121,36 +1151,27 @@ def _read(
         (folder, key[len(folder) :]) for folder in folders for key in under(listing, folder)
     ).keys()
     records = _records(storage, keys)
+    eval_folder = None
+    if run_file is not None and run_file.kind == "evaluation":
+        eval_folder = folders[0]
+        ordered_folders = sorted(folders)
+        outcome = _evaluation_outcome(
+            (
+                storage.get(folder + name)
+                for name in _OUTCOME_FILES
+                for folder in ordered_folders
+                if (folder, name) in keys
+            ),
+            run_file.attempt_number,
+        )
+    else:
+        outcome = _training_outcome(storage, folders, keys, records)
     writers = records.writers
-    # The outcome the latest attempt left, where it left one.
-    # `state.json` is the historical name; where both exist `outcome.json` wins.
-    ended = {
-        folder: name
-        for folder in folders
-        for name in ("state.json", "outcome.json")
-        if (folder, name) in keys
-    }
-    left = (records.folder_of[attempt.writer] for attempt in reversed(writers))
-    latest = next((folder for folder in left if folder in ended), None)
-    folder = latest if latest is not None else next(reversed(ended), None)
-    outcome = (
-        RunOutcome.model_validate_json(storage.get(folder + ended[folder]))
-        if folder is not None
-        else None
-    )
-    group = run_file is not None and run_file.members is not None
-    if outcome is not None and (writers or group):
-        # A completion belongs to one writer, not every later resume. Older
-        # evidence without attribution is conclusive only for a single attempt.
-        current = bool(writers) and outcome.writer == writers[-1].writer
-        unattributed = not group and outcome.writer is None and len(writers) == 1
-        if not current and not unattributed:
-            outcome = None
     data = RunData(
         experiment=experiment,
         name=run,
         file=run_file,
-        eval_folder=folders[0] if run_file and run_file.kind == "evaluation" else None,
+        eval_folder=eval_folder,
         last_write=declaration.last_write if declaration else None,
         outcome=outcome,
         # A later attempt continues its run's ordinals; each is kept once.

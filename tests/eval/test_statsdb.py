@@ -27,7 +27,7 @@ from etude.eval.result import Tables
 from etude.eval.tournament import evaluating, played, scores
 from etude.eval.worker import Play
 from etude.jobs import EvalGroup, Evaluation, hold_group
-from etude.records import ArtifactRef
+from etude.records import ArtifactRef, RunRecord
 from etude.storage import DirectoryStorage
 from tests.eval.games import play, play_game_seats
 from tests.eval.per_file import write_per_file
@@ -110,6 +110,53 @@ def test_opening_again_reads_only_what_arrived(tmp_path: Path) -> None:
     assert db.sql("select count(*), count(distinct run) from matches").fetchone() == (4, 2)
     assert db.sql("select count(*) from plays").fetchone() == (4 * 2 * 2,)
     db.close()
+
+
+def test_a_reused_folder_rebinds_while_a_visible_copy_keeps_its_run(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "bucket")
+    players = pair(tmp_path)
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory, deal in ((first, 1), (second, 2)):
+        play_matches(
+            experiment="cards", environment=DUEL, play=play,
+            matches=deals(players, deal), run="a", directory=directory,
+        )  # fmt: skip
+    first, second = first / "cards/a", second / "cards/a"
+    original, replacement = RunRecord.read(first), RunRecord.read(second)
+    assert original and original.uid and replacement and replacement.uid
+    live = source.root / "cards/a"
+    archive = source.root / "archive/cards/a"
+    shutil.copytree(first, live)
+    rollup = Rollup(name="held_hits", table="plays", by=(), sums={"hits": "hits"})
+    statsdb("cards", source, rollups=(rollup,)).close()
+
+    def projected(
+        store: DirectoryStorage | MeasuredStorage, *, rebuild: bool = False
+    ) -> list[tuple[str, int]]:
+        with statsdb("cards", store, rebuild=rebuild, rollups=(rollup,) if rebuild else ()) as db:
+            matches = db.sql("select run, config.deal::int from matches order by 2").fetchall()
+            assert dict(db.sql("select run, hits from held_hits").fetchall()) == {
+                run: 8 for run, _ in matches
+            }
+            return matches
+
+    assert projected(source) == [(original.uid, 1)]
+    assert RunRecord.allocate_attempt(live, uid=original.uid) is not None
+    measured = MeasuredStorage(source)
+    assert projected(measured) == [(original.uid, 1)]
+    assert sorted(measured.got) == ["cards/a/outcome.json", "cards/a/run.json"]
+
+    expected = [(original.uid, 1), (replacement.uid, 2)]
+    with statsdb("cards", source) as previous:
+        shutil.copytree(first, archive)
+        shutil.rmtree(live)
+        shutil.copytree(second, live)
+        assert projected(source) == expected
+        assert previous.sql("select distinct run from matches").fetchall() == [(original.uid,)]
+    assert projected(source) == projected(source, rebuild=True) == expected
+    shutil.rmtree(archive)
+    expected = [(replacement.uid, 2)]
+    assert projected(source) == projected(source, rebuild=True) == expected
 
 
 class Asked(MeasuredStorage):

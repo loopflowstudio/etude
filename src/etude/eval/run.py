@@ -109,7 +109,12 @@ class EvalRun(Run):
         self.rollups = rollups
         self.id = secrets.token_hex(6)
         self.writer = _writer(
-            self.address, self.id, assigned=assigned, attempt_number=attempt_number
+            self.address,
+            self.id,
+            assigned=assigned,
+            attempt_number=progress.writer.attempt_number
+            if progress is not None
+            else attempt_number,
         )
         self._failed: set[str] = set()
         self.db: duckdb.DuckDBPyConnection = duckdb.connect()
@@ -292,13 +297,19 @@ class EvalRun(Run):
         self.staging.close()
         self.db.close()
         # A launched group delivers its members together when the group closes.
-        _finish_run(self, state, self.id, deliver=self._delivery is self)
+        _finish_run(self, state, self.writer, deliver=self._delivery is self)
 
 
 def _finish_run(
-    run: Run, state: Literal["finished", "failed", "stopped"], writer: str, *, deliver: bool = True
+    run: Run,
+    state: Literal["finished", "failed", "stopped"],
+    writer: RunWriter,
+    *,
+    deliver: bool = True,
 ) -> None:
-    run._write_outcome(state, counters=RunCounters(), writer=writer)
+    run._write_outcome(
+        state, counters=RunCounters(), writer=writer.writer, attempt_number=writer.attempt_number
+    )
     if not deliver or run.ship():
         return
     print(
@@ -309,7 +320,12 @@ def _finish_run(
     if state == "stopped":
         return
     if state == "finished":
-        run._write_outcome("failed", counters=RunCounters(), writer=writer)
+        run._write_outcome(
+            "failed",
+            counters=RunCounters(),
+            writer=writer.writer,
+            attempt_number=writer.attempt_number,
+        )
     raise RetryRequested(_DELIVERY_FAILED)
 
 
@@ -395,7 +411,9 @@ def _writer(
         started_ms=_now_ms(),
         host=socket.gethostname(),
         attempt=os.environ.get("ETUDE_ATTEMPT") if assigned else None,
-        attempt_number=int(allocation) if allocation is not None else attempt_number,
+        attempt_number=attempt_number
+        if attempt_number is not None
+        else (int(allocation) if allocation is not None else None),
         commit=os.environ.get("ETUDE_COMMIT") if assigned else None,
     )
 
@@ -426,7 +444,7 @@ def _group_progress(
         state = "stopped"
         raise
     finally:
-        _finish_run(run, state, writer.writer)
+        _finish_run(run, state, writer)
 
 
 class _Report:

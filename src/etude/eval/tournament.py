@@ -234,9 +234,10 @@ def _open_evaluation(
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
     publishing: AbstractContextManager[Path | None] = nullcontext()
+    launched = assigned and "ETUDE_ATTEMPT" in os.environ
     allocation = (
         RunRecord.allocate_attempt(declared.root, uid=declared.record.uid)
-        if not assigned or server is not None
+        if (progress is None and not launched) or server is not None
         else None
     )
     if server is not None:
@@ -275,7 +276,7 @@ def _open_evaluation(
             environment=environment,
             matches=matches,
             assigned=assigned,
-            attempt_number=allocation.attempt_number if server is not None and allocation else None,
+            attempt_number=allocation.attempt_number if allocation is not None else None,
             progress=progress,
             outputs=str(outputs)
             if outputs is not None

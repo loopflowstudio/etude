@@ -120,8 +120,16 @@ from etude.eval.records import (
 from etude.eval.run import ETUDE_TABLES
 from etude.home import home
 from etude.identity import SAFE_NAME
-from etude.records import Digest, Record, RunOutcome
-from etude.run import RunListing, as_storage, run_key
+from etude.records import Digest, Record, RunRecord
+from etude.run import (
+    _OUTCOME_FILES,
+    RunListing,
+    _eval_attempt_numbers,
+    _EvalAllocation,
+    _evaluation_outcome,
+    as_storage,
+    run_key,
+)
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
 __all__ = ("statsdb", "read_blobs", "estimate", "compare", "Estimate", "Comparison")
@@ -142,7 +150,7 @@ NUMERIC = ("BOOLEAN", "BIGINT", "DOUBLE")
 # Keys and coordinates of an author table's rows: never a value.
 KEYS = ("seat", "group", "game", "run", "match")
 # A kept database of another schema is deleted and read again from its store.
-SCHEMA = 19
+SCHEMA = 20
 # New blocks ingested per transaction and checkpoint during catch-up.
 _CATCH_UP_CHUNK = 64
 # Bounded object fetch pool, inside botocore's default 10-connection pool.
@@ -153,7 +161,6 @@ _FETCH_WORKERS = 8
 _NEWEST_FIRST = "m.wall_ms desc, m.run desc"
 
 _ENVIRONMENT_FILE = "environment.json"
-_OUTCOME_FILES = ("outcome.json", "state.json")
 # mypy reports this alias as an arg-type error or not depending on its cache; pydantic accepts it.
 _PLAYER: TypeAdapter[Player] = TypeAdapter(Player)  # type: ignore[arg-type, unused-ignore]
 
@@ -262,6 +269,22 @@ def _write_catch_up(
     # Load DuckDB when opening the evaluation query database.
     import duckdb  # noqa: PLC0415
 
+    def can_keep(db: duckdb.DuckDBPyConnection) -> bool:
+        nonlocal rollups
+        if _schema(db) != SCHEMA:
+            return False
+        if not _bindings_changed(db, allowed, listing):
+            return True
+        # The source supplies the rows. Rollups requested by a reader live here.
+        rollups = (
+            *(
+                Rollup.model_validate_json(raw)
+                for (raw,) in db.execute("select rollup from kept.rollups").fetchall()
+            ),
+            *rollups,
+        )
+        return False
+
     current = path.resolve() if path.exists() else None
     if not rebuild and current is None:
         # Cold start: publish an empty-schema generation under `.lock` so in-place
@@ -278,7 +301,7 @@ def _write_catch_up(
             db = None
         if db is not None:
             try:
-                rebuild = _schema(db) not in (None, SCHEMA)
+                rebuild = not can_keep(db)
                 if not rebuild:
                     _catch_up(db, experiment, allowed, listing, rollups, per_chunk_summaries=True)
                     _sweep_stale_generations(path, current)
@@ -294,7 +317,7 @@ def _write_catch_up(
         if current is not None and not rebuild:
             try:
                 with closing(duckdb.connect(current, read_only=True)) as reader:
-                    if _schema(reader) == SCHEMA:
+                    if can_keep(reader):
                         shutil.copy2(current, target)
                         wal = Path(f"{current}.wal")
                         if wal.exists():
@@ -335,6 +358,42 @@ class _RunFolder:
 
 
 @dataclass(frozen=True)
+class _FolderBinding:
+    owner: _RunFolder
+    version: str | None
+    attempt_number: int
+    members: tuple[str, ...] | None
+
+    @property
+    def allocation(self) -> _EvalAllocation:
+        return _EvalAllocation(self.owner.run, self.attempt_number, self.members)
+
+    @classmethod
+    def read(cls, db: duckdb.DuckDBPyConnection) -> dict[str, _FolderBinding]:
+        return {
+            folder: cls(
+                _RunFolder(run, experiment),
+                version,
+                number,
+                tuple(members) if members is not None else None,
+            )
+            for folder, run, experiment, version, number, members in db.execute(
+                "select folder, run, experiment, version, attempt_number, members"
+                " from kept.declarations"
+            ).fetchall()
+        }
+
+    @classmethod
+    def from_record(cls, record: RunRecord, version: str | None) -> _FolderBinding:
+        return cls(
+            _RunFolder(run_key(record), record.experiment),
+            version,
+            record.attempt_number,
+            record.members,
+        )
+
+
+@dataclass(frozen=True)
 class _RunDeclaration:
     name: str
     kind: str | None
@@ -346,44 +405,93 @@ class _ListedFile:
     version: str | None
 
 
+@dataclass(frozen=True)
+class _OutcomeFiles:
+    attempt_number: int
+    candidates: tuple[_ListedFile, ...]
+
+    @property
+    def version(self) -> str:
+        return json.dumps([self.attempt_number, [(f.key, f.version) for f in self.candidates]])
+
+
 @dataclass
 class _Ingested:
     """The run declarations and object names already represented in one database."""
 
-    declarations: dict[str, _RunFolder | None]
+    declarations: dict[str, _FolderBinding]
     runs: dict[str, _RunDeclaration]
     environments: set[str]
     seen: dict[str, set[str]]
-    outcomes: dict[str, _ListedFile]
+    outcomes: dict[str, str]
     checkpoints: dict[str, str | None]
+    packs: dict[tuple[str, str], str]
 
     @classmethod
     def read(cls, db: duckdb.DuckDBPyConnection) -> _Ingested:
         seen: dict[str, set[str]] = defaultdict(set)
         for run, name in db.execute("select run, name from kept.seen").fetchall():
             seen[run].add(name)
-        runs = db.execute(
-            "select run, name, kind, outcome_key, outcome_version from kept.runs"
-        ).fetchall()
+        runs = db.execute("select run, name, kind, outcome_version from kept.runs").fetchall()
         return cls(
-            declarations={
-                folder: _RunFolder(run, experiment) if run is not None else None
-                for folder, run, experiment in db.execute(
-                    "select folder, run, experiment from kept.declarations"
-                ).fetchall()
-            },
-            runs={run: _RunDeclaration(name, kind) for run, name, kind, _, _ in runs},
+            declarations=_FolderBinding.read(db),
+            runs={run: _RunDeclaration(name, kind) for run, name, kind, _ in runs},
             environments={
                 run for (run,) in db.execute("select run from kept.environments").fetchall()
             },
             seen=seen,
-            outcomes={
-                run: _ListedFile(key, version)
-                for run, _, _, key, version in runs
-                if key is not None
-            },
+            outcomes={run: version for run, _, _, version in runs if version is not None},
             checkpoints=dict(db.execute("select key, version from kept.checkpoints").fetchall()),
+            packs={
+                (run, block): key
+                for run, block, key in db.execute(
+                    "select run, block, key from kept.packs"
+                ).fetchall()
+            },
         )
+
+
+def _declaration_versions(listing: RunListing) -> dict[str, str | None]:
+    return {
+        folder: listing.objects[key]
+        for folders in listing.folders.values()
+        for folder in folders
+        if (key := folder + "run.json") in listing.objects
+    }
+
+
+def _bindings_changed(
+    db: duckdb.DuckDBPyConnection, allowed: frozenset[str], listing: RunListing
+) -> bool:
+    """Discard a projection when a folder is reused or the run's last copy leaves."""
+    kept = _FolderBinding.read(db)
+    versions = _declaration_versions(listing)
+    removed = {
+        binding.owner
+        for folder, binding in kept.items()
+        if folder not in versions
+        and binding.members is None
+        and binding.owner.experiment in allowed
+    }
+    for folder, version in versions.items():
+        prior = kept.get(folder)
+        binding: _FolderBinding | None
+        if prior is not None and prior.version == version:
+            binding = prior
+        elif prior is not None or removed:
+            record = listing.declaration(folder)
+            binding = _FolderBinding.from_record(record, version) if record is not None else None
+            if prior is not None and (
+                binding is None
+                or binding.owner != prior.owner
+                or (binding.members is None) != (prior.members is None)
+            ):
+                return True
+        else:
+            continue
+        if binding is not None and binding.members is None:
+            removed.discard(binding.owner)
+    return bool(removed)
 
 
 def _new_files(kept: _Ingested, run: str, names: Iterable[str]) -> Iterator[str]:
@@ -395,8 +503,16 @@ def _new_files(kept: _Ingested, run: str, names: Iterable[str]) -> Iterator[str]
 
 @dataclass
 class _SnapshotFiles:
-    outcomes: dict[str, _ListedFile] = field(default_factory=dict)
+    outcomes: dict[str, _OutcomeFiles] = field(default_factory=dict)
     checkpoints: dict[str, tuple[_RunFolder, str | None]] = field(default_factory=dict)
+    located: dict[_RunFolder, dict[str, str]] = field(default_factory=dict)
+    packs: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def outcome_changes(self, kept: Mapping[str, str]) -> Iterator[str]:
+        yield from kept.keys() - self.outcomes.keys()
+        for run, files in self.outcomes.items():
+            if files.version != kept.get(run):
+                yield run
 
     def checkpoint_changes(self, kept: Mapping[str, str | None]) -> Iterator[str]:
         yield from kept.keys() - self.checkpoints.keys()
@@ -408,32 +524,41 @@ class _SnapshotFiles:
     def read(cls, listing: RunListing, allowed: frozenset[str], kept: _Ingested) -> _SnapshotFiles:
         """Read the mutable file inventory without fetching any bytes."""
         found = cls()
-        for _, folders in sorted(listing.folders.items()):
-            for folder in folders:
-                owner = kept.declarations.get(folder)
-                if owner is None or owner.experiment not in allowed:
-                    continue
-                run = owner.run
-                if kept.runs[run].kind == KIND:
-                    if run not in kept.environments:
-                        continue
-                    for name in _OUTCOME_FILES:
+        allocations: dict[str, _EvalAllocation] = {}
+        folders_by_run: dict[_RunFolder, list[str]] = defaultdict(list)
+        for folder in sorted(_declaration_versions(listing)):
+            binding = kept.declarations.get(folder)
+            if binding is None or binding.owner.experiment not in allowed:
+                continue
+            owner = binding.owner
+            if binding.members is not None:
+                allocations[folder] = binding.allocation
+            elif kept.runs[owner.run].kind == KIND:
+                allocations[folder] = binding.allocation
+                if owner.run in kept.environments:
+                    folders_by_run[owner].append(folder)
+            else:
+                for name in listing.names_in(folder):
+                    directory, _, leaf = name.partition("/")
+                    if directory == CHECKPOINTS and "/" not in leaf and leaf.endswith(".json"):
                         key = folder + name
-                        if key not in listing.objects:
-                            continue
-                        previous = found.outcomes.get(run)
-                        if previous is None or (
-                            name == "outcome.json"
-                            and previous.key.rsplit("/", 1)[-1] == "state.json"
-                        ):
-                            found.outcomes[run] = _ListedFile(key, listing.objects[key])
-                        break
-                else:
-                    for name in listing.names_in(folder):
-                        directory, _, leaf = name.partition("/")
-                        if directory == CHECKPOINTS and "/" not in leaf and leaf.endswith(".json"):
-                            key = folder + name
-                            found.checkpoints[key] = owner, listing.objects[key]
+                        found.checkpoints[key] = owner, listing.objects[key]
+        attempts = _eval_attempt_numbers(allocations)
+        for owner, folders in folders_by_run.items():
+            files = found.located[owner] = _located(listing, folders)
+            for name in files:
+                if (block := BLOCK_FILE.match(name)) and (
+                    pack := file_key(block[1], EVAL_BLOCK_PACK)
+                ) in files:
+                    found.packs[owner.run, block[1]] = files[pack] + pack
+            candidates = tuple(
+                _ListedFile(key, listing.objects[key])
+                for name in _OUTCOME_FILES
+                for folder in folders
+                if (key := folder + name) in listing.objects
+            )
+            if candidates:
+                found.outcomes[owner.run] = _OutcomeFiles(attempts[owner.run], candidates)
         return found
 
 
@@ -451,26 +576,26 @@ def _needs_catch_up(
         if any(held_rollups.get(rollup.name) != rollup.digest for rollup in rollups):
             return True
     kept = _Ingested.read(db)
-    for folders in listing.folders.values():
-        for folder in folders:
-            if folder not in kept.declarations:
-                if folder + "run.json" in listing.objects:
-                    return True
-                continue
-            known = kept.declarations[folder]
-            if known is None or known.experiment not in allowed:
-                continue
-            run = known.run
-            if kept.runs[run].kind == KIND and run not in kept.environments:
-                if folder + _ENVIRONMENT_FILE in listing.objects:
-                    return True
-                continue
-            if next(_new_files(kept, run, listing.names_in(folder)), None) is not None:
+    versions = _declaration_versions(listing)
+    if versions.keys() != kept.declarations.keys() or any(
+        kept.declarations[folder].version != version for folder, version in versions.items()
+    ):
+        return True
+    for folder, binding in kept.declarations.items():
+        if binding.members is not None or binding.owner.experiment not in allowed:
+            continue
+        run = binding.owner.run
+        if kept.runs[run].kind == KIND and run not in kept.environments:
+            if folder + _ENVIRONMENT_FILE in listing.objects:
                 return True
+            continue
+        if next(_new_files(kept, run, listing.names_in(folder)), None) is not None:
+            return True
     files = _SnapshotFiles.read(listing, allowed, kept)
     if (
-        files.outcomes != kept.outcomes
+        next(files.outcome_changes(kept.outcomes), None) is not None
         or next(files.checkpoint_changes(kept.checkpoints), None) is not None
+        or files.packs != kept.packs
     ):
         return True
     return (
@@ -503,11 +628,12 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
     # Each folder's experiment is retained separately: the same run name can
     # occur in several experiments, and copied folders may sit at any depth.
     db.execute(
-        "create table kept.declarations (folder VARCHAR PRIMARY KEY, run VARCHAR, experiment VARCHAR)"
+        "create table kept.declarations (folder VARCHAR PRIMARY KEY, run VARCHAR, experiment VARCHAR,"
+        " version VARCHAR, attempt_number BIGINT, members VARCHAR[])"
     )
     db.execute(
         "create table kept.runs (run VARCHAR PRIMARY KEY, name VARCHAR, experiment VARCHAR,"
-        " kind VARCHAR, state VARCHAR, outcome_key VARCHAR, outcome_version VARCHAR)"
+        " kind VARCHAR, state VARCHAR, outcome_version VARCHAR)"
     )
     # Files of the experiment's runs already read, by run and name within its folder.
     db.execute("create table kept.seen (run VARCHAR, name VARCHAR)")
@@ -522,11 +648,12 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
         "create table kept.match_blocks (run VARCHAR, match VARCHAR, block VARCHAR, rank VARCHAR)"
     )
     db.execute("create index match_blocks_identity on kept.match_blocks(run, match)")
-    # Where each blob's bytes lie: its pack's key in the store, and their range.
+    # Each blob's span belongs to its seal. The listing supplies the current pack key.
     db.execute(
-        "create table kept.blobs (run VARCHAR, sha256 VARCHAR, pack VARCHAR, start BIGINT,"
+        "create table kept.blobs (run VARCHAR, sha256 VARCHAR, block VARCHAR, start BIGINT,"
         " size_bytes BIGINT)"
     )
+    db.execute("create table kept.packs (run VARCHAR, block VARCHAR, key VARCHAR)")
     # Per-file names of eval runs a converted block holds.
     db.execute("create table kept.replaced (run VARCHAR, name VARCHAR)")
     # Each rollup held, by name and the digest of its definition; its per-match
@@ -585,7 +712,7 @@ class _EvalSlice:
 class _Chunk:
     """Work committed and checkpointed in one catch-up transaction."""
 
-    declarations: list[tuple[str, _RunFolder | None]] = field(default_factory=list)
+    declarations: list[tuple[str, _FolderBinding]] = field(default_factory=list)
     runs: list[tuple[_RunFolder, _RunDeclaration]] = field(default_factory=list)
     environments: list[tuple[str, str]] = field(default_factory=list)
     evals: list[_EvalSlice] = field(default_factory=list)
@@ -792,13 +919,20 @@ def _catch_up(
                     _refuse_unconverted(db, run, kept.runs[run].name, new)
         if chunk.has_work():
             flush(chunk)
-        _backfill_rollups(db, storage, pool, listing, allowed, kept)
+        files = _SnapshotFiles.read(listing, allowed, kept)
+        _backfill_rollups(db, storage, pool, files.located)
         if not per_chunk_summaries and (created or eval_changed):
             with _transaction(db):
                 _summaries(db)
-        files = _SnapshotFiles.read(listing, allowed, kept)
-        _reconcile_outcomes(db, storage, pool, kept.outcomes, files.outcomes)
+        _reconcile_outcomes(db, storage, pool, kept.outcomes, files)
         _reconcile_checkpoints(db, storage, pool, kept, files)
+        _reconcile_packs(db, kept.packs, files.packs)
+        removed = sorted(kept.declarations.keys() - _declaration_versions(listing).keys())
+        if removed:
+            with _transaction(db, checkpoint=True):
+                db.execute(
+                    "delete from kept.declarations where folder in (select unnest(?))", [removed]
+                )
 
 
 @contextmanager
@@ -820,7 +954,11 @@ def _prefetch_declarations(
         folder
         for _, folders in batch
         for folder in folders
-        if folder not in kept.declarations and folder + "run.json" in listing.objects
+        if (key := folder + "run.json") in listing.objects
+        and (
+            (prior := kept.declarations.get(folder)) is None
+            or prior.version != listing.objects[key]
+        )
     ]
     if pool is None or len(unknown) <= 1:
         return
@@ -835,23 +973,24 @@ def _resolve_folder(
     chunk: _Chunk,
 ) -> _RunFolder | None:
     """Identify the run at this folder. Groups own allocation state, not scientific rows."""
-    if folder in kept.declarations:
-        return kept.declarations[folder]
-    declaration = listing.declaration(folder)
-    if declaration is None:
+    key = folder + "run.json"
+    if key not in listing.objects:
         return None
-    owner = (
-        _RunFolder(run_key(declaration), declaration.experiment)
-        if declaration.members is None
-        else None
-    )
-    kept.declarations[folder] = owner
-    chunk.declarations.append((folder, owner))
-    if owner is not None and owner.experiment in allowed and owner.run not in kept.runs:
-        run = _RunDeclaration(declaration.name, declaration.kind)
-        kept.runs[owner.run] = run
-        chunk.runs.append((owner, run))
-    return owner
+    version = listing.objects[key]
+    binding = kept.declarations.get(folder)
+    if binding is None or binding.version != version:
+        declaration = listing.declaration(folder)
+        if declaration is None:
+            return None
+        binding = _FolderBinding.from_record(declaration, version)
+        kept.declarations[folder] = binding
+        chunk.declarations.append((folder, binding))
+        owner = binding.owner
+        if binding.members is None and owner.experiment in allowed and owner.run not in kept.runs:
+            run = _RunDeclaration(declaration.name, declaration.kind)
+            kept.runs[owner.run] = run
+            chunk.runs.append((owner, run))
+    return binding.owner if binding.members is None else None
 
 
 def _fetch_environments(
@@ -992,10 +1131,18 @@ def _flush_chunk(
         _fetch_files(pool, storage, parquet_targets)
 
         with _transaction(db, checkpoint=True):
-            for folder, owner in chunk.declarations:
+            for folder, binding in chunk.declarations:
                 db.execute(
-                    "insert into kept.declarations values (?, ?, ?) on conflict do nothing",
-                    [folder, owner.run if owner else None, owner.experiment if owner else None],
+                    "insert or replace into kept.declarations"
+                    " (folder,run,experiment,version,attempt_number,members) values (?, ?, ?, ?, ?, ?)",
+                    [
+                        folder,
+                        binding.owner.run,
+                        binding.owner.experiment,
+                        binding.version,
+                        binding.attempt_number,
+                        binding.members,
+                    ],
                 )
             for owner, declaration in chunk.runs:
                 db.execute(
@@ -1059,30 +1206,58 @@ def _reconcile_outcomes(
     db: duckdb.DuckDBPyConnection,
     storage: Storage,
     pool: ThreadPoolExecutor | None,
-    kept: Mapping[str, _ListedFile],
-    current: Mapping[str, _ListedFile],
+    kept: Mapping[str, str],
+    files: _SnapshotFiles,
 ) -> None:
-    """Only the outcome present in this snapshot can close an eval run."""
-    changed = (
-        run for run in sorted(kept.keys() | current.keys()) if kept.get(run) != current.get(run)
-    )
-    for batch in itertools.batched(changed, _CATCH_UP_CHUNK):
-        fetched = _fetch_all(pool, storage, [current[run].key for run in batch if run in current])
-        rows = [
-            [run, file.key, file.version, RunOutcome.model_validate_json(fetched[file.key]).state]
-            if (file := current.get(run)) is not None
-            else [run, None, None, None]
-            for run in batch
-        ]
+    """Reconcile the outcome independently of the run's sealed results."""
+    for batch in itertools.batched(sorted(files.outcome_changes(kept)), _CATCH_UP_CHUNK):
+        current = {run: files.outcomes[run] for run in batch if run in files.outcomes}
+        fetched = _fetch_all(
+            pool, storage, [file.key for outcome in current.values() for file in outcome.candidates]
+        )
+        rows: list[list[object]] = []
+        for run in batch:
+            outcome = current.get(run)
+            if outcome is None:
+                rows.append([run, None, None])
+                continue
+            closing = _evaluation_outcome(
+                (fetched[file.key] for file in outcome.candidates), outcome.attempt_number
+            )
+            rows.append([run, outcome.version, closing.state if closing else None])
         with _transaction(db, checkpoint=True):
-            stage(db, "_outcomes", {"run": "VARCHAR", "key": "VARCHAR", "version": "VARCHAR",
-                                    "state": "VARCHAR"}, rows)  # fmt: skip
+            stage(
+                db, "_outcomes", {"run": "VARCHAR", "version": "VARCHAR", "state": "VARCHAR"}, rows
+            )
             db.execute(
-                "update kept.runs r set state = o.state, outcome_key = o.key, outcome_version = o.version"
+                "update kept.runs r set state = o.state, outcome_version = o.version"
                 " from _outcomes o where r.run = o.run"
             )
             db.execute("update runs r set state = o.state from _outcomes o where r.run = o.run")
             db.execute("drop table _outcomes")
+
+
+def _reconcile_packs(
+    db: duckdb.DuckDBPyConnection,
+    kept: Mapping[tuple[str, str], str],
+    current: Mapping[tuple[str, str], str],
+) -> None:
+    rows = [
+        [run, block, current.get((run, block))]
+        for run, block in kept.keys() | current.keys()
+        if kept.get((run, block)) != current.get((run, block))
+    ]
+    if rows:
+        with _transaction(db, checkpoint=True):
+            stage(db, "_packs", {"run": "VARCHAR", "block": "VARCHAR", "key": "VARCHAR"}, rows)
+            db.execute(
+                "delete from kept.packs p using _packs c where p.run = c.run and p.block = c.block"
+            )
+            db.execute(
+                "insert into kept.packs (run,block,key)"
+                " select run,block,key from _packs where key is not null"
+            )
+            db.execute("drop table _packs")
 
 
 def _refuse_unconverted(
@@ -1149,13 +1324,12 @@ def _block(
     )
     db.execute(f"insert into kept.blocks values ({quote(run)}, {quote(name)}, {quote(held)})")
     with _qualified(db, experiment, original) as block:
-        pack = place + file_key(name, EVAL_BLOCK_PACK)
         _put(
             db,
             "kept.blobs",
-            {"run": "VARCHAR", "sha256": "VARCHAR", "pack": "VARCHAR", "start": "BIGINT",
+            {"run": "VARCHAR", "sha256": "VARCHAR", "block": "VARCHAR", "start": "BIGINT",
              "size_bytes": "BIGINT"},
-            [[run, digest, pack, span.offset, span.size_bytes] for digest, span in block.blobs.items()],
+            [[run, digest, name, span.offset, span.size_bytes] for digest, span in block.blobs.items()],
         )  # fmt: skip
         _matches(db, run, block)
         # A converted run's files that no match named.
@@ -1538,9 +1712,7 @@ def _backfill_rollups(
     db: duckdb.DuckDBPyConnection,
     storage: Storage,
     pool: ThreadPoolExecutor | None,
-    listing: RunListing,
-    allowed: frozenset[str],
-    kept: _Ingested,
+    located_by_run: Mapping[_RunFolder, Mapping[str, str]],
 ) -> None:
     """Sum newly requested rollups for blocks ingested in earlier opens, in chunks."""
     missing = db.execute(
@@ -1550,15 +1722,7 @@ def _backfill_rollups(
     ).fetchall()
     if not missing:
         return
-    folders_by_run: dict[_RunFolder, list[str]] = defaultdict(list)
-    for folders in listing.folders.values():
-        for folder in folders:
-            if (owner := kept.declarations.get(folder)) is not None and owner.experiment in allowed:
-                folders_by_run[owner].append(folder)
-    run_info = {
-        owner.run: (owner.experiment, _located(listing, folders))
-        for owner, folders in folders_by_run.items()
-    }
+    run_info = {owner.run: (owner.experiment, located) for owner, located in located_by_run.items()}
     grouped: list[tuple[str, str, list[tuple[str, Rollup, Block]]]] = []
     for (run, block_name), items in itertools.groupby(missing, key=lambda row: (row[0], row[1])):
         if run not in run_info:
@@ -1645,17 +1809,25 @@ def read_blobs(
     """
     storage = as_storage(store)
     wanted = list(dict.fromkeys(digests))
-    located = {
-        digest: (pack, int(start), int(size))
-        for digest, pack, start, size in db.execute(
-            "select sha256, min(pack), min_by(start, pack), min_by(size_bytes, pack)"
-            " from kept.blobs where sha256 in (select unnest(?::VARCHAR[])) group by sha256",
-            [wanted],
-        ).fetchall()
-    }
-    unknown = [digest for digest in wanted if digest not in located]
+    located: dict[str, tuple[str, int, int]] = {}
+    unavailable = set()
+    for digest, pack, start, size in db.execute(
+        "select b.sha256, min(p.key), min_by(b.start, p.key), min_by(b.size_bytes, p.key)"
+        " from kept.blobs b left join kept.packs p on b.run = p.run and b.block = p.block"
+        " where b.sha256 in (select unnest(?::VARCHAR[])) group by b.sha256",
+        [wanted],
+    ).fetchall():
+        if pack is None:
+            unavailable.add(digest)
+        else:
+            located[digest] = (pack, int(start), int(size))
+    unknown = [digest for digest in wanted if digest not in located and digest not in unavailable]
     if unknown:
         raise EtudeError("blob_unknown", 404) from ValueError(", ".join(unknown[:5]))
+    if unavailable:
+        raise EtudeError("blob_unavailable", 404) from ValueError(
+            ", ".join(sorted(unavailable)[:5])
+        )
     by_pack = sorted(wanted, key=lambda digest: (located[digest][0], located[digest][1]))
     for pack, members in itertools.groupby(by_pack, key=lambda digest: located[digest][0]):
         for adjacent in _adjacent([(digest, *located[digest][1:]) for digest in members]):

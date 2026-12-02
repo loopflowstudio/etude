@@ -736,7 +736,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 13
+_PAGE_CACHE_VERSION = 14
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:

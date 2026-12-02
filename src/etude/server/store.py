@@ -219,9 +219,15 @@ def _file(digest: str, at: datetime, body: bytes) -> _Evidence:
     return _Evidence(ObjectVersion(digest, at), body)
 
 
+@dataclass(frozen=True)
+class _ReportRun:
+    allocation: int
+    files: dict[str, _Evidence]
+
+
 def _report_files(
     db: Connection, pool: ConnectionPool, experiments: set[str], *, lines_only: bool
-) -> dict[str, dict[str, _Evidence]]:
+) -> dict[str, _ReportRun]:
     # Relative seats only need learner provenance and checkpoint metadata.
     keys = (
         "AND kind IS DISTINCT FROM 'evaluation' AND "
@@ -230,9 +236,9 @@ def _report_files(
         if lines_only
         else ""
     )
-    files: dict[str, dict[str, _Evidence]] = defaultdict(dict)
-    for uid, key, digest, at, body in db.execute(
-        f"""SELECT uid,key,sha256,modified_at,
+    files: dict[str, _ReportRun] = {}
+    for uid, number, key, digest, at, body in db.execute(
+        f"""SELECT uid,latest_attempt_number,key,sha256,modified_at,
                    CASE WHEN NOT starts_with(key,'artifacts/') THEN body END
             FROM runs JOIN run_files ON run_files.run_uid=runs.uid
             WHERE experiment=ANY(%s) AND job IS NOT NULL
@@ -240,7 +246,7 @@ def _report_files(
                    OR attempt_number=latest_attempt_number) {keys}""",
         (sorted(experiments),),
     ):
-        files[uid][key] = (
+        files.setdefault(uid, _ReportRun(number, {})).files[key] = (
             _file(digest, at, body)
             if body is not None
             else _Evidence(ObjectVersion(digest, at), _RowTableFile(pool, uid, key, digest))
@@ -248,27 +254,36 @@ def _report_files(
     return files
 
 
-def _report_listing(
-    db: Connection, experiment: str, files: dict[str, dict[str, _Evidence]]
-) -> RunListing:
+def _report_listing(db: Connection, experiment: str, files: dict[str, _ReportRun]) -> RunListing:
     entries: dict[str, _Evidence] = {}
     declarations: DeclarationCache = {}
     folders: dict[str, list[str]] = defaultdict(list)
-    for uid, evidence in sorted(files.items()):
+    for uid, run in sorted(files.items()):
+        evidence = run.files
         if (declaration := evidence.get("run.json")) is None:
             continue
         assert isinstance(declaration.value, bytes)
         record = RunRecord.model_validate_json(declaration.value)
         root = uid + "/"
         folders[uid].append(root)
-        declarations[root + "run.json"] = (
-            declaration.version,
-            record.model_copy(update={"uid": uid}),
+        # The snapshot includes signed allocations even before their recipes open.
+        projected = record.model_copy(
+            update={
+                "uid": uid,
+                "attempt_number": run.allocation
+                if record.kind == "evaluation"
+                else record.attempt_number,
+            }
         )
+        if projected != record:
+            body = projected.model_dump_json().encode()
+            assert declaration.version.modified is not None
+            declaration = _file(sha256(body).hexdigest(), declaration.version.modified, body)
+        declarations[root + "run.json"] = declaration.version, projected
         members = {member for member in record.members or () if member + "/run.json" in evidence}
         for member in sorted(members):
-            declaration = evidence[member + "/run.json"]
-            member_body = declaration.value
+            member_file = evidence[member + "/run.json"]
+            member_body = member_file.value
             assert isinstance(member_body, bytes)
             nested = RunRecord.model_validate_json(member_body)
             folder = root + member + "/"
@@ -276,13 +291,14 @@ def _report_listing(
             identity = nested.uid or sha256(folder.encode()).hexdigest()[:32]
             folders[identity].append(folder)
             declarations[folder + "run.json"] = (
-                declaration.version,
+                member_file.version,
                 nested.model_copy(update={"uid": identity}),
             )
         for key, entry in evidence.items():
             member, _ = evidence_member(key, object_key=isinstance(entry.value, _RunObject))
             if not member or member in members:
                 entries[root + key] = entry
+        entries[root + "run.json"] = declaration
     storage = EvidenceSnapshot(db, f"reports/{experiment}", entries)
     return RunListing(storage, storage.versions(""), folders=dict(folders), known=declarations)
 
@@ -300,8 +316,8 @@ def _report_evidence(
     files = _report_files(db, pool, full, lines_only=False)
     tournaments = (
         TournamentRun.model_validate_json(entry.value)
-        for evidence in files.values()
-        for key, entry in evidence.items()
+        for run in files.values()
+        for key, entry in run.files.items()
         if key.rsplit("/", 1)[-1] == "tournament.json" and isinstance(entry.value, bytes)
     )
     lines = (find_line_experiments(tournaments) | extra_lines) - full
@@ -313,7 +329,7 @@ def _report_evidence(
            WHERE experiment=ANY(%s) AND job IS NOT NULL""",
         (sorted(full),),
     ):
-        files[uid][key] = _Evidence(
+        files[uid].files[key] = _Evidence(
             ObjectVersion(digest, at, size=size),
             _RunObject(root, key, Content(sha256=digest, size_bytes=size)),
         )
@@ -403,6 +419,7 @@ class _RunFile:
     objects: dict[str, Content | None]
     writer: RunWriter | None
     checkpoint: CheckpointRecord | None
+    outcome: RunOutcome | None
 
     def can_fill(self, grant: ServerGrant, name: str) -> bool:
         writer = self.writer
@@ -422,6 +439,7 @@ class _RunFile:
         record = None
         writer = None
         checkpoint = None
+        outcome = None
         if block:
             try:
                 columns = decode(body)
@@ -449,7 +467,7 @@ class _RunFile:
             if checkpoint.ordinal > 2**63 - 1:
                 raise EtudeError("server_checkpoint_ordinal_out_of_range", 422)
         elif name == "outcome.json":
-            RunOutcome.model_validate_json(body)
+            outcome = RunOutcome.model_validate_json(body)
         elif name.startswith("artifacts/"):
             if name != f"artifacts/{digest}.json":
                 raise EtudeError("server_artifact_digest_mismatch", 422)
@@ -472,7 +490,7 @@ class _RunFile:
             writer = RunWriter.model_validate_json(body)
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
-        return cls(member, record, block, objects, writer, checkpoint)
+        return cls(member, record, block, objects, writer, checkpoint, outcome)
 
 
 def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
@@ -781,6 +799,14 @@ class ServerStore:
             if not immutable(key) and not (run.current or fill):
                 raise EtudeError("superseded_attempt", 409)
             _check_member(db, uid, file.member, file.record)
+            if (outcome := file.outcome) is not None:
+                producer = outcome.attempt_number
+                if producer is not None and producer > number:
+                    raise EtudeError("server_outcome_attempt_mismatch", 422)
+                if (
+                    producer is not None or file.member or run.kind != "training"
+                ) and not outcome.closes(number):
+                    return  # A replacement can redeliver the file its predecessor wrote.
             folder = file.member + "/" if file.member else ""
             required: list[str] = []
             if seal is not None:

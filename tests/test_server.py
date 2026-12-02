@@ -9,6 +9,7 @@ import os
 import secrets
 import select
 import shlex
+import shutil
 import socket
 import sqlite3
 import stat
@@ -41,6 +42,7 @@ from psycopg_pool import ConnectionPool
 from etude import publisher
 from etude.block_file import parse, tail_key
 from etude.cache import Cache, Content
+from etude.carriage import Publication
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
@@ -3952,14 +3954,22 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
         attribution(ambiguous=True)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_eval_outcome_catches_up_without_reading_sealed_blocks(
-    postgres: str, tmp_path: Path
+    postgres: str, tmp_path: Path, legacy: bool
 ) -> None:
     env = Environment(name="duel", files="0" * 64)
-    run = RunRecord(id="lab/eval@0", uid="eval", experiment="lab", kind="evaluation")
+    run = RunRecord(
+        id="lab/eval@0", uid="eval", experiment="lab", kind="evaluation", attempt_number=1
+    )
     base = tmp_path / "offline"
     root = base / run.id
     seal = _seal_lab_match(base, run, env, Match(players=pair(tmp_path)), time_ms=10, score=17)
+    original = RunOutcome(
+        state="finished", counters=RunCounters(), attempt_number=None if legacy else 1
+    )
+    restored = original.model_dump_json().encode()
+    (root / "outcome.json").write_bytes(restored)
     offline = DirectoryStorage(base)
     secret = secrets.token_bytes()
     with (
@@ -3974,9 +3984,11 @@ def test_eval_outcome_catches_up_without_reading_sealed_blocks(
         assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
         assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
         assert _post_block(origin, token, *seal) == (200, "")
-        assert _post(origin, token, "outcome.json", (root / "outcome.json").read_bytes()) == 200
+        assert _post(origin, token, "outcome.json", restored) == 200
 
-        def check(state: str | None, *, warmed: bool) -> None:
+        def check(
+            state: str | None, *, expected_reads: dict[bool, list[str]] | None = None
+        ) -> None:
             with connections.connection() as db:
                 snapshot = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
             hosted = MeasuredStorage(snapshot.storage)
@@ -3988,16 +4000,16 @@ def test_eval_outcome_catches_up_without_reading_sealed_blocks(
                 with _open_statsdb("lab", version) as stats:
                     assert stats.execute("SELECT state FROM runs").fetchone() == (state,)
                     assert stats.execute("SELECT score FROM plays").fetchone() == (17,)
-                if warmed:
+                if expected_reads is not None:
                     measured = hosted if version.scoped is False else stored
-                    assert [key.rsplit("/", 1)[-1] for key in measured.got] == (
-                        ["outcome.json"] if state else []
-                    )
+                    assert [key.rsplit("/", 1)[-1] for key in measured.got] == expected_reads[
+                        version.scoped
+                    ]
                 with _open_statsdb("lab", version, rebuild=True, cache_suffix="rebuilt") as stats:
                     assert stats.execute("SELECT state FROM runs").fetchone() == (state,)
                     assert stats.execute("SELECT score FROM plays").fetchone() == (17,)
 
-        check("finished", warmed=False)
+        check("finished")
         token = first.model_copy(update={"attempt": "a2", "attempt_number": 2}).sign(secret)
         setup = AttemptObservation(
             producer_seq=1, phase="setting_up", started_at=None, finished_at=None,
@@ -4008,18 +4020,128 @@ def test_eval_outcome_catches_up_without_reading_sealed_blocks(
         )  # fmt: skip
         assert _post(origin, token, None, setup.model_dump_json().encode()) == 200
         assert '<span class="pill">setting up</span>' in _get(origin + "/runs/eval")
-        assert offline.delete(run.id + "/outcome.json")
-        check(None, warmed=True)
+        assert RunRecord.allocate_attempt(root, uid="eval") is not None
+        assert _post(origin, token, "outcome.json", restored) == 200
+        check(None, expected_reads={False: ["run.json"], True: ["run.json", "outcome.json"]})
         running = setup.model_copy(
             update={"producer_seq": 2, "phase": "running", "started_at": datetime.now(UTC)}
         )
         assert _post(origin, token, None, running.model_dump_json().encode()) == 200
-        for state in ("failed", "stopped"):
-            body = json.dumps({"state": state, "counters": {}}).encode()
+        states: tuple[Literal["failed", "stopped"], ...] = ("failed", "stopped")
+        for state in states:
+            body = (
+                RunOutcome(state=state, counters=RunCounters(), attempt_number=2)
+                .model_dump_json()
+                .encode()
+            )
             assert _post(origin, token, "outcome.json", body) == 200
             offline.put(run.id + "/outcome.json", body)
             assert f'<span class="pill">{state}</span>' in _get(origin + "/runs/eval")
-            check(state, warmed=True)
+            check(state, expected_reads={False: ["outcome.json"], True: ["outcome.json"]})
+
+
+@pytest.mark.parametrize(
+    "copy", ["", "a", "z"], ids=["same-root", "replacement-first", "original-first"]
+)
+def test_restored_group_outcomes_cannot_close_a_replacement(
+    postgres: str, tmp_path: Path, copy: str
+) -> None:
+    env = Environment(name="duel", files="0" * 64)
+    member = RunRecord(id="lab/member", uid="member", experiment="lab", kind="evaluation")
+    group = RunRecord(
+        id="lab/group", uid="group", experiment="lab", kind="evaluation",
+        members=(member.id,), attempt_number=1,
+    )  # fmt: skip
+    offline = DirectoryStorage(tmp_path / "track")
+    root = offline.root / "m" / group.id
+    key, body, objects = _seal_lab_match(
+        root, member, env, Match(players=pair(tmp_path)), time_ms=10, score=17
+    )
+    block_key = f"{member.id}/{key}"
+    members_objects = {f"{member.id}/{name}": data for name, data in objects.items()}
+    (root / "run.json").write_text(group.model_dump_json())
+    finished = RunOutcome(state="finished", counters=RunCounters(), attempt_number=1)
+    restored_root = finished.model_dump_json().encode()
+    # A pre-allocation member outcome remains readable under its original declaration.
+    restored_member = (
+        finished.model_copy(update={"attempt_number": None}).model_dump_json().encode()
+        if copy == "a"
+        else restored_root
+    )
+    (root / "outcome.json").write_bytes(restored_root)
+    member_outcome = f"{member.id}/outcome.json"
+    (root / member_outcome).write_bytes(restored_member)
+    secret = secrets.token_bytes()
+    with (
+        _live_server(postgres, None, secret) as origin,
+        ConnectionPool(postgres, open=False) as connections,
+    ):
+        grant = ServerGrant(
+            origin=origin, run=group.id, run_uid="group", attempt="a1", attempt_number=1,
+            exp=int(time.time()) + 120, storage_root=root.as_uri(),
+        )  # fmt: skip
+        token = grant.sign(secret)
+        for key in ("run.json", f"{member.id}/run.json", f"{member.id}/environment.json"):
+            assert _post(origin, token, key, (root / key).read_bytes()) == 200
+        assert _post_block(origin, token, block_key, body, members_objects) == (200, "")
+        assert _post(origin, token, member_outcome, restored_member) == 200
+        assert _post(origin, token, "outcome.json", restored_root) == 200
+
+        def check(state: str | None, *, group_ended: bool = False) -> None:
+            with connections.connection() as db:
+                hosted = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
+            for source in (hosted, offline):
+                outcomes = {run.key: run.outcome for run in read_all(source, "lab")}
+                assert (outcomes["group"] is not None) == group_ended
+                member_end = outcomes["member"]
+                assert (member_end.state if member_end else None) == state
+                for rebuild in (False, True):
+                    with _open_statsdb(
+                        "lab", source, rebuild=rebuild, cache_suffix="rebuilt" if rebuild else ""
+                    ) as stats:
+                        assert stats.execute("SELECT run, state FROM runs").fetchall() == [
+                            ("member", state)
+                        ]
+                        assert stats.execute("SELECT score FROM plays").fetchall() == [(17,)]
+
+        check("finished", group_ended=True)
+        if copy:
+            replacement = offline.root / copy / group.id
+            shutil.copytree(root, replacement)
+        else:
+            replacement = root
+        allocation = RunRecord.allocate_attempt(replacement, uid="group")
+        assert allocation and allocation.attempt_number == 2
+        now = datetime.now(UTC)
+        retry = grant.model_copy(
+            update={"attempt": "a2", "attempt_number": 2, "storage_root": replacement.as_uri()}
+        )
+        target = ServerGrantTarget(
+            origin=origin, token=retry.sign(secret), storage_root=retry.storage_root,
+            context=AttemptContext(machine="host", hardware=None, max_attempts=2, until=None, source=None, config=None),
+        )  # fmt: skip
+        state = publisher.AttemptState(None, RunProgress(), now, "failed", exit_code=1)
+        publishing = publisher.AttemptPublisher(
+            publisher.EvidencePublisher(replacement, lambda: target), lambda: state, courier=True
+        )
+        publishing.delivered(
+            Publication((block_key, member_outcome, "outcome.json"), {}, restored_root)
+        )
+        assert publishing._publish(final=True) == (False, None)
+        assert _post(origin, target.token, "outcome.json", restored_root) == 200
+        check(None)
+        with connections.connection() as db:
+            assert db.execute(
+                "SELECT key,attempt_number FROM run_files WHERE key LIKE '%outcome.json' ORDER BY key"
+            ).fetchall() == [(member_outcome, 1), ("outcome.json", 1)]
+        assert '<span class="pill">failed</span>' in _get(origin + "/runs/group")
+
+        genuine = finished.model_copy(update={"attempt_number": 2}).model_dump_json().encode()
+        (replacement / member_outcome).write_bytes(genuine)
+        # A new outcome without any new seal closes the member.
+        assert _post(origin, target.token, member_outcome, genuine) == 200
+        assert _post(origin, target.token, member_outcome, restored_member) == 200
+        check("finished")
 
 
 @pytest.mark.parametrize("reverse", [False, True])

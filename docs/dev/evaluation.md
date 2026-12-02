@@ -458,10 +458,13 @@ for digest, evidence in read_blobs(db, bucket, named):
 ```
 
 The database is kept in a file under `ETUDE_HOME/statsdb`, one per
-experiment and store. Opening it lists the store once. It reconciles each
-eval run's outcome and the checkpoint descriptors by presence and version.
-A new block costs one read for the index and one per table and rollup.
-`read_blobs` fetches the packs separately. Catch-up fetches each chunk of new blocks
+experiment and store. Opening it lists the store once. Declaration versions
+identify folder bindings and current allocations. A folder that changes UID
+or the disappearance of a run's last copy triggers a rebuild. Outcomes and
+checkpoint descriptors follow the current listing. A new block costs one
+read for the index and one per table and rollup.
+`read_blobs` finds the current pack key for each seal and verifies the replay bytes.
+Catch-up fetches each chunk of new blocks
 concurrently and commits and checkpoints as it goes, publishing an empty schema
 first on a cold start so an interrupted first open resumes from the last
 committed chunk. Private generations (`rebuild=True` or catch-up while a reader

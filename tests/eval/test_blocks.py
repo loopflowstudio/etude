@@ -125,6 +125,41 @@ def test_blobs_read_from_a_bucket_are_read_once_per_computer(
         db.close()
 
 
+def test_replays_follow_a_moved_pack_without_rereading_scores(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "bucket")
+    play_matches(
+        experiment="cards", environment=DUEL, play=recorded,
+        matches=deals(pair(tmp_path), 1), run="a", directory=tmp_path / "a", storages=[source],
+    )  # fmt: skip
+    (key,) = [key for key in source.keys("") if key.endswith("/blobs.zip")]
+    block = Block.model_validate_json(source.get(key.replace("blobs.zip", "block.json")))
+    digest = next(iter(block.blobs))
+    with statsdb("cards", source) as db:
+        before = dict(read_blobs(db, source, [digest]))
+
+    moved = source.root / "moved" / key
+    (source.root / "moved/cards").mkdir(parents=True)
+    (source.root / "cards/a").rename(source.root / "moved/cards/a")
+    measured = MeasuredStorage(source)
+    with statsdb("cards", measured) as db:
+        assert measured.got == ["moved/cards/a/run.json", "moved/cards/a/outcome.json"]
+        assert dict(read_blobs(db, measured, [digest])) == before
+        assert measured.ranges == 1
+    with statsdb("cards", source, rebuild=True) as db:
+        assert dict(read_blobs(db, source, [digest])) == before
+
+    packed = bytearray(moved.read_bytes())
+    moved.unlink()
+    with statsdb("cards", source) as db, pytest.raises(EtudeError) as absent:
+        list(read_blobs(db, source, [digest]))
+    assert absent.value.code == "blob_unavailable"
+    packed[block.blobs[digest].offset] ^= 1
+    moved.write_bytes(packed)
+    with statsdb("cards", source) as db, pytest.raises(EtudeError) as corrupt:
+        list(read_blobs(db, source, [digest]))
+    assert corrupt.value.code == "blob_mismatch"
+
+
 def per_file(
     tmp_path: Path, players: tuple[Code, Code]
 ) -> tuple[DirectoryStorage, dict[str, list[tuple[object, ...]]]]:
@@ -440,9 +475,12 @@ def test_a_rollup_holds_the_card_page_and_a_catch_up_reads_only_the_new_block(
              rollups=[CARDS])  # fmt: skip
     reading = MeasuredStorage(DirectoryStorage(tmp_path / "bucket"))
     db = statsdb("cards", reading)
-    # The new block's index, two tables and partial totals, and the run's end written
-    # again: nothing of an earlier block.
-    assert (reading.listings, reading.requests) == (1, 4 + 1)
+    # The new block's four files and the replacement's declaration and outcome.
+    assert (reading.listings, reading.requests) == (1, 4 + 2)
+    assert {key for key in reading.got if "/blocks/" not in key} == {
+        "cards/a/run.json",
+        "cards/a/outcome.json",
+    }
     assert card_rollup(db) == card_page(db)
     db.close()
 

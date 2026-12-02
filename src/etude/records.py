@@ -327,6 +327,14 @@ class RunOutcome(Record):
     # Retained evidence may not identify its writer; it cannot establish that
     # a later attempt ended. New completions always name the writer.
     writer: Writer | None = None
+    # Evaluation groups share the allocation of the process that played them.
+    attempt_number: Count | None = Field(default=None, exclude_if=lambda number: number is None)
+
+    def closes(self, attempt_number: int) -> bool:
+        """Unnumbered evaluation outcomes can close an original allocation."""
+        if self.attempt_number is None:
+            return attempt_number <= 1
+        return self.attempt_number == attempt_number
 
 
 class RunWriter(Record):
