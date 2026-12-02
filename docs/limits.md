@@ -110,7 +110,7 @@ failure recovery requires.
   scheduling loop (`etude run`, `etude wait`, or `etude controller run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
-  `etude server run`), at most once an hour per process. An estimated (`~`)
+  `etude controller run`), at most once an hour per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows

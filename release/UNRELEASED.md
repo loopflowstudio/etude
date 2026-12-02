@@ -16,7 +16,7 @@ six hours have passed since both the recorded end and the last billed hour.
 The rental then shows its final cost and polling stops. Existing databases
 already have the fields needed to settle these bills.
 
-`etude server run` and `etude wait` refresh bills at most hourly per process.
+`etude controller run` and `etude wait` refresh bills at most hourly per process.
 One-shot commands such as `status` and `cancel` use retained costs. Queued
 work reuses an offer for 60 seconds while explicit quotes and rentals stay
 fresh. A background HTTP 429 pauses offers and billing for that provider
