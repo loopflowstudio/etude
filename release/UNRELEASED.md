@@ -22,8 +22,8 @@ background provider requests.
   metadata from SQLite and makes zero storage reads.
 - **Billing runs only in loops, at most hourly.** Provider billing moved out of
   `Scheduler.tick()` into an hourly sweep in `etude server run` and
-  `etude wait`. One-shot commands (`status`, `cancel`, `terminate`, `smoke`)
-  make zero billing calls.
+  `etude wait`. One-shot commands (`status`, `cancel`, `terminate`) make
+  zero billing calls.
 - **Background offer reuse and HTTP 429 backoff.** Background placement reuses
   an on-demand's offer for 60 seconds per template (ignoring image); explicit
   `availability`, `--quote`, `rent` and `launch` stay fresh. A provider HTTP

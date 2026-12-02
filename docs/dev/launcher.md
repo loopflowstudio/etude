@@ -403,7 +403,7 @@ Limits use estimates because bills arrive after each hour. Late bills correct
 evidence without changing admission decisions. Billing stays outside
 `Scheduler.tick()`: `Scheduler.bill()` sweeps unsettled rentals at most once an
 hour per process and is called only by `server.loop` and `Scheduler.wait`, so
-one-shot commands (`status`, `cancel`, `terminate`, `smoke`) make zero billing
+one-shot commands (`status`, `cancel`, `terminate`) make zero billing
 calls. RunPod billing uses the `Session` fields `provider_id`, `claimed_at`,
 and `ended_at` from SQLite. Contiguous hours count from the first charged hour
 (covering `:56–:59` starts and multi-hour image pulls) and stop at the first
