@@ -475,6 +475,17 @@ a superseded attempt's grant returns 409 `superseded_attempt`. Reports render in
 in the browser, not with curl. Stop the server by its lab port:
 `kill $(lsof -tiTCP:PORT -sTCP:LISTEN)`.
 
+Experiment cards on `/` show the training headline until a report builds, then the
+report's primary eval curve (`reports.card_chart`). For a curve worth seeing, save a
+checkpoint every few updates (`if update % 5 == 4: run.checkpoint(path)`), give two
+`TrainingJob`s different `heads`, and `etude eval` locally with the server variables set;
+then open `/experiments/NAME/report` (or click **Refresh report**). A `report()` with
+`Score(..., reference=0.5, range=(0.0, 1.0))` and `Curve(title=...)` checks the title,
+axis and reference line on the card. Keep `/` open through a paced `etude train FILE
+--resume --until updates=N` and count its `load` events: cards redraw in place, one load.
+A second empty database (`$BIN/createdb -U etude fresh`) on another port checks a first
+visit from "Waiting for runs on the server."
+
 Claude in Chrome may be disconnected in headless runs; a Node script using an
 installed `playwright-core` (`find ~/src -name playwright-core -path '*node_modules*'`)
 with `chromium.launch({headless: true})` screenshots pages and polls one open page
