@@ -134,10 +134,15 @@ def _format_position(clocks: dict[str, float], preferred: str | None, target: Un
 
 
 def mean_pace(data: RunData, reached: dict[str, float]) -> RunPace | None:
-    """Clock units per second between this run's first and latest sealed rows."""
+    """Clock units per second between the latest writer's first and latest sealed rows.
+
+    Only the latest writer counts, so a resumed run's rate excludes the idle time
+    between its attempts.
+    """
     if not data.blocks:
         return None
-    first, last = data.blocks[0].header, data.blocks[-1].header
+    last = data.blocks[-1].header
+    first = next(b.header for b in data.blocks if b.header.writer == last.writer)
     seconds = (last.wall_last - first.wall_first) / 1000
     if seconds <= 0:
         return None

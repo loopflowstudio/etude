@@ -441,6 +441,15 @@ Pick a free port. With `ETUDE_SERVER_URL` and the same secret, run
 `etude run experiment.py` and follow its `server:` link. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
+`examples/prototype.py` imports `coin_model`: copy `examples/coin_model.py` into the
+lab too. It is a plain `train(config)` file; append a `training_jobs()` before
+`etude launch`, and run `etude controller upgrade --development` first. Launched jobs
+do not inherit a lab pause variable such as `QA_PAUSE`; local `etude train` does.
+`etude train FILE --resume --until updates=N` adds a new attempt to the same run UID,
+which is how to watch Overview pace and **Ends about** across a resume. Local CLI runs
+send no console (it stays in their terminal); launched runs show **Final output**.
+Without a browser extension, `uv run --python 3.12 --with playwright --no-project
+python driver.py` with `p.chromium.launch(channel="chrome")` drives system Chrome.
 
 For a live curve add `time.sleep(0.5)` per update and more updates. `etude continue
 --run ADDRESS --until updates=N` gives a fresh running link off a finished run.

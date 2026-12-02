@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
-from etude.observations import ConsoleObservation, run_path
+from etude.observations import AttemptObservation, run_path
 from etude.page import read_asset, render_overview, render_run
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow, delivery_message
@@ -587,7 +587,7 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     if tab == "checkpoints":
         return checkpoints
     if tab == "console":
-        return _attempt_console(attempt.console if attempt else None)
+        return _attempt_console(attempt)
     if attempt is None:
         waiting = "<p>Waiting for an attempt observation.</p>"
         return waiting + checkpoints if tab == "overview" else waiting
@@ -601,11 +601,15 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
         )
     if tab == "config":
         return config or "<p>No config received.</p>"
-    return config + checkpoints + _attempt_console(attempt.console)
+    return config + checkpoints + _attempt_console(attempt)
 
 
-def _attempt_console(console: ConsoleObservation | None) -> str:
+def _attempt_console(attempt: AttemptObservation | None) -> str:
+    console = attempt.console if attempt else None
     label = "Waiting for retained console."
+    if attempt and attempt.phase == "done" and console is None:
+        # A local CLI run prints to its own terminal; only launched workers retain console.
+        label = "No console retained for this attempt."
     if console:
         label = "Final output" if console.complete else "Incomplete output"
         if not console.body:

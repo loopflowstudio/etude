@@ -272,6 +272,11 @@ class EvidencePublisher:
                         raise _Refused(
                             f"Etude Server refused observation (HTTP {response.status}{suffix})"
                         )
+                    if response.status == 401:
+                        raise HTTPException(
+                            "Etude Server rejected this attempt's grant (HTTP 401); "
+                            "check that ETUDE_SERVER_SECRET matches the server's"
+                        )
                     raise HTTPException(f"Etude Server returned HTTP {response.status}")
         finally:
             client.close()

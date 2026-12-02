@@ -1832,6 +1832,8 @@ def test_clean_retry_has_no_evidence_notice(
         for path in (run_path, run_path + "?observe=1", report_path):
             page = _get(origin + path)
             assert "Evidence delivery" not in page and "Evidence incomplete" not in page
+        # A local run prints to its own terminal; a finished attempt says no console came.
+        assert "No console retained for this attempt." in _get(origin + run_path + "?tab=console")
 
         if first == "unseen":
             # A duplicate declaration is still first contact for this allocation.
@@ -3167,6 +3169,41 @@ def test_training_reports_keep_clocks_across_copies_and_receipt_order(
         current.put("run.json", conflict)
         with pytest.raises(EtudeError, match="run_clock_conflict: updates"):
             RunListing.read(DirectoryStorage(source)).declarations
+
+
+def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
+    postgres: str,
+) -> None:
+    secret = secrets.token_bytes()
+    record = RunRecord(
+        id="lab@0",
+        uid="resumed",
+        experiment="lab",
+        kind="training",
+        job_name="fit",
+        clocks=(Clock(name="updates", kind="step", meaning="optimizer updates"),),
+    )
+    wall_ms = int(time.time() * 1000)
+    first, second = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+    earlier = Builder(("updates",))
+    earlier.add(wall_ms - 600_000, {"updates": 1}, {"loss": 2})
+    earlier.add(wall_ms - 590_000, {"updates": 10}, {"loss": 1.5})
+    resumed = Builder(("updates",))
+    resumed.add(wall_ms - 10_000, {"updates": 11}, {"loss": 1.2})
+    resumed.add(wall_ms, {"updates": 20}, {"loss": 1})
+    with _live_server(postgres, None, secret) as origin:
+        token = ServerGrant(
+            origin=origin,
+            run=record.id,
+            run_uid=record.uid,
+            attempt_number=2,
+            attempt="b",
+            exp=int(time.time()) + 60,
+        ).sign(secret)
+        assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
+        assert _post(origin, token, tail_key(0, first), encode(earlier.columns(first, 0))) == 200
+        assert _post(origin, token, tail_key(0, second), encode(resumed.columns(second, 0))) == 200
+        assert "<b>Mean pace</b> 0.9 updates/s" in _get(origin + "/runs/resumed")
 
 
 @pytest.mark.parametrize("parent_first", [False, True])
