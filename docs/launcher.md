@@ -509,7 +509,10 @@ and unlabelled runs fall outside the total.
 `run`, `status`, `machines` and `limits` show positive costs below one cent.
 A live run's estimate can fall when the scheduler learns that its attempt
 finished earlier. Idle cleanup after the last active attempt appears in
-`etude machines` as part of the rental's cost.
+`etude machines` as part of the rental's cost. On RunPod, live rentals count
+billed hours from the first charged hour, and a deleted rental's bill closes
+six hours after deletion from whatever hourly rows RunPod has published—settling
+its cost in `etude machines --all` and `etude limits` without `~`.
 
 The scheduler reserves dollars before source preparation. Admitted runs take
 over the reservation. An abandoned preparation expires after five minutes.
@@ -608,6 +611,17 @@ between. A machine rented by hand with `etude rent` is kept and does not hold
 changes state, then back off to every 10 seconds while active state is steady,
 so a finished or cancelled run can take up to 10 seconds to notice; an idle
 server loop caps its backoff at 4 seconds so newly queued runs start promptly.
+
+Those two loops (`etude wait` and `etude server run`) also fetch provider bills
+at most once an hour per process; one-shot commands (`status`, `machines`,
+`limits`, `cancel`, `terminate`) read retained costs without calling provider
+billing endpoints. While placing queued work, background passes reuse an
+on-demand's offer for 60 seconds; explicit `availability`, `--quote`, `rent`
+and `launch` still ask the provider directly. If a provider answers HTTP 429
+to a background offer or billing call, Etude pauses background offers and
+billing for that provider with exponential backoff (60 seconds up to 30
+minutes, resetting on success) and records one `provider rate limit`
+diagnostic per quiet period.
 
 ## Fetching a run's files
 

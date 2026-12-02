@@ -392,7 +392,8 @@ independently once armed. RunPod cannot run that timer while an image is pulling
 EC2 and Lambda arm theirs on the host, before the image is pulled.
 
 The charged hourly price replaces the quote after creation. Machine acquisition and rental records
-hold billed dollars and the end of their last contiguous billed clock hour.
+hold billed dollars and the end of their last contiguous billed clock hour,
+bounded by the rental's end (`min(deleted_at or now, deadline)`).
 Spend combines those bills with an estimate for uncovered time. `~` marks a
 figure containing an estimate. `machines` shows the billed and estimated
 parts, and warns if a bill exceeds the rental cap. Run shares split each
@@ -400,8 +401,19 @@ occupied moment among the runs holding a place on the machine; idle time when
 no run is active belongs to the rental.
 
 Limits use estimates because bills arrive after each hour. Late bills correct
-evidence without changing admission decisions. Commands fetch missing bills;
-a provider request times out after fifteen seconds and leaves estimates intact.
+evidence without changing admission decisions. Billing stays outside
+`Scheduler.tick()`: `Scheduler.bill()` sweeps unsettled rentals at most once an
+hour per process and is called only by `server.loop` and `Scheduler.wait`, so
+one-shot commands (`status`, `cancel`, `terminate`, `smoke`) make zero billing
+calls. RunPod billing reads the `Session` (`provider_id`, `claimed_at`,
+`ended_at`) from SQLite rather than `receipt.json` in storage. For live RunPod
+rentals, contiguous hours count from the first charged hour (covering `:56–:59`
+starts and multi-hour image pulls) and stop at any interior gap. Once a deleted
+RunPod rental is six hours past `ended_at`, its bill closes with whatever rows
+RunPod has published, settling `rentals(billed_usd, billed_through)` without
+`~` and stopping further billing calls. A provider request times out after
+fifteen seconds and leaves estimates intact; non-provider, non-storage errors
+during billing are recorded as diagnostics rather than silently ignored.
 Storage charges are excluded.
 
 ## The run promise
@@ -855,7 +867,9 @@ provisioning and execution, while provisioners and workers remain independent.
   machines, supply stock-image boot, read prices/bills and terminate exact
   identities. `Machines.find` answers with the provider's id alone;
   `Machines.allocation` reads the facts and may fail without hiding the
-  machine. `OwnedMachine` represents an existing address. Provisioning knows
+  machine; `Machines.bill(session, now)` takes the retained `Session` so
+  providers whose billing needs only provider identity and lifecycle timestamps
+  read no bucket receipt. `OwnedMachine` represents an existing address. Provisioning knows
   nothing of jobs or runs. Rented machines start themselves; owned hosts use
   their configured connection.
 - **Worker.** `worker/attempts.py` executes packets; `worker/courier.py` moves
@@ -888,7 +902,12 @@ the reason from its latest attempt's session, never from diagnostics, so it
 survives scheduler restarts and the retry pause. Queued work does not ask that
 on-demand again within 60 seconds of a provider's refusal; an explicit `launch`
 is not paused, and releasing a claim that never reached the provider pauses
-nothing. For queued work, an owned pool skips a machine for 60 seconds after it
+nothing. Background planning (`_plan`) reuses an offer for 60 seconds per
+on-demand template (keyed without image); explicit `availability`, `quote`,
+`rent` and `launch` always read fresh. A provider HTTP 429 on background offers
+or bills quiets that provider's background offers and billing with exponential
+backoff (60 seconds doubling up to 30 minutes, reset on success) and retains
+one `provider rate limit` diagnostic per quiet period. For queued work, an owned pool skips a machine for 60 seconds after it
 refuses a start, immediately re-planning onto healthy siblings in the same tick
 before any on-demand supply rents. An explicit `launch` or `quote` places work
 in order: open sessions, then unrefused owned hosts, then on-demand rentals,

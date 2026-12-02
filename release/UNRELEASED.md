@@ -2,6 +2,39 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Settled RunPod bills and quieter provider polling
+
+```text
+$ uv run etude machines --all
+l4-41840a01c3b1  l4  deleted, NVIDIA L4 with at least 6 vCPUs, 48 GB, rented, ended 2026-12-02 09:04 UTC, $0.1400 billed
+```
+
+Deleted RunPod rentals now close and settle instead of staying estimated (`~`)
+and re-polling the RunPod billing API on every scheduler pass.
+
+- **RunPod bills close six hours after deletion.** Live RunPod rentals count
+  contiguous billed hours from the first charged hour (covering `:56–:59`
+  starts and multi-hour image pulls). Six hours after deletion, Etude closes
+  the rental's bill from whatever hourly rows RunPod has published, settling
+  `etude machines --all` and `etude limits` without `~` and stopping further
+  billing requests. RunPod billing reads session metadata from SQLite instead
+  of fetching `receipt.json` from storage.
+- **Billing runs only in loops, at most hourly.** Provider billing moved out of
+  `Scheduler.tick()` into an hourly sweep in `etude server run` and
+  `etude wait`. One-shot commands (`status`, `cancel`, `terminate`, `smoke`)
+  make zero billing calls.
+- **Background offer reuse and HTTP 429 backoff.** Background placement reuses
+  an on-demand's offer for 60 seconds per template (ignoring image); explicit
+  `availability`, `--quote`, `rent` and `launch` stay fresh. A provider HTTP
+  429 pauses that provider's background offers and billing with exponential
+  backoff (60 seconds up to 30 minutes, resetting on success) and records one
+  `provider rate limit` diagnostic per quiet period.
+- **No database migration.** Settled bills use existing `rentals` columns; no
+  `etude database upgrade` is required.
+
+See [Queue, launch and wait](../docs/launcher.md#queue-launch-and-wait) and
+[Limits](../docs/limits.md).
+
 ## Overlapping tournaments and report pooling
 
 ```python
