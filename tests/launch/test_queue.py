@@ -280,8 +280,8 @@ def test_cli_continue_waits_without_capacity(
     assert main(argv) == 0
     output = capsys.readouterr().out
     child = output.split()[0]
-    assert f"server: http://127.0.0.1:8765/runs/{child}" in output
     record = b.scheduler.record(child)
+    assert f"server: http://127.0.0.1:8765/runs/{child}?uid={record.uid}" in output.splitlines()
     (given,) = record.launch.spec.environment
     handed = ParentRun.model_validate_json(given.value)
     assert handed.checkpoint is not None

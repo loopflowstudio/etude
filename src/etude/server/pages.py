@@ -42,10 +42,16 @@ class Pages:
         )
         return _rail(section, links or "<span>None</span>")
 
-    def run(self, address: str, *, tab: str, observe: bool = False) -> str | None:
+    def run(
+        self, address: str, *, tab: str, uid: str | None = None, observe: bool = False
+    ) -> str | None:
         chart = self.snapshot.detail(address, tab=tab, observe=observe)
         if chart is None:
             return _waiting_for_push() if observe else None
+        if uid is not None and uid != chart.uid:
+            return _taken_run_page(
+                address, chart.experiment, chart.first_push_at, uid=uid, observe=observe
+            )
         now = self.snapshot.now
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
@@ -68,10 +74,11 @@ class Pages:
         )
         if observe:
             return notice
+        tab_query = "?tab=" if uid is None else f"?uid={quote(uid, safe='')}&amp;tab="
         evaluation = chart.kind == "evaluation"
         title = ("Evaluation · " if evaluation else "") + escape(address)
         heading = (
-            _breadcrumbs(chart.experiment, run=address)
+            _breadcrumbs(chart.experiment, run=address, uid=uid)
             + f'<header class="head"><h1>{title}</h1></header>'
             + f"<p>{_run_summary(chart, state)}</p>"
         )
@@ -79,12 +86,12 @@ class Pages:
             heading += _evaluation_storage(chart, state)
             if chart.storage_root is not None:
                 heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
-            links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
+            links = f'<p><a href="{tab_query}console">Console</a> · <a href="{tab_query}files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console", state)
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
-        heading += _run_tabs(tab) + notice
+        heading += _run_tabs(tab, tab_query) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
                 address,
@@ -207,6 +214,7 @@ class Pages:
             html = self.run(
                 path.removeprefix("/runs/"),
                 tab=tab if tab in _RUN_TABS else "overview",
+                uid=query.get("uid", [None])[0],
                 observe=observe,
             )
             if html is None:
@@ -272,10 +280,32 @@ def report_error_page(experiment: str, reason: str, rail: str) -> str:
     return _shell(html, rail, _breadcrumbs(experiment, report=True)) if rail else html
 
 
-def waiting_run_page(address: str, rail: str) -> str:
+def waiting_run_page(address: str, rail: str, *, uid: str | None) -> str:
     experiment, _, _ = address.rpartition("/")
     return _shell(
-        _document("Run", _waiting_for_push()), rail, _breadcrumbs(experiment or None, run=address)
+        _document("Run", _waiting_for_push()),
+        rail,
+        _breadcrumbs(experiment or None, run=address, uid=uid),
+    )
+
+
+def _taken_run_page(
+    address: str, experiment: str, first: datetime, *, uid: str, observe: bool
+) -> str:
+    notice = _observation(
+        "run",
+        "address-taken",
+        f"Another run holds {address} on this server "
+        f"(first published {first.astimezone(UTC):%Y-%m-%d %H:%M:%S UTC}). "
+        "Your run was not published. Start it under a new name.",
+    )
+    if observe:
+        return notice
+    return _document(
+        address,
+        _breadcrumbs(experiment, run=address, uid=uid)
+        + f'<header class="head"><h1>{escape(address)}</h1></header>'
+        + notice,
     )
 
 
@@ -456,7 +486,9 @@ def _observation(page: str, token: str, message: str) -> str:
     )
 
 
-def _breadcrumbs(experiment: str | None, *, run: str | None = None, report: bool = False) -> str:
+def _breadcrumbs(
+    experiment: str | None, *, run: str | None = None, uid: str | None = None, report: bool = False
+) -> str:
     pages = [("Experiments", "/")]
     if experiment is not None:
         path = f"/experiments/{quote(experiment, safe='')}"
@@ -465,7 +497,7 @@ def _breadcrumbs(experiment: str | None, *, run: str | None = None, report: bool
             pages.append(("Report", path + "/report"))
     if run is not None:
         label = run.removeprefix(experiment + "/") if experiment else run
-        pages.append((label, run_path(run)))
+        pages.append((label, run_path(run, uid)))
     links = []
     for i, (label, url) in enumerate(pages):
         current = ' aria-current="page"' if i == len(pages) - 1 else ""
@@ -483,9 +515,9 @@ def _shell(html: str, rail: str, breadcrumbs: str = "") -> str:
     return html.replace("<body>", opening, 1).replace("</body>", closing, 1)
 
 
-def _run_tabs(tab: str) -> str:
+def _run_tabs(tab: str, tab_query: str) -> str:
     links = "".join(
-        f'<a href="?tab={name}"'
+        f'<a href="{tab_query}{name}"'
         + (' aria-current="page"' if name == tab else "")
         + f">{name.title()}</a>"
         for name in _RUN_TABS

@@ -26,6 +26,8 @@ class RunPace(Record):
 
 
 class RunDetail(Record):
+    uid: str
+    first_push_at: datetime
     revision: int
     evidence_revision: int
     received: datetime

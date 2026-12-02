@@ -236,7 +236,9 @@ def _open_evaluation(
     publishing: AbstractContextManager[Path | None] = nullcontext()
     if server is not None:
         address = run_address(declared.record.id, experiment)
-        print_server(address, origin=server.origin)
+        uid = declared.record.uid
+        assert uid is not None  # a local evaluation has declared its identity
+        print_server(address, uid, origin=server.origin)
         bucket = next(
             (place.uri(address) for place in storages if isinstance(place, S3Storage)), None
         )
@@ -244,7 +246,7 @@ def _open_evaluation(
             server,
             address,
             declared.base.resolve() / declared.root.relative_to(declared.base),
-            run_uid=declared.record.uid,
+            run_uid=uid,
             storage_root=bucket,
             stops=(Stopped, Terminated),
         )

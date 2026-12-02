@@ -144,7 +144,11 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     html = pages.browse(path, query, store.files, observe=observe)
                     code = 200 if html else 404
                     if html is None and path.startswith("/runs/"):
-                        html = waiting_run_page(path.removeprefix("/runs/"), pages.rail("/"))
+                        html = waiting_run_page(
+                            path.removeprefix("/runs/"),
+                            pages.rail("/"),
+                            uid=query.get("uid", [None])[0],
+                        )
         except _DISCONNECTED:
             raise
         except (Exception, SystemExit) as error:

@@ -10,7 +10,7 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE runs (
             address text PRIMARY KEY,
-            uid text,
+            uid text NOT NULL,
             experiment text NOT NULL,
             kind text,
             job text,
@@ -20,6 +20,7 @@ def upgrade() -> None:
             accepted_rev bigint NOT NULL DEFAULT 0,
             projection_rev bigint NOT NULL DEFAULT 0,
             published_rev bigint NOT NULL DEFAULT 0,
+            first_push_at timestamptz NOT NULL DEFAULT now(),
             last_push_at timestamptz NOT NULL DEFAULT now(),
             last_progress_at timestamptz,
             projection_error text,

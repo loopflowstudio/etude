@@ -134,9 +134,6 @@ class Run:
         )
 
 
-_RUN_UID = ".run-uid"
-
-
 class RunFiles:
     """One run's local directory, and the markers of what each destination holds."""
 
@@ -164,40 +161,11 @@ class RunFiles:
             prior = self.run_file()
             if prior is None:
                 raise ValueError("run declaration is missing")
-            return self._identify(prior, uid)
-
-    def _identify(self, prior: RunRecord, uid: str | None) -> RunRecord:
-        if prior.uid is not None:
-            return prior
-        identified = prior.model_copy(update={"uid": uid or secrets.token_hex(16)})
-        DirectoryStorage(self.root).put("run.json", identified.model_dump_json().encode())
-        return identified
-
-    def _reserved_uid(self) -> str | None:
-        try:
-            return (self.root / _RUN_UID).read_text()
-        except FileNotFoundError:
-            return None
-
-    def reserve_uid(self, address: str, *, resume: bool) -> str:
-        """Keep a local publisher's identity until its recipe declares the run."""
-        self.root.mkdir(parents=True, exist_ok=True)
-        with self._lock_declaration():
-            prior = self.run_file()
-            if prior is not None:
-                if not resume:
-                    raise run_name_taken(address)
-                uid = self._identify(prior, None).uid
-                assert uid is not None
-                (self.root / _RUN_UID).unlink(missing_ok=True)
-                return uid
-            if (uid := self._reserved_uid()) is not None:
-                if not resume:
-                    raise run_name_taken(address)
-                return uid
-            uid = secrets.token_hex(16)
-            DirectoryStorage(self.root).put(_RUN_UID, uid.encode())
-            return uid
+            if prior.uid is not None:
+                return prior
+            identified = prior.model_copy(update={"uid": uid or secrets.token_hex(16)})
+            DirectoryStorage(self.root).put("run.json", identified.model_dump_json().encode())
+            return identified
 
     def _marker(self, destination: str, key: str) -> Path:
         return self.root / ".shipped" / destination / (key.replace("/", "__") + ".sent")
@@ -520,19 +488,13 @@ def declare(
             raise run_name_taken(address)
         return Declared(base, root, prior)
     root.mkdir(parents=True, exist_ok=True)
+    declaration = declaration.model_copy(
+        update={"uid": None if legacy else uid or secrets.token_hex(16)}
+    )
     with (
         files._lock_declaration(),
         NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream,
     ):
-        reserved = files._reserved_uid()
-        if reserved is not None:
-            if uid is None and assigned_root and resume and not legacy:
-                uid = reserved
-            if uid != reserved:
-                raise run_name_taken(address)
-        declaration = declaration.model_copy(
-            update={"uid": None if legacy else uid or secrets.token_hex(16)}
-        )
         stream.write(declaration.model_dump_json())
         stream.flush()
         os.fsync(stream.fileno())
@@ -540,8 +502,6 @@ def declare(
             os.link(stream.name, root / "run.json")
         except FileExistsError:
             raise EtudeError("run_name_taken", detail=name) from None
-        if reserved is not None:
-            (root / _RUN_UID).unlink()
     return Declared(base, root, declaration)
 
 

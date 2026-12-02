@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -146,6 +147,7 @@ def train(
                             )
                             print_server(
                                 prior.address,
+                                prior._uid,
                                 origin=configured_origin(),
                                 file=sys.stderr if json_output else sys.stdout,
                             )
@@ -217,7 +219,7 @@ def train(
                 break
             if not resume or (prior.state == "finished" and until is None):
                 print(f"{label}  {prior.state}", flush=True)
-                print_server(prior.address, origin=configured_origin())
+                print_server(prior.address, prior._uid, origin=configured_origin())
                 return _known_status(reattach, prior, job=file.stem, seed=0)
     return _train_each(
         [
@@ -375,6 +377,7 @@ def _prepare(
         settings=settings,
         values=values,
         address=address,
+        uid=prior.uid if prior else None,
         experiment=label,
         seconds=seconds,
         until=until,
@@ -388,6 +391,7 @@ class _Finished:
     address: str
     experiment: str
     position: str  # every clock's furthest value, as `updates=6`
+    uid: str | None
 
 
 @dataclass(frozen=True)
@@ -396,6 +400,7 @@ class _Training:
     settings: BaseModel | None
     values: dict[str, str]
     address: str
+    uid: str | None
     experiment: str
     seconds: float | None
     until: Until | None
@@ -459,6 +464,7 @@ def _train_each(
             print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
             print_server(
                 attempt.address,
+                attempt.uid,
                 origin=configured_origin(),
                 file=sys.stderr if json_output else sys.stdout,
             )
@@ -497,10 +503,9 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
     publishing: AbstractContextManager[Path | None] = nullcontext()
+    uid = attempt.uid
     if signer is not None:
-        uid = RunFiles(root).reserve_uid(
-            attempt.address, resume=attempt.values["ETUDE_RESUME"] == "1"
-        )
+        uid = uid or secrets.token_hex(16)
         attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
         publishing = publish_local(
             signer,
@@ -516,6 +521,7 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
         print(attempt.address, flush=True)
     print_server(
         attempt.address,
+        uid,
         origin=signer.origin if signer else None,
         file=sys.stderr if json_output else sys.stdout,
     )
@@ -621,6 +627,7 @@ def _resume_target(
                 address=data.address,
                 experiment=data.experiment,
                 position=", ".join(f"{clock}={value:g}" for clock, value in reached.items()),
+                uid=data.file.uid if data.file else None,
             )
     return until
 

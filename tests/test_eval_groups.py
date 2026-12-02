@@ -175,7 +175,7 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
     assert capsys.readouterr().out.splitlines()[1:] == [
         f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
         "eval shared: 0 new, 1 running, 0 failed",
-        f"server: http://127.0.0.1:8765/runs/{allocation.id}",
+        f"server: http://127.0.0.1:8765/runs/{allocation.id}?uid={allocation.uid}",
     ]
 
 

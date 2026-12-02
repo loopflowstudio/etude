@@ -176,6 +176,7 @@ def advance(
     failed_training: list[FailedTraining] = []
     # One line per declared run, keyed by address; a new run's line waits for its placement.
     lines: dict[str | None, tuple[str, str | None]] = {}
+    uids: dict[str, str | None] = {}
     if target is not None and callable(experiment.training):
         assert experiment.file is not None
         requests = read_training_jobs(
@@ -210,6 +211,7 @@ def advance(
                 )
             elif prior is not None:
                 lines[request.id] = format_known_run(request, prior), prior.address
+                uids[prior.address] = prior._uid
                 if prior.state in {"failed", "stopped"} or (
                     prior.state == "running" and prior.standing is None
                 ):
@@ -371,14 +373,15 @@ def advance(
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
             submitted = target.submit(planned, experiment.name, queued=queued)
-            placed: dict[str | None, Literal["queued", "running"]] = {
-                item.record.id: item.placement for item in client.standing(experiment.name)
+            placed: dict[str | None, Standing] = {
+                item.record.id: item for item in client.standing(experiment.name)
             }
+            uids.update((item.record.id, item.record.uid) for item in placed.values())
             for request in new:
-                lines[request.id] = f"{request.id}  new, {placed[request.id]}", request.id
+                lines[request.id] = f"{request.id}  new, {placed[request.id].placement}", request.id
             for decision in decisions:
                 if decision.launched:
-                    decision.state = placed[decision.launched]
+                    decision.state = placed[decision.launched].placement
     try:
         for decision, resolved in to_record:
             assert stored is not None
@@ -395,14 +398,14 @@ def advance(
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:
-                print_server(address, origin=origin)
+                print_server(address, uids[address], origin=origin)
         if quoted is not None:
             show_quote(quoted)
         for decision in decisions:
             _show_tournament(decision)
         if not quote:
             for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
-                print_server(address, origin=origin)
+                print_server(address, uids[address], origin=origin)
     if failed_here is not None:
         raise failed_here
     return Pass(

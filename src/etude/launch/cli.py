@@ -96,7 +96,6 @@ def status(
     """Show where runs stand, as of the controller loop's last pass."""
     from etude.launch import remote_controller
     from etude.launch.listing import resolve_runs, show_runs
-    from etude.observations import print_server
 
     if address := remote_controller.selected():
         args = ["status", *(runs or [])]
@@ -107,11 +106,7 @@ def status(
         raise typer.Exit(remote_controller.forward(address, args))
     scheduler = default()
     selected = resolve_runs(scheduler, runs or [], experiment=experiment, job=job)
-    show_runs(scheduler, selected)
-    if runs:
-        origin = remote_controller.server_url()
-        for name in selected:
-            print_server(name, origin=origin)
+    show_runs(scheduler, selected, origin=remote_controller.server_url() if runs else None)
     remote_controller.show_freshness(scheduler)
 
 

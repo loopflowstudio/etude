@@ -201,6 +201,13 @@ class _RunObservation:
         """The address in the file declaration, including historical compact spellings."""
         return self.stored.address if self.stored else None
 
+    @property
+    def _uid(self) -> str | None:
+        """Identity of the same run addressed by this observation."""
+        if self.standing is not None:
+            return self.standing.record.uid
+        return self.stored.file.uid if self.stored and self.stored.file else None
+
 
 @dataclass(frozen=True)
 class TrainingRunSummary(_RunObservation):

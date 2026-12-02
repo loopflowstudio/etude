@@ -123,7 +123,7 @@ class ServerGrant(Record):
     v: Literal[1] = 1
     origin: ServerOrigin
     run: str
-    run_uid: str | None = Field(default=None, exclude_if=lambda uid: uid is None)
+    run_uid: str
     attempt: str
     exp: int
     storage_root: StorageRoot | None = None
@@ -168,13 +168,16 @@ def configured_origin() -> str | None:
         ) from None
 
 
-def run_path(address: str) -> str:
-    return "/runs/" + quote(address, safe="/@=")
+def run_path(address: str, uid: str | None = None) -> str:
+    query = "" if uid is None else "?uid=" + quote(uid, safe="")
+    return "/runs/" + quote(address, safe="/@=") + query
 
 
-def print_server(run: str, *, origin: str | None, file: TextIO | None = None) -> None:
+def print_server(
+    run: str, uid: str | None, *, origin: str | None, file: TextIO | None = None
+) -> None:
     if origin:
-        print(f"server: {origin}{run_path(run)}", file=file, flush=True)
+        print(f"server: {origin}{run_path(run, uid)}", file=file, flush=True)
 
 
 class ServerSigner(Record):
@@ -195,7 +198,7 @@ class ServerSigner(Record):
         self,
         *,
         run: str,
-        run_uid: str | None,
+        run_uid: str,
         attempt: str,
         expires: int,
         context: AttemptContext,

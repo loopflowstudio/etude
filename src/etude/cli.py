@@ -748,7 +748,7 @@ def continue_run(
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
-    from etude.observations import configured_origin, print_server
+    from etude.observations import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
     from etude.storage import DirectoryStorage
@@ -775,8 +775,7 @@ def continue_run(
             config=None if config is None else continued_config(parent, config),
         )
     (child,) = scheduler.queue(request, parent.launch.pool, rent=parent.launch.rent)
-    show_runs(scheduler, [child])
-    print_server(child, origin=configured_origin())
+    show_runs(scheduler, [child], origin=configured_origin())
 
 
 # Each may reach a bucket, so it is a wait rather than a read.

@@ -17,6 +17,7 @@ from etude.launch.records import (
 from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import line
+from etude.observations import print_server
 from etude.records import RunRecord
 
 
@@ -39,7 +40,10 @@ def describe_status(status: Status, record: RunRecord) -> str:
     )
 
 
-def show_runs(scheduler: Scheduler | PythonClient, ids: Sequence[str]) -> None:
+def show_runs(
+    scheduler: Scheduler | PythonClient, ids: Sequence[str], *, origin: str | None = None
+) -> None:
+    linked: list[RunRecord] = []
     for run in ids:
         status = scheduler.read(run)
         record = scheduler.record(run)
@@ -48,6 +52,10 @@ def show_runs(scheduler: Scheduler | PythonClient, ids: Sequence[str]) -> None:
             print("  source: " + line(record.launch.source, record.launch.spec.revision or "HEAD"))
         if record.launch.smoke.outcome != "not_smoked":
             print(f"  smoke: {record.launch.smoke}")
+        if origin:
+            linked.append(record)
+    for record in linked:
+        print_server(record.id, record.uid, origin=origin)
 
 
 def resolve_runs(

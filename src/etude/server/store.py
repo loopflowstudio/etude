@@ -321,8 +321,8 @@ class _LockedRun:
     kind: str | None
 
 
-def _check_run_uid(uid: str | None, grant: ServerGrant) -> None:
-    if uid is not None and grant.run_uid is not None and uid != grant.run_uid:
+def _check_run_uid(uid: str, grant: ServerGrant) -> None:
+    if uid != grant.run_uid:
         raise EtudeError("run_address_taken", 409)
 
 
@@ -345,8 +345,6 @@ def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
         (grant.run, grant.attempt),
     ).fetchone()
     if known is not None:
-        if uid is None and grant.run_uid is not None:
-            db.execute("UPDATE runs SET uid=%s WHERE address=%s", (grant.run_uid, grant.run))
         return _LockedRun(known[0], known[0] == latest, kind)
     number = latest + 1
     db.execute(
@@ -356,8 +354,8 @@ def _lock_run(db: Connection, grant: ServerGrant) -> _LockedRun:
     db.execute(
         """UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
            last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
-           block_error=NULL,uid=coalesce(uid,%s) WHERE address=%s""",
-        (number, grant.storage_root, grant.run_uid, grant.run),
+           block_error=NULL WHERE address=%s""",
+        (number, grant.storage_root, grant.run),
     )
     return _LockedRun(number, True, kind)
 
@@ -413,7 +411,7 @@ class _RunFile:
                 or (member and (record.members is not None or record.kind != "evaluation"))
             ):
                 raise EtudeError("run_address_mismatch", 422)
-            if not member and record.uid and grant.run_uid and record.uid != grant.run_uid:
+            if not member and record.uid is not None and record.uid != grant.run_uid:
                 raise EtudeError("server_run_uid_mismatch", 422)
         elif name.startswith("checkpoints/"):
             CheckpointRecord.model_validate_json(body)
@@ -1137,7 +1135,7 @@ class Snapshot:
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
-                f"""SELECT published_rev AS revision,accepted_rev AS evidence_revision,
+                f"""SELECT uid,first_push_at,published_rev AS revision,accepted_rev AS evidence_revision,
                            last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,reached,attempt_progress AS progress,run_clock,

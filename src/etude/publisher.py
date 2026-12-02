@@ -264,8 +264,8 @@ class EvidencePublisher:
                             raise _PublicationEnded("a newer attempt owns this run")
                         if code == "run_address_taken":
                             raise _PublicationEnded(
-                                f"{self.run} is already on this server as another run; "
-                                "choose a new job= or seed="
+                                f"{self.run} is already on this server as another run. "
+                                "To publish, start it under a new name."
                             )
                     if response.status in (409, 413, 422):
                         suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
@@ -497,11 +497,16 @@ class AttemptPublisher:
             self.close()
 
     def run(self) -> None:
-        # A placed attempt may never get a slot. Only the session worker can
-        # start it, and a push would supersede the run's previous attempt.
-        while self.claimed is not None and not self.claimed():
+        # Only a claimed attempt can publish. A placed worker may never get a
+        # slot, and a local recipe may fail before declaring its run.
+        while self.claimed is not None:
             self._wake.clear()
-            if self._stopping() or self._finish_by is not None:
+            if self._stopping():
+                return
+            final = self._finish_by is not None
+            if self.claimed():
+                break
+            if final:
                 return
             self._wake.wait(0.25)
         delay = 1
@@ -567,7 +572,7 @@ def publish_local(
     run: str,
     root: Path,
     *,
-    run_uid: str | None,
+    run_uid: str,
     storage_root: str | None = None,
     until: Until | None = None,
     source: str | None = None,
@@ -599,6 +604,23 @@ def publish_local(
             storage_root=storage_root,
         )
 
+    evidence = EvidencePublisher(run, root, target)
+
+    def declared() -> bool:
+        try:
+            with open_regular_file(root / "run.json") as stream:
+                body = stream.read(MAX_FILE_BYTES + 1)
+            if len(body) <= MAX_FILE_BYTES:
+                record = RunRecord.model_validate_json(body)
+                evidence._diagnose(None)
+                return record.uid == run_uid
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            pass
+        evidence._diagnose("could not read run.json for publication")
+        return False
+
     with TemporaryDirectory(prefix="etude-progress-") as directory:
         outputs = Path(directory)
         final: AttemptState | None = None
@@ -608,7 +630,7 @@ def publish_local(
             terminal = final
             return terminal or AttemptState(started_at, read_result(outputs))
 
-        publisher = AttemptPublisher(EvidencePublisher(run, root, target), read_state)
+        publisher = AttemptPublisher(evidence, read_state, claimed=declared)
         publisher.start()
         outcome: Outcome
         try:

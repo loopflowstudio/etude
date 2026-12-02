@@ -564,13 +564,14 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     )
     queued = command("queue", str(path), "--pool", "waiting")
     assert queued.returncode == 0, queued.stderr
-    assert all(f"server: https://server.example/runs/{name}" in queued.stdout for name in ids)
+    links = {
+        name: f"server: https://server.example/runs/{name}?uid={scheduler.record(name).uid}"
+        for name in ids
+    }
+    assert all(link in queued.stdout.splitlines() for link in links.values())
     shown = command("status", ids[0])
     assert shown.returncode == 0, shown.stderr
-    assert (
-        f"server: https://server.example/runs/{ids[0]}" in shown.stdout
-        and "localhost" not in shown.stdout
-    )
+    assert links[ids[0]] in shown.stdout.splitlines() and "localhost" not in shown.stdout
     assert not launcher_file(client).exists()
 
 

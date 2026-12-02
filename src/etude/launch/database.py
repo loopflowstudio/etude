@@ -1185,6 +1185,19 @@ class Database:
     def cancel(self, run: RunRecord, at: datetime) -> None:
         self._change("runs", run.id, run.launch.version, cancel_requested_at=at.isoformat())
 
+    def identify_run(self, id: str) -> str:
+        """Assign a UID to an older writer's run and keep any already assigned UID."""
+        with self._together():
+            self._db.execute(
+                "UPDATE runs SET uid=? WHERE id=? AND uid IS NULL",
+                (uuid4().hex, id),
+            )
+            row = self._db.execute("SELECT uid FROM runs WHERE id=?", (id,)).fetchone()
+        assert row is not None
+        uid = row["uid"]
+        assert isinstance(uid, str)
+        return uid
+
     def run(self, id: str) -> RunRecord:
         row = self._db.execute(f"{_RUNS} WHERE r.id = ?", (id,)).fetchone()
         if row is None:

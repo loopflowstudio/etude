@@ -2554,6 +2554,16 @@ class Scheduler:
     ) -> tuple[Work, ServerGrantTarget | None] | None:
         """What the attempt's machine is sent; None when the attempt ended undelivered."""
         run = self._store.run(attempt.run)
+        try:
+            signer = ServerSigner.configured()
+        except LauncherError as error:
+            self._diagnose(
+                "Etude Server", "attempt will run without publication", error, attempt=attempt.id
+            )
+            signer = None
+        uid = run.uid
+        if signer is not None and uid is None:
+            uid = self._store.identify_run(run.id)
         spec = run.launch.spec
         holder = self._holder(run.id, before=attempt.number) if attempt.number > 1 else None
         # Relay and delivery use the same selection: a claimed child resumes
@@ -2575,7 +2585,7 @@ class Scheduler:
             repo=spec.repo,
             commit=None if spec.repo is None else spec.revision,
             run=run.id,
-            run_uid=run.uid,
+            run_uid=uid,
             resumes=holder is not None,
             here=holder is not None and holder.machine == attempt.machine,
             job=run.job,
@@ -2586,20 +2596,14 @@ class Scheduler:
         )
         if not self._relay(attempt, work):
             return None
-        return work, self._server_grant(attempt, session, run)
+        if signer is None:
+            return work, None
+        assert uid is not None
+        return work, self._server_grant(signer, attempt, session, run, uid)
 
     def _server_grant(
-        self, attempt: RunAttempt, session: Session, run: RunRecord
-    ) -> ServerGrantTarget | None:
-        try:
-            signer = ServerSigner.configured()
-        except LauncherError as error:
-            self._diagnose(
-                "Etude Server", "attempt will run without publication", error, attempt=attempt.id
-            )
-            return None
-        if signer is None:
-            return None
+        self, signer: ServerSigner, attempt: RunAttempt, session: Session, run: RunRecord, uid: str
+    ) -> ServerGrantTarget:
         spec = run.launch.spec
         delivery = self._store.supply(session.supply).delivery_seconds
         rental = self._store.rental_for(session)
@@ -2630,7 +2634,7 @@ class Scheduler:
             root = (directory.resolve() / attempt.run).as_uri()
         return signer.issue(
             run=attempt.run,
-            run_uid=run.uid,
+            run_uid=uid,
             attempt=attempt.id,
             expires=int(expires.timestamp()),
             storage_root=root,
