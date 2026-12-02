@@ -47,17 +47,13 @@ def checkpoints(
     experiment: Annotated[str | None, typer.Option(help="only this experiment")] = None,
 ) -> None:
     """List recorded checkpoints."""
-    from etude.identity import run_address
     from etude.reconciler.source import open_source
-    from etude.run import runs
     from etude.storage import default_root
-    from etude.train.read import read
+    from etude.train.read import read_all
 
-    storage = open_source(source)
-    found = [pair for pair in runs(storage) if experiment in (None, pair[0])]
-    for name, run in found:
-        data = read(storage, name, run)
-        address = data.file.id if data.file is not None else run_address(run, name)
+    found = read_all(open_source(source), experiment, metrics=frozenset())
+    for data in found:
+        address = data.file.id if data.file else data.address
         for record in data.checkpoints:
             artifact = record.artifact
             size = "reference" if artifact.size_bytes is None else f"{artifact.size_bytes} bytes"

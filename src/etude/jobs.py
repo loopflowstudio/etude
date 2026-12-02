@@ -16,6 +16,7 @@ import runpy
 import shlex
 import sys
 import tomllib
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -202,9 +203,9 @@ class _RunObservation:
         return self.stored.address if self.stored else None
 
     @property
-    def _uid(self) -> str | None:
+    def uid(self) -> str | None:
         """Identity of the same run addressed by this observation."""
-        if self.standing is not None:
+        if self.standing is not None and self.standing.record.uid is not None:
             return self.standing.record.uid
         return self.stored.file.uid if self.stored and self.stored.file else None
 
@@ -228,6 +229,7 @@ class TrainingRunSummary(_RunObservation):
     continues: Continuation | None = None
     # Visible parent of the recorded handoff, under its stored spelling when available.
     parent_address: str | None = None
+    _line_key: str | None = field(default=None, repr=False, kw_only=True)
 
     @classmethod
     def queued(cls, name: str, experiment: str, job: str, seed: int | None) -> TrainingRunSummary:
@@ -312,14 +314,17 @@ class ExperimentState:
         return Checkpoints(checkpoint for run in self.runs for checkpoint in run.checkpoints)
 
     def run(self, name: str) -> TrainingRunSummary:
-        """The training run named `name`; raises `EtudeError("run_not_found")` without one."""
-        for each in self.runs:
-            if name in (each.address, each.stored_address):
-                return each
-        for each in self.runs:
-            if each.name == name.removeprefix(self.experiment + "/"):
-                return each
-        raise EtudeError("run_not_found", 404, detail=name)
+        """Find a training run by UID or an unambiguous address."""
+        matches = (
+            [each for each in self.runs if name == each.uid]
+            or [each for each in self.runs if name in (each.address, each.stored_address)]
+            or [each for each in self.runs if each.name == name.removeprefix(self.experiment + "/")]
+        )
+        if not matches:
+            raise EtudeError("run_not_found", 404, detail=name)
+        if len(matches) > 1:
+            raise EtudeError("ambiguous_run", 409, detail=f"{name}; choose a source or UID")
+        return matches[0]
 
     def policy(self, key: PolicyKey) -> Policy:
         if key.experiment is not None and key.experiment != self.experiment:
@@ -346,10 +351,11 @@ class ExperimentState:
         run declared, and ended once every run of it has."""
         found: dict[str, list[TrainingRunSummary]] = {}
         for run in self.runs:
-            found.setdefault(run.line, []).append(run)
+            found.setdefault(run._line_key or run.line, []).append(run)
         made = []
-        for name, runs in found.items():
-            first = next((run for run in runs if run.name == name), runs[0])
+        for key, runs in found.items():
+            first = next((run for run in runs if key in (run.uid, run.address)), runs[0])
+            name = first.line
             roles = {c.role for run in runs for c in run.checkpoints} or {"policy"}
             for role in sorted(roles):
                 made.append(
@@ -368,12 +374,18 @@ class ExperimentState:
                 )
         return tuple(sorted(made, key=lambda line: line.order))
 
-    def checkpoint(self, key: CheckpointId) -> CheckpointRecord | None:
-        for each in self.runs:
-            for saved in each.checkpoints:
-                if saved.key == key:
-                    return saved
-        return None
+    def checkpoint(self, key: CheckpointId, *, uid: str | None = None) -> CheckpointRecord | None:
+        """Find a checkpoint key, selecting its producer when the key is shared."""
+        matches = [
+            found
+            for run in self.runs
+            if (uid is None or uid == run.uid)
+            and (found := next((saved for saved in run.checkpoints if saved.key == key), None))
+            is not None
+        ]
+        if len(matches) > 1:
+            raise EtudeError("ambiguous_checkpoint", 409, detail=f"{key}; choose a source or UID")
+        return next(iter(matches), None)
 
 
 def checkpoint_inputs(
@@ -386,16 +398,23 @@ def checkpoint_inputs(
     A seat's artifact locates its bytes even when another experiment saved it.
     Missing verification metadata fails with the checkpoint's key.
     """
-    declared = {each.key: each for each in checkpoints}
+    known: dict[str, list[CheckpointRecord]] = defaultdict(list)
+    for record in checkpoints:
+        known[record.key].append(record)
+    if state is not None:
+        for run in state.runs:
+            for record in run.checkpoints:
+                known[record.key].append(record)
     found: dict[str, CheckpointRecord | CheckpointRef] = {}
     for match in matches:
         for ref in (c for player in match.players for c in player_checkpoints(player)):
             if ref.key in found:
                 continue
-            record = declared.get(ref.key) or (state.checkpoint(ref.key) if state else None)
-            # Compact checkpoint keys can coincide across experiments. The
-            # seated artifact, not this experiment's matching spelling, owns the bytes.
-            saved = record if record is not None and record.artifact == ref.artifact else ref
+            # The seated artifact identifies the producer when keys coincide.
+            saved = next(
+                (record for record in known.get(ref.key, ()) if record.artifact == ref.artifact),
+                ref,
+            )
             if saved.artifact.sha256 is None or saved.artifact.size_bytes is None:
                 raise EtudeError("checkpoint_not_stored", 404, detail=ref.key)
             found[ref.key] = saved
@@ -1224,9 +1243,15 @@ def continue_from(
         for item in listing.declarations
         if item.name == name
         and (not parent.experiment or item.file.experiment == parent.experiment)
+        and (parent.uid is None or item.file.uid in (parent.uid, None))
     ]
+    exact = [item for item in candidates if parent.uid is not None and item.file.uid == parent.uid]
+    candidates = exact or candidates
     if len(candidates) != 1:
-        raise LauncherError(f"run {parent.id} has no unambiguous tracked folder in {storage.name}")
+        raise LauncherError(
+            f"run {parent.id} has no unambiguous tracked folder in {storage.name}; "
+            "choose a source containing the parent or select its UID"
+        )
     (located,) = candidates
     declaration = located.file
     data = read_located(storage, located, listing.keys)
@@ -1309,6 +1334,7 @@ def continue_from(
         checkpoint = checkpoint.model_copy(update={"artifact": artifact, "tags": ()})
     handed = ParentRun(
         parent=declaration.source_key,
+        parent_uid=declaration.uid or parent.uid,
         at=at,
         clocks=declaration.clocks,
         checkpoint=checkpoint,

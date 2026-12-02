@@ -2,7 +2,7 @@
 
 Run owns a live run's identity, stop signal and destinations. Declaration claims run.json
 before a writer starts; delivery publishes complete files and discovery joins
-historical copies by declared experiment and run.
+historical copies by declared identity.
 """
 
 from __future__ import annotations
@@ -593,6 +593,11 @@ def runs(source: Storage | Path | str) -> list[tuple[str, str]]:
     return sorted({(run.file.experiment, run.name) for run in listing.declarations})
 
 
+def run_key(record: RunRecord) -> str:
+    """Join by the run's UID, with the full address for older declarations."""
+    return record.uid or run_address(record.id, record.experiment)
+
+
 class LocatedRun(Record):
     """A declared identity and all copies of its files under one source."""
 
@@ -600,6 +605,10 @@ class LocatedRun(Record):
     file: RunRecord
     folders: tuple[str, ...]
     last_write: datetime | None = None
+
+    @property
+    def key(self) -> str:
+        return run_key(self.file)
 
 
 type DeclarationCache = dict[str, tuple[str | None, RunRecord | None]]
@@ -712,6 +721,11 @@ class RunListing:
             for key in known.keys() - objects.keys():
                 del known[key]
 
+    @property
+    def scoped(self) -> bool:
+        """Whether historical parent labels are relative to this source."""
+        return self._catalog is None
+
     def declaration(self, folder: str) -> RunRecord | None:
         """Read a folder's declaration once per version, including an invalid declaration."""
         key = folder + "run.json"
@@ -731,27 +745,30 @@ class RunListing:
 
     @cached_property
     def declarations(self) -> list[LocatedRun]:
-        found: dict[tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
-        folders = [(name, folder) for name, copies in self.folders.items() for folder in copies]
-        paths = (folder for _, folder in folders)
+        found: dict[str | tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
+        folders = [folder for copies in self.folders.values() for folder in copies]
         records = (
-            self._executor.map(self.declaration, paths)
+            self._executor.map(self.declaration, folders)
             if self._executor
-            else map(self.declaration, paths)
+            else map(self.declaration, folders)
         )
-        for (name, folder), file in zip(folders, records, strict=True):
+        for folder, file in zip(folders, records, strict=True):
             if file is not None:
                 # A tournament name can occur in several independent launches.
-                copy = file.uid or (folder if file.kind == "evaluation" else "")
-                found.setdefault((file.experiment, name, copy), (file, []))[1].append(folder)
+                key = file.uid or (
+                    file.experiment,
+                    run_key(file),
+                    folder if file.kind == "evaluation" else "",
+                )
+                found.setdefault(key, (file, []))[1].append(folder)
         return [
             LocatedRun(
-                name=name,
+                name=file.name,
                 file=file,
                 folders=tuple(folders),
                 last_write=self._last_write(folders),
             )
-            for (_, name, _), (file, folders) in sorted(found.items())
+            for file, folders in sorted(found.values(), key=lambda item: item[0].name)
         ]
 
     @classmethod

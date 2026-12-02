@@ -21,7 +21,7 @@ from etude.identity import run_address
 from etude.launch import client
 from etude.launch.records import Standing
 from etude.records import RunRecord
-from etude.run import LocatedRun, RunListing
+from etude.run import LocatedRun, RunListing, run_key
 from etude.spec import Job, declared_address
 from etude.storage import Storage
 from etude.train.read import RunData, RunSources, read_all
@@ -49,12 +49,18 @@ def observe(
         read_all(source, experiment, metrics=frozenset(), keys=keys, declarations=declarations),
         experiment,
         retained=client.standing(experiment) if retained is None else retained,
+        scoped=source.scoped if isinstance(source, RunListing) else True,
     )
 
 
 def stored_state(listing: RunListing, experiment: str) -> jobs.ExperimentState:
     """Observe an experiment from delivered files alone."""
-    return state_of(read_all(listing, experiment, metrics=frozenset()), experiment, retained=())
+    return state_of(
+        read_all(listing, experiment, metrics=frozenset()),
+        experiment,
+        retained=(),
+        scoped=listing.scoped,
+    )
 
 
 def read_tournament_lines(
@@ -79,14 +85,18 @@ class TrainingRuns:
         self, runs: Iterable[jobs.TrainingRunSummary], *, requested: Iterable[str | None]
     ) -> None:
         claimed = set(requested)
-        self._addresses: dict[str, jobs.TrainingRunSummary] = {}
+        self._addresses: dict[str, jobs.TrainingRunSummary | None] = {}
+        self._uids: dict[str, jobs.TrainingRunSummary] = {}
         self._aliases: dict[str, jobs.TrainingRunSummary | None] = {}
         for run in runs:
-            self._addresses[run.address] = run
+            if run.uid is not None:
+                self._uids[run.uid] = run
+            for address in {run.address, run.stored_address} - {None}:
+                assert address is not None
+                self._addresses[address] = None if address in self._addresses else run
             data = run.stored
             if data is None or data.file is None:
                 continue
-            self._addresses[data.address] = run
             if (
                 run.status is None
                 and data.address not in claimed
@@ -99,20 +109,33 @@ class TrainingRuns:
                 self._aliases[alias] = None if alias in self._aliases else run
 
     def find(
-        self, address: str | None, job: Job, seed: int | None
+        self, address: str | None, job: Job, seed: int | None, *, uid: str | None = None
     ) -> jobs.TrainingRunSummary | None:
+        if uid is not None and uid in self._uids:
+            return self._uids[uid]
         if address is None:
             return None
-        if exact := self._addresses.get(address):
-            return exact
+        if address in self._addresses:
+            exact = self._addresses[address]
+            return exact if exact and (uid is None or exact.uid is None) else None
         root = self._aliases.get(address)
-        if root and root.launch == job.name and root.seed == seed and job.continuation_json is None:
+        if (
+            root
+            and (uid is None or root.uid is None)
+            and root.launch == job.name
+            and root.seed == seed
+            and job.continuation_json is None
+        ):
             return root
         return None
 
 
 def state_of(
-    every: Sequence[RunData], experiment: str, *, retained: tuple[Standing, ...] | None = None
+    every: Sequence[RunData],
+    experiment: str,
+    *,
+    retained: tuple[Standing, ...] | None = None,
+    scoped: bool = True,
 ) -> jobs.ExperimentState:
     """The experiment's training runs among runs already read, as `observe` finds them.
 
@@ -129,11 +152,11 @@ def state_of(
     job = job_names(ours)
     retained = client.standing(experiment, local=True) if retained is None else retained
     runs = {
-        data.listing_address: jobs.TrainingRunSummary(
+        data.key: jobs.TrainingRunSummary(
             name=data.name,
             experiment=data.experiment,
-            job=job[data.name].name,
-            launch=job[data.name].launch,
+            job=job[data.key].name,
+            launch=job[data.key].launch,
             line=data.name,
             continues=data.file.continues if data.file else None,
             state=data.stored_state,
@@ -146,6 +169,9 @@ def state_of(
     }
     launches = find_eval_groups(retained)
     evals = _evaluations(every, experiment, launches)
+    eval_addresses: dict[str, list[str]] = defaultdict(list)
+    for key, observed in evals.items():
+        eval_addresses[observed.address].append(key)
     training_runs = TrainingRuns(runs.values(), requested=(item.record.id for item in retained))
     committed = Decimal(0)
     for item in retained:
@@ -168,13 +194,25 @@ def state_of(
                         span=slice(start, len(keys)),
                     )
                 )
-            summary = evals.get(record.id) or jobs.EvalRunSummary(name=name, state="queued")
+            key = run_key(record)
+            summary = evals.pop(key, None)
+            if summary is None and record.uid is not None:
+                summary = evals.pop(record.id, None)
+            if summary is None and record.uid is None:
+                candidates = eval_addresses.get(record.id, ())
+                if len(candidates) == 1:
+                    summary = evals.pop(candidates[0], None)
+            summary = summary or jobs.EvalRunSummary(name=name, state="queued")
             summary = replace(summary, matches=tuple(keys), _tournament_matches=tuple(schedules))
-            evals[record.id] = _join_allocation(summary, item)
+            evals[key] = _join_allocation(summary, item)
             continue
         spec = record.launch.spec
-        training = training_runs.find(record.id, spec, record.seed)
+        training = training_runs.find(record.id, spec, record.seed, uid=record.uid)
         address = training.address if training else record.id
+        previous = training.uid if training else None
+        key = record.uid or previous or address
+        if training is not None and (previous or address) != key:
+            runs.pop(previous or address)
         if training is None:
             training = jobs.TrainingRunSummary.queued(name, experiment, spec.name, record.seed)
         if training.continues is None and (raw := spec.continuation_json) is not None:
@@ -182,10 +220,10 @@ def state_of(
                 spec.until.clock if spec.until else None
             )
             training = replace(training, continues=edge)
-        runs[address] = _join_allocation(training, item)
+        runs[key] = _join_allocation(training, item)
     return jobs.ExperimentState(
         experiment=experiment,
-        runs=_training_lines(runs),
+        runs=_training_lines(runs, scoped=scoped),
         eval_runs=tuple(evals.values()),
         committed_usd=committed,
     )
@@ -193,15 +231,20 @@ def state_of(
 
 def _training_lines(
     runs: dict[str, jobs.TrainingRunSummary],
+    *,
+    scoped: bool,
 ) -> tuple[jobs.TrainingRunSummary, ...]:
     sources = RunSources(
-        (address, record)
-        for address, run in runs.items()
-        for record in (
-            run.stored.file if run.stored else None,
-            run.standing.record if run.standing else None,
-        )
-        if record is not None
+        (
+            (address, record)
+            for address, run in runs.items()
+            for record in (
+                run.stored.file if run.stored else None,
+                run.standing.record if run.standing else None,
+            )
+            if record is not None
+        ),
+        scoped=scoped,
     )
     ancestry = sources.ancestry(
         {address: edge for address, run in runs.items() if (edge := run.continues) is not None}
@@ -228,7 +271,13 @@ def _training_lines(
             if record.artifact.sha256 is not None and record.artifact.size_bytes is not None
         )
         summaries.append(
-            replace(run, parent_address=ancestors.parent, line=ancestors.line, checkpoints=saved)
+            replace(
+                run,
+                parent_address=runs[ancestors.parent].address if ancestors.parent else None,
+                line=ancestors.line,
+                _line_key=ancestors.line_key,
+                checkpoints=saved,
+            )
         )
     return tuple(summaries)
 
@@ -249,7 +298,7 @@ def locate_evaluation_members(
 ) -> dict[str, str]:
     """Map physical tournament folders to the launch that owns their results."""
     owners = {
-        folder + member + "/": record.id
+        folder + member + "/": run_key(record)
         for folder, record in folders.items()
         for member in record.members or ()
     }
@@ -291,7 +340,7 @@ def _evaluations(
     inputs: dict[str, list[RunData]] = defaultdict(list)
     for data in copies:
         owner = owners.get(data.eval_folder or "")
-        inputs[owner or data.listing_address].append(data)
+        inputs[owner or data.key].append(data)
 
     summaries: dict[str, jobs.EvalRunSummary] = {}
     for address, files in inputs.items():
@@ -307,7 +356,7 @@ def _evaluations(
         )
         state = root.stored_state if root else "running"
         summaries[address] = jobs.EvalRunSummary(
-            name=address.removeprefix(experiment + "/"),
+            name=root.name if root else address.removeprefix(experiment + "/"),
             state=state,
             last_write=max((d.last_write for d in files if d.last_write), default=None),
             stored=root,

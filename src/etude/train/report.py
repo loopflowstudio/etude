@@ -3,7 +3,7 @@
 `training` turns an experiment's training runs (`etude.train.read.RunData`)
 into `Training`, everything the page draws from their files, already
 bucketed. Runs are grouped into jobs (`RunRecord.job`); a job with
-several seeds is drawn as the mean of its seeds' bucket means, banded by
+several runs is drawn as the mean of their bucket means, banded by
 their range. Checkpoints are kept at their exact coordinates, with the wall
 time to each and the pace of every step clock since the previous one.
 Timers are summed from the metrics logged under a prefix (`etude.report.Flame`).
@@ -41,7 +41,7 @@ class JobGroup(Record):
 
     name: str
     launch: str
-    label: str  # the name and its seed count, as every chart's key shows it
+    label: str  # the name and its learner-line count
     runs: tuple[str, ...]
 
 
@@ -55,6 +55,7 @@ class WriterSummary(Record):
 
 
 class RunSummary(Record):
+    key: str
     name: str
     # Seconds since the epoch when it first started; every other time here is since then.
     started: float
@@ -85,20 +86,20 @@ class Mark(Record):
 
 
 class Trace(Record):
-    """One run's bucket means, or a job's mean over seeds, on one clock.
+    """One run's bucket means, or a job's mean over runs, on one clock.
 
-    A job's trace has `low` and `high`, the range of its seeds' bucket means,
-    and `seeds`, how many seeds each bucket has.
+    A job's trace has `low` and `high`, the range of its runs' bucket means,
+    and `runs`, the number of runs contributing to each bucket.
     """
 
-    owner: str  # a run's or a job's name
+    owner: str  # a run key or a job name
     x: list[float | None]
     mean: list[float | None]
     last: float | None = None
     low: list[float | None] | None = None
     high: list[float | None] | None = None
     nonfinite: int = 0
-    seeds: list[int] | None = None
+    runs: list[int] | None = None
 
     @classmethod
     def from_buckets(cls, owner: str, reduced: Buckets, *, offset: float = 0.0) -> Trace:
@@ -180,10 +181,10 @@ def _band(
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> Trace | None:
-    """The mean of the seeds' bucket means over a shared span, banded by their range."""
+    """The mean of the runs' bucket means over a shared span, banded by their range."""
     if len(present) < 2:
         return None
-    shifts = [offsets.get(run.name, {}).get(clock, 0.0) for run, _ in present]
+    shifts = [offsets.get(run.key, {}).get(clock, 0.0) for run, _ in present]
     low = min(
         float(chart.x_first[0]) + shift for (_, chart), shift in zip(present, shifts, strict=True)
     )
@@ -201,10 +202,10 @@ def _band(
     return Trace(
         owner=job,
         x=[_round(low + (index + 0.5) * width, 7) for index in filled.tolist()],
-        mean=[_round(statistics.fmean(seeds)) for seeds in values],
-        low=[_round(min(seeds)) for seeds in values],
-        high=[_round(max(seeds)) for seeds in values],
-        seeds=count[filled].tolist(),
+        mean=[_round(statistics.fmean(bucket)) for bucket in values],
+        low=[_round(min(bucket)) for bucket in values],
+        high=[_round(max(bucket)) for bucket in values],
+        runs=count[filled].tolist(),
     )
 
 
@@ -230,7 +231,7 @@ def job_names(data: Sequence[RunData]) -> dict[str, JobName]:
         declaration = run.file
         named = declaration.job_name if declaration else None
         config = declaration.config_sha256 if declaration else None
-        keys[run.name] = (
+        keys[run.key] = (
             named or run.job or (declaration.name if declaration else run.name),
             config,
         )
@@ -244,25 +245,24 @@ def job_names(data: Sequence[RunData]) -> dict[str, JobName]:
     }
 
 
-def _jobs(data: Sequence[RunData]) -> tuple[JobGroup, ...]:
-    """The runs' jobs (`job_names`), in launch order. A job's seeds are its learner lines
-    (`etude.train.read.lines`), so a continuation is no extra seed."""
+def _jobs(data: Sequence[RunData], *, scoped: bool) -> tuple[JobGroup, ...]:
+    """The runs' jobs in launch order, counting each learner line once."""
     names = job_names(data)
-    line = lines(data)
+    line = lines(data, scoped=scoped)
     members: dict[str, list[RunData]] = {}
     # In launch order: a job's colour follows when it started, never its rank.
     for run in sorted(data, key=_started):
-        members.setdefault(names[run.name].name, []).append(run)
+        members.setdefault(names[run.key].name, []).append(run)
     found = []
     for name, runs in members.items():
-        count = len({line[r.name] for r in runs})
-        seeds = f"{count} seed{'s' if count > 1 else ''}"
+        count = len({line[r.key] for r in runs})
+        label = f"{count} run{'s' if count != 1 else ''}"
         found.append(
             JobGroup(
                 name=name,
-                launch=names[runs[0].name].launch,
-                label=f"{name} · {seeds}",
-                runs=tuple(r.name for r in runs),
+                launch=names[runs[0].key].launch,
+                label=f"{name} · {label}",
+                runs=tuple(r.key for r in runs),
             )
         )
     return tuple(found)
@@ -282,6 +282,7 @@ def _summary(run: RunData, *, offset: Mapping[str, float] | None = None) -> RunS
         last[writer] = max(last.get(writer, 0), block.header.wall_last)
     declaration = run.file
     return RunSummary(
+        key=run.key,
         name=run.name,
         started=start,
         seed=declaration.seed if declaration else None,
@@ -334,7 +335,7 @@ def _marks(run: RunData, *, offset: Mapping[str, float] | None = None) -> list[M
         shifted = _shift_at(checkpoint.at, offset)
         marks.append(
             Mark(
-                run=run.name,
+                run=run.key,
                 ordinal=checkpoint.ordinal,
                 at=shifted,
                 align=shifted.get(first, float(checkpoint.ordinal))
@@ -393,13 +394,14 @@ def _timers(run: RunData, prefix: str, metrics: Iterable[str]) -> Timers | None:
         status="recorded" if active >= covered else "summed",
         children=tuple(children),
     )
-    return Timers(run=run.name, prefix=prefix, tree=tree)
+    return Timers(run=run.key, prefix=prefix, tree=tree)
 
 
 def training(
     data: Sequence[RunData],
     *,
     prefixes: Sequence[str] = (),
+    scoped: bool = True,
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> Training:
     """What the page draws from these runs; `prefixes` name the timer trees to sum."""
@@ -408,19 +410,19 @@ def training(
         for declared in run.clocks:
             clocks.setdefault(declared.name, declared)
     clocks.update({clock.name: clock for clock in BUILT_IN_CLOCKS})
-    run_clocks = {run.name: {c.name for c in run.clocks} for run in data}
-    run_metrics = {run.name: dict.fromkeys(run.metrics()) for run in data}
+    run_clocks = {run.key: {c.name for c in run.clocks} for run in data}
+    run_metrics = {run.key: dict.fromkeys(run.metrics()) for run in data}
     metrics = tuple(dict.fromkeys(metric for names in run_metrics.values() for metric in names))
-    jobs = _jobs(data)
-    by_name = {run.name: run for run in data}
+    jobs = _jobs(data, scoped=scoped)
+    by_key = {run.key: run for run in data}
     unique_prefixes = tuple(dict.fromkeys(prefixes))
     traces_by_key: dict[tuple[str, str], dict[str, Trace]] = {}
     bands_by_key: dict[tuple[str, str], list[Trace]] = {}
     timers_by_key: dict[tuple[str, str], Timers] = {}
     # Process one job's runs at a time so each block is read once and freed before the next job.
     for job in jobs:
-        members = [by_name[name] for name in job.runs]
-        job_metrics = dict.fromkeys(metric for run in members for metric in run_metrics[run.name])
+        members = [by_key[name] for name in job.runs]
+        job_metrics = dict.fromkeys(metric for run in members for metric in run_metrics[run.key])
         with ExitStack() as stack:
             for run in members:
                 stack.enter_context(run._reading_blocks())
@@ -428,15 +430,15 @@ def training(
                 for metric in job_metrics:
                     present: list[tuple[RunData, Buckets]] = []
                     for run in members:
-                        if metric not in run_metrics[run.name]:
+                        if metric not in run_metrics[run.key]:
                             continue
                         reduced = run.chart(metric, clock, BUCKETS)
                         if len(reduced):
                             present.append((run, reduced))
-                            if clock in BUILT_IN_NAMES or clock in run_clocks[run.name]:
-                                shift = offsets.get(run.name, {}).get(clock, 0.0)
-                                traces_by_key.setdefault((clock, metric), {})[run.name] = (
-                                    Trace.from_buckets(run.name, reduced, offset=shift)
+                            if clock in BUILT_IN_NAMES or clock in run_clocks[run.key]:
+                                shift = offsets.get(run.key, {}).get(clock, 0.0)
+                                traces_by_key.setdefault((clock, metric), {})[run.key] = (
+                                    Trace.from_buckets(run.key, reduced, offset=shift)
                                 )
                     if (
                         band := _band(job.name, present, metric, clock, offsets=offsets)
@@ -444,32 +446,32 @@ def training(
                         bands_by_key.setdefault((clock, metric), []).append(band)
             for prefix in unique_prefixes:
                 for run in members:
-                    if (found := _timers(run, prefix, run_metrics[run.name])) is not None:
-                        timers_by_key[(prefix, run.name)] = found
+                    if (found := _timers(run, prefix, run_metrics[run.key])) is not None:
+                        timers_by_key[(prefix, run.key)] = found
     series: dict[str, dict[str, tuple[Trace, ...]]] = {}
     bands: dict[str, dict[str, tuple[Trace, ...]]] = {}
     for clock in clocks:
         for metric in metrics:
             if (by_run := traces_by_key.get((clock, metric))) is not None:
                 series.setdefault(clock, {})[metric] = tuple(
-                    by_run[run.name] for run in data if run.name in by_run
+                    by_run[run.key] for run in data if run.key in by_run
                 )
             if (means := bands_by_key.get((clock, metric))) is not None:
                 bands.setdefault(clock, {})[metric] = tuple(means)
     return Training(
         clocks=tuple(clocks.values()),
         jobs=jobs,
-        runs=tuple(_summary(run, offset=offsets.get(run.name)) for run in data),
+        runs=tuple(_summary(run, offset=offsets.get(run.key)) for run in data),
         checkpoints=tuple(
-            mark for run in data for mark in _marks(run, offset=offsets.get(run.name))
+            mark for run in data for mark in _marks(run, offset=offsets.get(run.key))
         ),
         metrics=metrics,
         series=series,
         bands=bands,
         timers=tuple(
-            timers_by_key[(prefix, run.name)]
+            timers_by_key[(prefix, run.key)]
             for prefix in unique_prefixes
             for run in data
-            if (prefix, run.name) in timers_by_key
+            if (prefix, run.key) in timers_by_key
         ),
     )

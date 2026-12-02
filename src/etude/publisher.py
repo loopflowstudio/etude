@@ -40,7 +40,9 @@ from etude.observations import (
     ServerSigner,
     evaluation_file,
     evaluation_object,
+    evaluation_prerequisite,
     evidence_file,
+    evidence_member,
     loopback,
     member_folder,
 )
@@ -51,7 +53,7 @@ _Version = tuple[int, int, int]  # inode, mtime_ns and size of one local file
 
 
 class _InTransit(ValueError):
-    """The server will accept a block once its objects reach storage."""
+    """The server needs more evidence before it can accept this delivery."""
 
 
 class _Refused(ValueError):
@@ -180,6 +182,8 @@ class EvidencePublisher:
                     modified_at=datetime.fromtimestamp(stats[0].st_mtime, UTC),
                     body=body.decode(errors="replace"),
                     objects=tuple(sent),
+                    requires_tournament="tournament.json"
+                    in _names((self.root / folder).parents[1]),
                 )
                 self.post(
                     "/api/observations/block",
@@ -221,7 +225,7 @@ class EvidencePublisher:
                 return False
         if key == "run.json":
             self.record = RunRecord.model_validate_json(body)
-        if self.superseded and not immutable(key):
+        if self.superseded and not self._historical(key):
             return True
         self.post(
             "/api/observations/file",
@@ -254,7 +258,11 @@ class EvidencePublisher:
             with client.getresponse() as response:
                 if response.status != 200:
                     code = response.read(128).decode("ascii", errors="replace")
-                    if response.status == 409 and code == "server_block_objects_undelivered":
+                    if response.status == 409 and code in (
+                        "server_block_objects_undelivered",
+                        "server_block_prerequisites_pending",
+                        "server_block_receipt_changed",
+                    ):
                         raise _InTransit(code)
                     if response.status == 409 and code == "superseded_attempt":
                         self.superseded = True
@@ -285,7 +293,7 @@ class EvidencePublisher:
         blocked_outcome = False
         failure = None
         for key in keys:
-            if self.superseded and key != "run.json" and not immutable(key):
+            if self.superseded and key != "run.json" and not self._historical(key):
                 continue
             if stopping is not None and stopping():
                 break
@@ -307,6 +315,9 @@ class EvidencePublisher:
             except (OSError, HTTPException) as error:
                 return FilesSent(pending, blocked_outcome, explain(error))
         return FilesSent(pending, blocked_outcome, failure)
+
+    def _historical(self, key: str) -> bool:
+        return immutable(key) or evaluation_prerequisite(*evidence_member(key))
 
 
 def _evaluation_evidence(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:

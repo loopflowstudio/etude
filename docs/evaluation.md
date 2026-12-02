@@ -569,8 +569,10 @@ print(compare(db, table="scores", value="won"))
 ```
 
 The database exposes your tables alongside `matches`, `seats`, `players`,
-`runs`, `schedule`, `tournaments` and `training_checkpoints`. Player keys name
-whole compositions. `compare` and `estimate` resample whole matches for intervals;
+`runs`, `schedule`, `tournaments` and `training_checkpoints`. Join on `run`
+for the UID, or the historical address for older records. Use `runs.name`
+for the display name of an evaluation run. Player keys name whole
+compositions. `compare` and `estimate` resample whole matches for intervals;
 rows within one match are correlated. Define `Rollup` for additive summaries
 of large raw tables. [Tracking](tracking.md#reports) covers report declarations;
 [the developer reference](dev/evaluation.md) owns table schemas and persistence.

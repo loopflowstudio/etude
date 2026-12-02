@@ -51,7 +51,7 @@ from etude.records import (
     RunWriter,
     SourceKey,
 )
-from etude.run import LocatedRun, RunListing, as_storage, under
+from etude.run import LocatedRun, RunListing, as_storage, run_key, under
 from etude.storage import Storage, run_prefix
 from etude.train.block import (
     COUNT,
@@ -188,11 +188,9 @@ class RunData(Arrays):
         return run_address(self.file.id if self.file else self.name, self.experiment)
 
     @property
-    def listing_address(self) -> str:
-        """The report catalog qualifies names shared by independent runs."""
-        if self.file is not None and self.name.startswith(self.file.name + "~"):
-            return f"{self.experiment}/{self.name}"
-        return self.address
+    def key(self) -> str:
+        """Identity for joins, with the address for historical runs."""
+        return run_key(self.file) if self.file else self.address
 
     @property
     def stored_state(self) -> Literal["running", "stopped", "finished", "failed"]:
@@ -803,25 +801,32 @@ def _here(
 
 @dataclass(frozen=True)
 class Ancestry:
-    parent: str | None  # Visible address of the immediate parent.
-    first: str  # Address of the earliest visible run.
+    parent: str | None  # Key of the immediate parent when visible.
+    first: str  # Key of the earliest visible run.
+    line_key: str
     line: str  # Includes the recorded name of a missing ancestor.
 
 
 class RunSources:
     """Resolve recorded parents within an experiment, including joined submission aliases."""
 
-    def __init__(self, records: Iterable[tuple[str, RunRecord]]) -> None:
+    def __init__(self, records: Iterable[tuple[str, RunRecord]], *, scoped: bool = True) -> None:
+        self._scoped = scoped
         self._records: dict[str, RunRecord] = {}
+        self._uids: dict[tuple[str, str], str] = {}
         self._addresses: dict[tuple[str, SourceKey], str | None] = {}
         for address, record in records:
             self._records.setdefault(address, record)
+            if record.uid is not None:
+                self._uids[record.experiment, record.uid] = address
             key = (record.experiment, record.source_key)
             if self._addresses.setdefault(key, address) != address:
                 self._addresses[key] = None
 
     def parent(self, experiment: str, edge: Continuation) -> str | None:
-        return self._addresses.get((experiment, edge.parent))
+        if edge.parent_uid is not None:
+            return self._uids.get((experiment, edge.parent_uid))
+        return self._addresses.get((experiment, edge.parent)) if self._scoped else None
 
     def ancestry(self, edges: dict[str, Continuation]) -> dict[str, Ancestry]:
         """Visit parents before children so checkpoints keep their order across handoffs."""
@@ -836,7 +841,7 @@ class RunSources:
             parent = parents[address]
             if parent:
                 first = found[parent]
-                found[address] = Ancestry(parent, first.first, first.line)
+                found[address] = Ancestry(parent, first.first, first.line_key, first.line)
             else:
                 record = self._records[address]
                 edge = edges.get(address)
@@ -844,21 +849,26 @@ class RunSources:
                 # A missing parent names the line unless a different visible run bears that name.
                 if (
                     edge
+                    and self._scoped
+                    and edge.parent_uid is None
                     and (record.experiment, edge.parent) not in self._addresses
                     and not names[record.experiment, edge.parent.source_id]
                 ):
                     line = edge.parent.source_id
-                found[address] = Ancestry(None, address, line)
+                    line_key = run_address(line, record.experiment)
+                else:
+                    line_key = edge.parent_uid if edge and edge.parent_uid else address
+                found[address] = Ancestry(None, address, line_key, line)
         return found
 
 
-def lines(data: Sequence[RunData]) -> dict[str, str]:
-    """Each run's learner line, named for the first known ancestor."""
-    sources = RunSources((run.listing_address, run.file) for run in data if run.file)
+def lines(data: Sequence[RunData], *, scoped: bool = True) -> dict[str, str]:
+    """Each run's learner line, keyed by the earliest recorded ancestor."""
+    sources = RunSources(((run.key, run.file) for run in data if run.file), scoped=scoped)
     ancestry = sources.ancestry(
-        {run.listing_address: run.file.continues for run in data if run.file and run.file.continues}
+        {run.key: run.file.continues for run in data if run.file and run.file.continues}
     )
-    return {run.name: ancestry[run.listing_address].line if run.file else run.name for run in data}
+    return {run.key: ancestry[run.key].line_key if run.file else run.key for run in data}
 
 
 def read_all(
@@ -920,18 +930,30 @@ def read_located(
     )
 
 
-def read(source: Storage | Path | str, experiment: str, run: str) -> RunData:
-    """One run's declaration, state, rows and checkpoints. Rows not yet sealed are not read."""
+def read(
+    source: Storage | Path | str, experiment: str, run: str, *, uid: str | None = None
+) -> RunData:
+    """Read the run's sealed rows and checkpoints, selecting its UID when names repeat."""
+    address = run
     run = run.removeprefix(experiment + "/")
-    listing = RunListing.read(as_storage(source), run=run)
-    copies = [located for located in listing.declarations if located.file.experiment == experiment]
+    listing = RunListing.read(as_storage(source), run=run if uid is None else None)
+    copies = [
+        located
+        for located in listing.declarations
+        if located.file.experiment == experiment and (uid is None or uid == located.file.uid)
+    ]
     if copies:
-        # A group and one of its tournaments may share a name. The printed
-        # address opens the group. Its other copies can supply later writers.
+        if address != run:
+            copies = [copy for copy in copies if copy.file.id == address] or copies
+        # The printed address opens the group when a tournament shares its name.
         groups = [located for located in copies if located.file.members is not None]
         copies = groups or copies
+        if len({copy.key for copy in copies}) > 1:
+            raise EtudeError(
+                "ambiguous_run", 409, detail=f"{experiment}/{run}; choose a source or UID"
+            )
         located = copies[0]
-        if len(copies) > 1:
+        if len(copies) > 1:  # Historical evaluation copies keep their physical launch in read_all.
             located = located.model_copy(
                 update={
                     "folders": tuple(folder for copy in copies for folder in copy.folders),
@@ -941,6 +963,8 @@ def read(source: Storage | Path | str, experiment: str, run: str) -> RunData:
                 }
             )
         return read_located(listing.storage, located, listing.keys)
+    if uid is not None:
+        raise EtudeError("run_not_found", 404, detail=uid)
     # Only a name nobody declared can hold historical rows without a declaration.
     folders = [] if listing.declarations else listing.folders.get(run, [run_prefix(run)])
     return _read(listing.storage, experiment, run, folders, listing.keys, declaration=None)

@@ -9,15 +9,16 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
+from etude.experiment import stored_state
 from etude.jobs import continue_from, continued_config
 from etude.out import MEMBERSHIP, OutFiles
 from etude.reconciler.declarations import read_training_jobs
 from etude.records import Clock, RunRecord, RunWriter
-from etude.run import sync
+from etude.run import RunListing, sync
 from etude.spec import Input, Job
 from etude.storage import DirectoryStorage
-from etude.train.read import read
+from etude.train.read import read, read_all
 from etude.train.records import ParentRun, Time
 from etude.train.report import training
 from tests.experiments import authored
@@ -57,12 +58,19 @@ def train(config: Config) -> None:
 """
 
 
+def _assign_parent(env: pytest.MonkeyPatch, parent: RunRecord, source: Path) -> None:
+    assert parent.uid is not None
+    env.setenv("ETUDE_RUN_UID", parent.uid)
+    env.setenv("ETUDE_OUT", str(source / parent.id / "out"))
+
+
 def test_implicit_continuation_keeps_clock_kinds_and_can_add_clocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scheduler = local(tmp_path)
     (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
+    _assign_parent(monkeypatch, scheduler.record(parent), source)
     with open_run(
         experiment="recipe",
         run=parent,
@@ -72,6 +80,8 @@ def test_implicit_continuation_keeps_clock_kinds_and_can_add_clocks(
         (run.out / "payload").write_bytes(b"state")
         run.log({"loss": 1}, updates=1, simulation_seconds=3)
     child = continue_from(scheduler.record(parent), "updates=2", source=source)
+    monkeypatch.delenv("ETUDE_RUN_UID")
+    monkeypatch.delenv("ETUDE_OUT")
     for variable in child.job.environment:
         monkeypatch.setenv(variable.name, variable.value)
     with open_run(experiment="recipe", run="child", directory=source) as run:
@@ -95,7 +105,7 @@ def test_continuation_and_report_use_the_same_position_after_an_empty_attempt(
     scheduler = local(tmp_path)
     (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
-    monkeypatch.setenv("ETUDE_OUT", str(source / parent / "out"))
+    _assign_parent(monkeypatch, scheduler.record(parent), source)
     with open_run(
         experiment="recipe",
         run=parent,
@@ -123,7 +133,9 @@ def test_continuation_and_report_use_the_same_position_after_an_empty_attempt(
     storage = MeasuredStorage(destination)
     child = continue_from(scheduler.record(parent), f"updates={position + 1}", source=storage)
     (lineage,) = child.job.environment
-    assert authored(ParentRun.model_validate_json(lineage.value).at) == {"updates": position}
+    handed = ParentRun.model_validate_json(lineage.value)
+    assert authored(handed.at) == {"updates": position}
+    assert data.file is not None and handed.parent_uid == data.file.uid
     assert storage.listings == 1
     assert storage.got.count(f"{parent}/run.json") == 1
     assert storage.got.count(f"{parent}/out.json") == int(carried)
@@ -140,6 +152,7 @@ def test_continuation_and_report_use_the_same_position_after_an_empty_attempt(
     child_out.mkdir(parents=True)
     (child_out / "model").write_bytes(b"weights")
     monkeypatch.setenv("ETUDE_CONTINUES", lineage.value)
+    monkeypatch.delenv("ETUDE_RUN_UID")
     monkeypatch.setenv("ETUDE_OUT", str(child_out))
     with open_run(experiment="recipe", run="child", directory=source) as resumed:
         checkpoint = (
@@ -151,7 +164,72 @@ def test_continuation_and_report_use_the_same_position_after_an_empty_attempt(
         assert authored(checkpoint.at) == {"updates": 6} and checkpoint.tags == ()
         assert checkpoint.path == child_out / "model"
         assert checkpoint.path.read_bytes() == b"weights"
-    assert read(source, "recipe", "child").clocks == data.clocks
+    child_data = read(source, "recipe", "child")
+    assert child_data.clocks == data.clocks
+    assert child_data.file is not None and child_data.file.continues is not None
+    assert child_data.file.continues.parent_uid == data.file.uid
+
+
+def test_repeated_seed_reads_and_checkpoint_selection_use_the_producer_uid(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    address = "recipe/fit@0"
+    scheduler = local(tmp_path)
+    (parent,) = scheduler.queue(
+        Job(command="train", name="fit", max_hours=1, experiment="recipe").runs()[0], "local"
+    )
+    assert parent == address
+    for directory, score in (("one", 1), ("two", 2)):
+        with open_run(
+            experiment="recipe",
+            run=address,
+            directory=tmp_path / directory,
+            job="fit",
+            seed=0,
+            clocks=["updates"],
+        ) as run:
+            run.log({"loss": score}, updates=1)
+            weights = run.out / "model"
+            weights.write_text(directory)
+            run.checkpoint(weights, updates=1)
+    chosen = read(tmp_path / "one", "recipe", "fit@0").file
+    assert chosen is not None and chosen.uid is not None
+    assert sync(tmp_path / "one", storages=[DirectoryStorage(tmp_path / "copy")]) == {}
+    data = read_all(tmp_path, "recipe")
+    assert len(data) == 2
+    with pytest.raises(EtudeError, match="choose a source or UID"):
+        read(tmp_path, "recipe", "fit@0")
+    assert read(tmp_path, "recipe", "fit@0", uid=chosen.uid).points(
+        "loss", "updates"
+    ).y.tolist() == [1]
+    report = training(data)
+    assert [(job.label, set(job.runs)) for job in report.jobs] == [
+        ("fit · 2 runs", {run.key for run in data})
+    ]
+    assert {trace.mean[0] for trace in report.series["updates"]["loss"]} == {1, 2}
+    state = stored_state(RunListing.read(DirectoryStorage(tmp_path)), "recipe")
+    with pytest.raises(EtudeError, match="choose a source or UID"):
+        state.run(address)
+    selected = state.run(chosen.uid)
+    assert selected.checkpoints.last is not None
+    with pytest.raises(EtudeError, match="choose a source or UID"):
+        state.checkpoint(selected.checkpoints.last.key)
+    assert (
+        state.checkpoint(selected.checkpoints.last.key, uid=chosen.uid) == selected.checkpoints.last
+    )
+    assert main(["checkpoints", "--source", str(tmp_path), "--experiment", "recipe"]) == 0
+    displayed = [line for line in capsys.readouterr().out.splitlines() if line.startswith(address)]
+    assert len(displayed) == 2
+    submission = scheduler.record(parent).model_copy(update={"uid": None})
+    with pytest.raises(LauncherError, match="choose a source"):
+        continue_from(submission, "updates=2", ordinal=1, source=tmp_path)
+    request = continue_from(
+        submission.model_copy(update={"uid": chosen.uid}), "updates=2", ordinal=1, source=tmp_path
+    )
+    handoff = ParentRun.model_validate_json(request.job.environment[-1].value)
+    assert handoff.parent_uid == chosen.uid
+    assert {item.sha256 for item in request.job.inputs} == {sha256(b"one").hexdigest()}
 
 
 @pytest.mark.parametrize(
@@ -168,7 +246,7 @@ def test_out_carries_copied_latest_checkpoint(
     scheduler = local(tmp_path)
     (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
-    monkeypatch.setenv("ETUDE_OUT", str(source / parent / "out"))
+    _assign_parent(monkeypatch, scheduler.record(parent), source)
     weights = tmp_path / "weights.pt"
     weights.write_bytes(b"saved at 2")
     with open_run(
@@ -242,6 +320,7 @@ def test_out_carries_copied_latest_checkpoint(
         target = child_out / given.out if given.out is not None else inputs / given.name
         target.write_bytes(destination.get(f"{parent}/{given.key}"))
     monkeypatch.setenv("ETUDE_CONTINUES", lineage.value)
+    monkeypatch.delenv("ETUDE_RUN_UID")
     monkeypatch.setenv("ETUDE_OUT", str(child_out))
     monkeypatch.setenv("ETUDE_INPUTS_DIR", str(inputs))
     with open_run(
@@ -277,7 +356,7 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
     scheduler = local(tmp_path)
     (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
-    monkeypatch.setenv("ETUDE_OUT", str(source / parent / "out"))
+    _assign_parent(monkeypatch, scheduler.record(parent), source)
     position = 2 if removed_checkpoint else 5
     with open_run(
         experiment="recipe",
@@ -478,10 +557,13 @@ def training_jobs(python: str) -> Job:
     assert (tracked / parent / "out/state.json").read_text() == "3"
 
 
-def test_an_explicit_folder_checkpoint_continuation_names_every_member(tmp_path: Path) -> None:
+def test_an_explicit_folder_checkpoint_continuation_names_every_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     scheduler = local(tmp_path)
     (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
+    _assign_parent(monkeypatch, scheduler.record(parent), source)
     with open_run(
         experiment="recipe",
         run=parent,

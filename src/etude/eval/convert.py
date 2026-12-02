@@ -131,6 +131,8 @@ def _run_files(storage: Storage, run: str, experiment: str | None) -> dict[str, 
     ]
     if len({item.file.experiment for item in selected}) > 1:
         raise EtudeError("run_experiment_ambiguous", 409, detail="supply --experiment")
+    if len({item.key for item in selected}) > 1:
+        raise EtudeError("ambiguous_run", 409, detail=f"{run}; choose a directory or bucket")
     folders = tuple(folder for item in selected for folder in item.folders)
     if not identities and experiment is None:
         # Pre-declaration historical folders have no experiment to select.

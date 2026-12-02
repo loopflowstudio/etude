@@ -664,12 +664,12 @@ def report() -> Report:
     assert runs_by_name["warm@1"].at["updates"] == 800.0
 
     marks_by_run = {m.run: m for m in page.training.checkpoints}
-    assert marks_by_run["warm@1"].at["updates"] == 800.0
-    assert marks_by_run["warm@1"].align == 800.0
+    assert marks_by_run[runs_by_name["warm@1"].key].at["updates"] == 800.0
+    assert marks_by_run[runs_by_name["warm@1"].key].align == 800.0
 
     traces = {t.owner: t for t in page.training.series["updates"]["loss"]}
-    warm_x = [x for x in traces["warm@1"].x if x is not None]
-    base_x = [x for x in traces["baseline@1"].x if x is not None]
+    warm_x = [x for x in traces[runs_by_name["warm@1"].key].x if x is not None]
+    base_x = [x for x in traces[runs_by_name["baseline@1"].key].x if x is not None]
     assert warm_x[0] >= 400.0
     assert warm_x[-1] >= 790.0
     assert base_x[0] < 100.0

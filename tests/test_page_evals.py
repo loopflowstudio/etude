@@ -187,8 +187,16 @@ def page(lab: tuple[Path, Path]) -> Page:
     return build(*lab)
 
 
+def run_name(page: Page, key: str | None) -> str | None:
+    return next((run.name for run in page.training.runs if run.key == key), key)
+
+
 def player(page: Page, name: str, run: str | None = None) -> int:
-    (found,) = [i for i, each in enumerate(page.players) if each.name == name and each.run == run]
+    (found,) = [
+        i
+        for i, each in enumerate(page.players)
+        if each.name == name and run_name(page, each.run) == run
+    ]
     return found
 
 
@@ -203,9 +211,11 @@ def selection(page: Page, tournament: str | None, *, seating: str | None = None)
 
 def test_checkpoints_are_bound_by_key_and_fixed_players_are_anchors(page: Page) -> None:
     # Identical bytes under two keys are two models, each where its own run stood.
-    bound = {(each.run, each.ordinal) for each in page.players if each.run is not None}
+    bound = {
+        (run_name(page, each.run), each.ordinal) for each in page.players if each.run is not None
+    }
     assert bound == {("a", 2), ("a", 4), ("b", 2), ("b", 4)}
-    marks = {(m.run, m.ordinal): m.at for m in page.training.checkpoints}
+    marks = {(run_name(page, m.run), m.ordinal): m.at for m in page.training.checkpoints}
     assert authored(marks[("a", 2)]) == authored(marks[("b", 2)]) == {"updates": 200}
     # Code and an outside checkpoint are fixed: no run, no ordinal.
     assert {each.name for each in page.players if each.run is None} == {"weak", "strong", "outside"}
@@ -227,7 +237,7 @@ def test_checkpoints_are_bound_by_key_and_fixed_players_are_anchors(page: Page) 
 
 
 def test_a_page_shows_what_was_not_evaluated_not_yet_played_and_failed(page: Page) -> None:
-    coverage = {(c.run, c.ordinal, c.tournament): c for c in page.coverage}
+    coverage = {(run_name(page, c.run), c.ordinal, c.tournament): c for c in page.coverage}
     # Every second checkpoint is rated; the others were not evaluated.
     assert not [key for key in coverage if key[1] % 2]
     assert (coverage[("a", 2, "ladder")].played, coverage[("a", 2, "ladder")].unplayed) == (4, 0)
@@ -547,8 +557,8 @@ def test_mixed_execution_fills_requested_games_and_replays_count_once(
     assert (cell.matches, cell.rows, cell.value) == (2, 4, 0.5)
     with statsdb("lab", runs) as db:
         provenance = db.sql(
-            "select m.run, m.seed, m.execution, s.commit from matches m join seats s"
-            " using (run, match) where s.seat = 0 order by m.run"
+            "select r.name, m.seed, m.execution, s.commit from matches m join seats s"
+            " using (run, match) join runs r on r.run=m.run where s.seat = 0 order by r.name"
         ).fetchall()
     # A schema-8 cache has no execution column; rebuilding must recover provenance.
     with duckdb.connect(_kept_path("lab", DirectoryStorage(runs))) as legacy:
@@ -558,8 +568,8 @@ def test_mixed_execution_fills_requested_games_and_replays_count_once(
     with statsdb("lab", runs) as db:
         assert (
             db.sql(
-                "select m.run, m.seed, m.execution, s.commit from matches m join seats s"
-                " using (run, match) where s.seat = 0 order by m.run"
+                "select r.name, m.seed, m.execution, s.commit from matches m join seats s"
+                " using (run, match) join runs r on r.run=m.run where s.seat = 0 order by r.name"
             ).fetchall()
             == provenance
         )
@@ -794,7 +804,9 @@ def test_a_tracked_checkpoint_is_placed_by_its_seat_first_and_its_training_recor
     )
     page = build(runs, file)
     placed = {
-        each.name: (each.run, authored(each.at)) for each in page.players if each.run is not None
+        each.name: (run_name(page, each.run), authored(each.at))
+        for each in page.players
+        if each.run is not None
     }
     assert placed == {
         "updates-100.pt": ("a", {"updates": 100}),
@@ -874,7 +886,7 @@ def test_a_continued_run_is_one_line_with_the_run_it_continues(
         directory=runs,
     )
     page = build(runs, file)
-    lines = {(each.run, each.line, each.at["updates"]) for each in page.players}
+    lines = {(run_name(page, each.run), each.line, each.at["updates"]) for each in page.players}
     assert lines == {("a", "a", 100), ("b", "a", 600)}
     # One job, and one seed: a continuation is the learner it continues.
     assert [job.label for job in page.training.jobs] == ["a · 1 seed"]

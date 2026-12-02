@@ -959,7 +959,7 @@ def test_statsdb_rebuilds_the_last_released_schema_with_retry_flags(tmp_path: Pa
     upgraded = statsdb("grouped", tmp_path)
     try:
         assert upgraded.sql("select state, retry from matches").fetchall() == [("done", False)]
-        assert upgraded.sql("select schema from kept.statsdb").fetchone() == (16,)
+        assert upgraded.sql("select schema from kept.statsdb").fetchone() == (17,)
     finally:
         upgraded.close()
 
@@ -1333,7 +1333,9 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     }
     db = statsdb("grouped", tmp_path / "archive")
     try:
-        assert db.sql("select run, score from scores order by run").fetchall() == [
+        assert db.sql(
+            "select name, score from scores join runs using (run) order by name"
+        ).fetchall() == [
             (run, 7) for run in sorted(("evals-test", gauntlet.address.split("/")[-1]))
         ]
     finally:

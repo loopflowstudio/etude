@@ -165,8 +165,8 @@ def test_checkpoints_are_promoted_in_training_and_reused_between_stages(
 
     page = Pages(root).build(None, experiment="promotion")
     assert {(c.run, c.tournament, c.played) for c in page.coverage} == {
-        ("stage1@0", "", 2),
-        ("stage2@0", "", 2),
+        (first.uid, "", 2),
+        (second.uid, "", 2),
     }
 
 

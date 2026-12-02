@@ -429,7 +429,7 @@ stopped run's outcome intact.
 
 `statsdb(experiment, store)` gives each of your tables across every eval run of
 the experiment, beside Etude's own:
-`runs` (with the tournament each was held for), `players` (`kind` `model` or
+`runs` (with its display `name` and the tournament it was held for), `players` (`kind` `model` or
 `code`, `name` the latest its seats give and `names` every one, with a
 `config.KEY` column per scalar config key, dotted when nested), `matches`
 (`newest = 1` marks the record that counts: of a match's done records in its
@@ -437,9 +437,11 @@ environment, the latest), `seats`,
 `groups`, `tournaments` (with any `conflict` among its eval runs), `schedule`
 (every match a tournament calls for, with its seating and checkpoint) and
 `training_checkpoints` (every checkpoint a training run under the source
-recorded, with its `at`, joined to players and the schedule by `checkpoint`, its key) and
+recorded, with its `at`, joined to players by `checkpoint` and the `artifact` digest) and
 `blobs` (each blob's `sha256` and size, by run and match; a converted run's
 artifacts name no match), and one table per rollup.
+The `run` join key holds a run UID when available and the full stored address
+for historical declarations without a UID.
 
 <!-- implementation-reference -->
 ```python

@@ -147,7 +147,7 @@ def train(
                                 file=sys.stderr if json_output else sys.stdout,
                             )
                             print_server(
-                                prior._uid,
+                                prior.uid,
                                 origin=configured_origin(),
                                 file=sys.stderr if json_output else sys.stdout,
                             )
@@ -219,7 +219,7 @@ def train(
                 break
             if not resume or (prior.state == "finished" and until is None):
                 print(f"{label}  {prior.state}", flush=True)
-                print_server(prior._uid, origin=configured_origin())
+                print_server(prior.uid, origin=configured_origin())
                 return _known_status(reattach, prior, job=file.stem, seed=0)
     return _train_each(
         [

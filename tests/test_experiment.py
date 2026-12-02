@@ -807,6 +807,8 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
         "small-1": ("small", "small-1"),
         "large-1": ("large", "large-1"),
     }
+    large = state.run("large-1").uid
+    assert large is not None
     experiment = read_experiment(file)
     local = tmp_path / "evaluator"
     (first,) = advance(experiment, source=bucket, directory=local).tournaments
@@ -826,7 +828,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
             if p.gap is None
             else (p.gap.missing, p.gap.seat.job, p.gap.value)
             for p in page.points
-            if p.selection == chosen and p.run == "large-1"
+            if p.selection == chosen and p.run == large
         }
 
     against = drawn("large vs small")
@@ -849,8 +851,8 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     assert against[400] == ("never", "small", 400)
     with statsdb("capacity", bucket) as db:
         lines = {(s.seating, s.run): s for s in scores(db, "ladder", table="plays", value="won")}
-    assert [p.ordinal for p in lines[("large vs small", "large-1")].points] == [1, 2, 3]
-    half_points = lines[("half-training", "large-1")].points
+    assert [p.ordinal for p in lines[("large vs small", large)].points] == [1, 2, 3]
+    half_points = lines[("half-training", large)].points
     assert [p.ordinal for p in half_points] == [2, 4]
     # 200 also sits in 400's match, as its earlier partner; its point counts only the
     # match held for it: one condition, its seat's two games.
@@ -859,7 +861,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     (at_200,) = [
         p for p in page.points
         if p.selection == page.selections.index(Matches(seating="half-training"))
-        and p.run == "large-1" and p.at["updates"] == 200
+        and p.run == large and p.at["updates"] == 200
     ]  # fmt: skip
     (opponent,) = at_200.opponents
     assert authored(page.players[opponent].at) == {"updates": 100}

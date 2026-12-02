@@ -35,7 +35,8 @@ const COMMIT = PAGE.commits.some(k => k.commit === asked) ? asked : "";
 const inView = c => (c.commit ?? "") === COMMIT;
 const D = {...PAGE, cells: PAGE.cells.filter(inView), points: PAGE.points.filter(p => p.value == null || inView(p))};
 const M = model(D);
-const {T, R, JOBS, marks, markOf, jobPoints, cellOf, isAnchorCell, unplacedPlayers, jobOfRun, playerName, selName, choices, evaluated} = M;
+const {T, R, JOBS, marks, markOf, jobPoints, cellOf, isAnchorCell, unplacedPlayers, jobOfRun, playerName, runName, selName, choices, evaluated} = M;
+const runKey = r => r.key ?? r.name;
 const TRAINED = T.runs.length > 0;
 
 // The view lives in the URL, so a reload or a rewritten page shows the same thing. The x axis
@@ -211,7 +212,7 @@ function renderReport(hidden, vis) {
   const BAND = vis.some(j => j.line == null) ? "mean over seeds · band: seed range, or one seed's 95% interval over matches" : "band: 95% interval over matches";
   const latestKey = pts => { const ok = evaluated(pts); return ok.length ? ok[ok.length - 1].key : null; };
   const keyName = k => `${M.alignClock || "checkpoint"} ${num(k)}`;
-  const finalKey = j => j.line == null && j.runs.every(r => T.runs.find(x => x.name === r)?.state === "finished") ? (marks.get(j.members[0]?.key) || []).at(-1)?.align ?? null : null;
+  const finalKey = j => j.line == null && j.runs.every(r => T.runs.find(x => runKey(x) === r)?.state === "finished") ? (marks.get(j.members[0]?.key) || []).at(-1)?.align ?? null : null;
   const unselected = panel => { const m = panel.matches || {}; return node("div", "na", `No eval run holds the matches this panel names (${[m.tournament && "tournament " + m.tournament, m.seating && "seating " + m.seating, m.tag && "tag " + m.tag].filter(Boolean).join(", ")}).`); };
   if (!D.selections.length) card(body, "No evaluations", "", "full").appendChild(node("div", "na", `${D.file} defines no eval_jobs(state) yet. Define one and run etude eval on the file; its matches appear here.`));
   else for (const [k, panel] of R.evals.entries()) {
@@ -403,7 +404,7 @@ function renderMetrics(vis) {
     const points = trace.x.map((x, i) => ({
       x, y: trace.mean[i], missing: trace.mean[i] == null,
       lo: band ? band.low[i] : null, hi: band ? band.high[i] : null,
-      intervalLabel: "seed range", meta: band ? `${band.seeds[i]} seeds` : "",
+      intervalLabel: "run range", meta: band ? `${band.runs[i]} runs` : "",
     }));
     return {job, trace, points};
   }
@@ -497,10 +498,10 @@ function renderMetrics(vis) {
         later(() => line(h, series(vis, j => jobPoints(j, clock, mk => ({y: mk.elapsed / 3600}))), {...opts, height: 170, yFormat: v => v.toFixed(v < 10 ? 2 : 1) + " h"}));
       } else if (panel.kind === "attempts") {
         const c = card(host, panel.title, "each attempt from its start to its last row · hours since the run first started");
-        const runs = T.runs.filter(r => vis.some(j => j.runs.includes(r.name)));
+        const runs = T.runs.filter(r => vis.some(j => j.runs.includes(runKey(r))));
         const span = Math.max(1e-9, ...runs.flatMap(r => r.writers.map(a => a.last_row ?? a.started)));
         for (const r of runs) {
-          const j = jobOfRun(r.name), row = node("div", "att"), lane = node("div", "lane");
+          const j = jobOfRun(runKey(r)), row = node("div", "att"), lane = node("div", "lane");
           row.append(node("span", null, `${r.name}${r.writers.length > 1 ? ` · ${r.writers.length} writers` : ""}`), lane);
           for (const a of r.writers) {
             const b = node("b"); b.style.left = (a.started / span * 100) + "%"; b.style.width = (((a.last_row ?? a.started) - a.started) / span * 100) + "%"; b.style.background = color(j);
@@ -549,7 +550,7 @@ function flame(c, panel, vis) {
     children: [...new Set(trees.flatMap(t => t.children.map(ch => ch.name)))].map(name => meanTree(trees.map(t => t.children.find(ch => ch.name === name) || {name, seconds: 0, status: "recorded", children: []})))});
   const items = vis.map(j => {
     const trees = j.runs.map(run => T.timers.find(t => t.run === run && t.prefix === panel.prefix)).filter(Boolean);
-    const steps = j.runs.map(run => T.runs.find(r => r.name === run)?.at[per]).filter(v => v > 0);
+    const steps = j.runs.map(run => T.runs.find(r => runKey(r) === run)?.at[per]).filter(v => v > 0);
     const every = n => j.runs.length > 0 && n === j.runs.length;
     return {j, tree: every(trees.length) ? meanTree(trees.map(t => t.tree)) : null, steps: every(steps.length) ? mean(steps) : null};
   });
@@ -590,13 +591,13 @@ function tables() {
   const t = document.getElementById("runs"); t.replaceChildren();
   document.getElementById("runs-box").hidden = !TRAINED;
   const head = node("tr"); for (const h of ["Run", "Job", "Seed", "State", "Rows", "Writers", "Incomplete", "Dropped"]) head.appendChild(node("th", null, h)); t.appendChild(head);
-  for (const r of T.runs) { const row = node("tr"); for (const [v, n] of [[r.name], [jobOfRun(r.name)?.label], [r.seed ?? "–", 1], [r.state], [r.rows.toLocaleString(), 1], [r.writers.length, 1], [r.incomplete, 1], [r.dropped ?? "–", 1]]) row.appendChild(node("td", n ? "n" : "", String(v))); t.appendChild(row); }
+  for (const r of T.runs) { const row = node("tr"); for (const [v, n] of [[r.name], [jobOfRun(runKey(r))?.label], [r.seed ?? "–", 1], [r.state], [r.rows.toLocaleString(), 1], [r.writers.length, 1], [r.incomplete, 1], [r.dropped ?? "–", 1]]) row.appendChild(node("td", n ? "n" : "", String(v))); t.appendChild(row); }
   const q = document.getElementById("coverage"); q.replaceChildren();
   document.getElementById("coverage-box").hidden = !D.coverage.length;
   const h2 = node("tr"); for (const h of ["Training run", "Checkpoint", "Where it stood", "Tournament", "Played", "Failed", "Not yet played"]) h2.appendChild(node("th", null, h)); q.appendChild(h2);
   for (const c of D.coverage) {
     const m = markOf(c.run, c.ordinal), row = node("tr");
-    for (const [v, n] of [[c.run], [c.ordinal, 1], [m ? Object.entries(m.at).map(([k, v]) => `${k} ${num(v)}`).join(", ") : "–"], [c.tournament || "outside a tournament"], [c.played, 1], [c.failed, 1], [c.unplayed, 1]]) row.appendChild(node("td", n ? "n" : "", String(v)));
+    for (const [v, n] of [[runName(c.run)], [c.ordinal, 1], [m ? Object.entries(m.at).map(([k, v]) => `${k} ${num(v)}`).join(", ") : "–"], [c.tournament || "outside a tournament"], [c.played, 1], [c.failed, 1], [c.unplayed, 1]]) row.appendChild(node("td", n ? "n" : "", String(v)));
     q.appendChild(row);
   }
   const f = document.getElementById("failures"); f.replaceChildren();

@@ -135,6 +135,7 @@ class Continuation(Record):
     """
 
     parent: SourceKey
+    parent_uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     clock: Name
     value: float
 

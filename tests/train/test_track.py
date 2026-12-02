@@ -234,10 +234,10 @@ def test_files_alone_read_back_and_report_with_a_seed_sample(tmp_path: Path) -> 
 
     page = training([read(tmp_path, "pilot", f"seed-{seed}") for seed in range(3)])
     (band,) = page.bands["progress/updates"]["rl/entropy"]
-    assert band.owner == "arm" and band.seeds is not None
-    assert band.seeds[0] == 3 and band.seeds[-1] == 2
+    assert band.owner == "arm" and band.runs is not None
+    assert band.runs[0] == 3 and band.runs[-1] == 2
     (job,) = page.jobs
-    assert job.label == "arm · 3 seeds"
+    assert job.label == "arm · 3 runs"
     pilot = str(experiment_file(tmp_path / "experiments", "pilot"))
     assert main(["report", pilot, "--source", str(tmp_path)]) == 0
     target = tmp_path / "reports/pilot.html"
@@ -485,8 +485,13 @@ def test_a_job_relaunched_at_another_commit_pools_with_its_seeds(
         )
         run.log(manabot_row(1))
         run.finish()
-    (job,) = training([read(tmp_path, "pilot", f"seed-{seed}") for seed in range(2)]).jobs
-    assert (job.name, job.label, job.runs) == ("ppo", "ppo · 2 seeds", ("seed-0", "seed-1"))
+    runs = [read(tmp_path, "pilot", f"seed-{seed}") for seed in range(2)]
+    (job,) = training(runs).jobs
+    assert (job.name, job.label, job.runs) == (
+        "ppo",
+        "ppo · 2 runs",
+        tuple(run.key for run in runs),
+    )
 
 
 def test_a_job_relaunched_with_another_config_is_its_own_job(
@@ -506,9 +511,10 @@ def test_a_job_relaunched_with_another_config_is_its_own_job(
         )
         run.log(manabot_row(1))
         run.finish()
-    jobs = training([read(tmp_path, "pilot", f"seed-{seed}") for seed in range(3)]).jobs
+    runs = [read(tmp_path, "pilot", f"seed-{seed}") for seed in range(3)]
+    jobs = training(runs).jobs
     digests = [sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()[:6] for c in configs]
     assert [(job.name, job.launch, job.runs) for job in jobs] == [
-        (f"ppo {digests[0]}", "ppo", ("seed-0", "seed-1")),
-        (f"ppo {digests[2]}", "ppo", ("seed-2",)),
+        (f"ppo {digests[0]}", "ppo", (runs[0].key, runs[1].key)),
+        (f"ppo {digests[2]}", "ppo", (runs[2].key,)),
     ]

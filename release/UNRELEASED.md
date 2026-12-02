@@ -588,7 +588,11 @@ and print `server:` links.
 
 - **Shared run addresses.** Each independent run has its own `/runs/UID`
   link, even when several runs use the same experiment, job and seed. A run
-  keeps its link across resumes and storage moves.
+  keeps its link across resumes and storage moves. A continued run links to
+  the parent that supplied its checkpoint. Reports count independent learner
+  lines as runs. To select one repetition in Python, use `state.run(uid)`
+  or `read(source, experiment, run, uid=uid)`.
+  `etude.train.read.lines(data)` maps each run key to its learner-line key.
 - **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
@@ -610,9 +614,14 @@ and print `server:` links.
   keys, byte lengths and SHA256 digests.
   Each sealed block commits only after the server confirms its objects are
   readable in storage; reports fetch each table by exact key with SHA256
-  verification and local caching (zero bucket `LIST` calls). Supply read-only
-  S3/R2 credentials on the server host to serve bucket-backed evaluation
+  verification and local caching (zero bucket `LIST` calls). A block can
+  arrive after its attempt has been superseded. A current attempt can move a
+  block's locator by re-sending it from a verified copy in its new bucket.
+  Supply read-only S3/R2 credentials on the server host to serve bucket-backed evaluation
   reports.
+- **Evaluation SQL.** The `run` columns join by UID, or by the full address
+  for historical records. Use `runs.name` for display. The local `statsdb`
+  cache rebuilds from storage the first time it opens.
 - **Bucket delivery and liveness.** The greatest accepted allocation number
   owns live status and mutable files. Older attempts can still send sealed
   evidence after a retry begins. A bucket courier publishes live curves, run

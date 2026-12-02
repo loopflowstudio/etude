@@ -108,7 +108,7 @@ from etude.report import (
     Score,
     Series,
 )
-from etude.run import DeclarationCache, RunListing, as_storage, under
+from etude.run import DeclarationCache, LocatedRun, RunListing, as_storage, under
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -736,7 +736,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 12
+_PAGE_CACHE_VERSION = 13
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -823,10 +823,10 @@ def _included_training(
                 d.file.experiment != inc.experiment
                 or d.file.kind == "evaluation"
                 or (inc.jobs and d.file.job_name not in inc.jobs)
-                or d.name in seen
+                or d.key in seen
             ):
                 continue
-            seen.add(d.name)
+            seen.add(d.key)
             extra.append(
                 read_located(
                     source.storage,
@@ -839,16 +839,13 @@ def _included_training(
     return extra
 
 
-def _start_offsets(
-    source: RunListing, trained: Sequence[RunData], experiment: str
-) -> dict[str, dict[str, float]]:
+def _start_offsets(source: RunListing, trained: Sequence[RunData]) -> dict[str, dict[str, float]]:
     """Resolve each warm-started run's clock offsets from its `start` checkpoint."""
-    checkpoints: dict[tuple[str, str, str], dict[str, float]] = {}
-    for run in trained:
-        exp = run.file.experiment if run.file is not None else experiment
-        for cp in run.checkpoints:
-            if cp.file is not None:
-                checkpoints[(exp, run.name, cp.file)] = dict(cp.at)
+    by_key = {run.key: run for run in trained}
+    parents: dict[tuple[str, str], list[LocatedRun]] = defaultdict(list)
+    for located in source.declarations:
+        if located.file.kind != "evaluation":
+            parents[located.file.experiment, located.name].append(located)
     offsets: dict[str, dict[str, float]] = {}
     for run in trained:
         if run.file is None or not run.file.start:
@@ -857,30 +854,23 @@ def _start_offsets(
         if len(parts) != 3:
             continue
         parent_exp, parent_run, cp_file = parts
-        parent_at = checkpoints.get((parent_exp, parent_run, cp_file))
-        if parent_at is None:
-            for d in source.declarations:
-                if (
-                    d.file.experiment == parent_exp
-                    and d.name == parent_run
-                    and d.file.kind != "evaluation"
-                ):
-                    loaded = read_located(
-                        source.storage,
-                        d,
-                        source.keys,
-                        metrics=frozenset(),
-                    )
-                    for cp in loaded.checkpoints:
-                        if cp.file is not None:
-                            checkpoints[(parent_exp, loaded.name, cp.file)] = dict(cp.at)
-            parent_at = checkpoints.get((parent_exp, parent_run, cp_file))
-        if not parent_at:
+        candidates = parents.get((parent_exp, parent_run), [])
+        if len(candidates) != 1:
+            continue
+        (parent,) = candidates
+        if parent.key not in by_key:
+            by_key[parent.key] = read_located(
+                source.storage, parent, source.keys, metrics=frozenset()
+            )
+        checkpoint = next(
+            (cp for cp in reversed(by_key[parent.key].checkpoints) if cp.file == cp_file), None
+        )
+        if checkpoint is None:
             continue
         clocks = {c.name for c in run.clocks} | {"running_hours"}
-        shift = {clock: float(value) for clock, value in parent_at.items() if clock in clocks}
+        shift = {clock: float(value) for clock, value in checkpoint.at.items() if clock in clocks}
         if shift:
-            offsets[run.name] = shift
+            offsets[run.key] = shift
     return offsets
 
 
@@ -947,9 +937,9 @@ def _build_page(
         source, report.include, metrics=metrics_filter, prefixes=flames
     )
     if included_trained:
-        existing_names = {run.name for run in trained}
-        trained = [*trained, *(run for run in included_trained if run.name not in existing_names)]
-    offsets = _start_offsets(source, trained, experiment) if report.displace_starts else {}
+        existing_keys = {run.key for run in trained}
+        trained = [*trained, *(run for run in included_trained if run.key not in existing_keys)]
+    offsets = _start_offsets(source, trained) if report.displace_starts else {}
     state = None
     wanted: list[Tournament] = []
     has_included_evals = any(inc.tournaments for inc in report.include)
@@ -961,7 +951,7 @@ def _build_page(
         # Load the evaluation query code only for reports with evaluations.
         from etude.experiment import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment, retained=retained)
+        state = state_of(data, experiment, retained=retained, scoped=source.scoped)
         wanted = loaded.tournaments(state)
     local_versions = runs.local_versions(experiment) if state is not None else None
     lines = find_line_experiments(wanted)
@@ -1008,6 +998,7 @@ def _build_page(
         trained,
         evals,
         offsets=offsets,
+        scoped=source.scoped,
     )
     if not report.other_metrics and any(run.rows for run in trained) and page.headline() is None:
         # Named reports discard ungrouped columns. Inspect the same listing on a
@@ -1192,7 +1183,7 @@ def _headline(report: Report, data: Training, clock: str) -> Headline | None:
             )
             for key in keys:
                 curves[key] = Trace(
-                    owner=data.runs[0].name,
+                    owner=data.runs[0].key,
                     x=[m.at.get(clock) for m in marks],
                     mean=[
                         m.pace.get(key) if isinstance(panel, Pace) else m.elapsed / 3600
@@ -1286,8 +1277,9 @@ def _assemble(
     evals: _Evals,
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
+    scoped: bool = True,
 ) -> Page:
-    measured = training(trained, prefixes=_flames(report), offsets=offsets)
+    measured = training(trained, prefixes=_flames(report), offsets=offsets, scoped=scoped)
     if "ml" not in report.model_fields_set:
         # Defaults offer the RL metrics that exist; explicit panels still
         # diagnose missing keys, including a misspelt metric name.
@@ -1471,7 +1463,10 @@ def _read_evals(
     try:
         saved = _saved_checkpoints(db, offsets=offsets)
         players, placement, unplaced_checkpoints = _players(
-            db, saved, {run.name: run.line for run in state.runs}, offsets=offsets
+            db,
+            saved,
+            {(run.stored.key if run.stored else run.name): run.line for run in state.runs},
+            offsets=offsets,
         )
         outside = _load(db, held, players)
         commits = _commits(db)
@@ -1719,7 +1714,7 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
 
 def _players(
     db: duckdb.DuckDBPyConnection,
-    saved: dict[str, _Saved],
+    saved: dict[tuple[str, str], _Saved],
     lines: dict[str, str],
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
@@ -1733,15 +1728,15 @@ def _players(
     drawn, so a later evaluation corrects a wrong one.
     """
     found = db.sql(
-        "select player, names, kind, config, checkpoint, seated_at, lines"
+        "select player, names, kind, config, checkpoint, artifact, seated_at, lines"
         " from players order by player"
     ).fetchall()
     players: list[Placement] = []
     notes: list[str] = []
     unplaced_checkpoints: list[int] = []
-    for key, names, kind, config, checkpoint, given, named in found:
+    for key, names, kind, config, checkpoint, artifact, given, named in found:
         name = "/".join(json.loads(names))
-        bound = saved.get(checkpoint)
+        bound = saved.get((checkpoint, artifact))
         offset = offsets.get(bound.run) if bound is not None else None
         recorded = {} if bound is None else bound.at
         seated_at: list[dict[str, float]] = json.loads(given)
@@ -1826,19 +1821,18 @@ def _saved_checkpoints(
     db: duckdb.DuckDBPyConnection,
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
-) -> dict[str, _Saved]:
-    """Each checkpoint key, encoded, to the training run's checkpoint that saved it.
+) -> dict[tuple[str, str], _Saved]:
+    """Resolve a checkpoint key and digest to its unambiguous producer.
 
     A run that saved two ordinals under one file name holds one key; it is
     bound to the later.
     """
     found = db.sql(
-        'select checkpoint, run, max(ordinal), arg_max("at", ordinal) from training_checkpoints'
-        " group by checkpoint, run"
+        'select checkpoint, artifact, run, ordinal, "at" from kept.checkpoint_producers'
     ).fetchall()
     return {
-        key: _Saved(run, ordinal, _shift_at(json.loads(at), offsets.get(run)))
-        for key, run, ordinal, at in found
+        (key, artifact): _Saved(run, ordinal, _shift_at(json.loads(at), offsets.get(run)))
+        for key, artifact, run, ordinal, at in found
     }
 
 
@@ -1860,7 +1854,7 @@ class _SeatedCheckpoints:
 def _seated_checkpoints(
     held: Sequence[_HeldTournament],
     selections: Sequence[Selection],
-    saved: dict[str, _Saved],
+    saved: dict[tuple[str, str], _Saved],
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> dict[int, _SeatedCheckpoints]:
@@ -1928,7 +1922,8 @@ def _seated_checkpoints(
             chosen.setdefault(key.checkpoint, []).append(key)
         selected = seated[number] = _SeatedCheckpoints(checkpoints={}, scheduled={})
         for checkpoint, here in chosen.items():
-            ref, place = refs[checkpoint], saved.get(checkpoint)
+            ref = refs[checkpoint]
+            place = saved.get((checkpoint, ref.artifact.sha256 or ""))
             offset = offsets.get(place.run) if place is not None else None
             at = _shift_at(ref.at, offset) if ref.at else ({} if place is None else place.at)
             selected.checkpoints[checkpoint] = Point(
@@ -2636,7 +2631,7 @@ def _outside_played(
 
 
 def _coverage(
-    saved: dict[str, _Saved],
+    saved: dict[tuple[str, str], _Saved],
     held: Sequence[_HeldTournament],
     outside: Counter[_CheckpointIn],
 ) -> tuple[Coverage, ...]:
@@ -2655,7 +2650,12 @@ def _coverage(
             (unplayed, each.played.new),
         ):
             for match in matches:
-                keys = {str(c.key) for player in match.players for c in player_checkpoints(player)}
+                keys = {
+                    (str(c.key), c.artifact.sha256)
+                    for player in match.players
+                    for c in player_checkpoints(player)
+                    if c.artifact.sha256 is not None
+                }
                 for key in keys & saved.keys():
                     counts[_CheckpointIn(saved[key].run, saved[key].ordinal, each.name)] += 1
     return tuple(

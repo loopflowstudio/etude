@@ -73,6 +73,11 @@ def evidence_member(key: str, *, object_key: bool = False) -> tuple[str, str]:
     raise ValueError("invalid server evidence key")
 
 
+def evaluation_prerequisite(member: str, name: str) -> bool:
+    """Portable records a superseded evaluation attempt can still supply."""
+    return name in ("environment.json", "tournament.json") or bool(member and name == "run.json")
+
+
 def loopback(origin: str) -> bool:
     return urlsplit(origin).hostname in ("localhost", "127.0.0.1", "::1")
 
@@ -252,6 +257,7 @@ class BlockObservation(Record):
     modified_at: AwareDatetime
     body: str = Field(max_length=MAX_FILE_BYTES)
     objects: tuple[ObjectObservation, ...]
+    requires_tournament: bool = False
 
 
 class AttemptObservation(Record):

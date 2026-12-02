@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -41,6 +41,7 @@ from etude.observations import (
     BlockObservation,
     ObjectObservation,
     ServerGrant,
+    evaluation_prerequisite,
     evidence_member,
     member_folder,
 )
@@ -56,7 +57,7 @@ from etude.page import (
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
-from etude.run import LocatedRun, RunListing
+from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.projection import (
     AttemptProgress,
     RunDetail,
@@ -81,6 +82,7 @@ from etude.storage import (
     probe_artifact,
     read_artifact,
     storage_from_uri,
+    verify_artifact,
 )
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import decode
@@ -250,39 +252,39 @@ def _report_listing(
     db: Connection, experiment: str, files: dict[str, dict[str, _Evidence]]
 ) -> RunListing:
     entries: dict[str, _Evidence] = {}
-    declarations: list[tuple[str, str, str]] = []
+    declarations: DeclarationCache = {}
+    folders: dict[str, list[str]] = defaultdict(list)
     for uid, evidence in sorted(files.items()):
         if (declaration := evidence.get("run.json")) is None:
             continue
         assert isinstance(declaration.value, bytes)
         record = RunRecord.model_validate_json(declaration.value)
         root = uid + "/"
-        declarations.append((record.name, uid, root))
+        folders[uid].append(root)
+        declarations[root + "run.json"] = (
+            declaration.version,
+            record.model_copy(update={"uid": uid}),
+        )
         members = {member for member in record.members or () if member + "/run.json" in evidence}
         for member in sorted(members):
-            member_body = evidence[member + "/run.json"].value
+            declaration = evidence[member + "/run.json"]
+            member_body = declaration.value
             assert isinstance(member_body, bytes)
             nested = RunRecord.model_validate_json(member_body)
             folder = root + member + "/"
             # Keep independent members apart, including historical member declarations without UIDs.
             identity = nested.uid or sha256(folder.encode()).hexdigest()[:32]
-            declarations.append((nested.name, identity, folder))
+            folders[identity].append(folder)
+            declarations[folder + "run.json"] = (
+                declaration.version,
+                nested.model_copy(update={"uid": identity}),
+            )
         for key, entry in evidence.items():
             member, _ = evidence_member(key, object_key=isinstance(entry.value, _RunObject))
             if not member or member in members:
                 entries[root + key] = entry
-    identities = Counter(name for name, _ in {(name, uid) for name, uid, _ in declarations})
-    ambiguous = sorted(name for name, count in identities.items() if count > 1)
-    folders: dict[str, list[str]] = defaultdict(list)
-    for name, uid, folder in declarations:
-        folders[f"{name}~{uid}" if identities[name] > 1 else name].append(folder)
-    # Eval caches use these names to join evidence. Change their scope when a
-    # previously unique name splits, while reusing it as more births arrive.
-    scope = f"reports/{experiment}"
-    if ambiguous:
-        scope += "/" + sha256("\0".join(ambiguous).encode()).hexdigest()[:20]
-    storage = EvidenceSnapshot(db, scope, entries)
-    return RunListing(storage, storage.versions(""), folders=dict(folders))
+    storage = EvidenceSnapshot(db, f"reports/{experiment}", entries)
+    return RunListing(storage, storage.versions(""), folders=dict(folders), known=declarations)
 
 
 @dataclass(frozen=True)
@@ -383,7 +385,9 @@ def _check_member(db: Connection, uid: str, member: str, record: RunRecord | Non
            WHERE run_uid=%s AND key='run.json'""",
         (uid,),
     ).fetchone()
-    if not root or member not in (root[0].get("members") or ()):
+    if not root:
+        raise EtudeError("server_block_prerequisites_pending", 409)
+    if member not in (root[0].get("members") or ()):
         raise EtudeError("undeclared_server_member", 409)
     if record and record.experiment != root[0]["experiment"]:
         raise EtudeError("server_member_experiment_mismatch", 422)
@@ -453,6 +457,70 @@ class _RunFile:
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
         return cls(member, record, block, objects)
+
+
+@dataclass(frozen=True)
+class _EvalSeal:
+    objects: tuple[ObjectObservation, ...]
+    requires_tournament: bool
+    verified_copy: bool
+
+
+@dataclass(frozen=True)
+class _SealedObjects:
+    attempt_number: int | None
+    objects: dict[str, _RunObject]
+
+
+def _sealed_objects(
+    db: Connection, uid: str, objects: tuple[ObjectObservation, ...]
+) -> _SealedObjects:
+    rows = db.execute(
+        """SELECT latest_attempt_number,key,run_objects.storage_root,sha256,size_bytes
+           FROM run_objects JOIN runs ON runs.uid=run_objects.run_uid
+           WHERE run_uid=%s AND key=ANY(%s)""",
+        (uid, [item.key for item in objects]),
+    ).fetchall()
+    return _SealedObjects(
+        rows[0][0] if rows else None,
+        {
+            key: _RunObject(root, key, Content(sha256=digest, size_bytes=size))
+            for _, key, root, digest, size in rows
+        },
+    )
+
+
+def _check_sealed_content(
+    retained: dict[str, _RunObject], objects: tuple[ObjectObservation, ...]
+) -> None:
+    if len(retained) != len(objects) or any(
+        retained[item.key].content.sha256 != item.sha256
+        or retained[item.key].content.size_bytes != item.size_bytes
+        for item in objects
+    ):
+        raise EtudeError("server_evidence_conflict", 409)
+
+
+def _replay_seal(db: Connection, grant: ServerGrant, seal: _EvalSeal, *, current: bool) -> bool:
+    """Check a replay's content and adopt its verified locator under the run lock."""
+    uid = grant.run_uid
+    retained = _sealed_objects(db, uid, seal.objects).objects
+    _check_sealed_content(retained, seal.objects)
+    if not current or all(item.root == grant.storage_root for item in retained.values()):
+        return False
+    if not seal.verified_copy:
+        # Another receipt committed this seal after the preflight storage read.
+        raise EtudeError("server_block_receipt_changed", 409)
+    db.execute(
+        """UPDATE run_objects SET storage_root=%s,attempt_number=%s
+           WHERE run_uid=%s AND key=ANY(%s)""",
+        (grant.storage_root, grant.attempt_number, uid, list(retained)),
+    )
+    db.execute(
+        "UPDATE runs SET accepted_rev=accepted_rev+1,block_error=NULL WHERE uid=%s",
+        (uid,),
+    )
+    return True
 
 
 class ServerStore:
@@ -601,12 +669,25 @@ class ServerStore:
         root = grant.storage_root
         if objects and root is None:
             raise EtudeError("server_objects_need_storage", 422)
-        for o in observation.objects:
+        prior = _SealedObjects(None, {})
+        if objects:
+            with self.pool.connection() as db:
+                prior = _sealed_objects(db, grant.run_uid, observation.objects)
+        retained = prior.objects
+        if retained:
+            _check_sealed_content(retained, observation.objects)
+        stale = prior.attempt_number is not None and prior.attempt_number > grant.attempt_number
+        copied = not stale and any(item.root != root for item in retained.values())
+        for o in () if stale else observation.objects:
             assert root is not None
             try:
                 storage, object_key = _RunObject(root, o.key, o).location()
-                if not probe_artifact(storage, object_key):
+                if copied:
+                    verify_artifact(storage, object_key, retained[o.key].content)
+                elif not probe_artifact(storage, object_key):
                     raise FileNotFoundError(o.key)
+            except ContentMismatch:
+                raise EtudeError("server_evidence_conflict", 409) from None
             except Exception as error:
                 reason = (
                     None
@@ -632,7 +713,13 @@ class ServerStore:
                 )
                 raise EtudeError("server_block_storage_unavailable", 503) from None
         self._accept(
-            grant, file, key, observation.sha256, observation.modified_at, body, observation.objects
+            grant,
+            file,
+            key,
+            observation.sha256,
+            observation.modified_at,
+            body,
+            seal=_EvalSeal(observation.objects, observation.requires_tournament, copied),
         )
 
     def _accept(
@@ -643,25 +730,60 @@ class ServerStore:
         digest: str,
         modified: datetime,
         body: bytes,
-        objects: tuple[ObjectObservation, ...] = (),
+        *,
+        seal: _EvalSeal | None = None,
     ) -> None:
         """Retain one validated file, and a block's objects with its index, under the run lock."""
         block = file.block
         uid, number = grant.run_uid, grant.attempt_number
+        objects = seal.objects if seal else ()
         with self.pool.connection() as db:
             run = _lock_run(db, grant)
-            if not immutable(key) and not run.current:
+            name = key.removeprefix(file.member + "/") if file.member else key
+            prerequisite = evaluation_prerequisite(file.member, name)
+            fill = not run.current and prerequisite
+            if not immutable(key) and not (run.current or fill):
                 raise EtudeError("superseded_attempt", 409)
             _check_member(db, uid, file.member, file.record)
-            old = db.execute(
-                "SELECT sha256,attempt_number FROM run_files WHERE run_uid=%s AND key=%s",
-                (uid, key),
-            ).fetchone()
+            folder = file.member + "/" if file.member else ""
+            required: list[str] = []
+            if seal is not None:
+                required = ["run.json", folder + "environment.json"]
+                if file.member:
+                    required.append(folder + "run.json")
+                if seal.requires_tournament:
+                    required.append(folder + "tournament.json")
+            elif fill and file.record is None:
+                required = [folder + "run.json"]
+            if required:
+                rows = {
+                    stored_key: (digest, attempt)
+                    for stored_key, digest, attempt in db.execute(
+                        """SELECT key,sha256,attempt_number FROM run_files
+                           WHERE run_uid=%s AND key=ANY(%s)""",
+                        (uid, [key, *required]),
+                    )
+                }
+                if not rows.keys() >= set(required):
+                    raise EtudeError("server_block_prerequisites_pending", 409)
+                if not file.member and run.kind != "evaluation":
+                    raise EtudeError("server_block_requires_evaluation", 422)
+                old = rows.get(key)
+            else:
+                old = db.execute(
+                    "SELECT sha256,attempt_number FROM run_files WHERE run_uid=%s AND key=%s",
+                    (uid, key),
+                ).fetchone()
             recovered = run.current and bool(objects)
             if old:
+                if fill:
+                    return
                 if old[0] == digest and (
                     key.rsplit("/", 1)[-1] != "outcome.json" or old[1] == number
                 ):
+                    if seal is not None and objects:
+                        if _replay_seal(db, grant, seal, current=run.current):
+                            return
                     if recovered:
                         db.execute(
                             "UPDATE runs SET block_error=NULL WHERE uid=%s AND block_error IS NOT NULL",
@@ -873,7 +995,9 @@ class ServerStore:
         file_state = None
         try:
             record = RunRecord.model_validate_json(storage.get("run.json"))
-            run = LocatedRun(name=record.name, file=record, folders=("",))
+            run = LocatedRun(
+                name=record.name, file=record.model_copy(update={"uid": uid}), folders=("",)
+            )
             data = read_located(storage, run, storage.keys(""), whole_blocks=True)
             file_state = (
                 RunOutcome.model_validate_json(storage.get("outcome.json")).state
@@ -894,7 +1018,6 @@ class ServerStore:
             headline = charts.headline if charts else None
             reached = {} if evaluation else data.reached
             pace = None if evaluation else mean_pace(data, reached)
-            source_key = None if evaluation else Jsonb(record.source_key.model_dump(mode="json"))
             error = None
         except (Exception, SystemExit) as exc:
             charts, error = None, explain(exc)
@@ -911,7 +1034,7 @@ class ServerStore:
             published = db.execute(
                 """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,outcome_attempt=%s,file_state=%s,
                        reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s,
-                       source_key=%s,continuation=%s,pace=%s
+                       continuation=%s,pace=%s
                    WHERE uid=%s AND projection_rev=%s""",
                 (
                     outcome_attempt,
@@ -922,7 +1045,6 @@ class ServerStore:
                     headline.order if headline else None,
                     definition,
                     clock,
-                    source_key,
                     Jsonb(record.continues.model_dump(mode="json")) if record.continues else None,
                     Jsonb(pace.model_dump(mode="json")) if pace else None,
                     uid,
@@ -1141,17 +1263,12 @@ class Snapshot:
             if overview
             else "NULL AS latest,NULL AS pace,NULL AS continuation"
         )
-        # Two matches make the recorded source ambiguous. A visible parent can
-        # arrive after its child, so resolve against this snapshot even on polls.
+        # A parent can publish after its child, so resolve the recorded UID on polls too.
         parent = (
-            """(SELECT CASE WHEN count(*)=1 AND min(uid)<>runs.uid
-                               THEN jsonb_build_object('uid',min(uid),'address',min(address)) END FROM (
-                       SELECT uid,address FROM runs AS source
-                       WHERE source.experiment=runs.experiment
-                         AND source.source_key IS NOT NULL
-                         AND source.source_key=runs.continuation->'parent'
-                       LIMIT 2
-                   ) AS sources)"""
+            """(SELECT jsonb_build_object('uid',source.uid,'address',source.address)
+                FROM runs AS source WHERE source.uid=runs.continuation->>'parent_uid'
+                  AND source.experiment=runs.experiment AND source.uid<>runs.uid
+                  AND source.job IS NOT NULL AND source.kind IS DISTINCT FROM 'evaluation')"""
             if tab == "overview"
             else "NULL"
         )

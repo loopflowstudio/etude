@@ -211,7 +211,7 @@ def advance(
                 )
             elif prior is not None:
                 lines[request.id] = format_known_run(request, prior), prior.address
-                uids[prior.address] = prior._uid
+                uids[prior.address] = prior.uid
                 if prior.state in {"failed", "stopped"} or (
                     prior.state == "running" and prior.standing is None
                 ):

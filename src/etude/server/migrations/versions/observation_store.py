@@ -41,7 +41,6 @@ def upgrade() -> None:
             attempt_progress jsonb,
             -- Sealed {clock: value}; NULL for evaluations and before the first block.
             reached jsonb,
-            source_key jsonb,
             continuation jsonb,
             pace jsonb,
             headline text,
@@ -58,10 +57,6 @@ def upgrade() -> None:
     op.execute("CREATE INDEX experiment_runs ON runs(experiment,address,first_push_at,uid)")
     op.execute("CREATE INDEX run_addresses ON runs(address)")
     op.execute("CREATE INDEX experiment_panels ON runs(experiment,panel_definition)")
-    op.execute("""
-        CREATE INDEX run_sources ON runs(experiment,source_key)
-        INCLUDE(uid,address) WHERE source_key IS NOT NULL
-    """)
     op.execute("""
         CREATE INDEX open_experiments ON runs(last_push_at,experiment)
         WHERE state IN ('running','setting_up','delivering')

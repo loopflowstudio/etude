@@ -102,7 +102,7 @@ test("single-series headers show the logged endpoint and grouped seeds keep thei
     jobs: [{name: "a", label: "Solo", runs: ["a"]}, {name: "b", label: "Pair", runs: ["b1", "b2"]}],
     runs: ["a", "b1", "b2"].map(name => ({name})), checkpoints: [], clocks: [{name: "updates"}],
     metrics: ["value"], series: {updates: {value: [{owner: "a", x: [598], mean: [299], last: 300}]}},
-    bands: {updates: {value: [{owner: "b", x: [598], mean: [150], low: [140], high: [160], seeds: [2]}]}},
+    bands: {updates: {value: [{owner: "b", x: [598], mean: [150], low: [140], high: [160], runs: [2]}]}},
   });
   for (const scale of ["linear", "log"]) {
     data.report = {clock: "updates", ml: [{kind: "series", title: "Value", keys: ["value"], scale}]};
@@ -330,28 +330,28 @@ test("the index headline uses the primary curve and its first named anchor", () 
   assert.equal(context.headline(data, context.model(data))[0].latest, null);
 });
 
-test("job labels retain seed counts and baseline identity", () => {
-  const data = page([], [], {jobs: [{name: "large", launch: "large", label: "large · 2 seeds", runs: ["a", "b"]}], runs: [], checkpoints: [], clocks: []});
+test("job labels retain learner-line counts and baseline identity", () => {
+  const data = page([], [], {jobs: [{name: "large", launch: "large", label: "large · 2 runs", runs: ["a", "b", "child"]}], runs: [], checkpoints: [], clocks: []});
   data.report.labels = {large: "Large model"}; data.report.baseline = "large";
   const [job] = context.model(data).JOBS;
-  assert.equal(job.label, "Large model · 2 seeds");
+  assert.equal(job.label, "Large model · 2 runs");
   assert.equal(job.name, "large"); assert.equal(job.key, "large"); assert.equal(job.baseline, true);
 });
 
 test("a launch name addresses every config job launched under it; a full name addresses one", () => {
   const jobs = [
-    {name: "ppo 1a2b3c", launch: "ppo", label: "ppo 1a2b3c · 3 seeds", runs: ["a", "b", "c"]},
-    {name: "ppo 4d5e6f", launch: "ppo", label: "ppo 4d5e6f · 1 seed", runs: ["d"]},
-    {name: "dqn", launch: "dqn", label: "dqn · 1 seed", runs: ["e"]},
+    {name: "ppo 1a2b3c", launch: "ppo", label: "ppo 1a2b3c · 3 runs", runs: ["a", "b", "c"]},
+    {name: "ppo 4d5e6f", launch: "ppo", label: "ppo 4d5e6f · 1 run", runs: ["d"]},
+    {name: "dqn", launch: "dqn", label: "dqn · 1 run", runs: ["e"]},
   ];
   const data = page([], [], {jobs, runs: [], checkpoints: [], clocks: []});
   data.report.labels = {ppo: "PPO", dqn: "DQN"}; data.report.baseline = "ppo";
   const m = context.model(data);
-  assert.deepEqual(Array.from(m.JOBS.slice(0, 2), j => j.label), ["PPO 1a2b3c · 3 seeds", "PPO 4d5e6f · 1 seed"]);
+  assert.deepEqual(Array.from(m.JOBS.slice(0, 2), j => j.label), ["PPO 1a2b3c · 3 runs", "PPO 4d5e6f · 1 run"]);
   assert.deepEqual(Array.from(m.JOBS, j => j.baseline), [true, true, false]);
-  assert.equal(m.JOBS[2].label, "DQN · 1 seed");
+  assert.equal(m.JOBS[2].label, "DQN · 1 run");
   data.report.labels = {ppo: "PPO", "ppo 4d5e6f": "High learning rate"};
-  assert.equal(context.model(data).JOBS[1].label, "High learning rate · 1 seed");
+  assert.equal(context.model(data).JOBS[1].label, "High learning rate · 1 run");
 });
 
 test("score tooltips name the interval and row unit without changing values", () => {

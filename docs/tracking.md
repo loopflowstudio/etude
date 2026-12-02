@@ -72,8 +72,12 @@ for run in runs:
 `read` and `read_all` read directories or buckets directly;
 there is no launcher in this path. A later attempt replaces earlier metrics
 from its first resumed coordinate, while old files remain inspectable.
+Copies with the same UID are read together. If independent runs share an
+address, pass `uid=...` to `read` or read from the specific directory or bucket.
 `etude.experiment.observe(storage, experiment)` supplies the `ExperimentState`
-used in declarations. [Evaluation](evaluation.md#querying) owns match SQL.
+used in declarations. Use `state.run(uid)` to select one repetition and
+`state.checkpoint(key, uid=uid)` when several producers recorded the same
+checkpoint key. [Evaluation](evaluation.md#querying) owns match SQL.
 
 ## Reports
 
@@ -292,8 +296,10 @@ elapsed seconds. A continued run (`etude continue`) shows
 **Continued from PARENT at CLOCK VALUE**, linked to the exact parent run once
 that run has published (another run sharing its name never takes the link); both runs
 belong to one learner line while the child adds its own sealed points toward
-its target. **Charts** shows all recorded series, counters and diagnostics in
-`ml` then `perf` order, followed by ungrouped metrics. **Console** shows the
+its target. Reports count learner lines as runs, so two independent
+repetitions of seed 0 count as two runs. **Charts** shows all recorded series,
+counters and diagnostics in `ml` then `perf` order, followed by ungrouped metrics.
+**Console** shows the
 last 500 lines of retained output for launched runs (plain `etude train` writes
 its console to your terminal). **Files** lists committed run records, metric
 blocks, checkpoint descriptors, JSON row tables and registered evaluation

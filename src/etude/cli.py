@@ -761,7 +761,11 @@ def continue_run(
     name = parent.id.rsplit("/", 1)[-1]
     listing = RunListing.read(open_source(source), run=name)
     with ExitStack() as relay:
-        if source is None and not any(item.file.id == parent.id for item in listing.declarations):
+        if source is None and not any(
+            item.file.id == parent.id
+            and (parent.uid is None or item.file.uid in (None, parent.uid))
+            for item in listing.declarations
+        ):
             # A parent on another owned host can supply its own records.
             if files := scheduler.held(parent.id):
                 relayed = relay.enter_context(tempfile.TemporaryDirectory())

@@ -141,8 +141,9 @@ rows, evidence, projections and `/runs/UID` links; the address is display,
 declaration checks and storage layout, and two UIDs may share it. The grant
 also signs the attempt's allocation number (`RunAttempt.number`, or the local
 parent's durable count under the run-directory claim). Under the run row lock
-the greatest accepted number owns console, liveness, mutable files and outcome;
-a lower number may add immutable sealed evidence only.
+the greatest accepted number owns console, liveness, mutable files and outcome.
+A lower number may add immutable sealed evidence and fill missing evaluation
+records for its run and declared members.
 File roots require both a loopback grant origin and a
 loopback listener. Set `ETUDE_SERVER_URL` on a shared server to pin the
 accepted origin. The controller keeps provider credentials and answers
@@ -180,7 +181,11 @@ queue, placement and spend. Later phases add users, provenance and spaces.
     `modified_at`) under the grant's signed `storage_root`. The server checks
     the objects against the index's own file list (422 on mismatch), probes
     storage outside the run lock, then takes the lock once to commit the
-    index and its `run_objects` rows together.
+    index and its `run_objects` rows together. The server asks the publisher
+    to retry while the declaration, environment or required tournament record
+    is missing. When the current attempt re-sends a sealed block from a new
+    root, the server verifies every replacement against the retained SHA256
+    and byte length before it changes the locators together.
 - **Standalone SDK (`track()`, Phase 3):** will use the same HTTP push protocol
   with a scoped project/run token for schedulers and notebooks that run outside
   the Etude CLI.

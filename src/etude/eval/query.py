@@ -6,7 +6,7 @@ beside Etude's own tables:
 
 | table | columns |
 |---|---|
-| `runs` | run, experiment, environment (identity), environment_name, environment_config, tournament, state (`finished` or `failed` from its `outcome.json`; null while it has not ended, so its results are partial) |
+| `runs` | run (UID or historical address), name, experiment, environment (identity), environment_name, environment_config, tournament, state (`finished` or `failed` from its `outcome.json`; null while it has not ended, so its results are partial) |
 | `players` | player (its key, encoded), name (the latest its seats give), names (every one, the latest first), kind (`model`, `composition` or `code`), checkpoint (its key), artifact (digest), uri, config, seated_at, lines, and `config.KEY` per scalar config key |
 | `matches` | run, match, config, games, seed, state, retry, error, wall_ms, execution (result provenance), newest (of the match's done records in its environment, 1 for the latest recorded, the one that counts; null for a failure) |
 | `seats` | run, match, seat, player, name (what the record calls it), the version that played: commit, source (digest), at (where its checkpoint stood, or null) and line (the learner it belongs to, or null) |
@@ -23,8 +23,8 @@ When its eval runs disagree, `conflict` names how (`tournament_conflict`,
 `seating_conflict`) and it has no schedule.
 `training_checkpoints` holds every checkpoint the experiment's training runs
 recorded, read from their stored JSON, so a model joins to where its
-run's clocks stood by key (`players.checkpoint = training_checkpoints.checkpoint`),
-never by its bytes. A seat may say where its checkpoint stood itself
+run's clocks stood by checkpoint key and artifact digest. A seat may say where
+its checkpoint stood itself
 (`etude.eval.records.CheckpointRef.at`): `players.seated_at` lists every distinct
 `at` match records give it, the latest record's first, and `players.lines` every
 learner they say it belongs to (`CheckpointRef.line`), and `players.names` every
@@ -122,7 +122,7 @@ from etude.eval.run import ETUDE_TABLES
 from etude.home import home
 from etude.identity import SAFE_NAME
 from etude.records import Digest, Record, RunOutcome
-from etude.run import RunListing, as_storage
+from etude.run import RunListing, as_storage, run_key
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
 __all__ = ("statsdb", "read_blobs", "estimate", "compare", "Estimate", "Comparison")
@@ -143,13 +143,13 @@ NUMERIC = ("BOOLEAN", "BIGINT", "DOUBLE")
 # Keys and coordinates of an author table's rows: never a value.
 KEYS = ("seat", "group", "game", "run", "match")
 # A kept database of another schema is deleted and read again from its store.
-SCHEMA = 16
+SCHEMA = 17
 # New blocks ingested per transaction and checkpoint during catch-up.
 _CATCH_UP_CHUNK = 64
 # Bounded object fetch pool, inside botocore's default 10-connection pool.
 _FETCH_WORKERS = 8
 
-# How a match's records order, newest first: by when each was recorded, then by run name.
+# How a match's records order, newest first: by when each was recorded, then by run identity.
 # `matches.newest` ranks done records so; `etude.eval.tournament.played` orders runs alike.
 _NEWEST_FIRST = "m.wall_ms desc, m.run desc"
 
@@ -329,12 +329,24 @@ def _sweep_stale_generations(path: Path, keep: Path | None, *, min_age_s: float 
         Path(f"{candidate}.wal").unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class _RunFolder:
+    run: str
+    experiment: str
+
+
+@dataclass(frozen=True)
+class _RunDeclaration:
+    name: str
+    kind: str | None
+
+
 @dataclass
 class _Ingested:
     """The run declarations and object names already represented in one database."""
 
-    declarations: dict[str, str | None]
-    kinds: dict[str, str | None]
+    declarations: dict[str, _RunFolder | None]
+    runs: dict[str, _RunDeclaration]
     environments: set[str]
     seen: dict[str, set[str]]
 
@@ -344,10 +356,18 @@ class _Ingested:
         for run, name in db.execute("select run, name from kept.seen").fetchall():
             seen[run].add(name)
         return cls(
-            declarations=dict(
-                db.execute("select folder, experiment from kept.declarations").fetchall()
-            ),
-            kinds=dict(db.execute("select run, kind from kept.runs").fetchall()),
+            declarations={
+                folder: _RunFolder(run, experiment) if run is not None else None
+                for folder, run, experiment in db.execute(
+                    "select folder, run, experiment from kept.declarations"
+                ).fetchall()
+            },
+            runs={
+                run: _RunDeclaration(name, kind)
+                for run, name, kind in db.execute(
+                    "select run, name, kind from kept.runs"
+                ).fetchall()
+            },
             environments={
                 run for (run,) in db.execute("select run from kept.environments").fetchall()
             },
@@ -369,15 +389,17 @@ def _needs_catch_up(
         if any(held_rollups.get(rollup.name) != rollup.digest for rollup in rollups):
             return True
     kept = _Ingested.read(db)
-    for run, folders in listing.folders.items():
+    for folders in listing.folders.values():
         for folder in folders:
             if folder not in kept.declarations:
                 if folder + "run.json" in listing.objects:
                     return True
                 continue
-            if kept.declarations[folder] not in allowed:
+            known = kept.declarations[folder]
+            if known is None or known.experiment not in allowed:
                 continue
-            if kept.kinds[run] == KIND and run not in kept.environments:
+            run = known.run
+            if kept.runs[run].kind == KIND and run not in kept.environments:
                 if folder + _ENVIRONMENT_FILE in listing.objects:
                     return True
                 continue
@@ -412,9 +434,11 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
     db.execute("insert into kept.statsdb values (?, ?, ?)", [SCHEMA, experiment, storage.name])
     # Each folder's experiment is retained separately: the same run name can
     # occur in several experiments, and copied folders may sit at any depth.
-    db.execute("create table kept.declarations (folder VARCHAR PRIMARY KEY, experiment VARCHAR)")
     db.execute(
-        "create table kept.runs (run VARCHAR PRIMARY KEY, experiment VARCHAR, kind VARCHAR, state VARCHAR)"
+        "create table kept.declarations (folder VARCHAR PRIMARY KEY, run VARCHAR, experiment VARCHAR)"
+    )
+    db.execute(
+        "create table kept.runs (run VARCHAR PRIMARY KEY, name VARCHAR, experiment VARCHAR, kind VARCHAR, state VARCHAR)"
     )
     # Files of the experiment's runs already read, by run and name within its folder.
     db.execute("create table kept.seen (run VARCHAR, name VARCHAR)")
@@ -457,6 +481,12 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
         "create table training_checkpoints (run VARCHAR, experiment VARCHAR, ordinal BIGINT,"
         ' checkpoint VARCHAR, artifact VARCHAR, wall_ms BIGINT, "at" JSON)'
     )
+    db.execute(
+        "create view kept.checkpoint_producers as select checkpoint, artifact, run, experiment,"
+        ' max(ordinal) as ordinal, arg_max("at", ordinal) as "at" from training_checkpoints'
+        " where artifact is not null group by checkpoint, artifact, run, experiment"
+        " qualify count(*) over (partition by checkpoint, artifact) = 1"
+    )
 
 
 @dataclass
@@ -464,6 +494,7 @@ class _EvalSlice:
     """One chunk's portion of an eval run's newly arrived files."""
 
     run: str
+    name: str
     experiment: str
     located: Mapping[str, str]
     blocks: list[tuple[str, str]]
@@ -478,6 +509,7 @@ class _TrainingSlice:
     """One chunk's portion of a training run's newly arrived files."""
 
     run: str
+    name: str
     experiment: str
     checkpoints: list[tuple[str, str]]
     seen: list[str]
@@ -487,8 +519,8 @@ class _TrainingSlice:
 class _Chunk:
     """Work committed and checkpointed in one catch-up transaction."""
 
-    declarations: list[tuple[str, str | None]] = field(default_factory=list)
-    runs: list[tuple[str, str, str | None]] = field(default_factory=list)
+    declarations: list[tuple[str, _RunFolder | None]] = field(default_factory=list)
+    runs: list[tuple[_RunFolder, _RunDeclaration]] = field(default_factory=list)
     environments: list[tuple[str, str]] = field(default_factory=list)
     evals: list[_EvalSlice] = field(default_factory=list)
     trainings: list[_TrainingSlice] = field(default_factory=list)
@@ -664,27 +696,25 @@ def _catch_up(
         chunk = _Chunk()
         for batch in itertools.batched(sorted(listing.folders.items()), _CATCH_UP_CHUNK):
             _prefetch_declarations(pool, listing, batch, kept)
-            matched_runs: list[tuple[str, list[str], str]] = []
-            for run, folders in batch:
-                matched: list[tuple[str, str]] = []
+            matched_runs: dict[_RunFolder, list[str]] = defaultdict(list)
+            for _, folders in batch:
                 for folder in folders:
-                    owner = _resolve_folder(listing, run, folder, allowed, kept, chunk)
-                    if owner is not None:
-                        matched.append((folder, owner))
-                if matched:
-                    matched_runs.append((run, [folder for folder, _ in matched], matched[0][1]))
+                    owner = _resolve_folder(listing, folder, allowed, kept, chunk)
+                    if owner is not None and owner.experiment in allowed:
+                        matched_runs[owner].append(folder)
             env_needing = [
-                (run, folders)
-                for run, folders, _ in matched_runs
-                if kept.kinds[run] == KIND and run not in kept.environments
+                (owner.run, folders)
+                for owner, folders in matched_runs.items()
+                if kept.runs[owner.run].kind == KIND and owner.run not in kept.environments
             ]
             env_bodies = _fetch_environments(pool, storage, listing, env_needing)
             for run, folders in env_needing:
                 if (encoded := _pick_environment(folders, env_bodies)) is not None:
                     kept.environments.add(run)
                     chunk.environments.append((run, encoded))
-            for run, folders, run_experiment in matched_runs:
-                eval_run = kept.kinds[run] == KIND
+            for owner, folders in matched_runs.items():
+                run = owner.run
+                eval_run = kept.runs[run].kind == KIND
                 if eval_run and run not in kept.environments:
                     continue  # an eval run counts once its environment arrives
                 # One run may be copied to several places; a file's name is the same in each.
@@ -693,9 +723,12 @@ def _catch_up(
                 if not new:
                     continue
                 if eval_run:
-                    chunk = _queue_eval(db, flush, chunk, run, run_experiment, located, new)
+                    chunk = _queue_eval(db, flush, chunk, owner, kept.runs[run].name, located, new)
                 else:
-                    chunk = _queue_training(db, flush, chunk, run, run_experiment, located, new)
+                    chunk = _queue_training(
+                        db, flush, chunk, owner, kept.runs[run].name, located, new
+                    )
+                kept.seen[run].update(new)
         if chunk.has_work():
             flush(chunk)
         _backfill_rollups(db, storage, pool, listing, allowed, kept)
@@ -732,27 +765,28 @@ def _prefetch_declarations(
 
 def _resolve_folder(
     listing: RunListing,
-    run: str,
     folder: str,
     allowed: frozenset[str],
     kept: _Ingested,
     chunk: _Chunk,
-) -> str | None:
-    """Select a folder by its own declaration; record unseen declarations in `chunk`."""
+) -> _RunFolder | None:
+    """Identify the run at this folder. Groups own allocation state, not scientific rows."""
     if folder in kept.declarations:
-        owner = kept.declarations[folder]
-        return owner if owner is not None and owner in allowed else None
+        return kept.declarations[folder]
     declaration = listing.declaration(folder)
     if declaration is None:
         return None
-    # A group is an operational run. Only its tournaments supply scientific rows.
-    owner = declaration.experiment if declaration.members is None else None
+    owner = (
+        _RunFolder(run_key(declaration), declaration.experiment)
+        if declaration.members is None
+        else None
+    )
     kept.declarations[folder] = owner
     chunk.declarations.append((folder, owner))
-    if owner is None or owner not in allowed:
-        return None
-    kept.kinds.setdefault(run, declaration.kind)
-    chunk.runs.append((run, owner, declaration.kind))
+    if owner is not None and owner.experiment in allowed and owner.run not in kept.runs:
+        run = _RunDeclaration(declaration.name, declaration.kind)
+        kept.runs[owner.run] = run
+        chunk.runs.append((owner, run))
     return owner
 
 
@@ -800,8 +834,8 @@ def _queue_eval(
     db: duckdb.DuckDBPyConnection,
     flush: Callable[[_Chunk], None],
     chunk: _Chunk,
-    run: str,
-    experiment: str,
+    owner: _RunFolder,
+    display: str,
     located: Mapping[str, str],
     new: Sequence[str],
 ) -> _Chunk:
@@ -815,7 +849,7 @@ def _queue_eval(
             block_ids.add(found[1])
     # Refuse purely unconverted runs before reading any of their objects.
     if old and not blocks:
-        _refuse_unconverted(db, run, old)
+        _refuse_unconverted(db, owner.run, display, old)
 
     by_block: dict[str, list[str]] = defaultdict(list)
     other: list[str] = []
@@ -847,8 +881,9 @@ def _queue_eval(
             seen.extend(old)
         target.evals.append(
             _EvalSlice(
-                run=run,
-                experiment=experiment,
+                run=owner.run,
+                name=display,
+                experiment=owner.experiment,
                 located=located,
                 blocks=piece,
                 seen=seen,
@@ -865,15 +900,15 @@ def _queue_training(
     db: duckdb.DuckDBPyConnection,
     flush: Callable[[_Chunk], None],
     chunk: _Chunk,
-    run: str,
-    experiment: str,
+    owner: _RunFolder,
+    name: str,
     located: Mapping[str, str],
     new: Sequence[str],
 ) -> _Chunk:
     """Slice one training run's new files across chunks, flushing each full chunk."""
     old = [name for name in new if per_file(name)]
     if old:
-        _refuse_unconverted(db, run, old)
+        _refuse_unconverted(db, owner.run, name, old)
     checkpoints = [
         (name, located[name] + name)
         for name in new
@@ -889,7 +924,9 @@ def _queue_training(
         if last:
             seen.extend(other)
         target.trainings.append(
-            _TrainingSlice(run=run, experiment=experiment, checkpoints=piece, seen=seen)
+            _TrainingSlice(
+                run=owner.run, name=name, experiment=owner.experiment, checkpoints=piece, seen=seen
+            )
         )
 
     return _pack_chunks(checkpoints, chunk, flush, append_training)
@@ -937,13 +974,13 @@ def _flush_chunk(
         with _transaction(db, checkpoint=True):
             for folder, owner in chunk.declarations:
                 db.execute(
-                    "insert into kept.declarations values (?, ?) on conflict do nothing",
-                    [folder, owner],
+                    "insert into kept.declarations values (?, ?, ?) on conflict do nothing",
+                    [folder, owner.run if owner else None, owner.experiment if owner else None],
                 )
-            for run, owner, kind in chunk.runs:
+            for owner, declaration in chunk.runs:
                 db.execute(
-                    "insert into kept.runs values (?, ?, ?, null) on conflict do nothing",
-                    [run, owner, kind],
+                    "insert into kept.runs values (?, ?, ?, ?, null) on conflict do nothing",
+                    [owner.run, declaration.name, owner.experiment, declaration.kind],
                 )
             eval_changed = False
             for run, encoded in chunk.environments:
@@ -988,7 +1025,7 @@ def _flush_chunk(
                     _ended(db, part.run, fetched[place + name])
                     eval_changed = True
                 if part.old:
-                    _refuse_unconverted(db, part.run, part.old)
+                    _refuse_unconverted(db, part.run, part.name, part.old)
                 if part.seen:
                     _put(
                         db,
@@ -998,7 +1035,12 @@ def _flush_chunk(
                     )
             for training in chunk.trainings:
                 _training_checkpoints(
-                    db, training.run, training.experiment, training.checkpoints, fetched
+                    db,
+                    training.run,
+                    training.name,
+                    training.experiment,
+                    training.checkpoints,
+                    fetched,
                 )
                 if training.seen:
                     _put(
@@ -1022,18 +1064,21 @@ def _ended(db: duckdb.DuckDBPyConnection, run: str, raw: bytes) -> None:
     db.execute("update kept.runs set state = ? where run = ?", [ended.state, run])
 
 
-def _refuse_unconverted(db: duckdb.DuckDBPyConnection, run: str, names: Sequence[str]) -> None:
+def _refuse_unconverted(
+    db: duckdb.DuckDBPyConnection, run: str, display: str, names: Sequence[str]
+) -> None:
     old = [name for name in names if per_file(name)]
     replaced = db.execute(
         "select name from kept.replaced where run = ? and name in (select unnest(?::VARCHAR[]))",
         [run, old],
     ).fetchall()
-    refuse_unconverted(run, old, (name for (name,) in replaced))
+    refuse_unconverted(display, old, (name for (name,) in replaced))
 
 
 def _training_checkpoints(
     db: duckdb.DuckDBPyConnection,
     run: str,
+    name: str,
     experiment: str,
     checkpoints: Sequence[tuple[str, str]],
     fetched: Mapping[str, bytes],
@@ -1044,7 +1089,7 @@ def _training_checkpoints(
         stored = CheckpointRecord.model_validate_json(fetched[key])
         rows.append(
             [run, experiment, stored.ordinal,
-             stored.model_copy(update={"experiment": experiment, "run": run}).key,
+             stored.model_copy(update={"experiment": experiment, "run": name}).key,
              stored.artifact.sha256, stored.wall_ms, json.dumps(stored.at)]
         )  # fmt: skip
     if not rows:
@@ -1268,8 +1313,7 @@ def _stage_rows(
     db: duckdb.DuckDBPyConnection, run: str, path: Path, *, players: bool = False
 ) -> None:
     """Read a block's rows under the listing's run and qualified match identities."""
-    # Rows carry their original run name. The listing assigns the same name
-    # as their match records, including independent births at one address.
+    # Portable rows carry the run address. Join them to their discovered run identity.
     db.execute(
         f"create or replace temp table _arrived as select * replace ({quote(run)} as run)"
         f" from read_parquet({quote(path)})"
@@ -1498,16 +1542,15 @@ def _backfill_rollups(
     ).fetchall()
     if not missing:
         return
-    run_info: dict[str, tuple[str, dict[str, str]]] = {}
-    for run, folders in listing.folders.items():
-        matched = [
-            (folder, owner)
-            for folder in folders
-            if (owner := kept.declarations.get(folder)) is not None and owner in allowed
-        ]
-        if not matched:
-            continue
-        run_info[run] = (matched[0][1], _located(listing, [folder for folder, _ in matched]))
+    folders_by_run: dict[_RunFolder, list[str]] = defaultdict(list)
+    for folders in listing.folders.values():
+        for folder in folders:
+            if (owner := kept.declarations.get(folder)) is not None and owner.experiment in allowed:
+                folders_by_run[owner].append(folder)
+    run_info = {
+        owner.run: (owner.experiment, _located(listing, folders))
+        for owner, folders in folders_by_run.items()
+    }
     grouped: list[tuple[str, str, list[tuple[str, Rollup, Block]]]] = []
     for (run, block_name), items in itertools.groupby(missing, key=lambda row: (row[0], row[1])):
         if run not in run_info:
@@ -1641,24 +1684,24 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
         for run, text in db.execute("select run, held from kept.tournament_runs").fetchall()
     }
     db.execute(
-        "create or replace table runs (run VARCHAR, experiment VARCHAR, environment VARCHAR,"
+        "create or replace table runs (run VARCHAR, name VARCHAR, experiment VARCHAR, environment VARCHAR,"
         " environment_name VARCHAR, environment_config JSON, tournament VARCHAR, state VARCHAR)"
     )
     described: list[list[object]] = []
-    for run, experiment, state, text in db.execute(
-        "select r.run, r.experiment, r.state, e.environment from kept.runs r"
+    for run, name, experiment, state, text in db.execute(
+        "select r.run, r.name, r.experiment, r.state, e.environment from kept.runs r"
         " join kept.environments e using (run) order by r.run"
     ).fetchall():
         environment = Environment.model_validate_json(text)
         described.append(
-            [run, experiment, environment.identity, environment.name,
+            [run, name, experiment, environment.identity, environment.name,
              json.dumps(environment.config),
              held[run].tournament.name if run in held else None, state]
         )  # fmt: skip
     _put(
         db,
         "runs",
-        {"run": "VARCHAR", "experiment": "VARCHAR", "environment": "VARCHAR",
+        {"run": "VARCHAR", "name": "VARCHAR", "experiment": "VARCHAR", "environment": "VARCHAR",
          "environment_name": "VARCHAR", "environment_config": "VARCHAR", "tournament": "VARCHAR",
          "state": "VARCHAR"},
         described,

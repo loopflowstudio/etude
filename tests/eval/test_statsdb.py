@@ -145,11 +145,13 @@ def test_a_run_that_has_not_ended_is_partial(tmp_path: Path) -> None:
     # Killed mid-pass, `b` delivered its blocks but never wrote how it ended.
     (bucket.root / "cards" / "b" / "outcome.json").unlink()
     db = statsdb("cards", bucket)
-    assert db.sql("select run, state from runs order by run").fetchall() == [
+    assert db.sql("select name, state from runs order by name").fetchall() == [
         ("a", "finished"),
         ("b", None),
     ]
-    assert db.sql("select count(*) from matches where run = 'b'").fetchone() == (2,)
+    assert db.sql(
+        "select count(*) from matches join runs using (run) where name = 'b'"
+    ).fetchone() == (2,)
     db.close()
 
 
@@ -209,7 +211,9 @@ def test_a_match_two_runs_played_counts_from_the_later_under_its_latest_name(
                  directory=tmp_path / run, storages=[bucket])  # fmt: skip
     db = statsdb("cards", bucket)
     try:
-        assert db.sql("select run, newest from matches order by run").fetchall() == [
+        assert db.sql(
+            "select name, newest from matches join runs using (run) order by name"
+        ).fetchall() == [
             ("first", 2),
             ("second", 1),
         ]
@@ -614,7 +618,7 @@ def test_catch_up_commits_in_chunks_and_resumes_in_place_after_interrupt(
     kept = query._kept_path("cards", bucket)
     with connect(kept.resolve(), read_only=True) as partial:
         assert partial.sql("select count(*) from matches").fetchone() == (4,)
-        assert partial.sql("select run, state from runs where run = 'a'").fetchall() == [
+        assert partial.sql("select name, state from runs where name = 'a'").fetchall() == [
             ("a", None)
         ]
 
@@ -638,7 +642,7 @@ def test_catch_up_commits_in_chunks_and_resumes_in_place_after_interrupt(
     try:
         assert db.sql("select count(*) from matches").fetchone() == (9,)
         assert db.sql("select count(*) from plays").fetchone() == (9 * 4,)
-        assert db.sql("select run, state from runs order by run").fetchall() == [
+        assert db.sql("select name, state from runs order by name").fetchall() == [
             ("a", "finished"),
             ("b", "finished"),
             ("seed", "finished"),
@@ -821,13 +825,13 @@ def test_cold_start_catch_up_resumes_from_committed_chunks_after_interrupt(
     assert kept.exists()
     with connect(kept.resolve(), read_only=True) as partial:
         assert partial.sql("select count(*) from matches").fetchone() == (3,)
-        assert partial.sql("select run, state from runs").fetchall() == [("a", None)]
+        assert partial.sql("select name, state from runs").fetchall() == [("a", None)]
 
     # Reopening catches up only the remaining 4 blocks without re-fetching the first 3.
     second_pass = MeasuredStorage(bucket)
     with statsdb("cards", second_pass) as db:
         assert db.sql("select count(*) from matches").fetchone() == (7,)
-        assert db.sql("select run, state from runs").fetchall() == [("a", "finished")]
+        assert db.sql("select name, state from runs").fetchall() == [("a", "finished")]
 
     first_blocks = [key for key in first_pass.got if key.endswith("/block.json")]
     second_blocks = [key for key in second_pass.got if key.endswith("/block.json")]
@@ -875,7 +879,7 @@ def test_private_generation_runs_summaries_once_at_end(
     calls = 0
     with statsdb("cards", bucket, rebuild=True) as db:
         assert db.sql("select count(*) from matches").fetchone() == (6,)
-        assert db.sql("select run, state from runs").fetchall() == [("a", "finished")]
+        assert db.sql("select name, state from runs").fetchall() == [("a", "finished")]
     assert calls == 1
 
     # Held-reader catch-up also uses a private generation and runs summaries once.

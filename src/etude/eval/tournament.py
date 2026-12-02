@@ -80,7 +80,7 @@ from etude.identity import run_address
 from etude.observations import ServerSigner, print_server
 from etude.publisher import publish_local
 from etude.records import Digest, Record, RunRecord
-from etude.run import RunListing, declare, destinations
+from etude.run import RunListing, declare, destinations, run_key
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
 
@@ -405,6 +405,7 @@ class _Folder:
 
     place: Storage
     run: str
+    name: str
     folder: str
     # Its file names, relative to the folder.
     names: tuple[str, ...]
@@ -413,7 +414,7 @@ class _Folder:
     environment: str
 
     @classmethod
-    def read(cls, listing: RunListing, experiment: str, run: str, folder: str) -> _Folder | None:
+    def read(cls, listing: RunListing, experiment: str, folder: str) -> _Folder | None:
         tournament = folder + TOURNAMENT_FILE
         environment_file = folder + _ENVIRONMENT_FILE
         if tournament not in listing.objects and environment_file not in listing.objects:
@@ -430,7 +431,15 @@ class _Folder:
             environment = held.tournament.environment
         else:
             environment = Environment.model_validate_json(place.get(environment_file))
-        return cls(place, run, folder, tuple(listing.names_in(folder)), held, environment.identity)
+        return cls(
+            place,
+            run_key(record),
+            record.name,
+            folder,
+            tuple(listing.names_in(folder)),
+            held,
+            environment.identity,
+        )
 
 
 @dataclass(frozen=True)
@@ -520,9 +529,9 @@ class StoredRuns:
         folders = (
             found
             for listing in listings
-            for run, copies in sorted(listing.folders.items())
+            for _, copies in sorted(listing.folders.items())
             for folder in copies
-            if (found := _Folder.read(listing, experiment, run, folder)) is not None
+            if (found := _Folder.read(listing, experiment, folder)) is not None
         )
         return cls(experiment, folders)
 
@@ -539,7 +548,7 @@ class StoredRuns:
     def _run_ends(self) -> dict[str, bool]:
         ended: dict[str, bool] = {}
         for each in self.folders:
-            ended[each.run] = ended.get(each.run, False) or "outcome.json" in each.names
+            ended[each.name] = ended.get(each.name, False) or "outcome.json" in each.names
         return ended
 
     def records(self, each: _Folder) -> list[MatchRecord]:
@@ -551,7 +560,7 @@ class StoredRuns:
                 for block in run_blocks(
                     each.place,
                     each.folder,
-                    each.run,
+                    each.name,
                     each.names,
                     self._blocks.setdefault(each.run, {}),
                     experiment=self.experiment,
@@ -799,7 +808,7 @@ class Scores(Record):
     """
 
     seating: str
-    # The training run and its experiment; None for checkpoints no run recorded.
+    # The training run's UID or historical address; None without a known producer.
     run: str | None
     experiment: str | None
     points: tuple[ScorePoint, ...]
@@ -839,15 +848,17 @@ def scores(
                 where seat = 0 and "{value}" is not null and ({where or "true"})
             ),
             named as (
-                select checkpoint, min(name) as name from players where checkpoint is not null
-                group by checkpoint
+                select checkpoint, artifact, min(name) as name
+                from players where checkpoint is not null group by checkpoint, artifact
             )
             select s.seating, t.run, t.experiment, s.checkpoint, coalesce(n.name, s.checkpoint), t.ordinal, t."at",
                 r.match, sum(r._value), sum(r._per), count(*)
             from r join _held using (run, match)
             join schedule s on s.tournament = ? and s.match = r.match
-            left join named n on n.checkpoint = s.checkpoint
-            left join training_checkpoints t on t.checkpoint = s.checkpoint
+            left join seats h on h.run = r.run and h.match = r.match and h.seat = 0
+            left join players p on p.player = h.player and p.checkpoint = s.checkpoint
+            left join named n on n.checkpoint = s.checkpoint and n.artifact = p.artifact
+            left join kept.checkpoint_producers t on t.checkpoint = s.checkpoint and t.artifact = p.artifact
             where s.checkpoint is not null
             group by s.seating, t.run, t.experiment, s.checkpoint, n.name, t.ordinal, t."at",
                 r.match

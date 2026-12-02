@@ -5,9 +5,9 @@ Metric blocks, table files, stored checkpoints and files under a run's
 changed. Small manifests
 and records are replaced atomically. Covered blocks
 may be deleted only after their permanent replacement arrives. A bucket's
-reader keeps what it reads in Etude's one cache (`etude.cache`), so no computer
-reads the same bytes from a bucket twice, whether tracking, a report or a job
-read them first.
+reader keeps what it reads in Etude's one cache (`etude.cache`). Tracking,
+reports and jobs reuse the same bytes. Verifying a replacement locator
+checks the new location directly.
 Keys are relative, slash-separated and never leave the configured root. A run's
 folder is named for the run (`run_directory`).
 """
@@ -33,7 +33,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import ValidationError
 
-from etude.cache import Artifact, Cache, Content, Fetched
+from etude.cache import Artifact, Cache, Content, ContentMismatch, Fetched
 from etude.carriage import immutable
 from etude.deadline import call, remaining
 from etude.errors import EtudeError
@@ -762,6 +762,28 @@ def probe_artifact(storage: Storage, key: str) -> bool:
     if isinstance(storage, S3Storage):
         return len(_Object(storage, key).read(0, 0, None).body) == 1
     return len(storage.get_range(key, 0, 1)) == 1
+
+
+def verify_artifact(storage: Storage, key: str, content: Content) -> None:
+    """Check a new locator against retained content without reusing cached bytes."""
+    source = _Object(storage, key) if isinstance(storage, S3Storage) else _StoredFile(storage, key)
+    if not content.size_bytes:
+        if Content.of(source.read(0, None, None).body) != content:
+            raise ContentMismatch("download length or SHA256 mismatch")
+        return
+    digest = hashlib.sha256()
+    etag = None
+    for start in range(0, content.size_bytes, 8 * 1024**2):
+        end = min(start + 8 * 1024**2 - 1, content.size_bytes - 1)
+        last = end == content.size_bytes - 1
+        # Include the first byte past the expected EOF. A matching prefix is insufficient.
+        received = source.read(start, end + int(last), etag)
+        if len(received.body) != end - start + 1:
+            raise ContentMismatch("download length or SHA256 mismatch")
+        etag = received.etag
+        digest.update(received.body)
+    if digest.hexdigest() != content.sha256:
+        raise ContentMismatch("download length or SHA256 mismatch")
 
 
 def read_artifact(storage: Storage, key: str, content: Content) -> bytes:
