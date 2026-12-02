@@ -331,8 +331,11 @@ the greatest accepted attempt number.
   the run page shows **Evidence delivery pending**. After 10 minutes without
   a push, it reads **Evidence delivery unconfirmed**. A refused metric
   block or evaluation seal takes precedence and shows **Evidence incomplete**.
-  The notice clears once the current attempt confirms its evidence selection
-  and all known gaps are filled. A compacted metric block can fill a gap by
+  The notice clears once every attempt that reached the server has confirmed
+  its evidence selection, whatever its outcome, and all known gaps are filled.
+  A replacement's confirmation covers only its own files: an earlier attempt
+  that stopped without confirming keeps **Evidence delivery unconfirmed**
+  on the finished run until that attempt's receipt arrives. A compacted metric block can fill a gap by
   covering the missing sequences.
 - **Stalled and silent runs.** Once a training writer registers or evaluation
   reports its initial match tally, a running attempt reads **stalled** after 10

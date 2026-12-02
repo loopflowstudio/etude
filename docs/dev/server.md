@@ -182,8 +182,10 @@ queue, placement and spend. Later phases add users, provenance and spaces.
     the signed attempt and resolves it against admitted seals, including a
     metric block that covers the same writer and sequences. The run page,
     poll and report use the same projection. A successful run's evidence is
-    complete when the current attempt confirms its selection and every known
-    gap is resolved. A refusal shows **Evidence incomplete**. A successful
+    complete when every attempt the server has seen confirms its own
+    selection and every known gap is resolved; a replacement's receipt never
+    accounts for its predecessor's files. An allocation number the server
+    never saw is not flagged. A refusal shows **Evidence incomplete**. A successful
     outcome received without its closing observation leaves delivery
     unconfirmed. On the run page, delivery in progress becomes unconfirmed
     after ten minutes of silence.
