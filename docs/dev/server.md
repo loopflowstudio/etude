@@ -145,8 +145,10 @@ the greatest accepted number owns console, liveness, mutable files and outcome.
 A lower number may add immutable sealed evidence and fill what that evidence
 needs when it is missing: the run's or a declared member's declaration,
 environment and tournament records, its own writer record and unseen
-checkpoint descriptors. A current declaration can add clocks
-while retaining the identity of committed evidence. Training readers order
+checkpoint descriptors. Clock definitions merge by name across every
+declaration of a UID, whichever allocation or copy sent it, so retained rows
+keep their axes; a known clock redeclared with a different kind is a
+conflict. The current declaration owns every other field. Training readers order
 writers by the allocation number recorded on each `RunWriter`. Legacy writers
 come first in start order. Curves stay consistent across host clocks and
 delivery orders. The checkpoint descriptor records the allocation that saved
