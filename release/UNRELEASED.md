@@ -641,8 +641,8 @@ and print `server:` links.
   verification. A successful exit reads **finished**, alongside **Evidence
   incomplete** if a required seal was refused. A finish without a closing
   observation shows **Evidence delivery unconfirmed**. The notice clears once
-  the current attempt confirms its selection and every known gap has been
-  filled by the original seal or a covering metric block. Pending delivery
+  every attempt the server saw confirms its own selection and every known gap
+  has been filled by the original seal or a covering metric block. Pending delivery
   becomes unconfirmed after 10 silent minutes. A failed or stopped outcome
   refines an exit-0 finish from the same attempt.
   Once tracking or evaluation reports progress, 10 minutes with unchanged clocks
@@ -669,8 +669,8 @@ and print `server:` links.
 | `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run [--experiments PATH]`, `etude server upgrade` (or `etude report` for offline/stored runs) |
 | `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_SECRET`, `ETUDE_SERVER_URL` |
 
-Existing launchers need `etude controller upgrade` for the machine inventory
-indexes and experiment spending limits. See the
+Existing launchers need `etude controller upgrade` for run identities, machine
+inventory indexes and experiment spending limits. See the
 [Etude Server guide](../docs/tracking.md#etude-server) and
 [limits](../docs/limits.md).
 
