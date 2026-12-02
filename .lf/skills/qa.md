@@ -450,6 +450,8 @@ which is how to watch Overview pace and **Ends about** across a resume. Local CL
 send no console (it stays in their terminal); launched runs show **Final output**.
 Without a browser extension, `uv run --python 3.12 --with playwright --no-project
 python driver.py` with `p.chromium.launch(channel="chrome")` drives system Chrome.
+Its `page.on("load", f)` passes the page to `f`; a handler without that parameter
+raises and stops the driver.
 
 For a live curve add `time.sleep(0.5)` per update and more updates. `etude continue
 --run ADDRESS --until updates=N` gives a fresh running link off a finished run.
@@ -466,7 +468,10 @@ To check a replayed or conflicting push, read the attempt's grant from
 `home/sessions/*/.server/<attempt>.json` without printing its `token`, read the
 stored `observation` from `attempts`, and POST it to `/api/attempts` with
 `Authorization: Bearer TOKEN`. An identical replay returns 200, and a changed body
-or an older `producer_seq` returns 409. Reports render in JavaScript, so read them
+or an older `producer_seq` returns 409. Change a real field (`exit_code`): an
+added key is ignored and replays as 200. Session folder names do not order
+attempts; match the grant's file name to `attempts.attempt_id`. Every push with
+a superseded attempt's grant returns 409 `superseded_attempt`. Reports render in JavaScript, so read them
 in the browser, not with curl. Stop the server by its lab port:
 `kill $(lsof -tiTCP:PORT -sTCP:LISTEN)`.
 
