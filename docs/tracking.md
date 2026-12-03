@@ -192,7 +192,7 @@ $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/et
 $ uv run --extra server etude server upgrade
 
 # Wherever you train or launch: make a signing key and enroll its public half
-$ uv run etude server key generate > etude-server-key   # keep it in your secret store
+$ (umask 077; uv run etude server key generate > etude-server-key)   # keep it in your secret store
 public key: q3Vd...
 $ uv run --extra server etude server key add q3Vd... --owner alice --root s3://runs/alice
 enrolled 4a057bd2f577a659 for alice
@@ -348,7 +348,7 @@ the same row:
 
 ```text
 $ uv run etude machine add mini me@mini.local                    # on the controller
-$ uv run etude server key generate > mini-key                    # a key for this machine
+$ (umask 077; uv run etude server key generate > mini-key)       # a key for this machine
 public key: 9fKe...
 $ uv run --extra server etude server key add 9fKe... --owner alice  # on the server host
 $ export ETUDE_SERVER_URL=https://etude.example.com              # on mini

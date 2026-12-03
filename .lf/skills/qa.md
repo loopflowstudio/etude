@@ -444,7 +444,7 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
 (a short socket folder fits Darwin's path limit). Set
 `ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, run
-`etude server upgrade`, then `etude server key generate > key.txt 2> pub.txt` and
+`etude server upgrade`, then `(umask 077; etude server key generate > key.txt 2> pub.txt)` and
 `etude server key add PUB --owner alice --root '*'`. A key without `--root` has its
 local-file training pushes refused with a bare `HTTP 403`. Start
 `etude server run --experiments experiment.py --host 127.0.0.1 --port PORT` in the background.
