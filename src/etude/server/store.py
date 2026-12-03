@@ -277,8 +277,9 @@ def _report_listing(
             assert isinstance(member_body, bytes)
             nested = RunRecord.model_validate_json(member_body)
             folder = root + member + "/"
-            # Keep independent members apart, including historical member declarations without UIDs.
-            identity = nested.uid or sha256(folder.encode()).hexdigest()[:32]
+            # A member is its parent's: another group's declaration may name the same UID,
+            # so identity comes from the authorized parent UID and the member's path.
+            identity = sha256(folder.encode()).hexdigest()[:32]
             folders[identity].append(folder)
             declarations[folder + "run.json"] = (
                 member_file.version,

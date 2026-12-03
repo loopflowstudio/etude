@@ -3644,6 +3644,10 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
                 storage_root=root.as_uri(),
             )
             token = grant.sign(secret)
+            # Both groups' members claim one UID; each stays its own group's.
+            declared = folder / "run.json"
+            claimed = RunRecord.model_validate_json(declared.read_bytes())
+            declared.write_text(claimed.model_copy(update={"uid": "colliding"}).model_dump_json())
             header = RunRecord(
                 id=address, uid=uid, kind="evaluation", experiment="lab", members=(member,)
             )
