@@ -37,7 +37,7 @@ from etude.launch.provisioner.providers.vast.api import (
     VastOffer,
 )
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer
-from etude.launch.storage.s3 import Bucket, Denied
+from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
 
 # Fifteen minutes of a single-GPU rental costs cents; its disk can hold days of work.
@@ -128,10 +128,7 @@ class VastMachines(Machines):
         if offer is None:
             raise Refused("no quoted Vast offer covers the requested rental deadline")
         image = self._template.image or STOCK_IMAGE
-        try:
-            env = self._program.prepare(request, image)
-        except Denied as error:
-            raise Refused(f"Vast package preparation refused: {error}") from error
+        env = self._program.prepare(request, image)
         # Vast limits the combined environment. Session-token URLs repeat most of
         # their bytes; pack the environment together, keeping the guardian offline.
         packed = base64.b64encode(lzma.compress(json.dumps(env).encode())).decode()

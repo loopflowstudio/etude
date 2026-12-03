@@ -112,7 +112,9 @@ def test_put_once_get_and_absence_mean_what_they_say() -> None:
 
 
 def test_a_writing_form_is_limited_to_its_folder_and_its_time() -> None:
-    form = bucket(Storage(replies=[])).post_form("etude/r1/out/", WHEN + timedelta(hours=1))
+    held = bucket(Storage([HTTPReply(status=403, body=b"<ErrorResponse/>")]))
+    form = held.grant("etude/r1/out/", WHEN + timedelta(hours=1), "r1").form
+    assert form is not None
     policy = json.loads(base64.b64decode(form.fields["policy"]))
     assert policy["expiration"] == "2013-05-24T01:00:00Z"
     assert ["starts-with", "$key", "etude/r1/out/"] in policy["conditions"]
@@ -169,16 +171,21 @@ def test_signed_link_expiry_is_relative_to_the_encoded_stamp() -> None:
     assert query["X-Amz-Expires"] == ["60"]
 
 
-def test_past_deadlines_issue_neither_grants_nor_links() -> None:
-    storage = Storage([])
+def test_a_past_deadline_yields_one_second_links_and_grants() -> None:
+    storage = Storage([HTTPReply(status=200, body=GRANTED)])
     held = bucket(storage)
     until = WHEN - timedelta(seconds=1)
-    with pytest.raises(Denied, match="storage access deadline"):
-        held.grant("p/", until, "r")
-    for sign in (held.get_url, held.put_url, held.post_form):
-        with pytest.raises(Denied, match="storage access deadline"):
-            sign("p/file", until)
-    assert storage.asked == []
+    for sign in (held.get_url, held.put_url):
+        query = parse_qs(urlsplit(sign("p/file", until)).query)
+        assert query["X-Amz-Expires"] == ["1"]
+    grant = held.grant("p/", until, "r")
+    assert grant.form is not None and grant.bucket is not None
+    policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
+    assert policy["expiration"] == "2013-05-24T00:00:01Z"
+    ((_, _, body, _),) = storage.asked
+    sts = json.loads(parse_qs((body or b"").decode())["Policy"][0])
+    cutoff = sts["Statement"][1]["Condition"]["DateGreaterThanEquals"]["aws:CurrentTime"]
+    assert cutoff == policy["expiration"]
 
 
 def test_an_s3_grant_is_a_form_alone_when_sts_refuses_or_the_caller_holds_temporary_keys() -> None:
@@ -204,10 +211,11 @@ def r2(storage: Storage, token: str | None = "cloudflare-token") -> Bucket:
     )
 
 
-def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form() -> None:
+@pytest.mark.parametrize(("seconds", "ttl"), [(13 * 3600, 13 * 3600), (-1, 1)])
+def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form(seconds: int, ttl: int) -> None:
     issued = {"accessKeyId": "temp", "secretAccessKey": "s", "sessionToken": "t"}
     storage = Storage([HTTPReply(status=200, body=json.dumps({"result": issued}).encode())])
-    grant = r2(storage).grant("launch/run1/", WHEN + timedelta(hours=13), "run1")
+    grant = r2(storage).grant("launch/run1/", WHEN + timedelta(seconds=seconds), "run1")
     assert grant.form is None and grant.bucket is not None
     assert grant.bucket.keys == Keys(access_key="temp", secret_key="s", session_token="t")
     assert (grant.bucket.host, grant.bucket.region) == (
@@ -224,7 +232,7 @@ def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form() -> None:
         "bucket": "manabot",
         "parentAccessKeyId": KEYS.access_key,
         "permission": "object-read-write",
-        "ttlSeconds": 13 * 3600,
+        "ttlSeconds": ttl,
         "prefixes": ["launch/run1/"],
     }
     # The machine's bucket signs for R2's region at R2's host.

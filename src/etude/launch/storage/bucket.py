@@ -113,20 +113,15 @@ class BucketJournal:
         """What a machine may write for one run: everything under its folder."""
         return self._bucket.grant(self._run_prefix(run), until, run)
 
-    def prepare(self, packet: Packet, *, expires_at: datetime | None = None) -> BootstrapLinks:
-        """Write a session's instructions and grants that last until `expires_at`.
-
-        `expires_at` defaults to the packet's deadline; without either, grants
-        last 13 hours.
-        """
+    def prepare(self, packet: Packet) -> BootstrapLinks:
+        """Write the packet and grants. A session without a deadline gets 13 hours of access."""
         with attribute(session=packet.session, purpose="control"):
             root = self._session_prefix(packet.session)
-            deadline = expires_at or packet.deadline
+            deadline = packet.access_deadline or packet.deadline
             until = deadline or datetime.now(UTC) + _GRANT
             # Grants first: where none can be issued, nothing is written and nothing rented.
             out = self._bucket.grant(root + "out/", until, packet.session)
             runs = {work.run: self._run_grant(work.run, until) for work in packet.work}
-            packet = packet.model_copy(update={"access_deadline": deadline})
             self._bucket.put(root + "packet.json", packet.model_dump_json().encode(), once=True)
             bootstrap = Bootstrap(
                 packet=packet,

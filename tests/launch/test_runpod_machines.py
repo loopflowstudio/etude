@@ -55,7 +55,7 @@ from etude.launch.schemas import (
 )
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.files import write
-from etude.launch.storage.s3 import Bucket, Grant
+from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply, emit
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
@@ -541,6 +541,13 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
         max_usd=Decimal(1),
     )
     (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
+    session = c.scheduler.attempts(first)[0].session
+    packet = Packet.model_validate_json(
+        c.storage.objects[f"etude/t/sessions/{session}/packet.json"]
+    )
+    deadline = datetime.fromisoformat(c.provider.envs[0]["ETUDE_DEADLINE"])
+    assert packet.deadline == deadline - timedelta(seconds=delivery_seconds or 0)
+    assert (packet.access_deadline or packet.deadline) == deadline
     c.scheduler.wait(first, every=0.05, timeout=30)
     status = released(c.scheduler, first)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 3})
@@ -1036,9 +1043,7 @@ def machine(tmp_path: Path, storage: Storage, *, run: str = "run1") -> tuple[Cou
     (attempt / "run").write_text(run)
     tracked = tmp_path / "pod/track" / run
     (tracked / "metrics").mkdir(parents=True)
-    session = Grant(
-        prefix="etude/sessions/r/out/", form=held.post_form("etude/sessions/r/out/", until)
-    )
+    session = held.grant("etude/sessions/r/out/", until, "r")
     courier = Courier(home, session, "unused", storage, {run: access}, home / "worker.log")
     return courier, attempt, tracked
 

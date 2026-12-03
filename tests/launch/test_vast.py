@@ -443,15 +443,17 @@ def test_refusal_has_no_paid_effect(change: str) -> None:
     market, storage = Marketplace(), Storage()
     machine = machines(market, storage)
     wanted = request()
+    reason = None
     if change == "expired":
         wanted = wanted.model_copy(update={"deadline": datetime.now(UTC) - timedelta(seconds=1)})
+        reason = "deadline expired; no Vast instance created"
     elif change == "budget":
         wanted = wanted.model_copy(update={"cap_usd": Decimal("0.0001")})
     elif change == "capacity":
         market.offers = []
     else:
         market.offers = [{**OFFER, "end_date": datetime.now(UTC).timestamp() + 5}]
-    with pytest.raises(Refused):
+    with pytest.raises(Refused, match=reason):
         machine.create(wanted)
     assert machine.find(wanted.session) is None
     assert market.counts["PUT"] == 0 and market.instances == {}

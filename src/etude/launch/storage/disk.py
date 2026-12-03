@@ -36,9 +36,7 @@ class DirectoryJournal:
     def __init__(self, root: Path) -> None:
         self._root = root
 
-    def prepare(
-        self, packet: Packet, *, expires_at: datetime | None = None
-    ) -> BootstrapLinks | None:
+    def prepare(self, packet: Packet) -> BootstrapLinks | None:
         return None
 
     def started(self, session_id: str) -> bool:

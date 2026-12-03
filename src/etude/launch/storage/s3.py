@@ -75,11 +75,9 @@ def _stamp(now: datetime) -> str:
 
 
 def _expiration(now: datetime, until: datetime) -> datetime:
-    if until.utcoffset() is None:
-        raise ValueError("storage access deadline needs a timezone")
-    if until - now < timedelta(seconds=1):
-        raise Denied("storage access deadline has less than one second remaining")
-    return min(until.astimezone(UTC), now + timedelta(seconds=WEEK))
+    earliest = now + timedelta(seconds=1)
+    latest = now + timedelta(seconds=WEEK)
+    return min(max(until, earliest), latest).astimezone(UTC)
 
 
 def longest_grant(storage: Storage) -> int:
@@ -496,11 +494,6 @@ class Bucket:
         )
         signature = self._signer.signature(stamp, canonical)
         return f"https://{self.host}{path}?{text_query}&X-Amz-Signature={signature}"
-
-    def post_form(self, prefix: str, until: datetime) -> PostForm:
-        """A form that writes objects under `prefix` until the deadline."""
-        now = self._clock().astimezone(UTC)
-        return self._post_form(prefix, _expiration(now, until), _stamp(now))
 
     def _post_form(self, prefix: str, expires: datetime, stamp: str) -> PostForm:
         fields = {

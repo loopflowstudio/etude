@@ -24,7 +24,7 @@ from etude.launch.provisioner.providers.program import Program
 from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, RunPodAPI
 from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
-from etude.launch.storage.s3 import Bucket, Denied
+from etude.launch.storage.s3 import Bucket
 
 _LEDGER_LAG = timedelta(hours=6)
 
@@ -96,10 +96,7 @@ class RunPodMachines:
         if request.bootstrap is None:
             raise LauncherError("a rented machine needs a storage bootstrap link")
         image = template.image or DEFAULT_IMAGE
-        try:
-            env = self._program.prepare(request, image)
-        except Denied as error:
-            raise Refused(f"RunPod package preparation refused: {error}") from error
+        env = self._program.prepare(request, image)
         creation_deadline = min(request.deadline, request.startup_deadline or request.deadline)
         if datetime.now(UTC) >= creation_deadline:
             raise Refused(

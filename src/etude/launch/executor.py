@@ -132,9 +132,7 @@ class Journal(Protocol):
         ...
 
     def ended(self, session_id: str) -> datetime | None: ...
-    def prepare(
-        self, packet: Packet, *, expires_at: datetime | None = None
-    ) -> BootstrapLinks | None: ...
+    def prepare(self, packet: Packet) -> BootstrapLinks | None: ...
     def end(self, session_id: str) -> datetime | None: ...
     def finish(self, session_id: str) -> datetime | None: ...
 
@@ -168,11 +166,12 @@ class Executor:
             life = max(0.0, (deadline - datetime.now(UTC)).total_seconds())
             packet = packet.model_copy(
                 update={
-                    "deadline": deadline - timedelta(seconds=min(packet.delivery_seconds, life))
+                    "deadline": deadline - timedelta(seconds=min(packet.delivery_seconds, life)),
+                    "access_deadline": deadline,
                 }
             )
         try:
-            bootstrap = self.journal.prepare(packet, expires_at=deadline)
+            bootstrap = self.journal.prepare(packet)
         except StorageUnavailable as error:
             # Nothing has been asked of the provider: no machine can exist. An R2
             # storage whose keys cannot be granted fails here, before any rental.

@@ -912,7 +912,8 @@ def test_failure_after_atomic_admission_does_not_relabel_it_as_failed_admission(
     assert b.service.creates == 1
 
 
-def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_initial_and_added_capabilities_share_the_rental_deadline(legacy: bool) -> None:
     now = datetime(2026, 10, 17, tzinfo=UTC)
 
     storage = MemoryStorage()
@@ -927,19 +928,25 @@ def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
         name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
     )
     journal = BucketJournal(place, bucket)
+    until = now + timedelta(seconds=120)
     packet = Packet(
         session="s",
-        deadline=now + timedelta(seconds=180),
-        delivery_seconds=150,
+        deadline=now,
+        access_deadline=until,
+        # A short rental may have less time than the configured delivery buffer.
+        delivery_seconds=120 if legacy else 150,
         cap_usd=Decimal(1),
         work=(),
         kept=False,
         autorun=True,
     )
-    until = now + timedelta(seconds=300)
-    links = journal.prepare(packet, expires_at=until)
+    links = journal.prepare(packet)
+    key = "p/sessions/s/packet.json"
+    assert Packet.model_validate_json(storage.objects[key]) == packet
+    if legacy:
+        storage.objects[key] = packet.model_dump_json(exclude={"access_deadline"}).encode()
     for url in (links.log_url, links.worker_log_url):
-        assert parse_qs(url.split("?", 1)[1])["X-Amz-Expires"] == ["300"]
+        assert parse_qs(url.split("?", 1)[1])["X-Amz-Expires"] == ["120"]
     # The session folder's grant, packet, inbox and bootstrap; signing makes no requests.
     assert len(storage.asked) == 4
     work = Work(

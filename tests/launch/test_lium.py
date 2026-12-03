@@ -322,10 +322,19 @@ def test_create_revalidates_price_and_reserves_whole_hour() -> None:
     assert market.counts == {"GET public/v1/nodes": 2, f"GET executors/{NODE}/quote": 2}
 
 
-def test_rsa_is_refused_before_writing_intent_or_renting(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LIUM_SSH_PUBLIC_KEY", "ssh-rsa Zml4dHVyZQ==")
+@pytest.mark.parametrize(
+    "key", ["", "ssh-rsa Zml4dHVyZQ==", "ssh-ed25519 Zml4dHVyZQ==\nssh-ed25519 YW5vdGhlcg=="]
+)
+def test_invalid_key_is_refused_before_writing_intent_or_renting(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("LIUM_SSH_PUBLIC_KEY", key)
     market, storage = Marketplace(), Storage()
-    with pytest.raises(Refused, match="use an ssh-ed25519 or ECDSA public key"):
+    with pytest.raises(
+        Refused,
+        match="LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "
+        "ssh-rsa is not accepted",
+    ):
         machines(market, storage).create(request())
     assert not storage.objects and not market.counts
 
