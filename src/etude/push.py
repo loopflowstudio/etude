@@ -138,11 +138,11 @@ _CLOCK_SKEW_SECONDS = 300
 _KEY_PREFIX = "etudekey_"
 
 
-def encode_key(data: bytes) -> str:
+def encode_base64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def decode_key(text: str) -> bytes:
+def decode_base64url(text: str) -> bytes:
     if not re.fullmatch(r"[A-Za-z0-9_-]*", text):
         raise ValueError("expected unpadded base64url")
     try:
@@ -170,13 +170,13 @@ class IssuerKey:
     def parse(cls, text: str) -> IssuerKey:
         kid, _, secret = text.partition(":")
         try:
-            return cls(kid, decode_key(secret))
+            return cls(kid, decode_base64url(secret))
         except ValueError:
             raise ValueError("expected the issuer key from etude server key create") from None
 
     def text(self) -> str:
         """The key as `ETUDE_SERVER_KEY` holds it."""
-        return self.kid + ":" + encode_key(self.secret)
+        return self.kid + ":" + encode_base64url(self.secret)
 
     def sign(self, message: bytes) -> bytes:
         return hmac.digest(self.secret, message, "sha384")
@@ -187,10 +187,10 @@ class ServerGrant(Record):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    v: Literal[1] = 1
+    v: Literal[1]
     kid: str
     origin: ServerOrigin
-    iat: int = Field(default_factory=lambda: int(time.time()))
+    iat: int
     exp: int
     run: str
     run_uid: RunUid
@@ -211,8 +211,8 @@ class ServerGrant(Record):
     def sign(self, key: IssuerKey) -> str:
         if key.kid != self.kid:
             raise ValueError("the grant names a different issuer key")
-        payload = encode_key(self.model_dump_json().encode())
-        return payload + "." + encode_key(key.sign(payload.encode()))
+        payload = encode_base64url(self.model_dump_json().encode())
+        return payload + "." + encode_base64url(key.sign(payload.encode()))
 
     @classmethod
     def verify(
@@ -225,12 +225,10 @@ class ServerGrant(Record):
         """
         try:
             payload, signature = token.split(".")
-            grant = cls.model_validate_json(decode_key(payload))
-            if not {"v", "iat"} <= grant.model_fields_set:
-                raise ValueError
+            grant = cls.model_validate_json(decode_base64url(payload))
             key = find_key(grant.kid)
             if key is None or not hmac.compare_digest(
-                key.sign(payload.encode()), decode_key(signature)
+                key.sign(payload.encode()), decode_base64url(signature)
             ):
                 raise ValueError
         except ValueError:
@@ -303,6 +301,7 @@ class ServerSigner:
     ) -> ServerGrantTarget:
         now = int(time.time())
         grant = ServerGrant(
+            v=1,
             kid=self.key.kid,
             origin=self.origin,
             iat=now,

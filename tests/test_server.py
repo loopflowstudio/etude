@@ -83,8 +83,8 @@ from etude.push import (
     ServerGrant,
     ServerGrantTarget,
     ServerSigner,
-    decode_key,
-    encode_key,
+    decode_base64url,
+    encode_base64url,
     run_file,
 )
 from etude.records import (
@@ -125,6 +125,33 @@ from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
 KEY = IssuerKey.generate()
+
+
+def _claims(
+    origin: str,
+    *,
+    key: IssuerKey = KEY,
+    run: str = "lab/coin@0",
+    run_uid: str = "fixture",
+    attempt: str = "first",
+    attempt_number: int | None = 1,
+    storage_root: str | None = None,
+    repair: bool = False,
+) -> ServerGrant:
+    now = int(time.time())
+    return ServerGrant(
+        v=1,
+        kid=key.kid,
+        origin=origin,
+        iat=now,
+        exp=now + 600,
+        run=run,
+        run_uid=run_uid,
+        attempt=attempt,
+        attempt_number=attempt_number,
+        storage_root=storage_root,
+        repair=repair,
+    )
 
 
 @pytest.fixture
@@ -422,15 +449,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
     monkeypatch.setattr(ServerStore, "accept_observation", observe)
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "")
     with _live_server(postgres, None) as origin:
-        first = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=address,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="first",
-            exp=int(time.time()) + 60,
-        )
+        first = _claims(origin, run=address)
         assert (
             _post(origin, first.sign(KEY), "outcome.json", b'{"state":"finished","counters":{}}')
             == 200
@@ -651,15 +670,8 @@ def report() -> Report:
         )
         with _live_server(postgres, file) as origin, ExitStack() as lifecycle:
             lifecycle.callback(courier.close_publishers)
-            grant = ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
-                run=address,
-                run_uid="fixture",
-                attempt_number=1,
-                attempt="a",
-                exp=int(time.time()) + 60,
-                storage_root=f"s3://journals/{prefix.rstrip('/')}",
+            grant = _claims(
+                origin, run=address, attempt="a", storage_root=f"s3://journals/{prefix.rstrip('/')}"
             )
             token = grant.sign(KEY)
             ServerGrantTarget(
@@ -964,14 +976,12 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
         def target(run: str, attempt: str, number: int = 1) -> ServerGrantTarget:
             return ServerGrantTarget(
                 origin=origin,
-                token=ServerGrant(
-                    kid=KEY.kid,
-                    origin=origin,
+                token=_claims(
+                    origin,
                     run=run,
                     run_uid=uid if run == address else "second-fixture",
                     attempt_number=number,
                     attempt=attempt,
-                    exp=int(time.time()) + 60,
                 ).sign(KEY),
                 context=AttemptContext(
                     machine="pod",
@@ -1124,16 +1134,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
     with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
         storage_root = f"s3://journals/{prefix.rstrip('/')}"
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=address,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-            storage_root=storage_root,
-        )
+        grant = _claims(origin, run=address, attempt="a", storage_root=storage_root)
         ServerGrantTarget(
             origin=origin,
             token=grant.sign(KEY),
@@ -1260,15 +1261,7 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
                 run.log({"loss": loss}, steps=1)
             address = f"{experiment}/{name}"
             root = source / address
-            grant = ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
-                run=address,
-                run_uid=_run_uid(root),
-                attempt_number=1,
-                attempt=name,
-                exp=int(time.time()) + 60,
-            )
+            grant = _claims(origin, run=address, run_uid=_run_uid(root), attempt=name)
             for path in sorted(root.rglob("*"), key=lambda path: (path != root / "run.json", path)):
                 key = path.relative_to(root).as_posix()
                 if path.is_file() and run_file(key):
@@ -1346,15 +1339,7 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
     rows = Builder(("steps",))
     rows.add(1, {"steps": 1}, {"plays": digest})
     with _live_server(postgres, None) as origin:
-        token = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=record.id,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-        ).sign(KEY)
+        token = _claims(origin, run=record.id, attempt="a").sign(KEY)
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, f"artifacts/{digest}.json", table) == 200
         assert _post(origin, token, tail_key(0, writer), encode(rows.columns(writer, 0))) == 200
@@ -1392,15 +1377,7 @@ def report() -> Report:
                 run.log({"loss": seed}, **{clock: 1})
             address = f"lab/{name}"
             root = source / address
-            token = ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
-                run=address,
-                run_uid=_run_uid(root),
-                attempt_number=1,
-                attempt="a",
-                exp=int(time.time()) + 60,
-            ).sign(KEY)
+            token = _claims(origin, run=address, run_uid=_run_uid(root), attempt="a").sign(KEY)
             keys = ["run.json"]
             keys.extend(
                 path.relative_to(root).as_posix()
@@ -1467,11 +1444,13 @@ def report() -> Report:
     with _live_server(postgres, recipe) as origin:
 
         def token(address: str, uid: str, folder: Path | None = None) -> str:
-            return ServerGrant(
-                kid=KEY.kid,
-                origin=origin, run=address, run_uid=uid, attempt="a", attempt_number=1,
-                exp=int(time.time()) + 60, storage_root=folder.as_uri() if folder else None,
-            ).sign(KEY)  # fmt: skip
+            return _claims(
+                origin,
+                run=address,
+                run_uid=uid,
+                attempt="a",
+                storage_root=folder.as_uri() if folder else None,
+            ).sign(KEY)
 
         for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
             address = f"{experiment}/{job}@0"
@@ -1613,15 +1592,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
     work = _work(run, "retry", "true").model_copy(update={"resumes": True, "run_uid": "fixture"})
     with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=run,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="retry",
-            exp=int(time.time()) + 60,
-        )
+        grant = _claims(origin, run=run, attempt="retry")
         target = ServerGrantTarget(
             origin=origin,
             token=grant.sign(KEY),
@@ -1701,15 +1672,8 @@ def test_refused_optional_files_leave_the_result_complete(
         ).model_dump_json()
     )
     with _live_server(postgres, None) as origin:
-        grant = ServerGrant(
-            kid=secret.kid,
-            origin=origin,
-            run=run,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-            storage_root=root.resolve().as_uri(),
+        grant = _claims(
+            origin, key=secret, run=run, attempt="a", storage_root=root.resolve().as_uri()
         )
         ServerGrantTarget(
             origin=origin,
@@ -1797,16 +1761,7 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
     address = "lab/games@0"
     root = tmp_path.resolve() / address
     with _live_server(postgres, None) as origin:
-        token = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=address,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-            storage_root=root.as_uri(),
-        ).sign(KEY)
+        token = _claims(origin, run=address, attempt="a", storage_root=root.as_uri()).sign(KEY)
         record = RunRecord(id=address, experiment="lab", kind="evaluation")
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         environment = Environment(name="lab", files="0" * 64)
@@ -1871,14 +1826,12 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
     with _live_server(postgres, None) as origin:
 
         def token(number: int, run_uid: str = uid) -> str:
-            return ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
+            return _claims(
+                origin,
                 run=address,
                 run_uid=run_uid,
                 attempt_number=number,
                 attempt="ab"[number - 1],
-                exp=int(time.time()) + 60,
                 storage_root=root.as_uri(),
             ).sign(KEY)
 
@@ -1969,15 +1922,7 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(server_reports, "Future", JoinedReport)
     monkeypatch.setattr(ServerStore, "_build_report", build_after_both_arrive)
     with _live_server(postgres, None) as origin, ThreadPoolExecutor(2) as readers:
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run="lab/job@0",
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-        )
+        grant = _claims(origin, run="lab/job@0", attempt="a")
         record = RunRecord(id=grant.run, experiment="lab", kind="training")
         assert _post(origin, grant.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
         route = origin + "/experiments/lab/report"
@@ -2004,15 +1949,7 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
         with waiting.value as response:
             assert response.code == 404 and b"Waiting for run files." in response.read()
 
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run="lab/coin@0",
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-        )
+        grant = _claims(origin, attempt="a")
         record = RunRecord(id=grant.run, experiment="lab", kind="training")
         assert _post(origin, grant.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
         with pytest.raises(HTTPError) as broken:
@@ -2117,7 +2054,7 @@ def test_http_request_slots_bound_waiters_and_release_capacity(
         _live_server(postgres, None, audience=audience, request_limit=1) as origin,
         ThreadPoolExecutor(1) as client,
     ):
-        token = _claims(KEY, audience).sign(KEY)
+        token = _claims(audience).sign(KEY)
         writing = client.submit(_post, origin, token, "run.json", _DECLARATION.encode())
         try:
             assert entered.wait(5)
@@ -2142,7 +2079,7 @@ def test_http_body_timeout_keeps_partial_evidence_out_of_postgres(postgres: str)
     with _live_server(postgres, None, request_timeout=0.5) as origin:
         address = urlsplit(origin)
         assert address.hostname is not None
-        token = _claims(KEY, origin).sign(KEY)
+        token = _claims(origin).sign(KEY)
         declaration = _DECLARATION.encode()
         with closing(HTTPConnection(address.hostname, address.port, timeout=5)) as client:
             client.putrequest("POST", "/api/files")
@@ -2264,15 +2201,7 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
     monkeypatch.setenv("ETUDE_SERVER_URL", configured)
 
     with _server(tmp_path) as origin:
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run="lab/coin@0",
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="first",
-            exp=int(time.time()) + 3600,
-        )
+        grant = _claims(origin)
         run = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
         assert _post(origin, grant.sign(KEY), "run.json", run) == 403
         granted = grant.model_copy(update={"origin": configured})
@@ -2291,7 +2220,7 @@ def test_server_key_creation_prints_the_issuer_key_once(
     assert main(["server", "encryption-key", "generate"]) == 0
     encryption_key = capsys.readouterr().out.strip()
     assert encryption_key.startswith("etudeenc_")
-    assert len(decode_key(encryption_key.removeprefix("etudeenc_"))) == 32
+    assert len(decode_base64url(encryption_key.removeprefix("etudeenc_"))) == 32
     # The fixture's issuer key is wrapped under the original encryption key.
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", encryption_key)
     assert encryption_key not in sanitize(encryption_key)
@@ -2316,24 +2245,24 @@ def test_server_key_creation_prints_the_issuer_key_once(
     assert key.kid.encode() in dump
     assert all(
         value not in dump
-        for value in (key.secret, key.secret.hex().encode(), encode_key(key.secret).encode())
+        for value in (key.secret, key.secret.hex().encode(), encode_base64url(key.secret).encode())
     )
     with _live_server(postgres, None) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
         signer = ServerSigner.configured()
         assert signer is not None and signer.key == key
-        token = _claims(signer.key, origin).sign(signer.key)
+        token = _claims(origin, key=signer.key).sign(signer.key)
         payload, signature = token.split(".")
-        claims = json.loads(decode_key(payload))
+        claims = json.loads(decode_base64url(payload))
         assert claims["v"] == 1 and "alg" not in claims
-        assert decode_key(signature) == hmac.digest(key.secret, payload.encode(), "sha384")
+        assert decode_base64url(signature) == hmac.digest(key.secret, payload.encode(), "sha384")
         assert _post(origin, token, "run.json", _DECLARATION.encode()) == 200
 
 
 @pytest.mark.parametrize(
     "value",
-    [None, encode_key(bytes(32)), "etudeenc_" + encode_key(bytes(31)), "etudeenc_!"],
+    [None, encode_base64url(bytes(32)), "etudeenc_" + encode_base64url(bytes(31)), "etudeenc_!"],
     ids=["missing", "unprefixed", "wrong-length", "invalid-encoding"],
 )
 def test_server_requires_a_valid_encryption_key(
@@ -2348,21 +2277,6 @@ def test_server_requires_a_valid_encryption_key(
         rejected = capsys.readouterr()
         assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err
         assert not rejected.out
-
-
-def _claims(key: IssuerKey, origin: str, **update: object) -> ServerGrant:
-    now = int(time.time())
-    grant = ServerGrant(
-        kid=key.kid,
-        origin=origin,
-        iat=now,
-        exp=now + 600,
-        run="lab/coin@0",
-        run_uid="fixture",
-        attempt="first",
-        attempt_number=1,
-    )
-    return grant.model_copy(update=update)
 
 
 @pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id"])
@@ -2382,7 +2296,7 @@ def test_server_rejects_keys_with_invalid_wrapping(
                     (IssuerKey.generate().kid, KEY.kid),
                 )
     with _live_server(postgres, None) as origin:
-        assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", record) == 503
+        assert _post(origin, _claims(origin).sign(KEY), "run.json", record) == 503
 
 
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
@@ -2390,7 +2304,7 @@ _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").mod
 
 def test_portable_files_accept_additions_and_grants_require_known_claims(postgres: str) -> None:
     with _live_server(postgres, None) as origin:
-        grant = _claims(KEY, origin)
+        grant = _claims(origin)
         record = json.dumps({**json.loads(_DECLARATION), "future_metadata": {"notes": []}}).encode()
         outcome = b'{"state":"finished","counters":{},"future_metadata":{"notes":[]}}'
         claims = grant.model_dump(mode="json")
@@ -2402,8 +2316,8 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
             dict(claims, v=2),
             dict(claims, alg="hmac-sha384"),
         ):
-            payload = encode_key(json.dumps(invalid).encode())
-            signed = payload + "." + encode_key(KEY.sign(payload.encode()))
+            payload = encode_base64url(json.dumps(invalid).encode())
+            signed = payload + "." + encode_base64url(KEY.sign(payload.encode()))
             assert _post(origin, signed, "run.json", record) == 401
         token = grant.sign(KEY)
         assert _post(origin, token, "run.json", record) == 200
@@ -2421,15 +2335,15 @@ def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> 
     rotated, other = _create_issuer_key("fixture", "*"), _create_issuer_key("other", "*")
     with _live_server(postgres, None) as origin:
         declaration = _DECLARATION.encode()
-        assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", declaration) == 200
+        assert _post(origin, _claims(origin).sign(KEY), "run.json", declaration) == 200
         # A valid issuer cannot take over another owner's run, even as a newer attempt.
-        hijack = _claims(other, origin, attempt="hijack", attempt_number=9)
+        hijack = _claims(origin, key=other, attempt="hijack", attempt_number=9)
         assert _post(origin, hijack.sign(other), "run.json", declaration) == 403
         # A rotated key of the same owner continues the run.
-        second = _claims(rotated, origin, attempt="second", attempt_number=2)
+        second = _claims(origin, key=rotated, attempt="second", attempt_number=2)
         assert _post(origin, second.sign(rotated), "run.json", declaration) == 200
         # The other owner's own runs are unaffected.
-        own = _claims(other, origin, run="lab/coin@1", run_uid="other")
+        own = _claims(origin, key=other, run="lab/coin@1", run_uid="other")
         record = RunRecord(id="lab/coin@1", experiment="lab", kind="training")
         assert _post(origin, own.sign(other), "run.json", record.model_dump_json().encode()) == 200
     with psycopg.connect(postgres) as db:
@@ -2456,7 +2370,7 @@ def test_server_checks_storage_scope_before_probing_evaluation_objects(
 
     monkeypatch.setattr(postgres_store, "probe_artifact", counted)
     with _live_server(postgres, None) as origin:
-        refused = _claims(key, origin, storage_root=sibling.as_uri())
+        refused = _claims(origin, key=key, storage_root=sibling.as_uri())
         token = refused.sign(key)
         declaration = RunRecord(id=refused.run, experiment="lab", kind="evaluation")
         environment = Environment(name="lab", files="0" * 64)
@@ -2466,7 +2380,7 @@ def test_server_checks_storage_scope_before_probing_evaluation_objects(
         assert _post_block(
             origin, token, file_key(empty.name, "block.json"), empty.model_dump_json().encode(), {}
         ) == (200, "")
-        rooted = _claims(rootless, origin, storage_root=root.as_uri()).sign(rootless)
+        rooted = _claims(origin, key=rootless, storage_root=root.as_uri()).sign(rootless)
         for denied in (token, rooted):
             assert _post_block(origin, denied, *block) == (403, "server_storage_root_refused")
         assert not probes
@@ -2474,7 +2388,7 @@ def test_server_checks_storage_scope_before_probing_evaluation_objects(
 
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT key FROM run_objects").fetchall() == []
-            allowed_token = _claims(key, origin, storage_root=root.as_uri()).sign(key)
+            allowed_token = _claims(origin, key=key, storage_root=root.as_uri()).sign(key)
             assert _post_block(origin, allowed_token, *block) == (200, "")
             assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
                 (next(iter(block[2])), root.as_uri())
@@ -2489,26 +2403,29 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path
     # Behind a loopback reverse proxy, the pinned public origin is the only audience,
     # and that origin's grants cannot name local files.
     with _live_server(postgres, None, audience=public) as origin:
-        assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", declaration) == 403
-        assert _post(origin, _claims(KEY, public).sign(KEY), "run.json", declaration) == 200
-        local = _claims(KEY, public, storage_root=tmp_path.resolve().as_uri())
+        assert _post(origin, _claims(origin).sign(KEY), "run.json", declaration) == 403
+        assert _post(origin, _claims(public).sign(KEY), "run.json", declaration) == 200
+        local = _claims(public, storage_root=tmp_path.resolve().as_uri())
         assert _post(origin, local.sign(KEY), "run.json", declaration) == 403
     now = int(time.time())
     with _live_server(postgres, None) as origin:
         # An unpinned loopback server accepts only loopback audiences.
-        assert _post(origin, _claims(KEY, public).sign(KEY), "run.json", declaration) == 403
+        assert _post(origin, _claims(public).sign(KEY), "run.json", declaration) == 403
         for refused in (
             {"exp": now - 1},
             {"iat": now - 60, "exp": now - 60 + MAX_GRANT_SECONDS + 1},
             {"iat": now + 3600, "exp": now + 7200},
         ):
-            grant = _claims(KEY, origin, **refused)
+            grant = _claims(origin).model_copy(update=refused)
             assert _post(origin, grant.sign(KEY), "run.json", declaration) == 403, refused
-        forged = _claims(KEY, origin, run_uid="forged").sign(KEY).split(".")[0]
-        valid = _claims(KEY, origin).sign(KEY)
+        forged = _claims(origin, run_uid="forged").sign(KEY).split(".")[0]
+        valid = _claims(origin).sign(KEY)
         assert _post(origin, forged + "." + valid.split(".")[1], "run.json", declaration) == 401
         unknown = IssuerKey.generate()
-        assert _post(origin, _claims(unknown, origin).sign(unknown), "run.json", declaration) == 401
+        assert (
+            _post(origin, _claims(origin, key=unknown).sign(unknown), "run.json", declaration)
+            == 401
+        )
         assert _post(origin, valid, "run.json", declaration) == 200
     with closing(ServerStore(postgres, None)) as store:
         for audience in (None, "http://127.0.0.1:8765"):
@@ -2520,12 +2437,12 @@ def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Pat
     key = _create_issuer_key("lab", "*")
     declaration = _DECLARATION.encode()
     with _live_server(postgres, None) as first, _live_server(postgres, None) as second:
-        token = _claims(key, first).sign(key)
+        token = _claims(first, key=key).sign(key)
         assert _post(first, token, "run.json", declaration) == 200
-        assert _post(second, _claims(key, second).sign(key), "run.json", declaration) == 200
+        assert _post(second, _claims(second, key=key).sign(key), "run.json", declaration) == 200
         assert main(["server", "key", "revoke", key.kid]) == 0
         assert _post(first, token, "run.json", declaration) == 401
-        assert _post(second, _claims(key, second).sign(key), "run.json", declaration) == 401
+        assert _post(second, _claims(second, key=key).sign(key), "run.json", declaration) == 401
 
 
 def test_unknown_keys_refresh_issuer_keys_once_per_interval(postgres: str, tmp_path: Path) -> None:
@@ -2550,15 +2467,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         run = origin + "/runs/fixture"
         charts = run + "?tab=charts"
         table = origin + "/experiments/lab/status"
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run="lab/coin@0",
-            run_uid="fixture",
-            attempt_number=1 if numbered else None,
-            attempt="first",
-            exp=int(time.time()) + 3600,
-        )
+        grant = _claims(origin, attempt_number=1 if numbered else None)
         token = grant.sign(KEY)
         early = grant.model_copy(
             update={"run": "other/job@0", "run_uid": "early", "attempt": "early"}
@@ -2775,11 +2684,7 @@ def test_push_acknowledges_during_projection_and_coalesces_the_new_attempt(
         return run_chart_data(storage, data, report, clock)
 
     with _live_server(postgres, None) as origin:
-        first = ServerGrant(
-            kid=KEY.kid,
-            origin=origin, run="lab/coin@0", run_uid="coin", attempt="first", attempt_number=1,
-            exp=int(time.time()) + 60,
-        )  # fmt: skip
+        first = _claims(origin, run_uid="coin")
         token = first.sign(KEY)
         assert _post(origin, token, "run.json", record) == 200
         _wait_projection(postgres, first.run_uid)
@@ -2850,14 +2755,12 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         return [header, _get(origin + "/experiments/lab/status"), _get(origin + "/status")]
 
     def grant(origin: str, attempt: int) -> str:
-        return ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
+        return _claims(
+            origin,
             run=address,
             run_uid=_run_uid(root),
             attempt_number=attempt,
             attempt=str(attempt),
-            exp=int(time.time()) + 60,
         ).sign(KEY)
 
     def published() -> int:
@@ -2947,11 +2850,7 @@ def test_training_results_follow_writer_time(
         )]  # fmt: skip
 
     with _live_server(postgres, None) as origin:
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin, run=address, run_uid=uid, attempt="a2", attempt_number=2,
-            exp=int(time.time()) + 60,
-        )  # fmt: skip
+        grant = _claims(origin, run=address, run_uid=uid, attempt="a2", attempt_number=2)
         tokens = {1: grant.model_copy(update={"attempt": "a1", "attempt_number": 1}).sign(KEY),
                   2: grant.sign(KEY)}  # fmt: skip
         order = (1, 2) if delivery == "original_first" else (2, 1)
@@ -3003,11 +2902,7 @@ def test_server_keeps_the_current_declaration_bytes(postgres: str) -> None:
     old = b'{"id":"lab/train@0","experiment":"lab","clocks":[{"name":"steps","kind":"step","meaning":"steps"}]}'
     current = b'{ "id": "lab/train@0", "experiment": "lab" }'
     with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin, run=address, run_uid=uid, attempt="one", attempt_number=1,
-            exp=int(time.time()) + 60,
-        )  # fmt: skip
+        grant = _claims(origin, run=address, run_uid=uid, attempt="one")
         first = grant.sign(KEY)
         second = grant.model_copy(update={"attempt": "two", "attempt_number": 2}).sign(KEY)
         assert _post(origin, first, "run.json", old) == 200
@@ -3039,15 +2934,7 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
     resumed.add(wall_ms - 10_000, {"updates": 11}, {"loss": 1.2})
     resumed.add(wall_ms, {"updates": 20}, {"loss": 1})
     with _live_server(postgres, None) as origin:
-        token = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=record.id,
-            run_uid=uid,
-            attempt_number=2,
-            attempt="b",
-            exp=int(time.time()) + 60,
-        ).sign(KEY)
+        token = _claims(origin, run=record.id, run_uid=uid, attempt_number=2, attempt="b").sign(KEY)
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, tail_key(0, first), encode(earlier.columns(first, 0))) == 200
         assert _post(origin, token, tail_key(0, second), encode(resumed.columns(second, 0))) == 200
@@ -3080,15 +2967,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
     rows.add(wall_ms, {"steps": 1400, "updates": 20}, {"loss": 1})
     writer = "0123456789ab"
     with _live_server(postgres, None) as origin:
-        grant = ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
-            run=child.id,
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="a",
-            exp=int(time.time()) + 60,
-        )
+        grant = _claims(origin, run=child.id, attempt="a")
         token = grant.sign(KEY)
         parent_token = grant.model_copy(update={"run": parent.id, "run_uid": "parent"}).sign(KEY)
         other = parent.model_copy(update={"uid": "other", "job_name": "other fit"})
@@ -3534,7 +3413,7 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
         (attempt,) = b.scheduler.attempts(run)
         uid = b.scheduler.record(run).uid
         assert uid is not None and attempt.started_at is not None
-        grant = _claims(KEY, origin, run=run, run_uid=uid, attempt=attempt.id, repair=True)
+        grant = _claims(origin, run=run, run_uid=uid, attempt=attempt.id, repair=True)
         live = AttemptObservation(
             producer_seq=1,
             phase="running",
@@ -3860,15 +3739,7 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
         for attempt in ("initial", "kept"):
             run = f"lab/{attempt}@0"
             work = _work(run, attempt, "true")
-            grant = ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
-                run=run,
-                run_uid=attempt,
-                attempt_number=1,
-                attempt=attempt,
-                exp=int(time.time()) + 60,
-            )
+            grant = _claims(origin, run=run, run_uid=attempt, attempt=attempt)
             target = ServerGrantTarget(
                 origin=origin,
                 token=grant.sign(KEY),
@@ -4087,14 +3958,11 @@ def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machin
     with _live_server(postgres, None) as origin:
 
         def attempt(number: int, storage_root: str | None) -> None:
-            token = ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
+            token = _claims(
+                origin,
                 run=address,
-                run_uid="fixture",
                 attempt_number=number,
                 attempt=f"a{number}",
-                exp=int(time.time()) + 60,
                 storage_root=storage_root,
             ).sign(KEY)
             assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
@@ -4142,7 +4010,7 @@ def test_rooted_evaluation_declaration_restores_the_report_link_after_an_exit_po
         console=None,
     )
     with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
-        controller = _claims(KEY, origin, repair=True)
+        controller = _claims(origin, repair=True)
         assert (
             _post(
                 origin,
@@ -4156,14 +4024,14 @@ def test_rooted_evaluation_declaration_restores_the_report_link_after_an_exit_po
         result = "SELECT storage_root,state FROM runs WHERE uid='fixture'"
         assert db.execute(result).fetchone() == (None, "lost")
 
-        worker = _claims(KEY, origin, storage_root=root)
+        worker = _claims(origin, storage_root=root)
         record = RunRecord(id=worker.run, experiment="lab", kind="evaluation")
         assert _post(origin, worker.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
         page = _get(origin + "/runs/fixture")
         assert "No shared storage is configured" not in page
         assert '<a href="/experiments/lab#report">experiment report</a>' in page
         assert db.execute(result).fetchone() == (root, "lost")
-        other = _claims(KEY, origin, storage_root=(tmp_path / "other").as_uri())
+        other = _claims(origin, storage_root=(tmp_path / "other").as_uri())
         environment = Environment(name="lab", files="0" * 64)
         assert (
             _post(
@@ -4477,15 +4345,8 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
             folder = index.parents[2]
             member = folder.relative_to(root).as_posix()
             key = index.relative_to(root).as_posix()
-            grant = ServerGrant(
-                kid=KEY.kid,
-                origin=origin,
-                run=address,
-                run_uid=uid,
-                attempt="a",
-                attempt_number=1,
-                exp=int(time.time()) + 60,
-                storage_root=root.as_uri(),
+            grant = _claims(
+                origin, run=address, run_uid=uid, attempt="a", storage_root=root.as_uri()
             )
             token = grant.sign(KEY)
             # Both groups' members claim one UID; each stays its own group's.
@@ -4576,11 +4437,14 @@ def test_replayed_evaluation_block_keeps_its_first_location(
 
     monkeypatch.setattr(postgres_store, "probe_artifact", counted)
     with _live_server(postgres, None) as origin:
-        first = ServerGrant(
-            kid=KEY.kid,
-            origin=origin, run="lab/games@0", run_uid="eval", attempt="one", attempt_number=1 if numbered else None,
-            exp=int(time.time()) + 60, storage_root=old_root.as_uri(),
-        )  # fmt: skip
+        first = _claims(
+            origin,
+            run="lab/games@0",
+            run_uid="eval",
+            attempt="one",
+            attempt_number=1 if numbered else None,
+            storage_root=old_root.as_uri(),
+        )
         old = first.sign(KEY)
         record = RunRecord(id=first.run, uid=first.run_uid, experiment="lab", kind="evaluation")
         assert _post_block(origin, old, *block) == (409, "server_block_prerequisites_pending")
@@ -4739,11 +4603,9 @@ def test_eval_projections_take_the_same_winning_block(
         order = (2, 1) if replacement_first else (1, 2)
         first: dict[str, list[tuple[object, ...]]] | None = None
         for number in order:
-            token = ServerGrant(
-                kid=KEY.kid,
-                origin=origin, run=address, run_uid=uid, attempt="a1",
-                attempt_number=1, exp=int(time.time()) + 60, storage_root=roots[number].as_uri(),
-            ).sign(KEY)  # fmt: skip
+            token = _claims(
+                origin, run=address, run_uid=uid, attempt="a1", storage_root=roots[number].as_uri()
+            ).sign(KEY)
             declaration = RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
             assert _post(origin, token, "run.json", declaration.model_dump_json().encode()) == 200
             assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
@@ -4758,11 +4620,9 @@ def test_eval_projections_take_the_same_winning_block(
             writer=old.writer, written_ns=3,
             matches=tuple(record for record in old.matches if record.state == "failed"),
         )  # fmt: skip
-        old_token = ServerGrant(
-            kid=KEY.kid,
-            origin=origin, run=address, run_uid=uid, attempt="a1", attempt_number=1,
-            exp=int(time.time()) + 60, storage_root=roots[1].as_uri(),
-        ).sign(KEY)  # fmt: skip
+        old_token = _claims(
+            origin, run=address, run_uid=uid, attempt="a1", storage_root=roots[1].as_uri()
+        ).sign(KEY)
         failed_key = f"blocks/{failed.name}/block.json"
         assert _post_block(
             origin, old_token, failed_key, failed.model_dump_json().encode(), {}
@@ -4841,11 +4701,14 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
 
         def publish(run: RunRecord, number: int, *, root: Path | None = None) -> str:
             assert run.uid
-            token = ServerGrant(
-                kid=KEY.kid,
-                origin=origin, run=run.id, run_uid=run.uid, attempt=f"a{number}", attempt_number=number,
-                exp=int(time.time()) + 120, storage_root=root.as_uri() if root else None,
-            ).sign(KEY)  # fmt: skip
+            token = _claims(
+                origin,
+                run=run.id,
+                run_uid=run.uid,
+                attempt=f"a{number}",
+                attempt_number=number,
+                storage_root=root.as_uri() if root else None,
+            ).sign(KEY)
             assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
             return token
 
@@ -4939,12 +4802,14 @@ def test_coverage_credits_the_same_seal_as_the_score(
             # Attempt and discovery order follow delivery, independently of seal time.
             base = offline.root / str(index)
             sealed = _seal_lab_match(base, run, env, match, time_ms=time_ms, score=score)
-            token = ServerGrant(
-                kid=KEY.kid,
-                origin=origin, run=run.id, run_uid=run.uid, attempt=f"attempt-{index + 1}",
-                attempt_number=index + 1, exp=int(time.time()) + 120,
+            token = _claims(
+                origin,
+                run=run.id,
+                run_uid=run.uid,
+                attempt=f"attempt-{index + 1}",
+                attempt_number=index + 1,
                 storage_root=(base / run.id).as_uri(),
-            ).sign(KEY)  # fmt: skip
+            ).sign(KEY)
             assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
             assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
             assert _post_block(origin, token, *sealed) == (200, "")
@@ -5175,14 +5040,12 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     began = datetime.now(UTC)
 
     def grant(origin: str, number: int, root: Path) -> ServerGrant:
-        return ServerGrant(
-            kid=KEY.kid,
-            origin=origin,
+        return _claims(
+            origin,
             run=address,
             run_uid=uid,
             attempt=f"a{number}",
             attempt_number=number,
-            exp=int(time.time()) + 60,
             storage_root=root.as_uri(),
         )
 
@@ -5218,8 +5081,8 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     with _live_server(postgres, None) as origin:
         newer = grant(origin, 2, new_root)
         token = newer.sign(KEY)
-        payload = encode_key(newer.model_dump_json(exclude={"run_uid"}).encode()).encode()
-        invalid = payload.decode() + "." + encode_key(KEY.sign(payload))
+        payload = encode_base64url(newer.model_dump_json(exclude={"run_uid"}).encode()).encode()
+        invalid = payload.decode() + "." + encode_base64url(KEY.sign(payload))
         assert _post(origin, invalid, None, heartbeat("wrong", 2)) == 401
         if first_push == "observation":
             assert _post(origin, token, None, heartbeat("newer host", 2)) == 200

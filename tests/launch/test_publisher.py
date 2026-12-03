@@ -13,7 +13,7 @@ import pytest
 from etude import publisher
 from etude.block_file import tail_key
 from etude.carriage import publication
-from etude.launch.schemas import Finished
+from etude.launch.schemas import ConsoleTail, Finished
 from etude.launch.worker.attempts import AttemptJournal, publish_attempt
 from etude.publisher import AttemptPublisher
 from etude.push import (
@@ -262,6 +262,27 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         )
         observe()
         assert receiver.observations[-1].progress_idle_seconds == 0
+
+
+def test_console_tail_drops_a_partial_first_line_and_keeps_the_final_line() -> None:
+    tail = ConsoleTail(start=17)
+    tail.write(b"partial ")
+    tail.write(b"line\nready\nwork")
+    live = tail.observation(complete=False)
+    assert live.body == "ready" and live.gaps and not live.complete
+    tail.write(b" done")
+    final = tail.observation(complete=True)
+    assert final.body == "ready\nwork done" and final.gaps and final.complete
+    assert final.position == 17 + len(b"partial line\nready\nwork done")
+
+
+@pytest.mark.parametrize(("max_bytes", "body"), [(4, "x"), (None, "��\nx")])
+def test_console_byte_limit_counts_retained_text(max_bytes: int | None, body: str) -> None:
+    tail = ConsoleTail(max_bytes=max_bytes)
+    tail.write(b"\xff\xff\nx")
+    seen = tail.observation(complete=True)
+    assert seen.body == body and seen.position == 4
+    assert seen.gaps == (max_bytes is not None)
 
 
 def test_bucketless_publisher_skips_evaluation_blocks(

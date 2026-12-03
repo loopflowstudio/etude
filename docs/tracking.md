@@ -335,10 +335,11 @@ belong to one learner line while the child adds its own sealed points toward
 its target. Reports count learner lines as runs, so two independent
 repetitions of seed 0 count as two runs. **Charts** shows all recorded series,
 counters and diagnostics in `ml` then `perf` order, followed by ungrouped metrics.
-**Console** shows the
-last 500 lines of retained output for launched runs (plain `etude train` writes
-its console to your terminal). **Files** lists committed run records, metric
-blocks, checkpoint descriptors, JSON row tables and registered evaluation
+**Console** shows up to 500 lines of retained output for launched runs. Live
+publication retains up to 1 MiB of text. Stored-run replay reads the last
+1 MiB of log bytes. Plain `etude train` writes its console to your terminal.
+**Files** lists committed run records, metric blocks, checkpoint descriptors,
+JSON row tables and registered evaluation
 Parquet tables and `blobs.zip` packs, refreshing as evidence commits. Changing
 a clock or smoothing preserves the choice in the URL across refreshes.
 

@@ -597,8 +597,8 @@ def key_revoke(
     """Refuse a key's grants from the next request on."""
     from etude.server.keys import revoke_key
 
-    revoked = revoke_key(_server_database_url(database_url), kid)
-    print(f"revoked {revoked.kid} of {revoked.owner}")
+    owner = revoke_key(_server_database_url(database_url), kid)
+    print(f"revoked {kid} of {owner}")
 
 
 @key_app.command("list")

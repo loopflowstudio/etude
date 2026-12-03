@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import re
 import time
-from collections import deque
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -25,9 +24,9 @@ from etude.eval.block import Block
 from etude.home import home
 from etude.identity import run_address
 from etude.launch.database import Database, launcher_file
-from etude.launch.logging import LIMIT, TRUNCATED, Console
+from etude.launch.logging import LIMIT
 from etude.launch.records import RunAttempt
-from etude.launch.schemas import AttemptRecord, build_exit, describe_attempt
+from etude.launch.schemas import AttemptRecord, ConsoleTail, build_exit, describe_attempt
 from etude.publisher import LOCAL_ATTEMPT
 from etude.push import (
     MAX_FILE_BYTES,
@@ -233,16 +232,8 @@ def _console(source: Storage, attempt: str, receipt: AttemptRecord) -> ConsoleOb
         return None
     end = ends[-1] if ends else 0
     start = max(0, end - LIMIT)
-    skip_partial = start > 0
-    lines = deque[str](maxlen=500)
-    count = 0
-
-    def retain(line: str) -> None:
-        nonlocal count
-        count += 1
-        lines.append(line)
-
-    console = Console("job", retain=retain)
+    # Replay bounds the stored bytes above. Decoding can expand a line that fits that window.
+    tail = ConsoleTail(start, max_bytes=None)
     for key, (first, last) in zip(receipt.log_pieces(attempt), pairwise((0, *ends)), strict=True):
         offset = max(first, start)
         if last <= offset:
@@ -250,19 +241,8 @@ def _console(source: Storage, attempt: str, receipt: AttemptRecord) -> ConsoleOb
         chunk = source.get_range(key, offset - first, last - offset)
         if len(chunk) != last - offset:
             raise LauncherError("stored attempt log is shorter than its receipt")
-        if skip_partial:
-            _, newline, chunk = chunk.partition(b"\n")
-            skip_partial = not newline
-        console.write(chunk)
-    complete = receipt.exited is not None and receipt.delivered
-    if complete:
-        console.write(b"", final=True)
-    return ConsoleObservation(
-        position=end,
-        body="\n".join(lines),
-        gaps=start > 0 or count > len(lines) or any(TRUNCATED in line for line in lines),
-        complete=complete,
-    )
+        tail.write(chunk)
+    return tail.observation(complete=receipt.exited is not None and receipt.delivered)
 
 
 def _read(source: Storage, key: str, start: int, length: int) -> bytes:

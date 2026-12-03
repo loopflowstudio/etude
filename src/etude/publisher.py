@@ -282,6 +282,7 @@ class AttemptPublisher:
             self._clocks = progress.clocks
             self._tally = progress.tally
         done = state.finished_at is not None
+        target = self._target()
         observation = AttemptObservation(
             producer_seq=1,
             phase="done" if done else "running" if state.started_at else "setting_up",
@@ -293,7 +294,7 @@ class AttemptPublisher:
             clocks=progress.clocks,
             tally=progress.tally,
             progress_idle_seconds=0 if self._progress_at is not None else None,
-            context=self._target().context,
+            context=target.context,
             console=state.console,
         )
         # The advancing idle duration alone does not trigger a push.
@@ -309,7 +310,7 @@ class AttemptPublisher:
             }
         )
         post_evidence(
-            self._target(),
+            target,
             "/api/attempts",
             wire.model_dump_json().encode(),
             {"Content-Type": "application/json"},

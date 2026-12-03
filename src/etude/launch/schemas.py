@@ -8,6 +8,7 @@ arguments identify one working session, on added and rented machines alike.
 from __future__ import annotations
 
 import re
+from collections import deque
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 from pydantic import Field, field_validator
 
 from etude.errors import LauncherError, sanitize
+from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
@@ -208,6 +210,43 @@ def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
         source=spec.revision,
         config=sanitize(spec.config) if spec.config else spec.config,
     )
+
+
+class ConsoleTail:
+    """Retain the latest whole sanitized lines for a hosted attempt's console."""
+
+    def __init__(self, start: int = 0, *, max_bytes: int | None = LIMIT) -> None:
+        self.position = start
+        self._max_bytes = max_bytes
+        self._gaps = self._skip_partial = start > 0
+        self._lines: deque[str] = deque()
+        self._size = 0
+        self._console = Console("job", retain=self._append)
+
+    def _append(self, line: str) -> None:
+        self._lines.append(line)
+        self._size += len(line.encode()) + 1
+        self._gaps |= TRUNCATED in line
+        while len(self._lines) > 500 or (
+            self._max_bytes is not None and self._size > self._max_bytes
+        ):
+            self._size -= len(self._lines.popleft().encode()) + 1
+            self._gaps = True
+
+    def write(self, body: bytes) -> None:
+        self.position += len(body)
+        if self._skip_partial:
+            # Starting inside a line could expose the rest of a credential.
+            _, newline, body = body.partition(b"\n")
+            self._skip_partial = not newline
+        self._console.write(body)
+
+    def observation(self, *, complete: bool) -> ConsoleObservation:
+        if complete:
+            self._console.write(b"", final=True)
+        return ConsoleObservation(
+            position=self.position, body="\n".join(self._lines), gaps=self._gaps, complete=complete
+        )
 
 
 def build_exit(
