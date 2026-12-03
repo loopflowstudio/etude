@@ -212,11 +212,11 @@ $ etude machines --all
 rtx4090-7b0c01e641d4  rtx4090  deleted, rented, ended 2026-11-17 16:04 UTC, ~$0.01
 ```
 
-Left alone, the same machine is deleted by the scheduler's loop at its startup
-deadline: it cannot bootstrap without an address, and its runs end `lost` and
-retry elsewhere. Until then each pass retains a `machine readiness` diagnostic
-naming the session and offending field paths (for example,
-`Lium reply is missing valid required fields: ...`).
+Without an SSH address, the scheduler requests deletion at the earlier of the
+rental deadline and any explicit startup cutoff. Runs that never start end
+`lost`; a retry can select the same node. Before cleanup, look in
+`etude logs --run RUN` for the readiness diagnostic and any invalid field
+paths.
 
 Etude keeps two things about a pod, and only the first is needed to own it:
 

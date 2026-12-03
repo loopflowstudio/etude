@@ -17,7 +17,8 @@ $ uv run etude wait
 prototype/prototype@0  prototype@0  done: succeeded, updates 20, ~$0.05, machine lium-4090-49ec83af8749 (RTX 4090 with at least 23 vCPUs, 111 GB), 1 of 1 attempts used
 ```
 
-The live run above used an on-demand configured with `--data-center US`.
+The live run above used an on-demand configured with `--data-center US` and
+a QA copy of the prototype with one attempt and a $0.60 job budget.
 Two unpinned runs selected the same node and reached their rental deadlines
 before boot. Etude confirmed deletion in both cases.
 
@@ -33,7 +34,7 @@ before boot. Etude confirmed deletion in both cases.
   `etude ondemand startup NAME --seconds SECONDS` sets both the reserve added to
   the job's paid window and the cutoff for an unstarted machine. With no
   setting, the reserve defaults to 30 minutes on Lium and 15 minutes on other
-  providers. Lium startup can exceed the default reserve. With that
+  providers. An unstarted machine then follows its rental deadline. With the
   reserve, a 40-minute Lium job needs two hours of `max_usd` headroom. Lium
   bills by the second. Python callers can replace `setup_seconds` with
   `startup_seconds` to set the reserve and cutoff together. Run
