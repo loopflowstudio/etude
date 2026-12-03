@@ -64,7 +64,7 @@ class _Allocation:
 def publish(
     root: str | None = None, *, run: str | None = None, timeout: float | None = None
 ) -> str:
-    """Publish one stopped run's retained records and return its hosted UID."""
+    """Publish one run's retained records and return its hosted UID."""
     signer = ServerSigner.configured()
     if signer is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to publish a run")
@@ -109,7 +109,12 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
     region = None
     if allocation is not None:
         if allocation.storage is not None:
-            root = f"{allocation.storage.uri}/{allocation.attempt.run}"
+            ledger_root = f"{allocation.storage.uri}/{allocation.attempt.run}"
+            if root is not None and root.rstrip("/") != ledger_root:
+                raise LauncherError(
+                    f"the controller records {allocation.attempt.run} at {ledger_root}"
+                )
+            root = ledger_root
             region = allocation.storage.region
         elif root is None or root.startswith(("s3://", "r2://")):
             raise LauncherError("this attempt records to disk; supply its retained run directory")
@@ -156,6 +161,10 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
             source=None,
             config=None,
         )
+    if record is None and exited is None:
+        raise LauncherError(
+            "the run has no retained run.json and the controller has no recorded exit"
+        )
     shared = not root.startswith("file://") or loopback(signer.origin)
     target = signer.issue(
         run=address,
@@ -194,21 +203,16 @@ def _local_attempt(source: Storage, uid: str) -> str:
 
 def _stored_exit(
     source: Storage | None, attempt: RunAttempt, context: AttemptContext
-) -> AttemptExit:
+) -> AttemptExit | None:
+    if attempt.finished_at is None:
+        return None
     receipt = None
     if source is not None and not isinstance(source, DirectoryStorage):
         with suppress(FileNotFoundError):
             receipt = AttemptRecord.model_validate_json(source.get(f"attempts/{attempt.id}.json"))
-    worker = receipt.exited if receipt else None
-    # A received worker exit can resolve a controller's earlier infrastructure loss.
-    facts = (
-        worker
-        if worker is not None and (attempt.finished_at is None or attempt.outcome == "lost")
-        else attempt
-    )
     return build_exit(
         attempt,
-        facts,
+        attempt,
         context,
         started_at=receipt.started_at if receipt else None,
         console=_console(source, attempt.id, receipt) if source and receipt else None,

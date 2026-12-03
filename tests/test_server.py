@@ -789,7 +789,7 @@ def report() -> Report:
                     "SELECT observation FROM attempts WHERE run_uid=%s", ("fixture",)
                 ).fetchone()
             assert stored_observation
-            final = AttemptObservation.model_validate_json(stored_observation[0])
+            final = AttemptObservation.model_validate(stored_observation[0])
             replay = final.model_copy(update={"producer_seq": final.producer_seq + 1})
             assert _post(origin, token, None, replay.model_dump_json().encode()) == 200
             assert '<span class="pill">finished</span>' in _get(files_url)
@@ -3208,8 +3208,9 @@ while not Path({str(finish)!r}).exists():
         with psycopg.connect(postgres) as db:
             old = db.execute("SELECT observation FROM attempts WHERE number=1").fetchone()
             assert old
-            assert _post(origin, token, None, old[0].encode()) == 200
-            prior = json.loads(old[0])
+            prior = old[0]
+            prior_body = json.dumps(prior).encode()
+            assert _post(origin, token, None, prior_body) == 200
             assert (
                 _post(origin, token, None, json.dumps({**prior, "producer_seq": 1}).encode()) == 409
             )
@@ -3231,7 +3232,7 @@ while not Path({str(finish)!r}).exists():
         assert scheduler.launch(replacement) == (address,)
         assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
         assert not (declaration.parent / "outcome.json").exists()
-        assert _post(origin, token, None, old[0].encode()) == 409
+        assert _post(origin, token, None, prior_body) == 409
         assert _post(origin, token, "run.json", original_record) == 409
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT body FROM run_files WHERE key='run.json'").fetchone() == (
@@ -3294,7 +3295,6 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
             name="spot",
             template=L4.model_copy(update={"spot": True}),
             max_machines=1,
-            setup_seconds=0,
         )
     )
     with closing(b.store), _live_server(postgres, None) as origin:
@@ -3309,7 +3309,7 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
         (attempt,) = b.scheduler.attempts(run)
         uid = b.scheduler.record(run).uid
         assert uid is not None and attempt.started_at is not None
-        grant = _claims(KEY, origin, run=run, run_uid=uid, attempt=attempt.id)
+        grant = _claims(KEY, origin, run=run, run_uid=uid, attempt=attempt.id, repair=True)
         live = AttemptObservation(
             producer_seq=1,
             phase="running",
@@ -3318,7 +3318,7 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
             outcome=None,
             cause=None,
             exit_code=None,
-            clocks={"steps": 3},
+            clocks={"steps": 3, "updates": 2},
             tally=None,
             context=AttemptContext(
                 machine=attempt.machine,
@@ -3332,6 +3332,8 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
         )
         page = f"{origin}/runs/{uid}"
         assert _post(origin, grant.sign(KEY), None, live.model_dump_json().encode()) == 200
+        replay = live.model_copy(update={"clocks": {"updates": 2, "steps": 3}})
+        assert _post(origin, grant.sign(KEY), None, replay.model_dump_json().encode()) == 200
         assert '<span class="pill">running</span>' in _get(page)
         if superseded:
             newer = grant.model_copy(update={"attempt": "newer", "attempt_number": 2})
@@ -3354,7 +3356,10 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
 
 
 def test_controller_can_publish_after_worker_and_courier_exit_offline(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     c = cloud(tmp_path)
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
@@ -3442,35 +3447,51 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
                 "UPDATE attempts SET finished_at=NULL,outcome=NULL,exit_code=NULL WHERE id=?",
                 (attempt.id,),
             )
+        source.delete("run.json")
+        assert main(command) == 1
+        assert counted.list_pages == 0
+        assert db.execute("SELECT uid FROM runs").fetchall() == []
+        source.put("run.json", original.model_dump_json().encode())
         assert main(command) == 0
         assert counted.list_pages == 1
         assert db.execute(
             "SELECT number,attempt_id,producer_seq,controller_exit->>'outcome' FROM attempts"
-        ).fetchall() == [(1, attempt.id, 0, "succeeded")]
-        assert db.execute("SELECT uid,state FROM runs").fetchall() == [(uid, "finished")]
+        ).fetchall() == [(1, attempt.id, 0, None)]
         assert db.execute("SELECT 1 FROM run_files WHERE key='outcome.json'").fetchone() is None
         _wait_projection(postgres, uid)
         assert _training(_get(f"{origin}/runs/{uid}?tab=charts")).training.series["steps"]["loss"]
 
         assert attempt.finished_at is not None
+        lost_at = attempt.finished_at + timedelta(seconds=1)
         with closing(sqlite3.connect(launcher_file(tmp_path))) as launcher, launcher:
             launcher.execute(
-                "UPDATE attempts SET finished_at=?,outcome='lost',cause='machine_lost' WHERE id=?",
-                (attempt.finished_at.isoformat(), attempt.id),
+                """UPDATE attempts SET started_at=NULL,finished_at=?,outcome='lost',
+                   cause='machine_lost',clocks='{"steps":2}' WHERE id=?""",
+                (lost_at.isoformat(), attempt.id),
             )
         source.put(receipt_key, receipt.model_dump_json().encode())
         source.put("outcome.json", outcome.model_dump_json().encode())
         assert main(command) == 0
         assert db.execute("SELECT 1 FROM run_files WHERE key='outcome.json'").fetchone() == (1,)
+        assert db.execute("SELECT state FROM runs").fetchone() == ("lost",)
         console = _get(f"{origin}/runs/{uid}?tab=console")
         assert "Final output" in console and "seed 7 from 0 to 3" in console
         result = "SELECT controller_exit,producer_seq FROM attempts"
         facts = db.execute(result).fetchone()
         assert facts is not None
         exit_record = AttemptExit.model_validate(facts[0])
-        assert exit_record.outcome == "succeeded" and exit_record.finished_at == attempt.finished_at
+        assert exit_record.outcome == "lost" and exit_record.finished_at == lost_at
+        assert exit_record.cause == "machine_lost" and exit_record.exit_code is None
+        assert exit_record.clocks == {"steps": 2}
+        assert exit_record.started_at == receipt.started_at and exit_record.started_at is not None
         assert facts[1] == 0
-        assert main([*command[:2], "s3://other-bucket/other-run", *command[2:]]) == 0
+        requests = counted.requests
+        capsys.readouterr()
+        assert main([*command[:2], "s3://other-bucket/other-run", *command[2:]]) == 1
+        assert uri in capsys.readouterr().err
+        assert (counted.list_pages, counted.requests) == (2, requests)
+        assert db.execute(result).fetchone() == facts
+        assert main([*command[:2], uri + "/", *command[2:]]) == 0
         assert db.execute(result).fetchone() == facts
         assert counted.list_pages == 3
         assert not any("/checkpoints/" in key and key.endswith(".pt") for key in counted.read)
@@ -3531,6 +3552,24 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert db.execute(
             "SELECT number,producer_seq,controller_exit->>'outcome' FROM attempts"
         ).fetchall() == [(1, 0, "lost")]
+
+        db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
+        db.commit()
+        # A numbered controller exit can be first evidence even with a signed bucket root.
+        assert _post(origin, repair.sign(KEY), None, exit_body, route="/api/attempts/exit") == 200
+        assert db.execute("SELECT storage_root,state FROM runs").fetchone() == (uri, "lost")
+        assert db.execute("SELECT key FROM run_files").fetchall() == []
+        assert (
+            _post(origin, repair.sign(KEY), "outcome.json", outcome.model_dump_json().encode())
+            == 200
+        )
+        assert db.execute("SELECT key FROM run_files").fetchall() == [("outcome.json",)]
+        unnumbered = unnumbered.model_copy(update={"attempt": "unallocated"})
+        assert (
+            _post(origin, unnumbered.sign(KEY), "run.json", original.model_dump_json().encode())
+            == 409
+        )
+        assert db.execute("SELECT attempt_id FROM attempts").fetchall() == [(attempt.id,)]
 
 
 def test_final_publication_records_the_exit_before_a_file_backlog(
@@ -3967,10 +4006,10 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                     ).uid
                     == uid
                 )
-                observation = AttemptObservation.model_validate_json(body)
+                observation = AttemptObservation.model_validate(body)
                 assert observation.outcome == "succeeded"
                 assert observation.console is None
-                assert secret.text() not in body
+                assert secret.text() not in json.dumps(body)
                 link = f"{origin}/runs/{uid}"
                 assert (
                     f"server: {link}"
@@ -4264,7 +4303,8 @@ def test_replayed_evaluation_block_keeps_its_first_location(
         assert not probes
         env = Environment(name="lab", files="0" * 64)
         assert _post(origin, old, "environment.json", env.model_dump_json().encode()) == 200
-        assert _post_block(origin, old, *block) == (200, "")
+        repair = first.model_copy(update={"repair": True}).sign(secret)
+        assert _post_block(origin, repair, *block) == (200, "")
         assert probes == list(block[2])
         assert _post(origin, old, "outcome.json", b'{"state":"finished","counters":{}}') == 200
         _wait_projection(postgres, first.run_uid)

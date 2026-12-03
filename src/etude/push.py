@@ -239,6 +239,8 @@ class ServerGrant(Record):
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
     storage_root: StorageRoot | None = None
+    # Authorize numbered controller exits and prevent unnumbered repairs from
+    # starting a new attempt on an existing run.
     repair: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property

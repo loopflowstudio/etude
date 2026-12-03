@@ -452,11 +452,6 @@ def _attempt_summary(number: int, status: AttemptStatus) -> str:
     )
 
 
-def _check_stored_uid(uid: str, body: bytes) -> None:
-    if len(body) > MAX_FILE_BYTES or RunRecord.model_validate_json(body).uid != uid:
-        raise EtudeError("server_run_uid_mismatch", 422)
-
-
 @dataclass(frozen=True)
 class _FileReceipt:
     digest: str
@@ -526,11 +521,7 @@ class _RunFile:
                 or (member and (record.members is not None or record.kind != "evaluation"))
             ):
                 raise EtudeError("run_address_mismatch", 422)
-            if (
-                not member
-                and (grant.repair or record.uid is not None)
-                and record.uid != grant.run_uid
-            ):
+            if not member and record.uid is not None and record.uid != grant.run_uid:
                 raise EtudeError("server_run_uid_mismatch", 422)
         elif name.startswith("checkpoints/"):
             CheckpointRecord.model_validate_json(body)
@@ -581,18 +572,10 @@ def _file_receipt(
     bodies = {key} if file.record is not None else set()
     if file.member:
         bodies.add("run.json")
-    repair = grant.repair and key != "run.json"
-    if repair:
-        required.add("run.json")
-        bodies.add("run.json")
     receipts = _FileReceipt.read(db, grant.run_uid, required | {key}, bodies=bodies)
     file.check_member(receipts)
     if required - receipts.keys():
         raise EtudeError("server_block_prerequisites_pending", 409)
-    if repair:
-        declaration_body = receipts["run.json"].body
-        assert declaration_body is not None
-        _check_stored_uid(grant.run_uid, declaration_body)
     if seal is not None and not file.member and kind != "evaluation":
         raise EtudeError("server_block_requires_evaluation", 422)
     return receipts.get(key)
@@ -704,27 +687,17 @@ class ServerStore:
             return self._keys.get(kid)
 
     @contextmanager
-    def _attempt(
-        self, grant: ServerGrant, *, register: bool = True
-    ) -> Iterator[tuple[Connection, int, str | None]]:
+    def _attempt(self, grant: ServerGrant) -> Iterator[tuple[Connection, int, str | None]]:
         with self.pool.connection() as db:
-            if register:
-                number, kind, pending = _register_attempt(db, grant)
-            else:
-                number, kind, registered = _lock_run(db, grant)
-                if not registered:
-                    raise EtudeError("server_block_prerequisites_pending", 409)
-                pending = False
+            number, kind, pending = _register_attempt(db, grant)
             yield db, number, kind
         if pending:
             self._queue_projection(grant.run_uid)
 
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
-        if grant.repair:
-            raise EtudeError("server_live_grant_required", 403)
         position = observation.console.position if observation.console else -1
         finished = observation.phase == "done"
-        body = observation.model_dump_json()
+        body = Jsonb(observation.model_dump(mode="json"))
         with self._attempt(grant) as (db, number, _):
             # Render headers on every tab without reading a retained console or job config.
             accepted = db.execute(
@@ -780,14 +753,7 @@ class ServerStore:
         """Retain controller facts under the existing fence and leave producer cursors alone."""
         uid = grant.run_uid
         # A controller can record a ledger exit before a job starts tracking.
-        with self._attempt(grant, register=grant.storage_root is None) as (db, number, _):
-            if grant.storage_root is not None:
-                declaration = db.execute(
-                    "SELECT body FROM run_files WHERE run_uid=%s AND key='run.json'", (uid,)
-                ).fetchone()
-                if declaration is None:
-                    raise EtudeError("server_block_prerequisites_pending", 409)
-                _check_stored_uid(uid, declaration[0])
+        with self._attempt(grant) as (db, number, _):
             body = Jsonb(exited.model_dump(mode="json"))
             accepted = db.execute(
                 """UPDATE attempts SET controller_exit=%s,summary=%s
@@ -848,13 +814,6 @@ class ServerStore:
             _, kind, _ = _lock_run(db, grant)
             prior = _file_receipt(db, grant, file, key, kind, seal)
         if prior is None:
-            if grant.repair and root is not None:
-                storage, declaration_key = _storage_location(root, "run.json")
-                try:
-                    declaration_body = storage.get_range(declaration_key, 0, MAX_FILE_BYTES + 1)
-                except FileNotFoundError:
-                    raise EtudeError("server_run_uid_mismatch", 422) from None
-                _check_stored_uid(grant.run_uid, declaration_body)
             for obj in objects.values():
                 assert root is not None
                 try:
@@ -1334,15 +1293,15 @@ class Snapshot:
         attempt = "NULL"
         if not observe and tab != "files":
             attempt = (
-                """CASE WHEN controller_exit IS NULL THEN observation
-                     ELSE (controller_exit || jsonb_build_object('console',CASE
-                         WHEN observation::jsonb->'console'->>'complete' = 'true'
+                """(CASE WHEN controller_exit IS NULL THEN observation
+                     ELSE controller_exit || jsonb_build_object('console',CASE
+                         WHEN observation->'console'->>'complete' = 'true'
                               OR console_position >
                                   coalesce((controller_exit->'console'->>'position')::bigint,-1)
-                         THEN observation::jsonb->'console'
-                         ELSE controller_exit->'console' END))::text END"""
+                         THEN observation->'console'
+                         ELSE controller_exit->'console' END) END)::text"""
                 if tab in ("console", "overview", "config")
-                else "CASE WHEN kind='evaluation' THEN coalesce(controller_exit::text,observation) END"
+                else "CASE WHEN kind='evaluation' THEN coalesce(controller_exit,observation)::text END"
             )
         files = (
             """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid

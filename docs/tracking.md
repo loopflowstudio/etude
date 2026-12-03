@@ -399,9 +399,11 @@ Use the original owner's signing key or a newly enrolled key for that owner.
 Enroll the storage prefix under which that key can publish.
 For launched runs, `--run` uses the latest allocation in this controller's
 `launcher.sqlite`. Bucket-backed allocations use the configured bucket root.
+If you also supply a bucket URI, it must match that root.
 Publication checks the UID in any retained `run.json` before sending evidence.
-A retained worker exit can refine an earlier controller loss. A newer hosted
-attempt fences the repair. You can repeat the command as more files arrive.
+The controller's ledger supplies the exit after the attempt settles. Retained
+worker receipts can add a console tail and start time. A newer hosted attempt
+fences the repair. You can repeat the command as more files arrive.
 If the job exited before writing `run.json`, publication can record the
 controller's retained exit alone.
 

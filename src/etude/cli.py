@@ -546,7 +546,7 @@ def server_publish(
     ] = None,
     timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
 ) -> None:
-    """Recover a stopped run's evidence and, for a controller run, its recorded exit."""
+    """Recover a run's retained evidence and its recorded controller exit, if available."""
     from etude.push import configured_origin, print_server
     from etude.recovery import publish
 

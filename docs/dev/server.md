@@ -44,6 +44,8 @@ HTTPS origin with `ETUDE_SERVER_URL`.
 
 Grants require explicit `v` and `iat` claims and reject unknown claims.
 Security-sensitive changes to claims require a new protocol version.
+The `repair` claim authorizes a numbered controller exit and prevents an
+unnumbered repair from starting a new attempt on an existing run.
 Portable `run.json` and `outcome.json` accept additive top-level fields.
 The server retains the submitted bytes and validates the fields it understands.
 
@@ -68,10 +70,12 @@ The exit can be recorded before the worker has published any tracking data.
 
 `etude server publish --run RUN` is an explicit wait on the controller. It uses
 the latest allocation and its configured bucket root from `launcher.sqlite`.
+Any `ROOT` supplied for a bucket-backed allocation must match that root.
 For a disk-backed allocation, pass the retained directory as `ROOT`. The
-command verifies the canonical `run.json` UID before replaying retained files.
-A retained worker exit can refine an earlier controller loss. When no
-declaration was written, the command can publish the ledger exit alone.
+command verifies the canonical `run.json` UID before replaying retained files
+through the regular ingest routes. The ledger supplies the exit when the
+attempt has settled. A worker receipt can supply a console tail and start time.
+When no declaration was written, the command can publish the ledger exit alone.
 The exit endpoint preserves the worker sequence and console cursors.
 Ownership and attempt fencing apply to all repair writes. Only the explicit
 publish command lists storage, from the client.
@@ -98,9 +102,8 @@ paths make zero bucket listing requests.
 
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, and `schema.py` applies Alembic revisions from
-`migrations/`. Recreate development databases with an earlier run ownership
-or attempt exit schema, then run `etude server upgrade` and enroll the keys
-for each owner.
+`migrations/`. For a database created before the first server release, create
+a fresh database, run `etude server upgrade` and enroll the keys for each owner.
 The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. A single background projector coalesces
 pending chart rebuilds by run UID, reads chart inputs from a committed snapshot,

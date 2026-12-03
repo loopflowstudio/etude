@@ -1,15 +1,30 @@
-"""Retain pushed evidence, attempt observations, chart projections and reports."""
+"""Create the Etude Server schema for signing keys, evidence and projections."""
 
 from alembic import op
 
-revision = "observation_store"
+revision = "initial_server"
 down_revision = None
 
 
 def upgrade() -> None:
     op.execute("""
+        CREATE TABLE signing_keys (
+            -- The public key's fingerprint, as `etude.push.key_id` derives it.
+            key_id text PRIMARY KEY,
+            -- Who the runs belong to. An owner can have more than one key.
+            owner text NOT NULL,
+            public_key bytea NOT NULL UNIQUE,
+            -- Storage-root prefixes its grants may name, with literal bucket keys;
+            -- '*' allows any root.
+            allowed_roots text[] NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            revoked_at timestamptz
+        )
+    """)
+    op.execute("""
         CREATE TABLE runs (
             uid text PRIMARY KEY,
+            owner text NOT NULL,
             address text NOT NULL,
             experiment text NOT NULL,
             kind text,
@@ -94,7 +109,8 @@ def upgrade() -> None:
             console_position bigint NOT NULL DEFAULT -1,
             finished boolean NOT NULL DEFAULT false,
             summary text,
-            observation text,
+            observation jsonb,
+            controller_exit jsonb,
             PRIMARY KEY (run_uid, number),
             UNIQUE (run_uid, attempt_id)
         )
