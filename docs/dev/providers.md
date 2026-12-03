@@ -618,11 +618,9 @@ rather than generating RSA or ECDSA host keys. Etude does not override
 preference comes from OpenSSH defaults (OpenSSH 9.0+ prefers
 `sntrup761x25519`, 10.0+ prefers `mlkem768x25519`, and the stock image ships
 10.2). Custom images need `ssh-keygen` and
-`/usr/sbin/sshd` installed. Missing keys or SSH startup failures are reported in
-the pod logs and do not stop worker startup. Launch and journal access continue
-to work independently of SSH. Etude configures SSH at boot; this change does not
-modify existing pods or synchronize later key changes. SSH access does not extend
-a rental's deadline.
+`/usr/sbin/sshd` installed. `etude logs` reports missing keys and SSH startup
+failures in the bootstrap log while the worker continues starting. Etude reads
+the account's public keys once at boot. The rental deadline also ends SSH access.
 
 Owned machines and existing rental windows come first. A rented machine
 always needs storage. A launch with `--pool` and `--rent` can still use its

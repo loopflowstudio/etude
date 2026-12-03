@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from etude.launch.client import _open
 from etude.launch.database import upgrade
 from etude.launch.environment import install
+from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap, package
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
@@ -229,7 +230,6 @@ def test_stock_boot_requires_guardian_before_download_and_install(
 def test_ssh_keeps_authorized_keys_private_and_reports_startup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     failure: bool,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -256,7 +256,9 @@ def test_ssh_keeps_authorized_keys_private_and_reports_startup(
 
     monkeypatch.setattr(Path, "mkdir", make_directory)
     monkeypatch.setattr(subprocess, "run", run)
-    pod._start_ssh()
+    bootstrap = tmp_path / "bootstrap.log"
+    with log_to(bootstrap):
+        pod._start_ssh()
     assert authorized.read_text().splitlines() == [
         "ssh-ed25519 existing-public-key",
         key,
@@ -264,18 +266,20 @@ def test_ssh_keeps_authorized_keys_private_and_reports_startup(
     ]
     assert directory.stat().st_mode & 0o777 == 0o700
     assert authorized.stat().st_mode & 0o777 == 0o600
-    output = capsys.readouterr().out
+    output = bootstrap.read_text()
     assert ("SSH unavailable" if failure else "SSH ready") in output
     assert "public-key" not in output
 
 
 def test_ssh_without_account_keys_explains_setup_without_touching_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("PUBLIC_KEY", raising=False)
-    pod._start_ssh()
-    assert "add a public key to your RunPod account" in capsys.readouterr().out
+    bootstrap = tmp_path / "bootstrap.log"
+    with log_to(bootstrap):
+        pod._start_ssh()
+    assert "Add a public key to your RunPod account" in bootstrap.read_text()
     assert not (tmp_path / ".ssh").exists()
 
 

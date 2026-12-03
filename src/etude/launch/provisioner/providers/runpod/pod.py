@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from etude.launch.environment import startup_timeout
+from etude.launch.logging import write_log
 from etude.launch.provisioner.providers.bootstrap import run
 from etude.launch.provisioner.providers.runpod.http import PodHTTP
 
@@ -43,9 +44,7 @@ def _start_ssh() -> None:
     """Enable key-only inspection without making SSH a requirement for training."""
     keys = os.environ.get("PUBLIC_KEY", "").strip()
     if not keys:
-        print(
-            "SSH unavailable: add a public key to your RunPod account before renting.", flush=True
-        )
+        write_log("ssh", "SSH unavailable. Add a public key to your RunPod account before renting.")
         return
     try:
         # Our entrypoint replaces the image's start.sh, including its SSH setup.
@@ -86,13 +85,13 @@ def _start_ssh() -> None:
         )
     except (OSError, subprocess.SubprocessError) as error:
         # Custom training images may omit OpenSSH. Never dump command output or keys.
-        print(
-            f"SSH unavailable ({type(error).__name__}): check OpenSSH in the image; "
-            "continuing worker startup.",
-            flush=True,
+        write_log(
+            "ssh",
+            f"SSH unavailable ({type(error).__name__}). Check OpenSSH in the image. "
+            "Continuing worker startup.",
         )
         return
-    print("SSH ready: use the pod's Connect tab in RunPod.", flush=True)
+    write_log("ssh", "SSH ready. Use the pod's Connect tab in RunPod.")
 
 
 def main(argv: list[str]) -> int:
