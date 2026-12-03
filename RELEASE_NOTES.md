@@ -1,38 +1,31 @@
-# v0.5.2
+# v0.5.3
 
 <!-- loopflow:release-notes=narrative;gate=safe -->
 
-Run an experiment from training through evaluation and reporting with `etude run FILE.py`, locally or on a rented GPU. Repeat the command to pick up where it stopped, or use the Python API when a script needs to pass a checkpoint from one training stage to the next and score it against a baseline. Reports retain tournaments that share matches, and the launcher follows rented work through deletion while refreshing provider bills on a separate schedule. [#160](https://github.com/loopflowstudio/etude/pull/160), [#159](https://github.com/loopflowstudio/etude/pull/159), [#163](https://github.com/loopflowstudio/etude/pull/163), [#164](https://github.com/loopflowstudio/etude/pull/164)
+Etude can now quote and launch Lium GPUs, with more time for cold starts and boot progress in the run log. On Colab, training and evaluation jobs can set a dollar cap without an hour limit and resume from a checkpoint if the VM is reclaimed. Both paths keep a finite rental deadline. [#167](https://github.com/loopflowstudio/etude/pull/167), [#171](https://github.com/loopflowstudio/etude/pull/171)
 
-## Run an experiment from training to report
+## Rent Lium GPUs and follow them through startup
 
-Try `uv run etude run examples/prototype.py`. Etude trains the declared stages, evaluates saved checkpoints and writes the report. The local path needs only a records directory. [#160](https://github.com/loopflowstudio/etude/pull/160)
+Lium cold starts can outlast the old 15-minute startup reserve. Etude reserves 30 minutes by default on Lium and 15 minutes on other providers, and reports Lium’s boot phase in `etude logs --run RUN`. [#167](https://github.com/loopflowstudio/etude/pull/167)
 
-- Add `--gpu NAME` to rent the cheapest available offer among providers with credentials in the environment. Set an experiment ceiling with `etude limit set` before renting. Quotes need no ceiling. Choose the delivery bucket with `--source` or `ETUDE_STORAGE`, or let Etude use the only configured bucket. Use `--rent` or `--pool` to select an existing target. [#160](https://github.com/loopflowstudio/etude/pull/160)
-- An attached run follows its rentals through confirmed deletion. On a launched target, Ctrl-C cancels the runs submitted by that invocation and waits for cleanup. Both `--detach` and `--timeout` leave active work running and print the command to reattach. [#160](https://github.com/loopflowstudio/etude/pull/160)
-- Use `--resume` to retry failed or interrupted training. With `--resume`, narrow the retry with `--job` and `--seed`, or extend one run to an absolute training step with `--until`. [#160](https://github.com/loopflowstudio/etude/pull/160)
+- Etude checks matching Lium offers from cheapest to most expensive and stops at the first fit. For an offer with uncapped disk, it checks the requested size against the node’s free disk scaled by the allocation’s share. [#167](https://github.com/loopflowstudio/etude/pull/167)
+- Set `OnDemand.startup_seconds` to choose both the paid startup reserve and the cutoff for a machine that has yet to start. With the field unset, an unstarted machine can use the remaining rental window. Lium bills by the second, and Etude reserves whole hours for its fallback removal timer. [#167](https://github.com/loopflowstudio/etude/pull/167)
 
-## Compare checkpoints and carry results forward
+## Run Colab jobs on a dollar cap
 
-A local Python script can use the author API exposed by `import etude` to train a stage, pass its saved checkpoint to the next stage and score it against a baseline. Rerunning the script resumes stopped stages and reuses completed stages and matches. [#159](https://github.com/loopflowstudio/etude/pull/159)
+Set `max_usd` and omit `max_hours` on a Colab training or evaluation job. The job can use the time left on a live VM. A new automatic rental uses the storage grant window, shortened when the observed compute-unit rate and rental budget fund less time. [#171](https://github.com/loopflowstudio/etude/pull/171)
 
-- `Experiment.train()` returns the stage summary. `Arena.score()` returns the checkpoint’s score, interval and counts of matches played and reused. New matches are stored locally in a standalone eval run and appear in reports under “outside a tournament.” [#159](https://github.com/loopflowstudio/etude/pull/159)
-- Declare a checkpoint benchmark with `EvalJob` using `state.checkpoints`, `vs=` and `games=`. Expanding the declaration preserves its match history. Archived reports now retain fully overlapping tournaments and their shared results, including failed matches. [#159](https://github.com/loopflowstudio/etude/pull/159), [#163](https://github.com/loopflowstudio/etude/pull/163)
-- Seated report points pool matches across opponents in the newest environment with results. They use the same score and 95% interval as `compare` over those matches, with at least two matches required for an interval. Reports pick up declared seatings and tags before matches are scheduled. [#163](https://github.com/loopflowstudio/etude/pull/163)
-
-## Settle deleted rentals and reduce provider polling
-
-RunPod billing uses the pod ID and timestamps retained in SQLite and counts consecutive hours from the first charged hour, including when an image pull delays that first charge. For a deleted rental with uncovered time, the first billing sweep at least six hours after both the recorded session end and the end of the last published billing hour settles the rental at the sum of the published rows. Etude stops polling that rental at settlement, so later rows are excluded. [#164](https://github.com/loopflowstudio/etude/pull/164)
-
-- `etude wait` and `etude server run` refresh bills at most hourly per scheduler process. `status`, `cancel` and the attached `etude run` observation loop use retained bills. Missing provider access leaves estimates in place, and unexpected billing errors appear in diagnostics. [#164](https://github.com/loopflowstudio/etude/pull/164)
-- Queued work reuses offers for 60 seconds. Explicit offer requests fetch fresh offers. A background HTTP 429 records a diagnostic and pauses offer and billing polls for that provider account. The pause starts at one minute, doubles on further refusals up to 30 minutes and resets after a successful background poll. [#164](https://github.com/loopflowstudio/etude/pull/164)
+- The scheduler prices queued attempts before assignment, including after a lost assignment reply. A funded attempt ends as `over_budget` when its dollar cap binds. On a priced account with an unknown rate, status warns that Etude cannot enforce `max_usd`. At $0 per compute unit, the account balance governs availability. [#171](https://github.com/loopflowstudio/etude/pull/171)
+- If the rental window ends or Colab reclaims the VM, a started job without an hour limit uses one of its `max_attempts` and can resume from its checkpoint while attempts remain. Automatic rentals retire when the queue drains. Live execution of a Colab job without an hour limit is still unverified. [#171](https://github.com/loopflowstudio/etude/pull/171)
+- `etude check` flags declarations without `max_hours` as Colab-only for scheduled work and suggests getting a quote when a Colab rental is configured. Owned pools and other rental providers still require `max_hours`. [#171](https://github.com/loopflowstudio/etude/pull/171)
 
 ## Operational notes
 
-- Use `etude run` to follow a declared experiment. The `--watch` flags on `etude launch` and `etude queue` have been removed. [#160](https://github.com/loopflowstudio/etude/pull/160)
-- `run.checkpoint()` returns a `CheckpointRecord` on success. Replace `ref.uri` with `ref.artifact.uri`. Give a `Code(fn=...)` baseline a new name when its behavior changes, since the old name can reuse previously played matches. Script-driven scoring stores its results locally. Arena results created inside rented training are lost when the rental ends. [#159](https://github.com/loopflowstudio/etude/pull/159)
+- Replace `OnDemand.setup_seconds` with `OnDemand.startup_seconds` in declarations. On an existing launcher database, `etude database upgrade` exports the old on-demand records before removing the retired field. [#167](https://github.com/loopflowstudio/etude/pull/167)
+- Launcher storage transfers and log uploads require TLS 1.3. Provider API requests use a TLS 1.2 minimum, preserving Vast.ai compatibility. [#168](https://github.com/loopflowstudio/etude/pull/168)
+- Replace legacy `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY`. Etude connects to Lium with agent forwarding disabled and records the first host key in a private per-session `known_hosts` file. RunPod bootstrap serves only an Ed25519 host key. [#167](https://github.com/loopflowstudio/etude/pull/167), [#168](https://github.com/loopflowstudio/etude/pull/168)
 
 ## Small changes
 
-- A saved stop during `etude eval` exits with code 75 and retains delivered matches for the next run. [#159](https://github.com/loopflowstudio/etude/pull/159)
-- Run, machine and limit output show sub-cent costs. The prototype’s per-job ceiling is now $0.50 to cover setup on a rented L4. [#160](https://github.com/loopflowstudio/etude/pull/160)
+- Invalid Lium responses identify the offending field without retaining the provider’s value. Etude also retains sanitized Lium SSH errors for diagnosis. [#167](https://github.com/loopflowstudio/etude/pull/167)
+- The release workflow pins each GitHub Action to a specific commit. [#168](https://github.com/loopflowstudio/etude/pull/168)
