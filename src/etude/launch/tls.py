@@ -28,6 +28,7 @@ class TLSFailure(OSError):
 def tls_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_3
+    # http.client offers this on its own default context; ours replaces that one.
     context.set_alpn_protocols(["http/1.1"])
     return context
 
