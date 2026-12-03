@@ -664,9 +664,10 @@ uv run etude ondemand image gpu pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
   bundle PyTorch or other ML frameworks. Typed jobs install their own
   dependencies from `pyproject.toml`/`uv.lock`; jobs that expect preinstalled
   PyTorch need a pinned image through `--image` or `etude ondemand image`.
-- **TLS 1.3 and hybrid key exchange.** Etude's HTTPS and WSS clients require
-  TLS 1.3 for S3 and R2 storage, provider APIs (Vast uses
-  `https://cloud.vast.ai/`), log publication and Colab WebSockets. EC2 and Lambda
+- **TLS 1.3 and hybrid key exchange.** The launcher, its workers and
+  guardians require TLS 1.3 for S3 and R2 storage, provider APIs (Vast uses
+  `https://cloud.vast.ai/`), log publication and Colab WebSockets. Tracking, reports and eval reads
+  through `etude.storage` use boto3's defaults. EC2 and Lambda
   host scripts also require TLS 1.3 for their `curl` calls. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The TLS handshake selects the
   group and depends on what both peers support and prefer. Etude uses the

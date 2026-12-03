@@ -73,7 +73,8 @@ failure recovery requires.
   fall outside the limit. A limit spanning separate launcher databases, or one
   an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). Etude's HTTPS and WSS clients require TLS 1.3. The TLS handshake
+  on S3). The launcher, its workers and guardians require TLS 1.3;
+  tracking and report reads through boto3 keep its defaults. The TLS handshake
   selects the key exchange group from those supported by both peers.
   The STS and R2 grants in session startup files expire at the rental
   deadline. Queues and detached or interrupted `etude run` invocations require a
