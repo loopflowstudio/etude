@@ -666,8 +666,11 @@ and print `server:` links.
   no exit reads **no end recorded**.
 - **Continuations, pace and reports.** Run Overview shows mean pace, **Ends
   about** ETA and a parent link when an `etude continue` run has one
-  matching parent. Experiment cards show the primary evaluation curve after
-  its report builds and fall back to the primary training curve. Reports draw
+  matching parent. Each experiment card on `/` shows one unified chart—the
+  primary evaluation curve once its report builds, or matching training runs
+  grouped by job—with the current value, measured metric key and an **Update
+  report** notice when evaluation runs are ahead of the built report, redrawing
+  only changed cards on live polls. Reports draw
   baselines from `Report(include=...)` and rebuild on the next visit when
   inputs change, retaining the last successful report on error. Startup
   reconciles charts in the background. **Refresh report** redraws the

@@ -259,9 +259,9 @@ attempts stop publishing.
 
 | Path | What you see |
 | --- | --- |
-| `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
-| `/?observe=1` | Current card status and the version of the charts shown on `/` |
-| `/status` | The experiment list with its charts |
+| `/` | Experiment cards, Open before Completed, with one chart per experiment, run states and freshness |
+| `/?observe=1` | Current card status, report freshness and per-card chart versions for `/` |
+| `/status` | Experiment cards with chart payloads for redrawing changed cards |
 | `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
@@ -280,14 +280,37 @@ Machine inventory and spending live on the controller (`etude machines` and
 `etude limits`); the server shows each attempt's assigned machine and reported
 hardware without reading `launcher.sqlite`.
 
-**Experiments.** Each card at `/` shows the primary evaluation curve once its
-report builds. Until then it shows the first drawable ML series in report order,
-or each run's first drawable ungrouped metric when no authored series has data.
-Cards include hover readouts and run-state dots showing push and progress ages.
-Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
-**Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
-copy the URL to share that selection. Click a command to copy it for your
-terminal.
+**Experiments.** Opening `/` shows one chart per experiment card on a single set
+of axes, tagged **Evaluation** or **Training** beside the experiment name, with
+the chart title, current value (for example `0.42–0.61`, `0.75` or `0.42 nats`),
+measured metric key (such as `plays.won`), unit, log scale and clock. Each job
+is one series: seeds of the same job share a colour and legend entry while
+hovering names each run (such as `small@1`), and a plain `etude train` run with
+no job is its own series. When an experiment has more than six jobs, every job
+plots and appears in hover tooltips while the legend shows the first five plus
+`+N more`. Experiments with no drawable metrics yet omit the chart and tag.
+
+- **Evaluation cards** show the primary evaluation curve once the experiment's
+  report builds, including any declared reference line or range and dotted
+  baseline. One footer line pairs the latest push with the report build time
+  (`Last push 12 s ago · Evaluations as of 14:02`).
+- **Training cards** merge matching runs onto one chart before an evaluation
+  report has a drawable curve (or when a fresh report has tables only). Etude
+  picks the first drawable key of the first drawable ML `Series` panel in
+  `report()` order, or the ungrouped metric shared by the most runs when no
+  authored series has data.
+- **Behind evaluations.** When an experiment has an evaluation run whose report
+  has not been built yet—or has been overtaken by newer runs, metric blocks or
+  evaluation blocks—the footer replaces the report time with **Update report**,
+  linking to `/experiments/NAME#report`, while keeping any previously built
+  chart visible. Training-only experiments never show it. Opening the report
+  builds it and clears the notice on the next poll; viewing `/` never triggers a
+  build.
+
+Below each chart, run-state dots show push and progress ages. Open
+`/experiments/prototype?run=UID&tab=curves` to inspect a run's **Console**,
+**Curves**, **Config** or **Checkpoints** beside the run table, or copy the URL
+to share that selection. Click a command to copy it for your terminal.
 
 **Runs.** Open the printed `/runs/UID` link for **Overview**: clock, **Latest metric**,
 mean pace, **Ends about** (UTC ETA for a running job with a target and positive
@@ -322,8 +345,10 @@ tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
-timestamps in place. A run page reloads when its details or chart inputs
-change; the experiment cards redraw in place.
+timestamps and any **Update report** notice in place without redrawing charts.
+A run page reloads when its details or chart inputs change; on `/`, only
+experiment cards whose chart inputs changed redraw in place, keeping unchanged
+cards and active hover tooltips intact.
 The run page waits for the first push. The latest accepted attempt owns the
 live stream, and the server rejects pushes from superseded attempts. A
 successful exit reads **finished**. A failed or stopped outcome from the
