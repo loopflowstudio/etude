@@ -443,11 +443,14 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
 (a short socket folder fits Darwin's path limit). Set
-`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'` and a
-throwaway `ETUDE_SERVER_SECRET`, run `etude server upgrade`, then
-`etude server run --experiments experiment.py --host 127.0.0.1 --port PORT` in the background.
-Pick a free port. With `ETUDE_SERVER_URL` and the same secret, run
-`etude run experiment.py` and follow its `server:` link. For a declared
+`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, run
+`etude server upgrade`, `etude server key generate > key.txt 2>pub.txt` (the private
+`etudekey_` goes to stdout; never print it) and `etude server key add etudepub_… --owner qa
+--root '*'`, then `etude server run --experiments . --host 127.0.0.1 --port PORT` in the
+background (`.` serves every lab file's `report()`). Pick a free port. With
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY="$(cat key.txt)"`, run `etude run experiment.py`
+and follow its `server:` link. zsh does not word-split a `$PSQL` variable: put
+`exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
 `examples/prototype.py` imports `coin_model`: copy `examples/coin_model.py` into the
@@ -468,7 +471,17 @@ To test an outage at the job's end, poll the attempt's `log` for the last update
 stop the server and restart it on the same port at once: the run must read
 `succeeded` with its last point. The session's `session.log` holds the one
 `Etude Server:` diagnostic. `psql` from the same `$BIN` inspects `runs`,
-`run_files`, `attempts` and `reports`.
+`run_files`, `attempts`, `reports` and `signing_keys`.
+For a run the server never saw, stop the server, `etude continue` and `etude wait` to
+the end, restart the server: the run reads `setting up` until `etude server publish
+--run ADDRESS` replays it (local pool runs need no directory). Local pool consoles live
+in `home/sessions/*/attempts/*/log`, which recovery does not read.
+`etude server key revoke KID` mid-run (a paced `etude train FILE --experiment NEW`
+driven from Python): the next push prints one `HTTP 401` diagnostic, training still
+exits 0, and the run reads `running`. Enroll a new key for the same owner and
+`etude server publish home/track/NEW/JOB@SEED` with it to finish the page; the revoked
+key keeps getting 401. Grants on disk signed by a revoked key also get 401, so make a
+fresh run under the new key before replay checks.
 
 A continuation gets its own address, not attempt 2. To make a second attempt of
 one run, have the job `raise SystemExit(75)` once at an update (guard it with a
