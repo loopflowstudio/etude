@@ -16,7 +16,7 @@ from etude.page import read_asset, render_overview, render_run
 from etude.push import AttemptStatus, run_path
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow
-from etude.server.store import Snapshot
+from etude.server.store import BLOCK_STORAGE_ROOT_REFUSED, Snapshot
 from etude.spec import number
 
 _REFRESH = 5
@@ -534,6 +534,11 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
 
 
 def _block_error(chart: RunDetail, state: str) -> str:
+    if chart.block_error == BLOCK_STORAGE_ROOT_REFUSED:
+        return (
+            '<p role="status">The signing key does not allow reads from this evaluation\'s '
+            f"storage root. {BLOCK_STORAGE_ROOT_REFUSED}</p>"
+        )
     if chart.block_error:
         retry = (
             " The worker will send it again."

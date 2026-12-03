@@ -232,9 +232,11 @@ launch experiments, injecting the private key from your secret store. Each
 issuer, such as a person or a controller, has its own Ed25519 key; the server
 holds only public keys. An enrolled key belongs to an **owner**: a run belongs to
 the owner whose key created it, and only that owner's keys can push to it, so
-rotating a key keeps its runs. `--root` limits the storage roots its grants may
-name (literal bucket-key prefixes, or `*` for any); a key without roots pushes
-only inline evidence. `etude server key revoke KID` refuses a key's grants from
+rotating a key keeps its runs. `--root` grants the server read access to
+evaluation objects under a literal storage prefix. Repeat `--root` to allow
+multiple prefixes, or use `*` for any root. Inline evidence such as training
+curves, console tails and run files can always be pushed by the run's owner.
+`etude server key revoke KID` refuses a key's grants from
 the next request on, on every server process. `etude server key list` shows
 enrolled keys. Enrollment commands use the database's own credentials; a new
 key is accepted within five seconds.
@@ -254,7 +256,11 @@ and prints a `server:` link:
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
   grant in the parent process and stream state, curves and file metadata.
   Evaluation uses files in the run directory when the server URL and bind
-  address are both loopback. A remote server reads objects in the supplied bucket.
+  address are both loopback. Enroll the issuer with a `file://` root covering
+  that directory to see local evaluation scores. A remote server reads objects
+  in the supplied bucket. If the key's roots exclude the objects, the run page
+  shows `server_storage_root_refused` and the publisher continues with inline
+  evidence.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
   `etude queue`, `etude continue` and `etude status RUN` inherit the
   controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.

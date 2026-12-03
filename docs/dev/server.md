@@ -27,8 +27,8 @@ private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their own grants in the
 parent process. The grant names its key by fingerprint (`kid`). The server
 caches enrolled public keys and rereads `signing_keys` for an unknown `kid` at
 most every five seconds, so unauthenticated requests cannot hold Postgres
-connections. Revocation, the key's allowed storage roots and the run's `owner`
-are checked in the transaction that accepts each push. Controller grants carry the allocation's attempt number.
+connections. The accepting transaction checks revocation and the run's `owner`
+for every push. Controller grants carry the allocation's attempt number.
 Postgres assigns local attempts a number on their first accepted push. The run row lock
 fences writes to the highest accepted number. A superseded publisher stops on
 `409 superseded_attempt`. Registering a new attempt clears the preceding
@@ -84,11 +84,13 @@ publish command lists storage, from the client.
 
 The bucket holds the portable scientific record, including checkpoints, raw
 Parquet and replay packs. The server uses the signed root and reads evaluation
-objects by exact key with its own credentials. On ingest it probes each
-object with a one-byte read after checking the attempt, run and member
-prerequisites. The probes release the run lock. The commit rechecks those
-prerequisites and stores the index and object locators together. A report
-verifies each table's SHA256 and byte length through the shared cache. These
+objects by exact key with its own credentials. On ingest it checks the attempt,
+run and member prerequisites and the key's storage scope before probing each
+object with a one-byte read. A root outside that scope sets
+`server_storage_root_refused` on the active run. The probes release the run
+lock. The commit rechecks the prerequisites and stores the index and object
+locators together. Reports read object locations from `run_objects` and
+verify each table's SHA256 and byte length through the shared cache. These
 paths make zero bucket listing requests.
 
 | Postgres table | Contents |

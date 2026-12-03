@@ -581,7 +581,7 @@ def key_add(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
     root: Annotated[
         list[str] | None,
-        typer.Option(help="a storage-root prefix its grants may name, or * for any; repeatable"),
+        typer.Option(help="a storage-root prefix the server may read, or * for any; repeatable"),
     ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:

@@ -94,6 +94,7 @@ from etude.train.records import RowTable
 _storage_lock = Lock()
 # Unknown key ids reread enrollments at most this often.
 _KEY_REFRESH_SECONDS = 5.0
+BLOCK_STORAGE_ROOT_REFUSED = "server_storage_root_refused"
 
 
 @lru_cache(maxsize=32)
@@ -356,8 +357,8 @@ def root_allowed(root: str, allowed: list[str]) -> bool:
     )
 
 
-def _authorize(db: Connection, grant: ServerGrant) -> str:
-    """The grant's owner, read in the accepting transaction so revocation applies at once."""
+def _authorize(db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
+    """Read the grant's owner and storage scope in the accepting transaction."""
     row: tuple[str, list[str], bool] | None = db.execute(
         "SELECT owner,allowed_roots,revoked_at IS NULL FROM signing_keys WHERE key_id=%s",
         (grant.kid,),
@@ -365,14 +366,11 @@ def _authorize(db: Connection, grant: ServerGrant) -> str:
     if row is None or not row[2]:
         raise EtudeError("server_key_revoked", 401)
     owner, allowed, _ = row
-    if grant.storage_root is not None and not root_allowed(grant.storage_root, allowed):
-        raise EtudeError("server_storage_root_refused", 403)
-    return owner
+    return owner, allowed
 
 
-def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool]:
+def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str | None, bool]:
     """Lock an existing run and resolve the grant's number, kind and registration."""
-    owner = _authorize(db, grant)
     uid, signed = grant.run_uid, grant.attempt_number
     row: tuple[int, str | None, str, str] | None = db.execute(
         "SELECT latest_attempt_number,kind,address,owner FROM runs WHERE uid=%s FOR UPDATE",
@@ -407,14 +405,15 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool
 def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool]:
     """Register the attempt in the transaction accepting its first push."""
     uid = grant.run_uid
-    # Bind the run to its creator's owner; _lock_run refuses a missing or revoked key.
+    # Bind the run to its creator's owner. A failed authorization rolls this back.
     db.execute(
         """INSERT INTO runs(uid,address,experiment,owner)
            SELECT %s,%s,%s,owner FROM signing_keys WHERE key_id=%s
            ON CONFLICT DO NOTHING""",
         (uid, grant.run, grant.experiment, grant.kid),
     )
-    number, kind, registered = _lock_run(db, grant)
+    owner, _ = _authorize(db, grant)
+    number, kind, registered = _lock_run(db, grant, owner)
     if registered:
         return number, kind, False
     db.execute(
@@ -810,9 +809,19 @@ class ServerStore:
         root = grant.storage_root
         if objects and root is None:
             raise EtudeError("server_objects_need_storage", 422)
-        with self.pool.connection() as db, db.transaction(force_rollback=True):
-            _, kind, _ = _lock_run(db, grant)
+        with self.pool.connection() as db:
+            owner, allowed = _authorize(db, grant)
+            _, kind, registered = _lock_run(db, grant, owner)
             prior = _file_receipt(db, grant, file, key, kind, seal)
+            refused = bool(objects) and root is not None and not root_allowed(root, allowed)
+            if refused and registered:
+                db.execute(
+                    "UPDATE runs SET block_error=%s WHERE uid=%s",
+                    (BLOCK_STORAGE_ROOT_REFUSED, grant.run_uid),
+                )
+        if refused:
+            # Commit the notice before returning the refusal to the publisher.
+            raise EtudeError(BLOCK_STORAGE_ROOT_REFUSED, 403)
         if prior is None:
             for obj in objects.values():
                 assert root is not None
@@ -829,7 +838,8 @@ class ServerStore:
     def _block_failed(self, grant: ServerGrant, error: Exception) -> NoReturn:
         reason = " ".join(explain(error).splitlines())
         with self.pool.connection() as db:
-            _, _, registered = _lock_run(db, grant)
+            owner, _ = _authorize(db, grant)
+            _, _, registered = _lock_run(db, grant, owner)
             if isinstance(error, FileNotFoundError):
                 raise EtudeError("server_block_objects_undelivered", 409) from None
             # A later attempt can clear the previous one's storage error on registration.

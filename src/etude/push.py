@@ -261,7 +261,7 @@ class ServerGrant(Record):
         """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
 
         `public` returns an enrolled key or None; its own failures propagate.
-        Revocation, ownership and storage roots are checked where the grant is used.
+        Ingest checks revocation and ownership. Object reads also check storage scope.
         """
         try:
             payload, signature = token.split(".")
@@ -528,7 +528,7 @@ def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[
                 raise EvidencePending(code)
             if response.status == 409 and code == "superseded_attempt":
                 raise SupersededAttempt
-            if response.status in (409, 413, 422):
+            if response.status in (403, 409, 413, 422):
                 suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
                 raise EvidenceRefused(
                     f"Etude Server refused {route} (HTTP {response.status}{suffix})"

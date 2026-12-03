@@ -1648,7 +1648,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
 def test_refused_optional_files_leave_the_result_complete(
     postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secret = KEY
+    secret = _enroll("alice", "s3://runs/alice")
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/s"
     journal = session / "attempts/a"
@@ -1679,13 +1679,14 @@ def test_refused_optional_files_leave_the_result_complete(
     )
     with _live_server(postgres, None) as origin:
         grant = ServerGrant(
-            kid=KEY.kid,
+            kid=secret.kid,
             origin=origin,
             run=run,
             run_uid="fixture",
             attempt_number=1,
             attempt="a",
             exp=int(time.time()) + 60,
+            storage_root=root.resolve().as_uri(),
         )
         ServerGrantTarget(
             origin=origin,
@@ -2230,26 +2231,47 @@ def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> 
     assert attempts == [("fixture", "first"), ("fixture", "second"), ("other", "first")]
 
 
-def test_server_refuses_storage_roots_outside_the_key(postgres: str, tmp_path: Path) -> None:
-    key = _enroll("lab", "s3://runs/lab", tmp_path.resolve().as_uri())
+def test_server_checks_storage_scope_before_probing_evaluation_objects(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = tmp_path.resolve() / "lab"
+    sibling = allowed.with_name("labs")
+    key = _enroll("lab", allowed.as_uri())
     rootless = _enroll("lab")
-    declaration = _DECLARATION.encode()
+    root = allowed / "coin"
+    block = _block(root, 1)
+    probes: list[str] = []
+
+    def counted(storage: Storage, key: str) -> bool:
+        probes.append(key)
+        return probe_artifact(storage, key)
+
+    monkeypatch.setattr(postgres_store, "probe_artifact", counted)
     with _live_server(postgres, None) as origin:
-        for root, status in (
-            ("s3://runs/lab/coin@0", 200),
-            ("s3://runs/lab", 200),
-            ("s3://runs/labs/coin@0", 403),
-            ("s3://other/lab/coin@0", 403),
-            ((tmp_path / "coin").resolve().as_uri(), 200),
-        ):
-            grant = _claims(key, origin, storage_root=root)
-            assert _post(origin, grant.sign(key), "run.json", declaration) == status, root
-        # A key without roots may still push inline evidence.
-        assert _post(origin, _claims(rootless, origin).sign(rootless), "run.json", declaration) == (
-            200
-        )
-        grant = _claims(rootless, origin, storage_root="s3://runs/lab/coin@0")
-        assert _post(origin, grant.sign(rootless), "run.json", declaration) == 403
+        refused = _claims(key, origin, storage_root=sibling.as_uri())
+        token = refused.sign(key)
+        declaration = RunRecord(id=refused.run, experiment="lab", kind="evaluation")
+        environment = Environment(name="lab", files="0" * 64)
+        for path, body in (("run.json", declaration), ("environment.json", environment)):
+            assert _post(origin, token, path, body.model_dump_json().encode()) == 200
+        empty = Block(writer="ab", written_ns=2, matches=(), tables=())
+        assert _post_block(
+            origin, token, file_key(empty.name, "block.json"), empty.model_dump_json().encode(), {}
+        ) == (200, "")
+        for denied in (token, _claims(rootless, origin, storage_root=root.as_uri()).sign(rootless)):
+            assert _post_block(origin, denied, *block) == (403, "server_storage_root_refused")
+        assert not probes
+        assert "server_storage_root_refused" in _get(origin + "/runs/fixture")
+
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT key FROM run_objects").fetchall() == []
+            token = _claims(key, origin, storage_root=root.as_uri()).sign(key)
+            assert _post_block(origin, token, *block) == (200, "")
+            assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
+                (next(iter(block[2])), root.as_uri())
+            ]
+        assert probes == list(block[2])
+        assert "server_storage_root_refused" not in _get(origin + "/runs/fixture")
 
 
 def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path) -> None:
@@ -3927,9 +3949,13 @@ def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(
         assert walks == started + 1
 
 
-@pytest.mark.parametrize("command", ["train", "run", "eval"])
+@pytest.mark.parametrize(
+    ("command", "bucket_only"),
+    [("train", False), ("run", False), ("eval", False), pytest.param("run", True, id="rooted-key")],
+)
 def test_local_cli_publishes_to_postgres(
     command: str,
+    bucket_only: bool,
     postgres: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3940,7 +3966,7 @@ def test_local_cli_publishes_to_postgres(
     source.mkdir()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ETUDE_TRACK_DIR", str(source))
-    secret = KEY
+    secret = _enroll("alice", "s3://runs/alice") if bucket_only else KEY
     recipe = tmp_path / f"{experiment}.py"
     recipe.write_text(
         """
@@ -4028,6 +4054,15 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                         "SELECT storage_root,key FROM run_objects WHERE run_uid=%s",
                         (uid,),
                     ).fetchone()
+                    if bucket_only:
+                        assert received is None
+                        assert "HTTP 403, server_storage_root_refused" in capture.err
+                        page = _get(link)
+                        assert "server_storage_root_refused" in page
+                        assert "The worker will send it again" not in page
+                        files = _get(f"{link}?tab=files")
+                        assert "environment.json" in files and "outcome.json" in files
+                        continue
                     assert received is not None
                     root, key = received
                     assert root == (source.resolve() / address).as_uri()
