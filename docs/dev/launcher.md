@@ -1282,12 +1282,9 @@ pool or on-demand affects future sessions. `None` removes the cutoff; rental
 time and dollar limits still apply. Arbitrary setup inside `Job.command` is part
 of job execution, outside this startup allowance.
 
-For launch-rented machines, each provider supplies its usual boot reserve (30
-minutes on Lium, 15 minutes on other providers). A new rental reserves the
-longer of that provider reserve and `startup_seconds` on top of the job's time:
-setting a longer `--seconds` extends both the paid startup reserve and the
-startup cutoff, while setting a shorter value keeps the provider's reserve and
-still cuts off an unstarted machine at `--seconds`.
+For launch-rented machines, Etude adds `startup_seconds` to the paid job
+window when set and uses the provider default otherwise (30 minutes on Lium,
+15 minutes on other providers).
 
 ```sh
 etude ondemand add gpu --provider runpod --gpu "NVIDIA L4" --startup-seconds 900

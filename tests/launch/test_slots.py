@@ -225,7 +225,9 @@ def test_group_includes_startup_reserve_and_provider_rounding(
     tmp_path: Path, increment: int, share: str
 ) -> None:
     b = bench(tmp_path, usd_per_hour="0.69")
-    provider = ProviderService(lambda _: b.service, Safeguards(reservation_hours=increment))
+    provider = ProviderService(
+        lambda _: b.service, Safeguards(reservation_hours=increment), startup_seconds=900
+    )
     scheduler = Scheduler(b.store, {"runpod": provider}, b.clock)
     scheduler.add_ondemand(OnDemand(name="shared", template=L4, max_machines=1, slots=3))
     job = JOB.model_copy(update={"max_usd": Decimal(share)})

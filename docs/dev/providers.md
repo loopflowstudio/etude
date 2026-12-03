@@ -86,16 +86,13 @@ Vast's instance **Connect** tab.
 # Inject LIUM_API_KEY into the launcher's environment through your secret store.
 $ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
 $ etude provider set lium --kind lium --storage west
-$ etude ondemand add rtx5090 --provider lium --gpu "RTX 5090" --gpu-count 1 \
-    --vcpus 4 --memory-gb 16 --disk-gb 40 --max 1 --max-usd-per-hour 0.80
-$ etude availability rtx5090 --timeout 30
-rtx5090  RTX 5090 with at least 16 vCPUs, 64 GB at $0.45/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-02 18:00:00 UTC
-$ etude launch job.py --rent rtx5090 --quote
-job/base@0  rent RTX 5090 with at least 16 vCPUs, 64 GB at $0.45/hour  planned rental cost $0.45
-planned first-wave rental cost: $0.45; nothing rented
-job rental budget: $0.45
-Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
-$ etude launch job.py --rent rtx5090
+$ etude ondemand add lium-4090 --provider lium --gpu "RTX 4090" --gpu-count 1 \
+    --vcpus 6 --memory-gb 48 --disk-gb 60 --max 1 --max-usd-per-hour 0.80 \
+    --data-center US
+$ etude availability lium-4090 --timeout 30
+lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
+$ etude launch job.py --rent lium-4090 --quote
+$ etude launch job.py --rent lium-4090
 $ etude wait
 $ etude fetch RUN checkpoint.pt out
 ```
@@ -150,16 +147,14 @@ explicitly disabled and no separate volume is created, so there is no ongoing
 Lium storage or volume-egress charge in this path. Journal bucket charges remain
 separate.
 
-Hourly admission includes Lium's one-cent-per-GPU price-change tolerance. Lium
-reserves a 30-minute startup window by default (other providers reserve 15
-minutes), or the on-demand's `startup_seconds` if longer
-(`etude ondemand startup NAME --seconds SECONDS`). Rental budgets reserve whole
-hours for the initial `termination_hours` timer, even for a shorter job. With
+Hourly admission includes Lium's one-cent-per-GPU price-change tolerance. The
+startup reserve is the on-demand's `startup_seconds` when set and 30 minutes
+otherwise (`etude ondemand startup NAME --seconds SECONDS`). Rental budgets
+reserve whole hours for the initial `termination_hours` timer. With
 the 30-minute startup reserve, a job up to 30 minutes (`max_hours=0.5`) reserves
 1 hour, while a 40-minute job crosses into 2 hours of `max_usd` headroom (for
-example, $0.82 at a quoted $0.41/hour) even though billing stays per second.
-This is a reserve, not Lium's billing minimum. The scheduler rechecks stock,
-allocation and price before sending one create.
+example, $0.92 at a quoted $0.46/hour). Lium bills by the second. The scheduler
+rechecks stock, allocation and price before sending one create.
 
 Etude supplies its public pinned image through a Dockerfile, then bootstraps over
 SSH after RUNNING and acknowledged exact scheduled removal. Custom public images
@@ -188,10 +183,20 @@ A live check on 2026-11-17 completed start → GPU job → explicit terminate �
 confirmed absent on an RTX 4090. The job's retained `etude logs` output showed
 `nvidia-smi`, driver 595.84, CUDA 13.2 and 24,564 MiB GPU memory. The machine
 listed as `deleted` at about $0.10 (part billed, part estimated), and the final
-account inventory was empty. This node needed about fourteen minutes to reach RUNNING (which is why Lium
-defaults to a 30-minute startup reserve). An earlier node stayed `PENDING` without
-an SSH address for ten minutes and was deleted at its startup deadline, at about
-$0.07 estimated cost.
+account inventory was empty. That pod needed about fourteen minutes to reach
+`RUNNING`.
+
+Boot time depends on the node. On 2026-12-02 a direct launch was still building
+its image at the end of its 30-minute startup reserve, and Etude deleted it. On
+2026-12-03 a direct `etude launch --rent lium-4090` in the US reached `RUNNING`
+in about seven minutes, trained, delivered its output and deleted the pod for
+about $0.06. During startup, `etude logs --run RUN` shows Lium's phase:
+
+```text
+2026-12-03T01:35:53+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: connecting to node (about 32 s by Lium's estimate)
+2026-12-03T01:42:18+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: starting container (Lium's readiness estimate has elapsed)
+2026-12-03T01:42:32+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: configuring ssh (Lium's readiness estimate has elapsed)
+```
 
 #### A pod Etude made is always deletable
 
@@ -651,9 +656,10 @@ share its CPUs and GPUs. Each has its own attempt folder, outputs, log and
 delivery. Etude fills free slots before renting another machine. `--max`
 counts machines.
 
-**Admission.** A new rental covers the startup reserve (30 minutes on Lium,
-15 minutes on other providers, or the on-demand's `startup_seconds` if longer)
-plus the longest placed attempt. Providers such as Lium reserve whole hours.
+**Admission.** A new rental covers the startup reserve plus the longest placed
+attempt. The reserve uses the on-demand's `startup_seconds` when set and the
+provider default otherwise (30 minutes on Lium, 15 minutes on other providers).
+Providers such as Lium reserve whole hours.
 Etude spreads that reservation over the base window and splits each interval
 among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
 the run with the largest shortfall with the next waiting run and prices the

@@ -317,6 +317,7 @@ class Scheduler:
                 service,
                 safeguards=getattr(service, "safeguards", Safeguards()),
                 stock_image=getattr(service, "stock_image", name in get_args(ProviderKind)),
+                startup_seconds=getattr(service, "startup_seconds", 0),
             )
             for name, service in services.items()
         }

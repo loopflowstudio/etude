@@ -662,6 +662,7 @@ def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
         (0, 30, 1800, 1, False),
         (0, 40, 1800, 2, False),
         (600, 6, 600, 1, False),
+        (600, 45, 600, 1, True),
         (2400, 6, 2400, 1, False),
         (2400, 6, 2400, 1, True),
     ],
