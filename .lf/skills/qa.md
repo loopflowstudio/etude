@@ -116,6 +116,10 @@ check version isolation. Raise a multiline error for a named baseline and check
 its row, hover title and Failed matches. With two training seeds, `games=1`
 withholds the incomplete checkpoint line and leaves baseline anchors visible.
 `games=2` can draw the seed mean.
+Drive variants from environment toggles in one committed lab and give each a
+`cp -cR` copy of the trained home with its `tactics-*` eval runs removed. An
+unknown item, duplicate row, seat 1, wrong category and missing `"item"` each
+fail their match with a named error; without `Scenarios`, rows must name a seat.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
 print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`

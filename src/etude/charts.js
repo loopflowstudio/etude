@@ -118,7 +118,9 @@ function line(host, series, o = {}) {
       const reasons = new Set(s.points.filter(p => p.missing && p.meta).map(p => p.meta));
       return [...reasons].map(reason => `${s.label}: ${reason}`);
     });
-    for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", "na chart-empty", text));
+    // With anchor lines still to draw, the reasons sit above them as captions.
+    const kind = o.refs?.length ? "na chart-withheld" : "na chart-empty";
+    for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", kind, text));
     if (!o.refs?.length) return;
   }
   const positions = new Set(series.flatMap(s => s.points.filter(p => p.x != null).map(p => p.x)));
