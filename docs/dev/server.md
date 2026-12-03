@@ -38,13 +38,14 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 ## Push protocol
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
-publisher and server. All three routes require a bearer grant. Local file roots
+publisher and server. Each route requires a bearer grant. Local file roots
 require a loopback grant origin; a server bound beyond loopback must pin its
 HTTPS origin with `ETUDE_SERVER_URL`.
 
 | Route | Body |
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
+| `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, with its recorded exit and separately confirmed delivery. The repair grant signs the body's SHA256. |
 | `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics and checkpoint descriptors. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
 
@@ -52,9 +53,20 @@ Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers publish evaluation seals
 and outcomes after successful bucket delivery. The courier clears inherited
 root and group member outcomes after restore, before handing over the attempt.
-Directory and SSH workers clear them before starting. The last push retries for
-up to five seconds within the remaining delivery allowance. Use `etude report`
-to read canonical evidence for a run that finished during a server outage.
+Directory and SSH workers clear them before starting. The last push prioritizes
+the terminal observation and root outcome ahead of buffered files, and retries
+within five seconds of the remaining delivery allowance.
+
+`etude server publish ROOT --run RUN` is an explicit wait on the controller.
+It reads the last allocation from `launcher.sqlite`, verifies the canonical
+`run.json` UID, issues a fresh scoped repair grant, and replays retained evidence
+for that allocation. A bucket exit receipt can arrive before the controller
+settles the allocation or the courier finishes delivery. The exit endpoint
+keeps the terminal facts separate from worker sequence and console cursors.
+When a job exits before declaring a run, the same command can record the
+exit retained in the controller ledger.
+Existing ownership and attempt fencing apply to all repair writes. The only
+storage listing happens on the publishing client for its chosen root.
 
 ## Storage and reads
 
@@ -68,7 +80,7 @@ through the shared cache. These paths make zero bucket listing requests.
 | Postgres table | Contents |
 | --- | --- |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
-| `attempts` | Ordered attempt records with the latest progress and console |
+| `attempts` | Ordered worker observations and optional repaired controller exits |
 | `run_files` | Validated run files and sealed training metrics |
 | `run_objects` | Evaluation object locators and fingerprints |
 | `run_charts` | Projected training series |
@@ -87,6 +99,6 @@ timestamp with the run summaries and load the chart when that version changes.
 
 ## Deferred
 
-Stored-run publishing, pushed report declarations and controller queue or spend
-updates, standalone SDK push, evaluation rollup projections and replay serving,
-and workspace authorization are future work.
+Pushed report declarations and controller queue or spend updates, standalone
+SDK push, evaluation rollup projections and replay serving, and workspace
+authorization are future work.

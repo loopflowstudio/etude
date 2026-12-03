@@ -20,6 +20,7 @@ from etude.push import (
     MAX_BLOCK_REQUEST_BYTES,
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
+    AttemptExit,
     AttemptObservation,
     SealedBlock,
     ServerGrant,
@@ -166,9 +167,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._respond(refresh=True)
         is_file = self.path == "/api/files"
         is_block = self.path == "/api/blocks"
-        if not (is_file or is_block) and self.path != "/api/attempts":
+        is_exit = self.path == "/api/attempts/exit"
+        if not (is_file or is_block or is_exit) and self.path != "/api/attempts":
             return self._reply(404)
-        evidence = "file" if is_file else "block" if is_block else "attempt"
+        evidence = "file" if is_file else "block" if is_block else "exit" if is_exit else "attempt"
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
@@ -201,6 +203,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
                 if is_block:
                     self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
+                elif is_exit:
+                    if grant.repair != sha256(data).hexdigest():
+                        raise EtudeError("server_repair_grant_required", 403)
+                    self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)

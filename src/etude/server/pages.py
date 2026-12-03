@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
 from etude.page import read_asset, render_overview, render_run
-from etude.push import AttemptObservation, run_path
+from etude.push import AttemptStatus, run_path
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow
 from etude.server.store import Snapshot
@@ -66,7 +66,7 @@ class Pages:
             (chart.error, chart.block_error, chart.parent.uid if chart.parent else None)
         )
         token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
-        if tab == "files":
+        if tab in ("files", "overview", "console", "config"):
             token += f"-{chart.evidence_revision}"
         state = chart.display_state(now)
         token += f"-{chart.attempt_number}-{chart.sequence}-{state}"
@@ -584,7 +584,7 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     return config + checkpoints + _attempt_console(attempt)
 
 
-def _attempt_console(attempt: AttemptObservation | None) -> str:
+def _attempt_console(attempt: AttemptStatus | None) -> str:
     console = attempt.console if attempt else None
     label = "Waiting for retained console."
     if attempt and attempt.phase == "done" and console is None:

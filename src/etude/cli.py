@@ -25,7 +25,7 @@ from etude.launch.commands import Kind, ProviderKind, kind
 from etude.train.cli import checkpoints, sync
 
 app = launch_cli.app
-server_app = launch_cli._app(help="Run the shared Postgres server or upgrade its schema.")
+server_app = launch_cli._app(help="Run the shared Postgres server or publish retained evidence.")
 app.add_typer(server_app, name="server")
 
 
@@ -527,6 +527,23 @@ def server_upgrade(
         upgrade(url)
     except ModuleNotFoundError as error:
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
+
+
+@server_app.command("publish")
+@kind(Kind.wait)
+def server_publish(
+    root: Annotated[str, typer.Argument(help="one run's canonical directory or bucket URI")],
+    run: Annotated[
+        str | None, typer.Option(help="run address in this controller's database")
+    ] = None,
+    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+) -> None:
+    """Recover a stopped run's evidence and, for a controller run, its recorded exit."""
+    from etude.push import configured_origin, print_server
+    from etude.server.recovery import publish
+
+    uid = publish(root, run=run, timeout=timeout)
+    print_server(uid, origin=configured_origin())
 
 
 key_app = launch_cli._app(help="Generate issuer keys and enroll, revoke or list them.")
