@@ -81,6 +81,12 @@ def _announce(signer: ServerSigner, grant: MachineGrant, body: bytes) -> None:
             raise LauncherError(
                 "HTTP 401. Check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
             )
+        if response.status == 403:
+            # The server refuses a grant signed for another origin or outside its time window.
+            raise LauncherError(
+                "HTTP 403. Check that ETUDE_SERVER_URL is the origin the server prints "
+                "and that this machine's clock is correct"
+            )
         if response.status != 200:
             raise LauncherError(f"HTTP {response.status} while announcing this machine")
 
