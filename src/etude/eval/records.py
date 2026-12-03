@@ -1903,6 +1903,32 @@ def _checkpoint_refs(run: TournamentRun) -> Iterable[CheckpointRef]:
     yield from (c for p in players for c in player_checkpoints(p))
 
 
+def _tournament_differences(first: TournamentDefinition, given: TournamentDefinition) -> list[str]:
+    changed = []
+    if first.kind != given.kind:
+        changed.append("kind")
+    if first.environment.identity != given.environment.identity:
+        changed.append("environment")
+    excluded = {"environment"}
+    if isinstance(first, RoundRobin) and isinstance(given, RoundRobin):
+        if first.config is not None and given.config is not None:
+            excluded.add("games")  # Indexed round robins can extend their seed panel.
+    elif isinstance(first, Suite) and isinstance(given, Suite):
+        excluded.add("seat")
+        if _seat_definition(first.seat) != _seat_definition(given.seat):
+            changed.append("seat")
+    else:
+        return changed
+    before = first.model_dump(mode="json", exclude=excluded)
+    after = given.model_dump(mode="json", exclude=excluded)
+    changed.extend(
+        field
+        for field in sorted(before.keys() | after.keys())
+        if field not in before or field not in after or before[field] != after[field]
+    )
+    return changed
+
+
 def assemble(held: Iterable[TournamentRun]) -> Tournament:
     """The tournament its eval runs make together, from the first of them on.
 
@@ -1923,21 +1949,17 @@ def assemble(held: Iterable[TournamentRun]) -> Tournament:
     entrants: dict[str, Player] = {}
     for run in runs:
         given = run.tournament
-        if given.kind != first.kind or given.environment.identity != first.environment.identity:
-            raise EtudeError("tournament_conflict", 409) from ValueError(first.name)
+        if changed := _tournament_differences(first, given):
+            subject = "suite" if "suite" in (first.kind, given.kind) else "tournament"
+            raise EtudeError(
+                "tournament_conflict",
+                409,
+                detail=f"tournament {first.name!r} differs in {', '.join(changed)}",
+                fix=f"give the changed {subject} a new name",
+            )
         if isinstance(given, RoundRobin) and isinstance(first, RoundRobin):
-            comparable = given.model_copy(update={"environment": first.environment})
-            if given.config is not None and first.config is not None:
-                comparable = comparable.model_copy(update={"games": first.games})
-            if comparable.model_dump(mode="json") != first.model_dump(mode="json"):
-                raise EtudeError("tournament_conflict", 409) from ValueError(first.name)
             first = first.model_copy(update={"games": max(first.games, given.games)})
         if isinstance(given, Suite) and isinstance(first, Suite):
-            fields = {"environment", "seat"}
-            if given.model_dump(mode="json", exclude=fields) != first.model_dump(
-                mode="json", exclude=fields
-            ) or _seat_definition(given.seat) != _seat_definition(first.seat):
-                raise EtudeError("tournament_conflict", 409) from ValueError(first.name)
             first = first.model_copy(update={"seat": given.seat})
         if isinstance(given, Benchmark):
             for each in given.seatings:

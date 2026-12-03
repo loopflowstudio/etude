@@ -170,8 +170,9 @@ Etude itself.
 
 ### Single-policy suites and scorecards
 
-Pair a [single-policy suite](evaluation.md#single-policy-suites) with `Curve`
-and `Scorecard` in `report()` alongside paired game evaluations:
+In the experiment file that declares `TACTICS`, use `TACTICS.name` to select
+the current [single-policy suite](evaluation.md#single-policy-suites) for both
+`Curve` and `Scorecard`.
 
 ```python
 import etude
@@ -186,6 +187,7 @@ def report() -> etude.Report:
         range=(0.0, 1.0),
         unit="trials",
     )
+    matches = Matches(tournament=TACTICS.name)
     return etude.Report(
         score=etude.Score(table="scores", value="won", reference=0.5),
         evals=(
@@ -193,15 +195,15 @@ def report() -> etude.Report:
             Curve(
                 title="Tactics solve rate",
                 score=tactics,
-                matches=Matches(tournament="tactics-v3"),
+                matches=matches,
             ),
             Scorecard(
                 title="Tactics competency",
                 by="category",
                 item="item",
-                details=("band", "reason"),
+                details=("reason",),
                 score=tactics,
-                matches=Matches(tournament="tactics-v3"),
+                matches=matches,
             ),
         ),
     )

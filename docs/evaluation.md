@@ -84,22 +84,24 @@ Re-run the same command to play the remaining matches.
 
 ## Single-policy suites
 
-Use `etude.Suite` for deterministic position, puzzle or probe suites where each
-policy is scored alone rather than against an opponent:
+Use `etude.Suite` to benchmark each policy on a deterministic set of positions,
+puzzles or probes.
 
 ```python
 import etude
+from tactics_game import evaluate_item, load_suite
 
+SUITE = load_suite()
 TACTICS = etude.Suite(
-    name="tactics-v3",
-    environment=etude.environment("tactics", config={"suite": "v3"}),
+    name=f"tactics-{SUITE.identity[:8]}",
+    environment=etude.environment("tactics", config={"suite": SUITE.identity}),
 )
 
 
 def score_tactics(match: etude.Match) -> etude.Tables:
     (player,) = match.players
     rows = []
-    for item in load_suite("v3"):
+    for item in SUITE.items:
         outcome = evaluate_item(player, item, seed=match.seed)
         rows.append(
             {
@@ -123,31 +125,19 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-For a quick unversioned suite without declaring `Suite(...)` separately, omit
-`vs=` and `tournament=`:
-
-```python
-import etude
-
-
-def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
-    return etude.EvalJob(
-        play=score_tactics,
-        checkpoints=state.checkpoints,
-        enter=(etude.Code(name="random"), etude.Code(name="heuristic")),
-        max_hours=0.5,
-    )
-```
+Here `load_suite()` is your loader. It supplies the items and a stable content
+identity. When the content changes, `score_tactics` uses the new items, the
+environment gets the full new identity, and the tournament name follows it.
 
 ```text
 $ uv run etude check tactics.py --source ./runs
 tactics.py: ok, from local runs in ./runs
 eval
-  tactics-v3  suite  2 checkpoints, 2 entrants  4 matches  4 games  max_hours 0.5  no max_usd: owned pools only
+  tactics-21ba8c1e  suite  2 checkpoints, 2 entrants  4 matches  max_hours 0.5  no max_usd: owned pools only
 $ uv run etude eval tactics.py --source ./runs
-eval tactics-v3: 4 new, 0 running, 0 failed, 4 played
+eval tactics-21ba8c1e: 4 new, 0 running, 0 failed, 4 played
 $ uv run etude eval tactics.py --source ./runs
-eval tactics-v3: nothing to play
+eval tactics-21ba8c1e: nothing to play
 ```
 
 - **One match per policy.** Every checkpoint in `checkpoints=` fills
@@ -155,13 +145,12 @@ eval tactics-v3: nothing to play
   around `CheckpointSlot()` with no relative seats) and every player in `enter=`
   plays directly as given. Each gets one 1-seat match (`index=0`,
   `len(match.players) == 1`) keyed by `(player.key, config, base_seed, 0)` in
-  the suite's environment. `play_batch` works the same way.
-- **Version in the environment and tournament name.** Put the suite's version or
-  content identity in `Suite.environment` via `config=` or `files=` so different
-  suite versions never pool or reuse each other's matches. Put the version in
-  `Suite.name` as well: changing an environment under an existing tournament
-  name raises `tournament_conflict`, so bumping a suite version uses a new
-  tournament name (such as `"tactics-v4"`).
+  the suite's environment. `play_batch` works the same way. `etude check`
+  counts suite matches and uses `null` for `games` in JSON output.
+- **Suite versions.** Derive the tournament name and environment from the same
+  suite that `play` scores. The environment keeps each version's results
+  separate. If an existing tournament name has a different environment,
+  `check` and `eval` name the conflict and ask for a new name.
 - **Short form.** Omitting `vs=` and `tournament=` builds a `Suite` named for
   the experiment (`name=` overrides) using `etude.environment(play)`,
   `config=` from `Match[Rules]` (or `{}`), and `base_seed=0`. Passing `games=`
@@ -177,8 +166,9 @@ eval tactics-v3: nothing to play
   one `eval_jobs(state)`, share worker pools and rented machines automatically
   when compatible, and write their tables side by side in `statsdb`. Re-running
   `etude eval` skips delivered policies; adding new checkpoints or `enter=`
-  players plays only the new matches. Pair a suite with `Scorecard` and `Curve`
-  in `report()`; see [Single-policy suites and scorecards](tracking.md#single-policy-suites-and-scorecards).
+  players plays only the new matches. Select the suite with
+  `Matches(tournament=TACTICS.name)` on your report's `Scorecard` and `Curve`.
+  See [Single-policy suites and scorecards](tracking.md#single-policy-suites-and-scorecards).
 
 ## Grouping and shared matches
 

@@ -4,14 +4,17 @@ These notes help existing Etude users upgrade their experiments to the next rele
 
 ## Single-policy evaluation suites
 
-`etude.EvalJob(play=..., checkpoints=..., enter=...)` without `vs=` runs one
-match per policy. Use `etude.Suite` to set its environment and version. Rows
-that omit both `seat` and `group` in a one-player match belong to seat 0.
+Declare `TACTICS = etude.Suite(...)` with `name=f"tactics-{SUITE.identity[:8]}"`
+and `environment=etude.environment("tactics", config={"suite": SUITE.identity})`,
+then score the items from that same `SUITE` in `play`. `etude.EvalJob` without
+`vs=` also runs one match per policy. Rows that omit both `seat` and `group` in
+a one-player match belong to seat 0.
 [Single-policy suites](../docs/evaluation.md#single-policy-suites)
 
 Add `etude.report.Scorecard(by="category", item="item", details=("reason",))`
-to compare checkpoints and suite entrants by category and overall. The report
-can transpose the table and open its cells to show each item, including
+to compare checkpoints and suite entrants by category and overall. Use
+`Matches(tournament=TACTICS.name)` for the scorecard and suite `Curve`. The
+report can transpose the table and open its cells to show each item, including
 unscored items and their details. A suite `Curve` draws entrant scores as dashed
 reference lines. [Single-policy suites and scorecards](../docs/tracking.md#single-policy-suites-and-scorecards)
 

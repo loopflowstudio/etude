@@ -60,7 +60,7 @@ class PlannedTournament(Record):
     entrants: int | None = None
     checkpoints: int | None = None
     matches: int
-    games: int
+    games: int | None
     max_hours: float
     max_usd: Decimal | None
 
@@ -221,6 +221,9 @@ def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:
     held = spec.tournament
     # Several seatings can describe the same match.
     matches = {match.key: match for match in spec.matches}
+    games = (
+        None if held.tournament.kind == "suite" else sum(match.games for match in matches.values())
+    )
     return PlannedTournament(
         name=held.tournament.name,
         kind=held.tournament.kind,
@@ -231,7 +234,7 @@ def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:
         if isinstance(held.tournament, RoundRobin)
         else len({ref.key for ref in held.checkpoints}),
         matches=len(matches),
-        games=sum(match.games for match in matches.values()),
+        games=games,
         max_hours=job.require_hours(),
         max_usd=job.max_usd,
     )
@@ -311,9 +314,9 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
             ]
             selected = f"{tournament.kind.replace('_', ' ')}  {', '.join(counts)}"
             schedule = _count(tournament.matches, "match", plural="matches")
-            if tournament.matches:
+            if tournament.games:
                 schedule += f"  {_count(tournament.games, 'game')}"
-            elif tournament.checkpoints == 0 and not tournament.entrants:
+            elif not tournament.matches and tournament.checkpoints == 0 and not tournament.entrants:
                 schedule += "  (none stored yet)"
             print(
                 f"  {tournament.name}  {selected}  {schedule}"

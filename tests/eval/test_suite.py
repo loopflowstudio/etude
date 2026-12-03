@@ -135,8 +135,14 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
             name = os.environ.get("ETUDE_TEST_SUITE_NAME", "tactics")
             random = etude.Code(name="random")
             heuristic = etude.Code(name="heuristic")
-            suite = etude.Suite(name=name, environment=etude.environment("probes", config={"version": version}))
-            common = dict(play=play, checkpoints=state.checkpoints, workers=1, max_hours=0.1, repo=None)
+            world = etude.environment("probes", config={"version": version})
+            common = dict(play=play, workers=1, max_hours=0.1, repo=None)
+            if os.environ.get("ETUDE_TEST_SUITE_KIND") == "round_robin":
+                ladder = etude.RoundRobin(name=name, environment=world, config={}, games=1)
+                return [etude.EvalJob(tournament=ladder, enter=(random, heuristic), **common)]
+            trials = int(os.environ.get("ETUDE_TEST_SUITE_TRIALS", "4"))
+            suite = etude.Suite(name=name, environment=world, config={"trials": trials})
+            common.update(checkpoints=state.checkpoints)
             return [
                 etude.EvalJob(name="paired", vs=random, games=2, **common),
                 etude.EvalJob(tournament=suite, enter=(random, heuristic), **common),
@@ -162,8 +168,12 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
     capsys.readouterr()
     assert main(["check", *args]) == 0
     checked = capsys.readouterr().out
-    assert "paired  benchmark  4 checkpoints  8 matches" in checked
-    assert "tactics  suite  4 checkpoints, 2 entrants  6 matches" in checked
+    assert "paired  benchmark  4 checkpoints  8 matches  8 games" in checked
+    assert "tactics  suite  4 checkpoints, 2 entrants  6 matches  max_hours" in checked
+    assert main(["check", *args, "--format", "json"]) == 0
+    plans = {plan["kind"]: plan for plan in json.loads(capsys.readouterr().out)["evals"]}
+    assert (plans["suite"]["matches"], plans["suite"]["games"]) == (6, None)
+    assert (plans["benchmark"]["matches"], plans["benchmark"]["games"]) == (8, 8)
     assert main(["smoke", *args, "--step", "eval"]) == 0
     smoked = capsys.readouterr().err
     assert "smoke eval paired: passed" in smoked
@@ -220,9 +230,22 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
             v for v in match.opportunities if v is not None
         )
 
+    for field, variable, value in (
+        ("environment", "ETUDE_TEST_SUITE_VERSION", "v2"),
+        ("config", "ETUDE_TEST_SUITE_TRIALS", "5"),
+        ("kind", "ETUDE_TEST_SUITE_KIND", "round_robin"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setenv(variable, value)
+            message = (
+                f"tournament_conflict: tournament 'tactics' differs in {field}\n"
+                "  fix: give the changed suite a new name\n"
+            )
+            assert main(["check", *args]) == 1
+            assert message in capsys.readouterr().out
+            assert main(["eval", *args]) == 1
+            assert message in capsys.readouterr().err
     monkeypatch.setenv("ETUDE_TEST_SUITE_VERSION", "v2")
-    assert main(["eval", *args]) == 1
-    assert "tournament_conflict" in capsys.readouterr().err
     monkeypatch.setenv("ETUDE_TEST_SUITE_NAME", "tactics-v2")
     assert main(["eval", *args]) == 0
     assert "eval tactics-v2: 6 new, 0 running, 0 failed, 6 played" in capsys.readouterr().out

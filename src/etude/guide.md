@@ -76,18 +76,19 @@ uv run etude run experiment.py --open
   for a short paired benchmark, or omit `vs=` (and `games=`) for a single-policy
   `etude.Suite` that plays one 1-seat match per checkpoint and per player in
   `enter=`. On a 1-seat match, omitting `seat` and `group` on returned rows
-  defaults `seat` to `0`. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
-  or `etude.Suite(name=..., environment=etude.environment(..., config=...))`
-  to share or version an environment (include the suite's version in both its
-  `Environment` and tournament `name`) or include source files in its identity.
+  defaults `seat` to `0`. For a versioned benchmark suite, load `SUITE` once
+  and score its items in `play`. Declare `TACTICS = etude.Suite(...)` with
+  `name=f"tactics-{SUITE.identity[:8]}"` and
+  `environment=etude.environment("tactics", config={"suite": SUITE.identity})`.
+  Use `etude.Benchmark(environment=...)` to set a custom paired environment.
   When expanding a short job, use `etude.environment(play)` and keep
   the tournament name, seating name, players and base seed to reuse completed
   matches. Set `etude.Seating(..., config=Rules())` if a short benchmark took its
   defaults from `Match[Rules]`, or pass the config the short job supplied.
   `vs=etude.CheckpointSlot()` creates a `self` seating. Pair a suite with
   `etude.report.Scorecard(by=..., item=..., details=...)` and `Curve` in
-  `report()`. Ctrl-C during `etude eval`
-  exits 75 and keeps completed matches. Eval workers are persistent spawned
+  `report()` using `Matches(tournament=TACTICS.name)` for both. Ctrl-C during
+  `etude eval` exits 75 and keeps completed matches. Eval workers are persistent spawned
   processes, so `play`, `play_batch` and player wrapper records must be
   importable top-level definitions in a `.py` module. Cache loaded models in
   module state keyed by `checkpoint.key`, and call `etude.restore(player)` for
