@@ -175,7 +175,7 @@ body:has(> #experiment-rail) { display: grid; grid-template-columns: 12rem minma
 .machine-inventory small { display: block; }
 .machine-inventory a { color: inherit; text-underline-offset: 2px; }
 .machine-inventory .state-dot[data-state=busy] { color: var(--j1); background: currentColor; }
-.machine-inventory .state-dot[data-state=stale], .machine-inventory .state-dot[data-state=draining] { color: var(--warn); }
+.machine-inventory .state-dot[data-state=stale] { color: var(--warn); }
 .run-dots { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .run-dot { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); }
 .run-dot .state-dot { margin: 0; }

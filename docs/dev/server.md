@@ -16,7 +16,7 @@ the live pages.
   with `etude-sdk[controller]`.
 - The **worker** runs training or evaluation with the base install. It delivers
   the portable record to your bucket and publishes live attempt evidence.
-  `etude worker join` also uses the base install to announce a machine outbound
+  `etude machine join` also uses the base install to announce a machine outbound
   to the server.
 - The **server** uses `etude-sdk[server]` and Postgres to serve run state, curves,
   console tails, reports and live machine inventory (`/machines`). Shared
@@ -34,7 +34,7 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 ## Push protocol
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
-publisher, `etude worker join` and the server. All four routes require a bearer
+publisher, `etude machine join` and the server. All four routes require a bearer
 grant. Local file roots require a loopback grant origin and listener.
 
 | Route | Body |
@@ -42,16 +42,18 @@ grant. Local file roots require a loopback grant origin and listener.
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
 | `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics and checkpoint descriptors. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
-| `PUT /api/machines/{machine_id}` | `MachineAnnouncement` JSON (up to 64 KiB) with display name, provider, pool, labels, `MachineHardware` (from `etude.hardware`), ephemeral flag, optional hourly rate, state (`online`, `draining`, `offline`) and optional `active_runs`. |
+| `PUT /api/machines/{name}` | `MachineAnnouncement` JSON (up to 64 KiB) with labels, `MachineHardware` (from `etude.hardware`) and `ended`, set only by the final announcement of a clean shutdown. |
 
-Attempt routes accept `ServerGrant`. `PUT /api/machines/{machine_id}` requires
-a `MachineGrant` (`scope="machine"`, `{origin, machine_id, exp}`, HMAC
+Attempt routes accept `ServerGrant`. `PUT /api/machines/{name}` requires
+a `MachineGrant` (`scope="machine"`, `{origin, name, exp}`, HMAC
 domain-separated with `b"machine\0"` and signed per request from
-`ETUDE_SERVER_SECRET`). Every announcement and heartbeat is an idempotent
-upsert (clearing `ended_at` unless `state="offline"`), so a server restart or
+`ETUDE_SERVER_SECRET`). The name is the machine's key. Every announcement is
+an idempotent upsert of `machines(name, labels, hardware, joined_at, seen_at,
+ended_at)` that sets `seen_at`, sets `ended_at` only when `ended` is true, and
+restarts `joined_at` after an end, so a server restart or
 wiped `machines` table recovers on the next heartbeat with no 404 re-register
 branch. `ServerGrant` tokens are rejected with `401 invalid_server_grant`;
-expired grants or origin/`machine_id` mismatches return `403
+expired grants or origin/name mismatches return `403
 server_grant_refused`.
 
 Each attempt has one publisher. Local commands and directory or SSH workers
@@ -93,16 +95,15 @@ Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
 Hardware detection lives in the shared standard-library `etude.hardware` module
-(used by both the eval pool and `etude worker join`, reporting
-accelerators as `cuda`, `metal` or `cpu`). On `/machines`, a joined row's
-display state resolves in order: `offline` (stored) → `stale` (heartbeat ≥ 120s
-old) → `draining` (stored) → `busy` (≥ 1 attached active run) → `online`.
-Active runs use the same 10-minute silent window as open experiments. The
-server matches `runs.machine` first by machine ID, then by display name, then
-by reported run UID. A reported UID can link to a run before its first push.
-Active runs matching no joined row appear in the same table badged `not joined`.
+(used by both the eval pool and `etude machine join`, reporting
+accelerators as `cuda`, `metal` or `cpu`). On `/machines`, state is derived on
+read: `offline` (`ended_at` set) → `stale` (`seen_at` ≥ 120s old) → `busy`
+(an active run whose `runs.machine` equals the name) → `online`. Active runs
+use the same 10-minute silent window as open experiments. Active runs whose
+host matches no joined name appear in the same table as `busy`, with Last seen
+reading `seen through its runs`.
 `/machines`, `/machines/status` and `/machines?observe=1` each read the snapshot
-clock, open experiment names, machine announcements and selected run summaries
+clock, open experiment names, machine announcements and active run summaries
 in four `SELECT`s.
 
 ## Deferred

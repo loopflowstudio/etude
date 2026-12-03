@@ -637,10 +637,10 @@ and print `server:` links.
   server or were missed during an outage. Controller rental management and
   spending totals stay in `etude machines` and `etude limits`.
 - **Server machine inventory.** Run `etude server upgrade` to add the machine
-  registry, then run `etude worker join --name NAME` on a host you own to
+  registry, then run `etude machine join --name NAME` on a host you own to
   announce it over HTTPS. The server's **Machines** page shows detected hardware, heartbeat
-  age and links to active runs. It also shows hosts seen through run pushes
-  with a **not joined** badge. See [Machines](../docs/tracking.md#etude-server).
+  age and links to active runs. Hosts that push runs without joining, such as
+  rented machines, appear as **seen through its runs**. See [Machines](../docs/tracking.md#etude-server).
 - **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
   `blobs.zip` stay in the run's bucket or, when both the server URL and bind
   address are loopback, the local run directory. Postgres records their exact

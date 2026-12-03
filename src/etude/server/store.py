@@ -568,9 +568,9 @@ class ServerStore:
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
-    def accept_machine(self, machine_id: str, announcement: MachineAnnouncement) -> None:
+    def accept_machine(self, name: str, announcement: MachineAnnouncement) -> None:
         with self.pool.connection() as db:
-            announce_machine(db, machine_id, announcement)
+            announce_machine(db, name, announcement)
 
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
         position = observation.console.position if observation.console else -1

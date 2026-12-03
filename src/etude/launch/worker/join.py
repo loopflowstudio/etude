@@ -1,7 +1,6 @@
 """Announce a machine outbound until its operator stops the join process."""
 
 import math
-import os
 import platform
 import signal
 import socket
@@ -9,7 +8,6 @@ import sys
 import time
 from collections import Counter
 from contextlib import ExitStack, suppress
-from decimal import Decimal
 from http.client import HTTPException
 from select import select
 from subprocess import SubprocessError
@@ -28,7 +26,6 @@ from etude.hardware import (
 )
 from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
-    MachineActiveRun,
     MachineAnnouncement,
     MachineGPU,
     MachineGrant,
@@ -94,45 +91,23 @@ def _announce(signer: ServerSigner, grant: MachineGrant, route: str, body: bytes
             raise LauncherError(f"HTTP {response.status} while announcing this machine")
 
 
-def join_machine(
-    *,
-    name: str | None,
-    provider: str,
-    pool: str | None,
-    labels: tuple[str, ...],
-    ephemeral: bool,
-    hourly_rate: Decimal | None,
-    heartbeat_seconds: float,
-) -> None:
-    """Heartbeat on the main thread and give a clean stop one bounded final flush."""
+def join_machine(*, name: str | None, labels: tuple[str, ...], heartbeat_seconds: float) -> None:
+    """Heartbeat on the main thread and give a clean stop one bounded final announcement."""
     if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
         raise LauncherError("--heartbeat-seconds must be positive and finite")
     signer = ServerSigner.configured()
     if signer is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET to join a machine")
-    machine_id = socket.gethostname() if name is None else name
-    grant = MachineGrant(origin=signer.origin, machine_id=machine_id, exp=0)
-    route = "/api/machines/" + quote(machine_id, safe="")
-    uid = os.environ.get("ETUDE_RUN_UID")
-    runs = (
-        (MachineActiveRun(run_uid=uid, attempt_id=os.getenv("ETUDE_ATTEMPT") or None),)
-        if uid
-        else ()
-    )
-    announcement = MachineAnnouncement(
-        name=machine_id,
-        provider=provider,
-        pool=pool,
-        labels=labels,
-        hardware=_probe_hardware(),
-        ephemeral=ephemeral,
-        hourly_rate=hourly_rate,
-        active_runs=runs,
-    )
+    name = socket.gethostname() if name is None else name
+    try:
+        grant = MachineGrant(origin=signer.origin, name=name, exp=0)
+    except ValueError:
+        raise LauncherError("--name must be 1-255 characters without '/' or controls") from None
+    route = "/api/machines/" + quote(name, safe="")
+    announcement = MachineAnnouncement(labels=labels, hardware=_probe_hardware())
     online = announcement.model_dump_json().encode()
-    draining = announcement.model_copy(update={"state": "draining"}).model_dump_json().encode()
-    offline = announcement.model_copy(update={"state": "offline", "active_runs": ()})
-    if len(draining) > MAX_MACHINE_REQUEST_BYTES:
+    ended = announcement.model_copy(update={"ended": True}).model_dump_json().encode()
+    if len(ended) > MAX_MACHINE_REQUEST_BYTES:
         raise LauncherError("machine announcement exceeds 64 KiB")
 
     failed = False
@@ -190,5 +165,4 @@ def join_machine(
         allowance = stopped_at + _SHUTDOWN_SECONDS - time.monotonic()
         if allowance > 0:
             with limit_time(allowance):
-                send(draining)
-                send(offline.model_dump_json().encode())
+                send(ended)

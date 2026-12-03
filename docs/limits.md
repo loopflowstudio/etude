@@ -91,8 +91,8 @@ failure recovery requires.
   controller rental management and dollar totals stay on the controller
   (`etude machines`, `etude limits`), and live CPU, GPU and memory utilization
   samples are unavailable. `/machines` shows static hardware detected by
-  `etude worker join` and live heartbeat/run status (plus active push-only
-  hosts badged **not joined**); joining does not dispatch work from the server,
+  `etude machine join` and live heartbeat/run status (plus hosts seen only
+  through active runs); joining does not dispatch work from the server,
   and a joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after
   120 seconds without a heartbeat.
   After the first tracking progress report or initial match tally, 10 minutes

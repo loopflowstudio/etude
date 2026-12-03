@@ -323,7 +323,7 @@ installed with it (`--experiments PATH`), not your local copy: an edit to
 tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
-**Machines.** Run `etude worker join` on a machine you own, including one
+**Machines.** Run `etude machine join` on a machine you own, including one
 behind NAT, to announce it outbound to the server with no inbound ports or SSH
 keys on the server. Use the name the controller knows the machine by, so runs
 launched there attach to the same row:
@@ -332,7 +332,7 @@ launched there attach to the same row:
 $ uv run etude machine add mini me@mini.local --pool lab   # on the controller
 $ export ETUDE_SERVER_URL=https://etude.example.com          # on mini
 $ export ETUDE_SERVER_SECRET=...
-$ uv run etude worker join --name mini --label apple-silicon
+$ uv run etude machine join --name mini --label apple-silicon
 server: https://etude.example.com/machines
 ```
 
@@ -340,29 +340,26 @@ server: https://etude.example.com/machines
 grant, so run it only on machines you control. Rented machines need no `join`:
 they appear on `/machines` through the runs they push.
 
-`etude worker join` probes local hardware (CPUs, host memory, CUDA GPUs or
-Apple Silicon Metal), registers outbound over HTTPS (or loopback HTTP) with
+`etude machine join` probes local hardware (CPUs, host memory, CUDA GPUs or
+Apple Silicon Metal), announces it outbound over HTTPS (or loopback HTTP) with
 per-request grants signed from `ETUDE_SERVER_SECRET`, and heartbeats every 30
 seconds (`--heartbeat-seconds SECONDS`). Pass `--name NAME` (defaults to the
 host name, which shows as a second row when it differs from the controller's
-name), `--provider NAME` (default `self-hosted`),
-`--pool NAME`, repeatable `--label TAG`, `--ephemeral`, or
-`--hourly-rate USD`. The join process reports its assigned run UID and attempt
-when it inherits them. The server learns about other jobs from their own pushes.
-On `SIGINT` or `SIGTERM`, the process has 5 seconds to send `draining` and then
-`offline`, which records the end time. If the server is unreachable, the last
+name) and repeatable `--label TAG`. On `SIGINT` or `SIGTERM`, the process has
+5 seconds to send its final announcement, which marks the machine `offline`
+and records the end time. If the server is unreachable, the last
 heartbeat ages into `stale`. During an outage, `join` logs one sanitized error
 per failure streak and retries with exponential backoff up to 30 seconds. The
 next successful heartbeat registers the machine again if its row is gone.
 
 Open `/machines` (or **Machines** in the left rail) to inspect every joined
-machine: derived liveness state (`online`, `busy`, `draining`, `stale` after
-120 seconds without a heartbeat, or `offline`), detected hardware (for example
-`1× Apple M4 Max (Metal) · 16 CPUs · 128 GB`), provider, pool, labels,
-ephemeral/rate metadata, heartbeat age, and clickable links to active runs
-(`/runs/UID`) and their experiments (`/experiments/NAME`). Active runs pushed
-from hosts that have not run `etude worker join` appear in the same table
-badged **not joined**, with `—` for hardware and last seen. Joining reports
+machine: liveness (`online`, `busy` while a run pushes from its name, `stale`
+after 120 seconds without a heartbeat, or `offline`), detected hardware (for
+example `1× Apple M4 Max (Metal) · 16 CPUs · 128 GB`), labels, heartbeat age,
+and clickable links to active runs (`/runs/UID`) and their experiments
+(`/experiments/NAME`). Hosts that push runs without joining, such as rented
+machines, appear in the same table as `busy`, with `—` for hardware and labels
+and **seen through its runs** in Last seen. Joining reports
 machine inventory and liveness only; the server does not dispatch jobs to
 joined machines, and two hosts joining with the same name share one row.
 

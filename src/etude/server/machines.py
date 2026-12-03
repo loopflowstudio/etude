@@ -20,124 +20,84 @@ _STALE_HEARTBEAT = timedelta(seconds=120)
 
 
 class _JoinedMachine(MachineAnnouncement):
-    machine_id: str
-    last_heartbeat_at: datetime
+    name: str
+    seen_at: datetime
+    ended_at: datetime | None
 
 
 class _MachineRun(RunLink):
-    experiment: str | None = None
-    machine: str | None = None
-    active: bool = True
+    experiment: str
+    machine: str | None
 
 
 @dataclass(frozen=True)
 class MachineRow:
+    """A joined machine, or a host known only from active runs that push its name."""
+
     name: str
     joined: _JoinedMachine | None
     runs: tuple[_MachineRun, ...]
 
-    def state(
-        self, now: datetime
-    ) -> Literal["online", "busy", "draining", "stale", "offline", "not joined"]:
-        if self.joined is None:
-            return "not joined"
-        if self.joined.state == "offline":
-            return "offline"
-        if now - self.joined.last_heartbeat_at >= _STALE_HEARTBEAT:
-            return "stale"
-        if self.joined.state == "draining":
-            return "draining"
+    def state(self, now: datetime) -> Literal["online", "busy", "stale", "offline"]:
+        if self.joined is not None:
+            if self.joined.ended_at is not None:
+                return "offline"
+            if now - self.joined.seen_at >= _STALE_HEARTBEAT:
+                return "stale"
         return "busy" if self.runs else "online"
 
 
-def announce_machine(db: Connection, machine_id: str, announcement: MachineAnnouncement) -> None:
+def announce_machine(db: Connection, name: str, announcement: MachineAnnouncement) -> None:
+    """Upsert the machine's row; a machine that announces after ending has joined again."""
     db.execute(
-        """INSERT INTO machines
-           (machine_id, name, provider, pool, labels, hardware, ephemeral,
-            hourly_rate, state, active_runs, ended_at)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                   CASE WHEN %s = 'offline' THEN now() END)
-           ON CONFLICT (machine_id) DO UPDATE SET
-             name=excluded.name, provider=excluded.provider, pool=excluded.pool,
-             labels=excluded.labels, hardware=excluded.hardware, ephemeral=excluded.ephemeral,
-             hourly_rate=excluded.hourly_rate, state=excluded.state,
-             active_runs=excluded.active_runs, last_heartbeat_at=excluded.last_heartbeat_at,
-             ended_at=excluded.ended_at""",
+        """INSERT INTO machines (name, labels, hardware, ended_at)
+           VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
+           ON CONFLICT (name) DO UPDATE SET
+             labels=excluded.labels, hardware=excluded.hardware, seen_at=excluded.seen_at,
+             ended_at=excluded.ended_at,
+             joined_at=CASE WHEN machines.ended_at IS NULL THEN machines.joined_at
+                            ELSE excluded.joined_at END""",
         (
-            machine_id,
-            announcement.name,
-            announcement.provider,
-            announcement.pool,
+            name,
             list(announcement.labels),
             Jsonb(announcement.hardware.model_dump(mode="json")),
-            announcement.ephemeral,
-            announcement.hourly_rate,
-            announcement.state,
-            Jsonb([run.model_dump(mode="json") for run in announcement.active_runs]),
-            announcement.state,
+            announcement.ended,
         ),
     )
 
 
 def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
     with db.cursor(row_factory=dict_row) as cursor:
-        joined: dict[str, _JoinedMachine] = {}
-        names: dict[str, str] = {}
-        reporters: dict[str, str] = {}
-        for row in cursor.execute("""
-            SELECT machine_id,name,provider,pool,labels,hardware,ephemeral,hourly_rate,
-                   state,active_runs,last_heartbeat_at FROM machines ORDER BY machine_id
-            """):
-            machine = _JoinedMachine.model_validate(row)
-            joined[machine.machine_id] = machine
-            names.setdefault(machine.name, machine.machine_id)
-            for report in machine.active_runs:
-                reporters.setdefault(report.run_uid, machine.machine_id)
-        # Separate the active window from reported UIDs so each can use its own index.
-        cutoff = now - SILENT
+        joined = [
+            _JoinedMachine.model_validate(row)
+            for row in cursor.execute(
+                "SELECT name,labels,hardware,seen_at,ended_at FROM machines ORDER BY name"
+            )
+        ]
         runs = [
             _MachineRun.model_validate(row)
             for row in cursor.execute(
-                f"""SELECT uid,address,experiment,machine,true AS active FROM runs WHERE {ACTIVE_RUN}
-                    UNION ALL
-                    SELECT uid,address,experiment,machine,false AS active FROM runs
-                    WHERE uid=ANY(%s) AND ({ACTIVE_RUN}) IS NOT TRUE
+                f"""SELECT uid,address,experiment,machine FROM runs WHERE {ACTIVE_RUN}
                     ORDER BY experiment,address,uid""",
-                (cutoff, list(reporters), cutoff),
+                (now - SILENT,),
             )
         ]
-
-    assigned: defaultdict[str, list[_MachineRun]] = defaultdict(list)
+    hosts: defaultdict[str, list[_MachineRun]] = defaultdict(list)
     for run in runs:
-        reporter = reporters.pop(run.uid, None)
-        if run.active:
-            host = run.machine
-            machine_id = host if host in joined else names.get(host or "") or reporter or host
-            if machine_id:
-                assigned[machine_id].append(run)
-    for uid, machine_id in sorted(reporters.items()):
-        assigned[machine_id].append(_MachineRun(uid=uid, address=uid))
-
-    rows = [
-        MachineRow(machine.name, machine, tuple(assigned.pop(machine_id, ())))
-        for machine_id, machine in joined.items()
-    ]
-    rows.extend(MachineRow(host, None, tuple(runs)) for host, runs in assigned.items())
+        if run.machine:
+            hosts[run.machine].append(run)
+    rows = [MachineRow(m.name, m, tuple(hosts.pop(m.name, ()))) for m in joined]
+    rows.extend(MachineRow(host, None, tuple(runs)) for host, runs in hosts.items())
     return sorted(rows, key=lambda row: (row.name.casefold(), row.name))
 
 
 def render_machines(rows: list[MachineRow], now: datetime) -> str:
     if not rows:
-        return "<p>No machines yet. Run <code>etude worker join</code> to add one.</p>"
-    columns = (
-        "Machine",
-        "State",
-        "Hardware",
-        "Provider / pool",
-        "Rental",
-        "Last seen",
-        "Active runs",
-    )
+        return (
+            "<p>No machines yet. Hosts appear here while they push a run; "
+            "run <code>etude machine join</code> on a machine you own to list it when idle.</p>"
+        )
+    columns = ("Machine", "State", "Hardware", "Labels", "Last seen", "Active runs")
     return f'<div class="machine-inventory">{table(columns, [_render_row(row, now) for row in rows])}</div>'
 
 
@@ -146,21 +106,14 @@ def _render_row(row: MachineRow, now: datetime) -> str:
     badge = f'<span class="pill"><i class="state-dot" data-state="{state}" aria-hidden="true"></i>{state}</span>'
     active = "".join(f"<li>{_run_links(run)}</li>" for run in row.runs)
     runs = f"<ul>{active}</ul>" if active else "—"
-    hardware, placement, rental, seen = "—", "—", "—", "—"
+    hardware, labels, seen = "—", "—", "seen through its runs"
     if machine := row.joined:
         hardware = _hardware(machine.hardware)
-        placement = escape(" · ".join(part for part in (machine.provider, machine.pool) if part))
-        if machine.labels:
-            placement += "<br>" + escape(", ".join(machine.labels))
-        terms = ["Ephemeral"] if machine.ephemeral else []
-        if machine.hourly_rate is not None:
-            terms.append(f"${machine.hourly_rate:f}/h")
-        rental = " · ".join(terms) or "—"
-        heartbeat = machine.last_heartbeat_at
-        seen = f'<time datetime="{heartbeat.isoformat()}">{age(heartbeat, now)}</time>'
+        labels = escape(", ".join(machine.labels)) or "—"
+        seen = f'<time datetime="{machine.seen_at.isoformat()}">{age(machine.seen_at, now)}</time>'
     return (
         f'<tr><th scope="row">{escape(row.name)}</th><td>{badge}</td><td>{hardware}</td>'
-        f"<td>{placement}</td><td>{rental}</td><td>{seen}</td><td>{runs}</td></tr>"
+        f"<td>{labels}</td><td>{seen}</td><td>{runs}</td></tr>"
     )
 
 
@@ -184,8 +137,8 @@ def _hardware(hardware: MachineHardware) -> str:
 
 
 def _run_links(run: _MachineRun) -> str:
-    link = f'<a href="{run_path(run.uid)}">{escape(run.address)}</a>'
-    if run.experiment is not None:
-        experiment = quote(run.experiment, safe="")
-        link += f'<small><a href="/experiments/{experiment}">{escape(run.experiment)}</a></small>'
-    return link
+    experiment = quote(run.experiment, safe="")
+    return (
+        f'<a href="{run_path(run.uid)}">{escape(run.address)}</a>'
+        f'<small><a href="/experiments/{experiment}">{escape(run.experiment)}</a></small>'
+    )

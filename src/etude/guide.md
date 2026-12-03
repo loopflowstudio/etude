@@ -39,7 +39,7 @@ uv run etude run experiment.py --open
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
   reports and `/machines`. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET`
   where you train or launch so runs publish to it. On a machine you own, run
-  `etude worker join --name NAME` with the name from `etude machine add` to
+  `etude machine join --name NAME` with the name from `etude machine add` to
   show it on `/machines` while idle; never put the secret on a rented
   machine, which appears through its runs.
 - `etude controller` manages this computer or a remote SSH controller

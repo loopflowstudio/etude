@@ -188,10 +188,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
-        machine_id = path.removeprefix(_MACHINES)
-        if not path.startswith(_MACHINES) or not machine_id or "/" in machine_id:
+        machine = path.removeprefix(_MACHINES)
+        if not path.startswith(_MACHINES) or not machine or "/" in machine:
             return self._reply(404)
-        self._write("machine", machine_id=unquote(machine_id))
+        self._write("machine", machine=unquote(machine))
 
     def _body_size(self, kind: _Push) -> int:
         sizes = self.headers.get_all("Content-Length")
@@ -218,16 +218,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise EtudeError(f"incomplete_server_{kind}", 422)
         return data
 
-    def _write(self, kind: _Push, *, machine_id: str | None = None) -> None:
+    def _write(self, kind: _Push, *, machine: str | None = None) -> None:
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
             if kind == "machine":
-                assert machine_id is not None
-                MachineGrant.verify(token, self.server.secret, self.server.origin, machine_id)
+                assert machine is not None
+                MachineGrant.verify(token, self.server.secret, self.server.origin, machine)
                 self.server.store.accept_machine(
-                    machine_id, MachineAnnouncement.model_validate_json(self._json_body(kind))
+                    machine, MachineAnnouncement.model_validate_json(self._json_body(kind))
                 )
                 return self._reply(200)
             grant = ServerGrant.verify(token, self.server.secret, self.server.origin)

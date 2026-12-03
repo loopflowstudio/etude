@@ -9,7 +9,6 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from decimal import Decimal
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -204,7 +203,8 @@ class ServerGrant(Record):
 
 _MACHINE_DOMAIN = b"machine\0"
 _MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
-_MachineId = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
+# A machine's name is its key and one URL path segment.
+_MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
 _Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -212,17 +212,17 @@ class MachineGrant(Record):
     v: Literal[1] = 1
     scope: Literal["machine"] = "machine"
     origin: ServerOrigin
-    machine_id: _MachineId
+    name: _MachineName
     exp: int
 
     def sign(self, secret: bytes) -> str:
         return _sign(self, secret, _MACHINE_DOMAIN)
 
     @classmethod
-    def verify(cls, token: str, secret: bytes, origin: str | None, machine_id: str) -> MachineGrant:
+    def verify(cls, token: str, secret: bytes, origin: str | None, name: str) -> MachineGrant:
         grant = _verify(cls, token, secret, _MACHINE_DOMAIN)
         _check_grant(grant.exp, grant.origin, origin)
-        if grant.machine_id != machine_id:
+        if grant.name != name:
             raise EtudeError("server_grant_refused", 403)
         return grant
 
@@ -242,21 +242,12 @@ class MachineHardware(Record):
     arch: _MachineText | None = None
 
 
-class MachineActiveRun(Record):
-    run_uid: RunUid
-    attempt_id: _MachineText | None = None
-
-
 class MachineAnnouncement(Record):
-    name: _MachineText = Field(max_length=255)
-    provider: _MachineText = "self-hosted"
-    pool: _MachineText | None = None
+    """Everything a joined machine says about itself; `ended` marks its clean shutdown."""
+
     labels: tuple[_MachineText, ...] = ()
     hardware: MachineHardware
-    ephemeral: bool = False
-    hourly_rate: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=4)
-    state: Literal["online", "draining", "offline"] = "online"
-    active_runs: tuple[MachineActiveRun, ...] = ()
+    ended: bool = False
 
 
 def configured_origin() -> str | None:

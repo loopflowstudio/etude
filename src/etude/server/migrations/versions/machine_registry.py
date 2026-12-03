@@ -7,21 +7,15 @@ down_revision = "observation_store"
 
 
 def upgrade() -> None:
+    # Liveness and runs are derived on read: seen_at and ended_at give online,
+    # stale and offline; runs.machine = name gives busy.
     op.execute("""
         CREATE TABLE machines (
-            machine_id text PRIMARY KEY,
-            name text NOT NULL,
-            provider text NOT NULL DEFAULT 'self-hosted',
-            pool text,
+            name text PRIMARY KEY,
             labels text[] NOT NULL DEFAULT ARRAY[]::text[],
             hardware jsonb NOT NULL DEFAULT '{}'::jsonb,
-            ephemeral boolean NOT NULL DEFAULT false,
-            hourly_rate numeric(10, 4),
-            state text NOT NULL DEFAULT 'online' CHECK (state IN ('online', 'draining', 'offline')),
-            active_runs jsonb NOT NULL DEFAULT '[]'::jsonb,
-            registered_at timestamptz NOT NULL DEFAULT now(),
-            last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
+            joined_at timestamptz NOT NULL DEFAULT now(),
+            seen_at timestamptz NOT NULL DEFAULT now(),
             ended_at timestamptz
         )
     """)
-    op.execute("CREATE INDEX machines_name ON machines(name)")
