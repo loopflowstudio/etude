@@ -347,17 +347,20 @@ selected. Use the machine's name on the controller so launched runs attach to
 the same row:
 
 ```text
-$ uv run etude machine add mini me@mini.local --pool lab   # on the controller
-$ export ETUDE_SERVER_URL=https://etude.example.com          # on mini
-$ export ETUDE_SERVER_KEY=...                                # on mini, from your secret store
-$ uv run etude machine join mini --label apple-silicon
+$ uv run etude machine add mini me@mini.local                    # on the controller
+$ uv run etude server key generate > mini-key                    # a key for this machine
+public key: 9fKe...
+$ uv run --extra server etude server key add 9fKe... --owner alice  # on the server host
+$ export ETUDE_SERVER_URL=https://etude.example.com              # on mini
+$ export ETUDE_SERVER_KEY=...                                    # on mini, the private key
+$ uv run etude machine join mini
 server: https://etude.example.com/machines
 ```
 
-`join` signs with `ETUDE_SERVER_KEY`. Generate a key for each owned machine
-with `etude server key generate` and enroll its public key with
-`etude server key add PUBLIC_KEY --owner mini`. A key used only for joining
-needs no storage roots. Revoking the key stops its announcements. Rented
+`join` signs with `ETUDE_SERVER_KEY`. Enroll a separate key for each machine,
+so it can be revoked alone, under the person who owns the machine. A key used
+only for joining needs no storage roots. Revoking the key stops its
+announcements. Rented
 machines receive only attempt grants and appear through the runs they push.
 
 `etude machine join` probes local hardware (CPUs, host memory, CUDA GPUs or
