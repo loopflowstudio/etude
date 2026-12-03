@@ -637,8 +637,8 @@ and print `server:` links.
   server or were missed during an outage. Controller rental management and
   spending totals stay in `etude machines` and `etude limits`.
 - **Server machine inventory.** Run `etude server upgrade` to add the machine
-  registry, then run `etude worker join` on an owned host to announce it
-  over HTTPS. The server's **Machines** page shows detected hardware, heartbeat
+  registry, then run `etude worker join --name NAME` on a host you own to
+  announce it over HTTPS. The server's **Machines** page shows detected hardware, heartbeat
   age and links to active runs. It also shows hosts seen through run pushes
   with a **not joined** badge. See [Machines](../docs/tracking.md#etude-server).
 - **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and

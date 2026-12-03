@@ -323,23 +323,29 @@ installed with it (`--experiments PATH`), not your local copy: an edit to
 tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
-**Machines.** Run `etude worker join` on any machine you own (including behind
-NAT, with no inbound ports or SSH keys on the server) or an ephemeral cloud GPU
-to announce it outbound to the server using the base `etude-sdk` install:
+**Machines.** Run `etude worker join` on a machine you own, including one
+behind NAT, to announce it outbound to the server with no inbound ports or SSH
+keys on the server. Use the name the controller knows the machine by, so runs
+launched there attach to the same row:
 
 ```text
-$ export ETUDE_SERVER_URL=https://etude.example.com
+$ uv run etude machine add mini me@mini.local --pool lab   # on the controller
+$ export ETUDE_SERVER_URL=https://etude.example.com          # on mini
 $ export ETUDE_SERVER_SECRET=...
-$ uv run etude worker join --name mac-mini --pool home --label apple-silicon
+$ uv run etude worker join --name mini --label apple-silicon
 server: https://etude.example.com/machines
 ```
+
+`join` signs with `ETUDE_SERVER_SECRET`, which also signs every run's push
+grant, so run it only on machines you control. Rented machines need no `join`:
+they appear on `/machines` through the runs they push.
 
 `etude worker join` probes local hardware (CPUs, host memory, CUDA GPUs or
 Apple Silicon Metal), registers outbound over HTTPS (or loopback HTTP) with
 per-request grants signed from `ETUDE_SERVER_SECRET`, and heartbeats every 30
 seconds (`--heartbeat-seconds SECONDS`). Pass `--name NAME` (defaults to the
-host name; match the name used with `etude machine add` so runs launched on
-that host attach to the same row), `--provider NAME` (default `self-hosted`),
+host name, which shows as a second row when it differs from the controller's
+name), `--provider NAME` (default `self-hosted`),
 `--pool NAME`, repeatable `--label TAG`, `--ephemeral`, or
 `--hourly-rate USD`. The join process reports its assigned run UID and attempt
 when it inherits them. The server learns about other jobs from their own pushes.

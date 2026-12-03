@@ -113,7 +113,7 @@ def join(
     hourly_rate: Annotated[str | None, typer.Option(help="Rental rate in USD per hour.")] = None,
     heartbeat_seconds: float = 30,
 ) -> None:
-    """Announce this machine to the Etude Server and keep its heartbeat current."""
+    """Announce a machine you own to the Etude Server and keep its heartbeat current."""
     from etude.launch.worker.join import join_machine
 
     try:
