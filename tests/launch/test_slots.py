@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,15 +11,16 @@ import pytest
 
 from etude.errors import LauncherError
 from etude.launch.database import launcher_file
-from etude.launch.executor import ProviderService
 from etude.launch.executor import local as local_service
-from etude.launch.provisioner.machines import Safeguards
-from etude.launch.records import Machine, OnDemand, Pool
+from etude.launch.listing import show_quote
+from etude.launch.records import Machine, Pool
 from etude.launch.scheduler.loop import Scheduler
 from etude.spec import Job, RunRequest
-from tests.launch.fake import L4, bench, open_database, output_bytes
+from tests.launch.counting import Counting, Counts
+from tests.launch.fake import bench, open_database, output_bytes
 
 JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
+UNFUNDED = r"max_usd .* does not cover the requested rental at \$"
 
 
 def _hours_usd(seconds: int, price: str = "0.59") -> Decimal:
@@ -41,6 +43,191 @@ def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
     assert "shared by 2 runs" in str(shared[0])
     b.run(600)
     assert [b.scheduler.read(run).outcome for run in runs] == ["succeeded"] * 3
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
+@pytest.mark.parametrize("kept", [False, True], ids=["new", "live"])
+def test_shared_dollar_only_runs_fund_one_rental_together(
+    tmp_path: Path, queued: bool, kept: bool
+) -> None:
+    b = bench(tmp_path, max_machines=2, slots=2, usd_per_hour="2")
+    b.scheduler.set_startup("l4", 900)
+    b.service.seconds = 11 * 3600
+    machine = b.scheduler.rent("l4", hours=24) if kept else None
+    request = Job(command="train", max_usd=Decimal(10))
+    requests = request.runs(1, 2)
+    quote = b.scheduler.quote(requests, rent="l4")
+    assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(36000, Decimal(10))] * 2
+    assert [q.machine for q in quote.machines] == [machine] * 2
+    submit = b.scheduler.queue if queued else b.scheduler.launch
+    runs = submit(requests, rent="l4")
+    b.scheduler.tick()
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=24 if kept else 10)
+    assert quote.max_usd == Decimal(20)
+    assert rental.cap_usd == (Decimal(48) if kept else Decimal(20))
+
+    b.run(10 * 3600)
+    for run in runs:
+        (attempt,) = b.scheduler.attempts(run)
+        assert (attempt.outcome, attempt.machine, attempt.limit_seconds) == (
+            "over_budget",
+            rental.machine,
+            36000,
+        )
+        assert b.scheduler.read(run).usd == 10
+    assert b.service.creates == 1
+
+
+def test_shared_dollar_only_runs_fund_different_durations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    b.service.seconds = 8 * 3600
+    short = Job(command="train", max_usd=Decimal(4))
+    long = Job(command="train", max_usd=Decimal(10))
+    requests = [*short.runs(1), *long.runs(2)]
+    quote = b.scheduler.quote(requests, rent="l4")
+    show_quote(quote)
+    output = capsys.readouterr().out
+    assert "planned rental cost $4.00, up to 4 hours" in output
+    assert "planned rental cost $10.00, up to 7 hours" in output
+    first, second = b.scheduler.launch(requests, rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=7)
+    assert rental.cap_usd == Decimal(14)
+    b.run(4 * 3600)
+    assert b.scheduler.read(first).outcome == "over_budget"
+    assert b.scheduler.read(second).phase == "running"
+    b.run(3 * 3600)
+    for run, hours, budget in [(first, 4, 4), (second, 7, 10)]:
+        (attempt,) = b.scheduler.attempts(run)
+        assert attempt.limit_seconds == hours * 3600 and attempt.outcome == "over_budget"
+        assert b.scheduler.read(run).usd == budget
+
+
+def test_shared_dollar_only_runs_fund_a_whole_reservation(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
+    job = Job(command="train", max_usd=Decimal("1.50"))
+    quote = b.scheduler.quote(job.runs(1, 2), rent="l4")
+    assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(3600, Decimal(1))] * 2
+    b.scheduler.launch(job.runs(1, 2), rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=1)
+    assert rental.cap_usd == quote.max_usd == Decimal(2)
+
+
+def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2", startup_seconds=900, reservation_hours=1)
+    timed = Job(command="train", max_hours=1, max_usd=Decimal(3))
+    dollar_only = Job(command="train", max_usd=Decimal("1.60"))
+    requests = [*timed.runs(1), *dollar_only.runs(2)]
+    quote = b.scheduler.quote(requests, rent="l4")
+    assert [q.max_usd for q in quote.machines] == [Decimal("2.40"), Decimal("1.60")]
+    _, second = b.scheduler.launch(requests, rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.cap_usd == quote.max_usd == Decimal(4)
+    assert rental.deadline == b.clock() + timedelta(hours=1.25)
+    (attempt,) = b.scheduler.attempts(second)
+    assert attempt.limit_seconds == 3600
+
+
+def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Path) -> None:
+    b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="2")
+    b.service.seconds = 25 * 3600
+    job = Job(command="train", max_usd=Decimal(10))
+    first, peer, waiting = b.scheduler.launch(job.runs(1, 2, 3), rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=15)
+    assert b.scheduler.read(waiting).phase == "queued"
+
+    b.run(2 * 3600)
+    b.scheduler.cancel(first)
+    b.scheduler.tick()
+    with Counting(b.store, b.service).record() as counting:
+        b.scheduler.tick()
+    assert counting.snapshot() == Counts(provider=1, bucket=2, database=61)
+    (joined,) = b.scheduler.attempts(waiting)
+    assert joined.machine == rental.machine and joined.limit_seconds == (10 * 3600 + 1200)
+    assert b.scheduler.read(peer).phase == "running"
+    assert b.scheduler.read(first).outcome == "cancelled"
+    b.run(5 * 3600)
+    assert b.scheduler.read(waiting).phase == "running"
+    b.run(3 * 3600)
+    ended, retry = b.scheduler.attempts(peer)
+    assert ended.outcome == "lost" and retry.machine == rental.machine
+    assert retry.limit_seconds == 9000
+    assert b.service.creates == 1
+
+
+def test_dollar_only_attempt_retries_in_place_after_a_later_join(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    b.service.seconds = 25 * 3600
+    machine = b.scheduler.rent("l4", hours=24)
+    job = Job(command="train", max_usd=Decimal(10))
+    (first,) = b.scheduler.queue(job.runs(1), rent="l4")
+    b.scheduler.tick()
+    b.run(3600)
+    (peer,) = b.scheduler.queue(job.runs(2), rent="l4")
+    b.scheduler.tick()
+
+    b.run(4 * 3600)
+    ended, retry = b.scheduler.attempts(first)
+    assert (ended.outcome, ended.limit_seconds) == ("lost", 5 * 3600)
+    assert retry.machine == ended.machine == machine
+    assert b.scheduler.read(peer).phase == "running"
+    assert b.service.creates == 1
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=first)
+        if d.attempt == ended.id and d.operation == "execution"
+    )
+    assert "attempt reached its limit with dollars left" in message
+    assert "rental deadline reached" not in message
+
+
+def test_waiting_timed_run_extends_a_dollar_only_rental_by_its_hours(tmp_path: Path) -> None:
+    b = bench(tmp_path, max_machines=1, usd_per_hour="2")
+    b.scheduler.set_startup("l4", 900)
+    first = Job(command="train", max_usd=Decimal(4))
+    waiting = Job(command="train", max_hours=1, max_usd=Decimal(20))
+    requests = [*first.runs(1), *waiting.runs(2)]
+    quote = b.scheduler.quote(requests, rent="l4")
+    assert quote.max_usd == Decimal("6.50")
+    active, later = b.scheduler.launch(requests, rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=3.25)
+    assert rental.cap_usd == quote.max_usd
+    assert b.scheduler.attempts(active)[0].limit_seconds == 7200
+    assert b.scheduler.read(later).phase == "queued"
+
+
+def test_dollar_only_stop_is_terminal_below_a_full_reservation(tmp_path: Path) -> None:
+    b = bench(tmp_path, usd_per_hour="1.52", startup_seconds=1800, reservation_hours=1)
+    b.service.seconds = 2 * 3600
+    (run,) = b.scheduler.queue(Job(command="train", max_usd=Decimal("2.00")), rent="l4")
+    b.scheduler.tick()
+    b.run(3600)
+    (attempt,) = b.scheduler.attempts(run)
+    assert attempt.outcome == "over_budget" and attempt.limit_seconds == 3600
+    status = b.scheduler.read(run)
+    assert status.usd == Decimal("1.52") and status.rental_ended
+    assert b.service.creates == 1
+
+
+def test_dollar_only_retry_refusal_names_the_remaining_budget(tmp_path: Path) -> None:
+    b = bench(tmp_path, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
+    b.service.seconds = 3600
+    (run,) = b.scheduler.launch(Job(command="train", max_usd=Decimal("2.50")), rent="l4")
+    (attempt,) = b.scheduler.attempts(run)
+    b.clock.advance(1800)
+    b.service.kill(attempt.session)
+    b.scheduler.tick()
+    status = b.scheduler.read(run)
+    assert status.blocked
+    assert status.reason is not None
+    assert "$1.50 left of max_usd does not cover one hour at $2/hour" in status.reason
+    assert b.service.creates == 1
 
 
 def test_a_full_machine_leaves_runs_waiting_and_takes_them_as_slots_free(tmp_path: Path) -> None:
@@ -193,9 +380,9 @@ def test_strict_rental_funds_only_the_seeds_placed(tmp_path: Path, seeds: int) -
     b = bench(tmp_path, slots=3, max_machines=2, usd_per_hour="0.69")
     requests = JOB.model_copy(update={"max_usd": Decimal("0.23")}).runs(*range(seeds))
     if seeds == 1:
-        with pytest.raises(LauncherError, match="job dollars do not cover the hours"):
+        with pytest.raises(LauncherError, match=UNFUNDED):
             b.scheduler.quote(requests, rent="l4")
-        with pytest.raises(LauncherError, match="job dollars do not cover the hours"):
+        with pytest.raises(LauncherError, match=UNFUNDED):
             b.scheduler.launch(requests, rent="l4")
         assert b.service.creates == 0
         return
@@ -224,19 +411,21 @@ def test_strict_rental_funds_only_the_seeds_placed(tmp_path: Path, seeds: int) -
 def test_group_includes_startup_reserve_and_provider_rounding(
     tmp_path: Path, increment: int, share: str
 ) -> None:
-    b = bench(tmp_path, usd_per_hour="0.69")
-    provider = ProviderService(
-        lambda _: b.service, Safeguards(reservation_hours=increment), startup_seconds=900
+    b = bench(
+        tmp_path,
+        slots=3,
+        max_machines=1,
+        usd_per_hour="0.69",
+        startup_seconds=900,
+        reservation_hours=increment,
     )
-    scheduler = Scheduler(b.store, {"runpod": provider}, b.clock)
-    scheduler.add_ondemand(OnDemand(name="shared", template=L4, max_machines=1, slots=3))
     job = JOB.model_copy(update={"max_usd": Decimal(share)})
     short = job.model_copy(update={"max_usd": Decimal(share) - Decimal("0.0001")})
-    with pytest.raises(LauncherError, match="job dollars do not cover the hours"):
-        scheduler.quote(short.runs(1, 2, 3), rent="shared")
-    quote = scheduler.quote(job.runs(1, 2, 3), rent="shared")
+    with pytest.raises(LauncherError, match=UNFUNDED):
+        b.scheduler.quote(short.runs(1, 2, 3), rent="l4")
+    quote = b.scheduler.quote(job.runs(1, 2, 3), rent="l4")
     assert [q.max_usd for q in quote.machines] == [Decimal(share)] * 3
-    scheduler.launch(job.runs(1, 2, 3), rent="shared")
+    b.scheduler.launch(job.runs(1, 2, 3), rent="l4")
     (rental,) = b.store.rentals()
     assert (rental.deadline - b.clock()).total_seconds() == 4500
     assert rental.cap_usd == quote.max_usd
@@ -248,7 +437,7 @@ def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) 
     # For the first half hour all three share; the newcomer funds its last half hour alone.
     b.scheduler.launch(JOB.model_copy(update={"max_hours": 0.5}).runs(1, 2), rent="l4")
     job = JOB.model_copy(update={"max_usd": Decimal("0.40")})
-    with pytest.raises(LauncherError, match="job dollars do not cover the hours"):
+    with pytest.raises(LauncherError, match=UNFUNDED):
         b.scheduler.quote(job.model_copy(update={"max_usd": Decimal("0.39")}).runs(3), rent="l4")
     (q,) = b.scheduler.quote(job.runs(3), rent="l4").machines
     assert q.machine == machine and q.max_usd == Decimal("0.40")
@@ -302,9 +491,10 @@ def test_resume_reserves_its_unfinished_share_only_on_other_machines(tmp_path: P
         job=job.model_copy(update={"max_hours": 2, "max_usd": Decimal("1.20")}),
         resume=True,
     )
-    with pytest.raises(LauncherError, match="job dollars do not cover the hours"):
+    refusal = r"\$0\.90+ left of max_usd does not cover the requested rental"
+    with pytest.raises(LauncherError, match=refusal):
         b.scheduler.quote([longer], rent="l4")
-    with pytest.raises(LauncherError, match="job dollars do not cover the hours"):
+    with pytest.raises(LauncherError, match=refusal):
         b.scheduler.launch(longer, rent="l4")
     # The original place can be continued on the same machine. Allow the
     # one-second gap between stopping and rejoining by shortening the target.

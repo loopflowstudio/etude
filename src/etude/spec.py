@@ -227,7 +227,7 @@ class Job(Record):
     # Run by sh in the source checkout; reads the ETUDE_* environment. A typed job's
     # (`etude.jobs`) is Etude's own; written by hand only for work that is not Python.
     command: str
-    max_hours: float | None = None  # optional for direct execution and Colab rentals
+    max_hours: float | None = None  # optional for direct execution and rentals with max_usd
     max_usd: Decimal | None = None  # required when the run may rent
     name: str = ""
     seeds: tuple[int, ...] = (0,)  # launch repetitions; excluded from job identity
@@ -266,7 +266,7 @@ class Job(Record):
             self.require_hours()
 
     def require_hours(self) -> float:
-        """Return the time allowance required by owned pools and hourly-priced rentals."""
+        """Return the time allowance required on owned machines, which lack a rental deadline."""
         if self.max_hours is None:
             job = f"job {self.name!r}" if self.name else "a job"
             raise LauncherError(

@@ -127,7 +127,8 @@ def test_ask_wait_counts(tmp_path: Path) -> None:
     # and the status it returns reads the machine's attempts for how many shared it.
     # Refusal pause and shutdown settlement add three indexed local reads.
     # Wait first reads the run and its attempts so a settled run can return without a tick.
-    assert wait == Counts(provider=4, bucket=1, database=108)
+    # The rental planner skips the extension capacity read when all runs fit.
+    assert wait == Counts(provider=4, bucket=1, database=107)
 
 
 @pytest.mark.parametrize("history", [1, 4096])
@@ -174,7 +175,7 @@ def test_refusal_status_and_pause_query_counts(tmp_path: Path, history: int) -> 
     with counting.record():
         b.scheduler.tick()
         admission = counting.snapshot()
-    assert admission == Counts(provider=3, bucket=1, database=105), admission.model_dump()
+    assert admission == Counts(provider=3, bucket=1, database=104), admission.model_dump()
     assert b.scheduler.attempts(run)[-1].number == history + 1
     assert b.scheduler.read(run).attempts == 1
     since = b.clock() - timedelta(seconds=60)
