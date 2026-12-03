@@ -34,7 +34,6 @@ from etude.push import (
     ConsoleObservation,
     EvidencePending,
     EvidenceRefused,
-    SealedBlock,
     ServerGrantTarget,
     ServerSigner,
     SupersededAttempt,
@@ -42,6 +41,7 @@ from etude.push import (
     evaluation_object,
     loopback,
     member_folder,
+    post_block,
     post_evidence,
     post_file,
     run_file,
@@ -244,11 +244,8 @@ class AttemptPublisher:
             for member in members:
                 yield from (member + "/" + key for key in self._local_closing_files(root / member))
             yield from self._local_closing_files(root)
-        elif delivery is not None:
-            if record and record.kind == "evaluation":
-                yield from (
-                    key for key in _delivered_keys(delivery.keys, members) if key != "outcome.json"
-                )
+        elif delivery is not None and record and record.kind == "evaluation":
+            yield from _delivered_keys(delivery.keys, members)
 
     def _run_files(self, root: Path) -> Iterator[str]:
         yield "environment.json"
@@ -366,45 +363,31 @@ class AttemptPublisher:
                     return  # A later bucket delivery owns the rewritten outcome.
                 modified = datetime.fromtimestamp(info.st_mtime, UTC)
                 if block:
-                    self._send_block(key, body, modified, files)
+                    objects = tuple(
+                        _locate(path, stream, stat) for path, (stream, stat) in files.items()
+                    )
+                    run_root = (self._root / key).parents[2]
+                    post_block(
+                        self._target(),
+                        key,
+                        body,
+                        modified,
+                        objects,
+                        requires_tournament="tournament.json" in _names(run_root),
+                    )
                 else:
-                    self._send_file(key, body, modified)
+                    if key == "run.json":
+                        self._record = RunRecord.model_validate_json(body)
+                    post_file(self._target(), key, body, modified)
             except EvidenceRefused as error:
                 self._refused[key] = version
                 print(f"Etude Server: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
                 return
             self._sent[key] = version
 
-    def _send_block(
-        self,
-        key: str,
-        body: bytes,
-        modified: datetime,
-        objects: dict[str, tuple[BinaryIO, os.stat_result]],
-    ) -> None:
-        seal = SealedBlock(
-            key=key,
-            sha256=sha256(body).hexdigest(),
-            modified_at=modified,
-            body=body.decode(errors="replace"),
-            objects=tuple(_locate(path, stream, stat) for path, (stream, stat) in objects.items()),
-            requires_tournament="tournament.json" in _names((self._root / key).parents[2]),
-        )
-        post_evidence(
-            self._target(),
-            "/api/blocks",
-            seal.model_dump_json().encode(),
-            {"Content-Type": "application/json"},
-        )
-
-    def _send_file(self, key: str, body: bytes, modified: datetime) -> None:
-        if key == "run.json":
-            self._record = RunRecord.model_validate_json(body)
-        post_file(self._target(), key, body, modified)
-
 
 def _delivered_keys(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
-    """The delivered block indexes, then the outcomes that close them."""
+    """The delivered indexes, then member outcomes. The final flush owns the root outcome."""
     scopes = {"", *members}
     indexes: list[str] = []
     outcomes: list[str] = []
@@ -414,10 +397,8 @@ def _delivered_keys(delivered: tuple[str, ...], members: tuple[str, ...]) -> lis
             scope, separator, index = ("/" + key).rpartition("/blocks/")
             if separator and scope.lstrip("/") in scopes and evaluation_file(f"blocks/{index}"):
                 indexes.append(key)
-        elif member in scopes and name == "outcome.json":
+        elif name == "outcome.json" and member and member in scopes:
             outcomes.append(key)
-    # Send member outcomes first so the report can show their individual states.
-    outcomes.sort(key=lambda key: key == "outcome.json")
     return indexes + outcomes
 
 

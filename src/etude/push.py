@@ -229,12 +229,7 @@ class SigningKey:
 
     @cached_property
     def public(self) -> bytes:
-        from cryptography.hazmat.primitives.serialization import (  # noqa: PLC0415
-            Encoding,
-            PublicFormat,
-        )
-
-        return self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        return self._private.public_key().public_bytes_raw()
 
     @property
     def kid(self) -> str:
@@ -499,6 +494,33 @@ def post_file(
             "X-Etude-Sha256": sha256(body).hexdigest(),
             "X-Etude-Modified-At": modified.isoformat(),
         },
+        seconds=seconds,
+    )
+
+
+def post_block(
+    target: ServerGrantTarget,
+    key: str,
+    body: bytes,
+    modified: datetime,
+    objects: tuple[BlockObject, ...],
+    *,
+    requires_tournament: bool,
+    seconds: float | None = 5,
+) -> None:
+    seal = SealedBlock(
+        key=key,
+        sha256=sha256(body).hexdigest(),
+        modified_at=modified,
+        body=body.decode(errors="replace"),
+        objects=objects,
+        requires_tournament=requires_tournament,
+    )
+    post_evidence(
+        target,
+        "/api/blocks",
+        seal.model_dump_json().encode(),
+        {"Content-Type": "application/json"},
         seconds=seconds,
     )
 

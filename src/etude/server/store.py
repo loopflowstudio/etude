@@ -54,7 +54,6 @@ from etude.push import (
     AttemptStatus,
     SealedBlock,
     ServerGrant,
-    evaluation_file,
     member_folder,
     split_run_key,
 )
@@ -121,9 +120,6 @@ class _RunObject:
     root: str
     key: str
     content: Content
-
-    def location(self) -> tuple[Storage, str]:
-        return _storage_location(self.root, self.key)
 
 
 def _storage_location(root: str, key: str) -> tuple[Storage, str]:
@@ -205,7 +201,7 @@ class EvidenceSnapshot:
         self, key: str, value: _RunObject, *, start: int = 0, length: int | None = None
     ) -> bytes:
         try:
-            storage, object_key = value.location()
+            storage, object_key = _storage_location(value.root, value.key)
             if length is None:
                 return read_artifact(storage, object_key, value.content)
             return storage.get_range(object_key, start, length)
@@ -359,14 +355,13 @@ def root_allowed(root: str, allowed: list[str]) -> bool:
 
 def _authorize(db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
     """Read the grant's owner and storage scope in the accepting transaction."""
-    row: tuple[str, list[str], bool] | None = db.execute(
-        "SELECT owner,allowed_roots,revoked_at IS NULL FROM signing_keys WHERE key_id=%s",
+    row: tuple[str, list[str]] | None = db.execute(
+        "SELECT owner,allowed_roots FROM signing_keys WHERE key_id=%s AND revoked_at IS NULL",
         (grant.kid,),
     ).fetchone()
-    if row is None or not row[2]:
+    if row is None:
         raise EtudeError("server_key_revoked", 401)
-    owner, allowed, _ = row
-    return owner, allowed
+    return row
 
 
 def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str | None, bool]:
@@ -472,10 +467,14 @@ class _FileReceipt:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class _RunFile:
     """Facts established by the portable parser before taking the run's write lock."""
 
+    key: str
+    digest: str
+    modified: datetime
+    body: bytes
     member: str
     record: RunRecord | None
     block: BlockFile | None
@@ -495,7 +494,9 @@ class _RunFile:
             raise EtudeError("server_member_experiment_mismatch", 422)
 
     @classmethod
-    def read(cls, grant: ServerGrant, key: str, digest: str, body: bytes) -> _RunFile:
+    def read(
+        cls, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
+    ) -> _RunFile:
         member, name = split_run_key(key)
         block = parse(name)
         objects: dict[str, Content | None] = {}
@@ -548,36 +549,39 @@ class _RunFile:
             writer = RunWriter.model_validate_json(body)
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
-        return cls(member, record, block, objects)
+        return cls(
+            key=key,
+            digest=digest,
+            modified=modified,
+            body=body,
+            member=member,
+            record=record,
+            block=block,
+            objects=objects,
+        )
 
-
-def _file_receipt(
-    db: Connection,
-    grant: ServerGrant,
-    file: _RunFile,
-    key: str,
-    kind: str | None,
-    seal: SealedBlock | None,
-) -> _FileReceipt | None:
-    """Check the current declaration, membership and other evidence a write depends on."""
-    required: set[str] = set()
-    if seal is not None:
-        folder = file.member + "/" if file.member else ""
-        required = {"run.json", folder + "environment.json"}
-        if file.member:
-            required.add(folder + "run.json")
-        if seal.requires_tournament:
-            required.add(folder + "tournament.json")
-    bodies = {key} if file.record is not None else set()
-    if file.member:
-        bodies.add("run.json")
-    receipts = _FileReceipt.read(db, grant.run_uid, required | {key}, bodies=bodies)
-    file.check_member(receipts)
-    if required - receipts.keys():
-        raise EtudeError("server_block_prerequisites_pending", 409)
-    if seal is not None and not file.member and kind != "evaluation":
-        raise EtudeError("server_block_requires_evaluation", 422)
-    return receipts.get(key)
+    def receipt(
+        self, db: Connection, uid: str, kind: str | None, seal: SealedBlock | None
+    ) -> _FileReceipt | None:
+        """Check the current declaration, membership and other evidence a write depends on."""
+        required: set[str] = set()
+        if seal is not None:
+            folder = self.member + "/" if self.member else ""
+            required = {"run.json", folder + "environment.json"}
+            if self.member:
+                required.add(folder + "run.json")
+            if seal.requires_tournament:
+                required.add(folder + "tournament.json")
+        bodies = {self.key} if self.record is not None else set()
+        if self.member:
+            bodies.add("run.json")
+        receipts = _FileReceipt.read(db, uid, required | {self.key}, bodies=bodies)
+        self.check_member(receipts)
+        if required - receipts.keys():
+            raise EtudeError("server_block_prerequisites_pending", 409)
+        if seal is not None and not self.member and kind != "evaluation":
+            raise EtudeError("server_block_requires_evaluation", 422)
+        return receipts.get(self.key)
 
 
 def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
@@ -785,7 +789,7 @@ class ServerStore:
         _, name = split_run_key(key)
         if name.startswith("blocks/"):
             raise EtudeError("server_block_needs_objects", 422)
-        self._accept(grant, _RunFile.read(grant, key, digest, body), key, digest, modified, body)
+        self._accept(grant, _RunFile.read(grant, key, digest, modified, body))
 
     def accept_block(self, grant: ServerGrant, seal: SealedBlock) -> None:
         """Probe new evaluation objects outside the lock, then commit the whole seal."""
@@ -793,12 +797,12 @@ class ServerStore:
         _, name = split_run_key(key)
         body = seal.body.encode()
         if (
-            not (name.startswith("blocks/") and evaluation_file(name))
+            not name.startswith("blocks/")
             or len(body) > MAX_FILE_BYTES
             or sha256(body).hexdigest() != seal.sha256
         ):
             raise EtudeError("invalid_server_block", 422)
-        file = _RunFile.read(grant, key, seal.sha256, body)
+        file = _RunFile.read(grant, key, seal.sha256, seal.modified_at, body)
         objects = {item.key: item for item in seal.objects}
         if len(objects) != len(seal.objects) or objects.keys() != file.objects.keys():
             raise EtudeError("server_block_objects_mismatch", 422)
@@ -812,7 +816,7 @@ class ServerStore:
         with self.pool.connection() as db:
             owner, allowed = _authorize(db, grant)
             _, kind, registered = _lock_run(db, grant, owner)
-            prior = _file_receipt(db, grant, file, key, kind, seal)
+            prior = file.receipt(db, grant.run_uid, kind, seal)
             refused = bool(objects) and root is not None and not root_allowed(root, allowed)
             if refused and registered:
                 db.execute(
@@ -826,14 +830,14 @@ class ServerStore:
             for obj in objects.values():
                 assert root is not None
                 try:
-                    storage, object_key = _RunObject(root, obj.key, obj).location()
+                    storage, object_key = _storage_location(root, obj.key)
                     if not probe_artifact(storage, object_key):
                         raise FileNotFoundError(obj.key)
                 except Exception as error:
                     self._block_failed(grant, error)
         # A replay keeps the committed index and object locations. The lock still
         # fences attempts that were replaced while the object store was being read.
-        self._accept(grant, file, key, seal.sha256, seal.modified_at, body, seal=seal)
+        self._accept(grant, file, seal=seal)
 
     def _block_failed(self, grant: ServerGrant, error: Exception) -> NoReturn:
         reason = " ".join(explain(error).splitlines())
@@ -854,22 +858,18 @@ class ServerStore:
         self,
         grant: ServerGrant,
         file: _RunFile,
-        key: str,
-        digest: str,
-        modified: datetime,
-        body: bytes,
         *,
         seal: SealedBlock | None = None,
     ) -> None:
         """Retain one validated file, and a block's objects with its index, under the run lock."""
-        block = file.block
+        key, block = file.key, file.block
         uid = grant.run_uid
         objects = seal.objects if seal else ()
         with self._attempt(grant) as (db, _, kind):
             record = file.record
-            old = _file_receipt(db, grant, file, key, kind, seal)
+            old = file.receipt(db, uid, kind, seal)
             if old is not None:
-                if old.digest == digest:
+                if old.digest == file.digest:
                     return
                 if record is not None:
                     assert old.body is not None
@@ -926,9 +926,9 @@ class ServerStore:
                 (
                     uid,
                     key,
-                    digest,
-                    body,
-                    modified,
+                    file.digest,
+                    file.body,
+                    file.modified,
                     block.writer if block else None,
                     block.first if block else None,
                     block.last if block else None,

@@ -36,12 +36,11 @@ from etude.push import (
     AttemptExit,
     BlockObject,
     ConsoleObservation,
-    SealedBlock,
     ServerGrantTarget,
     ServerSigner,
     SupersededAttempt,
     loopback,
-    post_evidence,
+    post_block,
     post_exit,
     post_file,
     split_run_key,
@@ -286,8 +285,9 @@ def _publish_files(
 ) -> None:
     files: list[str] = []
     metrics = []
-    seals: set[str] = set()
-    outcomes: set[str] = set()
+    seals: list[str] = []
+    outcomes: list[str] = []
+    members = {m for m in record.members or () if m + "/run.json" in versions}
     for key in sorted(versions):
         if key == "run.json":
             continue
@@ -295,16 +295,14 @@ def _publish_files(
             member, name = split_run_key(key)
         except ValueError:
             continue
-        if member and (
-            member not in (record.members or ()) or member + "/run.json" not in versions
-        ):
+        if member and member not in members:
             continue
         if name.startswith("blocks/"):
-            seals.add(key)
+            seals.append(key)
         elif metric := parse(key):
             metrics.append(metric)
         elif name == "outcome.json":
-            outcomes.add(key)
+            outcomes.append(key)
         else:
             files.append(key)
     # Publish declarations and prerequisites before the seals that need them.
@@ -313,8 +311,8 @@ def _publish_files(
     for key in (
         *files,
         *(metric.key for metric in select(metrics)),
-        *sorted(seals),
-        *sorted(outcomes),
+        *seals,
+        *outcomes,
     ):
         version = _version(versions, key)
         assert version.size is not None and version.modified is not None
@@ -328,13 +326,13 @@ def _publish_files(
             if name.startswith("metrics/") and name.endswith(".json"):
                 if RunWriter.model_validate_json(body).attempt == attempt:
                     writers.add(key)
-            if key in outcomes:
+            if name == "outcome.json":
                 outcome = RunOutcome.model_validate_json(body)
                 prefix = member + "/" if member else ""
                 # A reused bucket root can still hold a prior attempt's mutable outcome.
                 if f"{prefix}metrics/{outcome.writer}.json" not in writers:
                     continue
-        if key not in seals:
+        if not name.startswith("blocks/"):
             post_file(target, key, body, version.modified, seconds=None)
             continue
         if target.storage_root is None:
@@ -342,7 +340,7 @@ def _publish_files(
         block = Block.model_validate_json(body, context={"experiment": record.experiment})
         folder = key.rsplit("/", 1)[0]
         tournament = f"{member}/tournament.json" if member else "tournament.json"
-        objects = [
+        objects = tuple(
             _locate(
                 source,
                 f"{folder}/{name}",
@@ -350,20 +348,14 @@ def _publish_files(
                 block.pack.sha256 if name == EVAL_BLOCK_PACK and block.pack else None,
             )
             for name in block.files
-        ]
-        seal = SealedBlock(
-            key=key,
-            sha256=sha256(body).hexdigest(),
-            modified_at=version.modified,
-            body=body.decode(),
-            objects=tuple(objects),
-            requires_tournament=tournament in versions,
         )
-        post_evidence(
+        post_block(
             target,
-            "/api/blocks",
-            seal.model_dump_json().encode(),
-            {"Content-Type": "application/json"},
+            key,
+            body,
+            version.modified,
+            objects,
+            requires_tournament=tournament in versions,
             seconds=None,
         )
 

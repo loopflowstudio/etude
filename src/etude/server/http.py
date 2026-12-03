@@ -42,6 +42,12 @@ from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_EVIDENCE_ROUTES = {
+    "/api/files": ("file", MAX_FILE_BYTES),
+    "/api/blocks": ("block", MAX_BLOCK_REQUEST_BYTES),
+    "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES),
+    "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES),
+}
 
 
 class EtudeServer(ThreadingHTTPServer):
@@ -252,12 +258,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if not self._same_origin():
                 return self._reply(403, "server_report_origin_refused")
             return self._respond(refresh=True)
-        is_file = self.path == "/api/files"
-        is_block = self.path == "/api/blocks"
-        is_exit = self.path == "/api/attempts/exit"
-        if not (is_file or is_block or is_exit) and self.path != "/api/attempts":
+        route = _EVIDENCE_ROUTES.get(self.path)
+        if route is None:
             return self._reply(404)
-        evidence = "file" if is_file else "block" if is_block else "exit" if is_exit else "attempt"
+        evidence, limit = route
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
@@ -273,24 +277,17 @@ class _ServerHandler(BaseHTTPRequestHandler):
             ):
                 raise EtudeError("content_length_required", 411)
             size = int(sizes[0])
-            limit = (
-                MAX_FILE_BYTES
-                if is_file
-                else MAX_BLOCK_REQUEST_BYTES
-                if is_block
-                else MAX_OBSERVATION_BYTES
-            )
             if size > limit:
                 raise EtudeError("server_file_too_large", 413)
-            if not is_file:
+            if evidence != "file":
                 if self.headers.get_content_type() != "application/json":
                     raise EtudeError("expected_json", 415)
                 data = self._read_body(size)
                 if len(data) != size:
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
-                if is_block:
+                if evidence == "block":
                     self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
-                elif is_exit:
+                elif evidence == "exit":
                     if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)
                     self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
