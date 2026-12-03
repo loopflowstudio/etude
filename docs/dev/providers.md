@@ -186,11 +186,12 @@ listed as `deleted` at about $0.10 (part billed, part estimated), and the final
 account inventory was empty. That pod needed about fourteen minutes to reach
 `RUNNING`.
 
-Boot time depends on the node. On 2026-12-02 a direct launch was still building
-its image at the end of its 30-minute startup reserve, and Etude deleted it. On
-2026-12-03 a direct `etude launch --rent lium-4090` in the US reached `RUNNING`
-in about seven minutes, trained, delivered its output and deleted the pod for
-about $0.06. During startup, `etude logs --run RUN` shows Lium's phase:
+Boot time depends on the node. In live QA, two unpinned launches selected the
+same node and reached their rental deadlines before boot. Etude confirmed
+deletion in both cases. On 2026-12-03, with `--data-center US` as configured
+above, `etude launch --rent lium-4090` reached `RUNNING` in about seven minutes,
+trained, delivered its output and deleted the pod for about $0.06. During
+startup, `etude logs --run RUN` shows Lium's phase:
 
 ```text
 2026-12-03T01:35:53+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: connecting to node
