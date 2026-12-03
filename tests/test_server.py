@@ -2214,11 +2214,11 @@ def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
 
 
 def test_server_key_add_replaces_roots_only_for_the_active_owner(
-    postgres: str, capsys: pytest.CaptureFixture[str]
+    postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     prefix = "s3://runs/alice"
     key = _enroll("alice", prefix)
-    capsys.readouterr()
+    assert capsys.readouterr().out.strip() == f"enrolled {key.kid} for alice: {prefix}"
     enroll = ["server", "key", "add", key.public_text()]
     owner = ["--owner", "alice"]
 
@@ -2226,10 +2226,14 @@ def test_server_key_add_replaces_roots_only_for_the_active_owner(
     assert "different owner" in capsys.readouterr().err
     assert main(["server", "key", "list"]) == 0
     assert f"{key.kid}  alice  active  {prefix}" in capsys.readouterr().out
+
+    log = tmp_path / "sql.log"
+    mark = log.stat().st_size
     assert main([*enroll, *owner, "--root", "*"]) == 0
-    assert capsys.readouterr().out.strip() == f"{key.kid} for alice: roots {prefix} -> *"
+    assert capsys.readouterr().out.strip() == f"enrolled {key.kid} for alice: *"
+    assert log.read_bytes()[mark:].decode().count("LOG:  execute ") == 1
     assert main([*enroll, *owner]) == 0
-    assert capsys.readouterr().out.strip() == f"{key.kid} for alice: roots * -> (no storage)"
+    assert capsys.readouterr().out.strip() == f"enrolled {key.kid} for alice: (no storage)"
 
     assert main(["server", "key", "revoke", key.kid]) == 0
     assert main([*enroll, *owner, "--root", prefix]) == 1

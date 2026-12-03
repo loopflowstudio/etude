@@ -195,7 +195,7 @@ $ uv run --extra server etude server upgrade
 $ uv run etude server key generate > etude-server-key   # keep it in your secret store
 public key: etudepub_q3Vd...
 $ uv run --extra server etude server key add etudepub_q3Vd... --owner alice --root '*'
-enrolled 4a057bd2f577a659 for alice
+enrolled 4a057bd2f577a659 for alice: *
 $ uv run --extra server etude server run --experiments examples/prototype.py
 http://127.0.0.1:8765/
 

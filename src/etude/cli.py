@@ -590,16 +590,9 @@ def key_add(
     """Enroll an issuer's public key or replace its storage roots for the same owner."""
     from etude.server.keys import add_key
 
-    enrollment = add_key(
-        _server_database_url(database_url), public, owner=owner, roots=tuple(root or ())
-    )
-    key = enrollment.key
-    if enrollment.previous_roots is None:
-        print(f"enrolled {key.kid} for {key.owner}")
-    else:
-        before = " ".join(enrollment.previous_roots) or "(no storage)"
-        after = " ".join(key.allowed_roots) or "(no storage)"
-        print(f"{key.kid} for {key.owner}: roots {before} -> {after}")
+    key = add_key(_server_database_url(database_url), public, owner=owner, roots=tuple(root or ()))
+    roots = " ".join(key.allowed_roots) or "(no storage)"
+    print(f"enrolled {key.kid} for {key.owner}: {roots}")
 
 
 @key_app.command("revoke")
