@@ -59,7 +59,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.launch.database": tuple("Database inspect upgrade Schema Upgrade".split()),
     "etude.launch.provisioner.images": ("resolve_image",),
     "etude.launch.usage": tuple("Usage Transfer".split()),
-    "etude.server.recovery": ("publish",),
+    "etude.recovery": ("publish",),
 }
 
 

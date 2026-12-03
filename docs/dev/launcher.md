@@ -208,7 +208,8 @@ bucket inboxes; they never need a reachable address for the controller.
 
 The controller signs each launched attempt's grant for `ETUDE_SERVER_URL`.
 The worker or courier publishes live status, console tails and sealed
-evidence directly to the [Etude Server](server.md). The controller still owns
+evidence directly to the [Etude Server](server.md). The scheduler sends the
+ledger's exit when it settles the attempt. The controller owns
 machine inventory, spending limits and launcher standing. Use `etude machines`,
 `etude limits` and `etude status` to read those records.
 

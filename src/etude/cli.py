@@ -540,7 +540,7 @@ def server_upgrade(
 @server_app.command("publish")
 @kind(Kind.wait)
 def server_publish(
-    root: Annotated[str, typer.Argument(help="one run's canonical directory or bucket URI")],
+    root: Annotated[str | None, typer.Argument(help="one run's directory or bucket URI")] = None,
     run: Annotated[
         str | None, typer.Option(help="run address in this controller's database")
     ] = None,
@@ -548,7 +548,7 @@ def server_publish(
 ) -> None:
     """Recover a stopped run's evidence and, for a controller run, its recorded exit."""
     from etude.push import configured_origin, print_server
-    from etude.server.recovery import publish
+    from etude.recovery import publish
 
     uid = publish(root, run=run, timeout=timeout)
     print_server(uid, origin=configured_origin())
@@ -578,7 +578,7 @@ def key_generate() -> None:
 @kind(Kind.wait)
 def key_add(
     public: Annotated[str, typer.Argument(help="the public key etude server key generate printed")],
-    owner: Annotated[str, typer.Option(help="the issuer; its runs stay its own across keys")],
+    owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
     root: Annotated[
         list[str] | None,
         typer.Option(help="a storage-root prefix its grants may name, or * for any; repeatable"),

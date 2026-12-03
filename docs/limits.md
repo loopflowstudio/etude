@@ -84,8 +84,9 @@ failure recovery requires.
   A run without a shared bucket pushing to an HTTPS server omits evaluation
   tables and says so on its pages while still publishing curves and state.
   Local CLI runs write their console to the terminal. Launched runs stream
-  retained console tails. Server outages never block training or bucket
-  delivery. `etude server publish` can recover missed pushes from a retained
+  retained console tails. The scheduler posts each settled attempt's exit once
+  with a one-second wait allowance. Server outages never block training or
+  bucket delivery. `etude server publish` can recover missed pushes from a retained
   run directory or bucket. Read that record offline with `etude report`.
   Because the server never reads `launcher.sqlite`,
   machine inventory and dollar totals stay on the controller (`etude machines`,

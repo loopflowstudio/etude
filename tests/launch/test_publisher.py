@@ -32,6 +32,8 @@ class _Receiver(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.unavailable_finishes = 0
         self.offline = False
+        self.superseded = False
+        self.superseded_routes: list[str] = []
         self.observations: list[AttemptObservation] = []
         self.evidence: list[str] = []
         self.final_evidence: tuple[str, ...] = ()
@@ -46,6 +48,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.server.superseded:
+            self.server.superseded_routes.append(self.path)
+            self.send_response(409)
+            self.end_headers()
+            self.wfile.write(b"superseded_attempt")
+            return
         if self.path == "/api/attempts":
             observation = AttemptObservation.model_validate_json(body)
             closing_offline = observation.phase == "done" and self.server.unavailable_finishes > 0
@@ -433,12 +441,12 @@ def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: 
 def test_superseded_attempt_stops_publishing(tmp_path: Path) -> None:
     session, root, target = _evaluation(tmp_path)
     with _receiver() as receiver:
-        receiver.replies["run.json"] = [(409, "superseded_attempt")]
+        receiver.superseded = True
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         target.place(session, "a")
         with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
             pass
-        assert receiver.posted == ["run.json"]
+        assert receiver.superseded_routes == ["/api/attempts"]
         assert not receiver.evidence and not receiver.observations
 
 

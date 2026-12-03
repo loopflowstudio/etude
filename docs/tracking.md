@@ -371,11 +371,13 @@ same attempt can refine the process exit.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for
-  up to 5 seconds within its remaining delivery allowance. If a machine exits
-  before a push succeeds, use `etude server publish` to catch up from the
-  retained run. Read that record offline with `etude report`. Projection errors keep the last complete
-  chart visible beside the error. Use **Refresh report** to redraw the
-  experiment's charts after editing or repairing `report()`.
+  up to 5 seconds within its remaining delivery allowance. When the controller
+  settles an attempt, it sends the recorded exit, even if the machine was lost.
+  If a machine exits before a push succeeds, use `etude server publish` to
+  catch up from the retained run. Read that record offline with `etude report`.
+  Projection errors keep the last complete chart visible beside the error.
+  Use **Refresh report** to redraw the experiment's charts after editing or
+  repairing `report()`.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
@@ -383,8 +385,11 @@ protocols and roadmap.
 ### Recover a run after a server outage
 
 ```bash
-# On the controller, including an SSH controller, use the run's canonical bucket folder.
-etude server publish s3://runs/alice/prototype/prototype@0 --run prototype/prototype@0
+# On the controller, use the bucket root recorded for this run.
+etude server publish --run prototype/prototype@0
+
+# For a launched run that wrote to disk, supply its retained directory.
+etude server publish /path/to/run --run prototype/prototype@0
 
 # For a standalone local run, use the directory containing its run.json.
 etude server publish ~/.etude/track/prototype
@@ -393,12 +398,10 @@ etude server publish ~/.etude/track/prototype
 Use the original owner's signing key or a newly enrolled key for that owner.
 Enroll the storage prefix under which that key can publish.
 For launched runs, `--run` uses the latest allocation in this controller's
-`launcher.sqlite`. Supply its configured bucket folder or, for a machine
-that writes to disk, a retained copy of its run directory. Publication checks
-the UID in any retained `run.json` before sending evidence. The controller's exit
-and the bucket's delivery receipt are separate facts, so the server can show
-that a job ended even if delivery stopped early. A newer hosted attempt
-fences the repair. You can repeat the command as more files arrive.
+`launcher.sqlite`. Bucket-backed allocations use the configured bucket root.
+Publication checks the UID in any retained `run.json` before sending evidence.
+A retained worker exit can refine an earlier controller loss. A newer hosted
+attempt fences the repair. You can repeat the command as more files arrive.
 If the job exited before writing `run.json`, publication can record the
 controller's retained exit alone.
 

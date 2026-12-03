@@ -51,6 +51,7 @@ from etude.eval.result import Result, Row
 from etude.eval.tournament import StoredRuns, _open_evaluation
 from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_executor
+from etude.launch.records import OnDemand
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import AttemptRecord, Bootstrap, Delivery, Finished, Inbox, Packet, Work
@@ -106,7 +107,7 @@ from tests.eval.games import play_with_evidence, play_with_large_pack
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import deals, pair
 from tests.experiments import authored
-from tests.launch.fake import open_database
+from tests.launch.fake import L4, bench, open_database
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, released, tracked_repository
 from tests.launch.test_worker_attempts import local
@@ -2187,6 +2188,7 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
         claims = grant.model_dump(mode="json")
         for invalid in (
             dict(claims, future_claim=True),
+            dict(claims, repair="files"),
             {name: value for name, value in claims.items() if name != "v"},
             {name: value for name, value in claims.items() if name != "iat"},
             dict(claims, v=2),
@@ -3154,6 +3156,10 @@ while not Path({str(finish)!r}).exists():
             assert db.execute(
                 "SELECT count(*) FROM run_files WHERE writer IS NOT NULL"
             ).fetchone() == (1,)
+        with monkeypatch.context() as controller:
+            controller.setenv("ETUDE_HOME", str(host))
+            assert main(["server", "publish", "--run", address]) == 1
+            assert main(["server", "publish", str(source.root / address), "--run", address]) == 0
     expected = run_chart_data(source, read(source, "lab", "coin@0"), DEFAULT_REPORT, "steps")
     canonical = Page.model_validate_json(expected.payload, extra="ignore").training
     assert canonical.series["steps"]["loss"][0].mean == [7.0, 3.0]
@@ -3278,6 +3284,75 @@ def test_bucket_delivery_finishes_with_view_offline(
         assert not account.provider.pods
 
 
+@pytest.mark.parametrize("superseded", [False, True])
+def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, superseded: bool
+) -> None:
+    b = bench(tmp_path)
+    b.scheduler.add_ondemand(
+        OnDemand(
+            name="spot",
+            template=L4.model_copy(update={"spot": True}),
+            max_machines=1,
+            setup_seconds=0,
+        )
+    )
+    with closing(b.store), _live_server(postgres, None) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        job = Job(
+            experiment="preempted", command="python train.py", max_hours=1, max_usd=Decimal(2)
+        )
+        (run,) = b.scheduler.queue(RunRequest(job=job, seed=0), rent="spot")
+        b.scheduler.tick()
+        b.run(1)
+        (attempt,) = b.scheduler.attempts(run)
+        uid = b.scheduler.record(run).uid
+        assert uid is not None and attempt.started_at is not None
+        grant = _claims(KEY, origin, run=run, run_uid=uid, attempt=attempt.id)
+        live = AttemptObservation(
+            producer_seq=1,
+            phase="running",
+            started_at=attempt.started_at,
+            finished_at=None,
+            outcome=None,
+            cause=None,
+            exit_code=None,
+            clocks={"steps": 3},
+            tally=None,
+            context=AttemptContext(
+                machine=attempt.machine,
+                hardware=None,
+                max_attempts=None,
+                until=None,
+                source=None,
+                config=None,
+            ),
+            console=None,
+        )
+        page = f"{origin}/runs/{uid}"
+        assert _post(origin, grant.sign(KEY), None, live.model_dump_json().encode()) == 200
+        assert '<span class="pill">running</span>' in _get(page)
+        if superseded:
+            newer = grant.model_copy(update={"attempt": "newer", "attempt_number": 2})
+            assert _post(origin, newer.sign(KEY), None, live.model_dump_json().encode()) == 200
+
+        b.service.kill(attempt.session)
+        b.run(1)
+        ended, *_ = b.scheduler.attempts(run)
+        assert (ended.outcome, ended.cause) == ("lost", "spot_machine_lost")
+        state = "running" if superseded else "lost"
+        assert f'<span class="pill">{state}</span>' in _get(page)
+        assert all(
+            "could not publish attempt exit" not in d.message
+            for d in b.scheduler.diagnostics(run=run)
+        )
+        b.scheduler.tick()
+        log = (tmp_path / "sql.log").read_text()
+        assert log.count("UPDATE attempts SET controller_exit=") == (0 if superseded else 1)
+        assert "SELECT body FROM run_files WHERE run_uid=" not in log
+
+
 def test_controller_can_publish_after_worker_and_courier_exit_offline(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3299,6 +3374,12 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         (run,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
         assert released(c.scheduler, run).outcome == "succeeded"
         assert c.provider.pods == {}
+        failures = [
+            d
+            for d in c.scheduler.diagnostics(run=run)
+            if "could not publish attempt exit" in d.message
+        ]
+        assert len(failures) == 1 and failures[0].operation == "Etude Server"
     (attempt,) = c.scheduler.attempts(run)
     uid = c.scheduler.record(run).uid
     assert uid is not None
@@ -3322,12 +3403,18 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         )
         counted = CountedClient(raw)
         source = S3Storage("journals", prefix, client=counted, cache=Cache(tmp_path / "cache"))
-        monkeypatch.setattr("etude.server.recovery.storage_from_uri", lambda *a, **kw: source)
+
+        def stored_root(root: str, *, region: str | None = None) -> Storage:
+            if root != uri or region != "us-west-2":
+                raise FileNotFoundError(root)
+            return source
+
+        monkeypatch.setattr("etude.recovery.storage_from_uri", stored_root)
         for key, data in c.storage.objects.items():
             if key.startswith(prefix):
                 source.put(key.removeprefix(prefix), data)
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        command = ["server", "publish", uri, "--run", run, "--timeout", "10"]
+        command = ["server", "publish", "--run", run, "--timeout", "10"]
 
         original = RunRecord.model_validate_json(c.storage.objects[prefix + "run.json"])
         source.put(
@@ -3358,8 +3445,8 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert main(command) == 0
         assert counted.list_pages == 1
         assert db.execute(
-            "SELECT number,attempt_id,producer_seq,repaired_exit->>'delivered' FROM attempts"
-        ).fetchall() == [(1, attempt.id, 0, "false")]
+            "SELECT number,attempt_id,producer_seq,controller_exit->>'outcome' FROM attempts"
+        ).fetchall() == [(1, attempt.id, 0, "succeeded")]
         assert db.execute("SELECT uid,state FROM runs").fetchall() == [(uid, "finished")]
         assert db.execute("SELECT 1 FROM run_files WHERE key='outcome.json'").fetchone() is None
         _wait_projection(postgres, uid)
@@ -3368,8 +3455,8 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert attempt.finished_at is not None
         with closing(sqlite3.connect(launcher_file(tmp_path))) as launcher, launcher:
             launcher.execute(
-                "UPDATE attempts SET finished_at=?,outcome=?,exit_code=? WHERE id=?",
-                (attempt.finished_at.isoformat(), attempt.outcome, attempt.exit_code, attempt.id),
+                "UPDATE attempts SET finished_at=?,outcome='lost',cause='machine_lost' WHERE id=?",
+                (attempt.finished_at.isoformat(), attempt.id),
             )
         source.put(receipt_key, receipt.model_dump_json().encode())
         source.put("outcome.json", outcome.model_dump_json().encode())
@@ -3377,13 +3464,13 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert db.execute("SELECT 1 FROM run_files WHERE key='outcome.json'").fetchone() == (1,)
         console = _get(f"{origin}/runs/{uid}?tab=console")
         assert "Final output" in console and "seed 7 from 0 to 3" in console
-        result = "SELECT repaired_exit,producer_seq FROM attempts"
+        result = "SELECT controller_exit,producer_seq FROM attempts"
         facts = db.execute(result).fetchone()
         assert facts is not None
         exit_record = AttemptExit.model_validate(facts[0])
-        assert exit_record.delivered and exit_record.finished_at == attempt.finished_at
+        assert exit_record.outcome == "succeeded" and exit_record.finished_at == attempt.finished_at
         assert facts[1] == 0
-        assert main(command) == 0
+        assert main([*command[:2], "s3://other-bucket/other-run", *command[2:]]) == 0
         assert db.execute(result).fetchone() == facts
         assert counted.list_pages == 3
         assert not any("/checkpoints/" in key and key.endswith(".pt") for key in counted.read)
@@ -3398,10 +3485,14 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             )
             == 403
         )
-        signed_exit = worker.model_copy(update={"repair": sha256(exit_body).hexdigest()})
+        repair = worker.model_copy(update={"repair": True})
+        unnumbered = repair.model_copy(update={"attempt_number": None})
         assert (
-            _post(origin, signed_exit.sign(KEY), None, exit_body + b" ", route="/api/attempts/exit")
-            == 403
+            _post(origin, unnumbered.sign(KEY), None, exit_body, route="/api/attempts/exit") == 403
+        )
+        assert (
+            _post(origin, repair.sign(KEY), None, exit_body + b" ", route="/api/attempts/exit")
+            == 200
         )
 
         live = AttemptObservation(
@@ -3426,7 +3517,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             "running",
         )
         assert db.execute(
-            "SELECT number,repaired_exit IS NOT NULL FROM attempts ORDER BY number"
+            "SELECT number,controller_exit IS NOT NULL FROM attempts ORDER BY number"
         ).fetchall() == [(1, True), (2, False)]
 
         # Even on an empty receiver, a job that never declared tracking can show its ledger exit.
@@ -3438,8 +3529,8 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert (counted.list_pages, counted.requests) == (listings, requests + 1)
         assert db.execute("SELECT key FROM run_files").fetchall() == []
         assert db.execute(
-            "SELECT number,producer_seq,repaired_exit->>'delivered' FROM attempts"
-        ).fetchall() == [(1, 0, None)]
+            "SELECT number,producer_seq,controller_exit->>'outcome' FROM attempts"
+        ).fetchall() == [(1, 0, "lost")]
 
 
 def test_final_publication_records_the_exit_before_a_file_backlog(
@@ -3908,6 +3999,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
                         db.commit()
                         assert main(["server", "publish", str(source / address)]) == 0
+                        _wait_projection(postgres, uid)
                         assert db.execute(
                             """SELECT state,number,producer_seq FROM runs
                                JOIN attempts ON attempts.run_uid=runs.uid WHERE uid=%s""",

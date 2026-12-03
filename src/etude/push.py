@@ -1,4 +1,4 @@
-"""Etude Server push protocol: attempt grants, evidence keys and request bodies.
+"""Etude Server push protocol: attempt grants, evidence bodies and HTTP delivery.
 
 An issuer (a controller, or a CLI run) holds an Ed25519 `SigningKey` in
 `ETUDE_SERVER_KEY` and signs one `ServerGrant` per attempt. The server enrolls
@@ -15,8 +15,10 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import cached_property
 from hashlib import sha256
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Annotated, Literal, Self, TextIO
@@ -27,9 +29,10 @@ from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_val
 from etude.block_file import NAME
 from etude.cache import Content
 from etude.carriage import within
+from etude.deadline import call, limit_time, remaining
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
-from etude.records import Cause, Digest, Outcome, RunUid, Tally
+from etude.records import Cause, Outcome, RunUid, Tally
 from etude.spec import Record, Until
 
 if TYPE_CHECKING:
@@ -236,10 +239,7 @@ class ServerGrant(Record):
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
     storage_root: StorageRoot | None = None
-    # Repair either publishes files alone or binds the exact controller exit body.
-    repair: Literal["files"] | Digest | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    repair: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def experiment(self) -> str:
@@ -337,7 +337,7 @@ class ServerSigner:
         expires: int,
         context: AttemptContext,
         storage_root: StorageRoot | None,
-        repair: Literal["files"] | Digest | None = None,
+        repair: bool = False,
     ) -> ServerGrantTarget:
         now = int(time.time())
         grant = ServerGrant(
@@ -409,12 +409,11 @@ class AttemptStatus(Record):
 
 
 class AttemptExit(AttemptStatus):
-    """Execution known to the controller, with optional canonical delivery evidence."""
+    """Execution known to the controller, with an optional retained console tail."""
 
     phase: Literal["done"] = "done"
     finished_at: AwareDatetime
     outcome: Outcome
-    delivered: bool | None
 
 
 class AttemptObservation(AttemptStatus):
@@ -446,3 +445,97 @@ class ServerGrantTarget(Record):
         with NamedTemporaryFile(dir=folder, delete=False) as staged:
             staged.write(self.model_dump_json().encode())
         Path(staged.name).replace(folder / (attempt + ".json"))
+
+
+class EvidencePending(ValueError):
+    """The server needs more evidence before it can accept this delivery."""
+
+
+class SupersededAttempt(Exception):
+    """The server has accepted a newer attempt for this run."""
+
+
+class EvidenceRefused(ValueError):
+    """The server refused this file version and may accept a rewrite."""
+
+
+def post_file(
+    target: ServerGrantTarget,
+    key: str,
+    body: bytes,
+    modified: datetime,
+    *,
+    seconds: float | None = 5,
+) -> None:
+    post_evidence(
+        target,
+        "/api/files",
+        body,
+        {
+            "Content-Type": "application/octet-stream",
+            "X-Etude-Key": key,
+            "X-Etude-Sha256": sha256(body).hexdigest(),
+            "X-Etude-Modified-At": modified.isoformat(),
+        },
+        seconds=seconds,
+    )
+
+
+def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
+    """Send one controller exit on the attempt's repair grant."""
+    post_evidence(
+        target,
+        "/api/attempts/exit",
+        exited.model_dump_json().encode(),
+        {"Content-Type": "application/json"},
+        seconds=seconds,
+    )
+
+
+def post_evidence(
+    target: ServerGrantTarget,
+    route: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    seconds: float | None = 5,
+) -> None:
+    # Even a peer that slowly drips bytes cannot hold up final delivery.
+    with limit_time(seconds):
+        call(lambda: _exchange(target, route, body, headers))
+
+
+def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[str, str]) -> None:
+    url = urlsplit(target.origin)
+    assert url.hostname is not None
+    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    # A single exchange never follows a redirect carrying the grant.
+    client = connection(url.hostname, url.port, timeout=remaining())
+    try:
+        client.request("POST", route, body, {**headers, "Authorization": "Bearer " + target.token})
+        with client.getresponse() as response:
+            if response.status == 200:
+                return
+            code = response.read(128).decode("ascii", errors="replace")
+            if response.status == 409 and code in (
+                "server_block_objects_undelivered",
+                "server_block_prerequisites_pending",
+            ):
+                raise EvidencePending(code)
+            if response.status == 503 and code == "server_block_storage_unavailable":
+                raise EvidencePending(code)
+            if response.status == 409 and code == "superseded_attempt":
+                raise SupersededAttempt
+            if response.status in (409, 413, 422):
+                suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
+                raise EvidenceRefused(
+                    f"Etude Server refused {route} (HTTP {response.status}{suffix})"
+                )
+            if response.status == 401:
+                raise HTTPException(
+                    "Etude Server rejected this attempt's grant (HTTP 401); "
+                    "check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
+                )
+            raise HTTPException(f"Etude Server returned HTTP {response.status}")
+    finally:
+        client.close()

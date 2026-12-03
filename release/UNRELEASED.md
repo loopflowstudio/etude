@@ -616,10 +616,11 @@ and print `server:` links.
   timeouts with `--request-limit` and `--request-timeout`. Browser report
   refresh uses the server's origin. Charts update in the background after
   a successful push.
-- **Recover runs after a server outage.** Run `etude server publish ROOT --run RUN`
-  on the controller to publish one run's retained evidence and recorded exit.
-  For a standalone run, point `etude server publish` at its retained directory.
-  The same operation is available as `etude.server.recovery.publish`.
+- **Recover runs after a server outage.** The controller posts each settled
+  attempt's exit. Run `etude server publish --run RUN` on the controller to replay
+  the exit and retained bucket evidence after an outage. For a disk-backed or
+  standalone run, supply its retained directory. The same operation is available
+  as `etude.recovery.publish`.
 - **Shared run addresses.** Each independent run has its own `/runs/UID`
   link, even when several runs use the same experiment, job and seed. A run
   keeps its link across resumes and storage moves. A continued run links to

@@ -284,7 +284,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 if is_block:
                     self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
                 elif is_exit:
-                    if grant.repair != sha256(data).hexdigest():
+                    if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)
                     self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
                 else:

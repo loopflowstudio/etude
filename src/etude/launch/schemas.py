@@ -1,4 +1,4 @@
-"""What the launcher asks of a machine's session, and what crosses to that session.
+"""Messages between the launcher, its worker sessions and the hosted view.
 
 One packet goes out per session; one journal entry per attempt comes back. The
 service never decides anything about jobs. The `session` key and service
@@ -14,13 +14,23 @@ from pathlib import Path
 
 from pydantic import Field, field_validator
 
-from etude.launch.records import Limit, Output, Prepared
+from etude.errors import LauncherError, sanitize
+from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
-from etude.push import ServerGrantTarget
-from etude.records import Cause, Outcome, RunProgress, RunUid, RunWriter, Tally, read_result
+from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
+from etude.records import (
+    Cause,
+    Outcome,
+    RunProgress,
+    RunRecord,
+    RunUid,
+    RunWriter,
+    Tally,
+    read_result,
+)
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 
 
@@ -146,7 +156,7 @@ class Observation(Record):
 
 
 class Finished(Record):
-    """`attempts/<attempt>/finished.json`: how an attempt ended, written once by its worker.
+    """Terminal execution facts, stored by the worker in `attempts/<attempt>/finished.json`.
 
     Its journal entry without the attempt and start time, which its folder and
     claim supply (`progress`).
@@ -185,6 +195,43 @@ class Finished(Record):
             delivered=delivered,
             log_bytes=log_bytes,
         )
+
+
+def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
+    """Display context shared by the hosted grant and the controller's exit."""
+    spec = run.launch.spec
+    return AttemptContext(
+        machine=session.machine,
+        hardware=str(session.hardware) if session.hardware else None,
+        max_attempts=spec.max_attempts,
+        until=spec.until,
+        source=spec.revision,
+        config=sanitize(spec.config) if spec.config else spec.config,
+    )
+
+
+def build_exit(
+    attempt: RunAttempt,
+    facts: Finished | RunAttempt,
+    context: AttemptContext,
+    *,
+    started_at: datetime | None = None,
+    console: ConsoleObservation | None = None,
+) -> AttemptExit:
+    """Combine terminal facts with the allocation and any retained console."""
+    if facts.finished_at is None or facts.outcome is None:
+        raise LauncherError(f"{attempt.run} has an active attempt with no recorded exit")
+    return AttemptExit(
+        started_at=attempt.started_at or started_at,
+        finished_at=facts.finished_at,
+        outcome=facts.outcome,
+        cause=facts.cause,
+        exit_code=facts.exit_code,
+        clocks=facts.clocks,
+        tally=facts.tally,
+        context=context,
+        console=console,
+    )
 
 
 def read_progress(home: Path) -> Progress:

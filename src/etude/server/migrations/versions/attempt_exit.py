@@ -1,4 +1,4 @@
-"""Retain controller-repaired exits independently of worker observations."""
+"""Retain controller exits independently of worker observations."""
 
 from alembic import op
 
@@ -7,8 +7,8 @@ down_revision = "signing_keys"
 
 
 def upgrade() -> None:
-    op.execute("ALTER TABLE attempts ADD COLUMN repaired_exit jsonb")
+    op.execute("ALTER TABLE attempts ADD COLUMN controller_exit jsonb")
 
 
 def downgrade() -> None:
-    op.execute("ALTER TABLE attempts DROP COLUMN repaired_exit")
+    op.execute("ALTER TABLE attempts DROP COLUMN controller_exit")

@@ -1547,11 +1547,6 @@ class Database:
             writers=_writers_json(attempt, writers),
         )
 
-    def fail_before_start(self, attempt: RunAttempt, cause: Cause, at: datetime) -> None:
-        if attempt.started_at is not None:
-            raise LauncherError(f"attempt {attempt.id} already started")
-        self.finish(attempt, at, "lost", cause=cause)
-
     def session_storage(self, session: Session) -> str | None:
         """The bucket binding for this session, if its records leave the host."""
         machine = self.machine(session.machine)

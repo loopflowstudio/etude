@@ -374,7 +374,7 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool
     """Lock an existing run and resolve the grant's number, kind and registration."""
     owner = _authorize(db, grant)
     uid, signed = grant.run_uid, grant.attempt_number
-    row: tuple[int, str | None, str, str | None] | None = db.execute(
+    row: tuple[int, str | None, str, str] | None = db.execute(
         "SELECT latest_attempt_number,kind,address,owner FROM runs WHERE uid=%s FOR UPDATE",
         (uid,),
     ).fetchone()
@@ -383,9 +383,7 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool
     latest, kind, address, bound = row
     if address != grant.run:
         raise EtudeError("run_address_mismatch", 422)
-    if bound is None:
-        db.execute("UPDATE runs SET owner=%s WHERE uid=%s", (owner, uid))
-    elif bound != owner:
+    if bound != owner:
         raise EtudeError("run_owner_mismatch", 403)
     if signed is not None and signed < latest:
         raise EtudeError("superseded_attempt", 409)
@@ -583,7 +581,7 @@ def _file_receipt(
     bodies = {key} if file.record is not None else set()
     if file.member:
         bodies.add("run.json")
-    repair = bool(grant.repair and key != "run.json")
+    repair = grant.repair and key != "run.json"
     if repair:
         required.add("run.json")
         bodies.add("run.json")
@@ -731,11 +729,11 @@ class ServerStore:
             # Render headers on every tab without reading a retained console or job config.
             accepted = db.execute(
                 """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
-                   summary=CASE WHEN repaired_exit IS NULL THEN %s ELSE summary END,observation=%s
+                   summary=CASE WHEN controller_exit IS NULL THEN %s ELSE summary END,observation=%s
                    WHERE run_uid=%s AND number=%s
                    AND producer_seq < %s AND console_position <= %s
-                   AND ((NOT finished AND repaired_exit IS NULL) OR %s)
-                   RETURNING repaired_exit IS NOT NULL""",
+                   AND ((NOT finished AND controller_exit IS NULL) OR %s)
+                   RETURNING controller_exit IS NOT NULL""",
                 (
                     observation.producer_seq,
                     position,
@@ -780,8 +778,6 @@ class ServerStore:
 
     def accept_exit(self, grant: ServerGrant, exited: AttemptExit) -> None:
         """Retain controller facts under the existing fence and leave producer cursors alone."""
-        if grant.repair in (None, "files") or grant.attempt_number is None:
-            raise EtudeError("server_repair_grant_required", 403)
         uid = grant.run_uid
         # A controller can record a ledger exit before a job starts tracking.
         with self._attempt(grant, register=grant.storage_root is None) as (db, number, _):
@@ -794,12 +790,8 @@ class ServerStore:
                 _check_stored_uid(uid, declaration[0])
             body = Jsonb(exited.model_dump(mode="json"))
             accepted = db.execute(
-                """UPDATE attempts SET repaired_exit=%s,summary=%s
-                   WHERE run_uid=%s AND number=%s AND repaired_exit IS DISTINCT FROM %s
-                   AND CASE repaired_exit->>'delivered'
-                       WHEN 'true' THEN %s::boolean IS TRUE
-                       WHEN 'false' THEN %s::boolean IS NOT NULL
-                       ELSE true END
+                """UPDATE attempts SET controller_exit=%s,summary=%s
+                   WHERE run_uid=%s AND number=%s AND controller_exit IS DISTINCT FROM %s
                    RETURNING 1""",
                 (
                     body,
@@ -807,8 +799,6 @@ class ServerStore:
                     uid,
                     number,
                     body,
-                    exited.delivered,
-                    exited.delivered,
                 ),
             ).fetchone()
             if accepted:
@@ -1344,15 +1334,15 @@ class Snapshot:
         attempt = "NULL"
         if not observe and tab != "files":
             attempt = (
-                """CASE WHEN repaired_exit IS NULL THEN observation
-                     ELSE (repaired_exit || jsonb_build_object('console',CASE
+                """CASE WHEN controller_exit IS NULL THEN observation
+                     ELSE (controller_exit || jsonb_build_object('console',CASE
                          WHEN observation::jsonb->'console'->>'complete' = 'true'
                               OR console_position >
-                                  coalesce((repaired_exit->'console'->>'position')::bigint,-1)
+                                  coalesce((controller_exit->'console'->>'position')::bigint,-1)
                          THEN observation::jsonb->'console'
-                         ELSE repaired_exit->'console' END))::text END"""
+                         ELSE controller_exit->'console' END))::text END"""
                 if tab in ("console", "overview", "config")
-                else "CASE WHEN kind='evaluation' THEN coalesce(repaired_exit::text,observation) END"
+                else "CASE WHEN kind='evaluation' THEN coalesce(controller_exit::text,observation) END"
             )
         files = (
             """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid

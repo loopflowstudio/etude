@@ -11,6 +11,7 @@ import re
 import time
 from collections import deque
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from hashlib import sha256
 from http.client import HTTPException
 from itertools import pairwise
@@ -19,15 +20,16 @@ from pathlib import Path
 from etude.block_file import parse, select
 from etude.carriage import EVAL_BLOCK_PACK, open_regular_file
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError, sanitize
+from etude.errors import LauncherError
 from etude.eval.block import Block
 from etude.home import home
 from etude.identity import run_address
 from etude.launch.database import Database, launcher_file
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import RunAttempt
-from etude.launch.schemas import AttemptRecord
-from etude.publisher import LOCAL_ATTEMPT, SupersededAttempt, post_evidence, post_file
+from etude.launch.records import Storage as Place
+from etude.launch.schemas import AttemptRecord, build_exit, describe_attempt
+from etude.publisher import LOCAL_ATTEMPT
 from etude.push import (
     MAX_FILE_BYTES,
     AttemptContext,
@@ -37,7 +39,11 @@ from etude.push import (
     SealedBlock,
     ServerGrantTarget,
     ServerSigner,
+    SupersededAttempt,
     loopback,
+    post_evidence,
+    post_exit,
+    post_file,
     split_run_key,
     validate_storage_root,
 )
@@ -47,7 +53,17 @@ from etude.storage import DirectoryStorage, ObjectVersion, Storage, storage_from
 __all__ = ("publish",)
 
 
-def publish(root: str, *, run: str | None = None, timeout: float | None = None) -> str:
+@dataclass(frozen=True)
+class _Allocation:
+    uid: str
+    attempt: RunAttempt
+    context: AttemptContext
+    storage: Place | None
+
+
+def publish(
+    root: str | None = None, *, run: str | None = None, timeout: float | None = None
+) -> str:
     """Publish one stopped run's retained records and return its hosted UID."""
     signer = ServerSigner.configured()
     if signer is None:
@@ -61,7 +77,7 @@ def publish(root: str, *, run: str | None = None, timeout: float | None = None) 
         raise LauncherError(str(error)) from None
 
 
-def _controller(run: str, root: str) -> tuple[RunRecord, RunAttempt, AttemptContext, str | None]:
+def _load_allocation(run: str) -> _Allocation:
     with closing(Database(launcher_file(home()))) as db, db.reading():
         declaration = db.run(run)
         attempts = db.attempts(run=run)
@@ -69,92 +85,99 @@ def _controller(run: str, root: str) -> tuple[RunRecord, RunAttempt, AttemptCont
             raise LauncherError(f"{run} has no allocated attempt with a run UID")
         attempt = attempts[-1]
         session = db.session(attempt.session)
-        storage_name = db.session_storage(session)
-        region = None
-        if storage_name is not None:
-            place = db.storage(storage_name)
-            if root != f"{place.uri}/{run}":
-                raise LauncherError(f"publish from the attempt's configured root {place.uri}/{run}")
-            region = place.region
-        elif not root.startswith("file://"):
-            raise LauncherError("this attempt records to disk; select its retained run directory")
-        spec = declaration.launch.spec
-        context = AttemptContext(
-            machine=session.machine,
-            hardware=str(session.hardware) if session.hardware else None,
-            max_attempts=spec.max_attempts,
-            until=spec.until,
-            source=spec.revision,
-            config=sanitize(spec.config) if spec.config else spec.config,
+        name = db.session_storage(session)
+        return _Allocation(
+            uid=declaration.uid,
+            attempt=attempt,
+            context=describe_attempt(session, declaration),
+            storage=db.storage(name) if name is not None else None,
         )
-        return declaration, attempt, context, region
 
 
-def _publish(signer: ServerSigner, root: str, run: str | None) -> str:
+def _normalize_root(root: str) -> str:
     if root.startswith("file://"):
         directory = storage_from_uri(root)
         assert isinstance(directory, DirectoryStorage)
         root = directory.root.resolve().as_uri()
     elif not root.startswith(("s3://", "r2://")):
         root = Path(root).resolve().as_uri()
-    root = validate_storage_root(root.rstrip("/"))
-    region = expected_uid = None
-    allocation = None
-    context = AttemptContext(
-        machine="stored run", hardware=None, max_attempts=None, until=None, source=None, config=None
-    )
-    if run is not None:
-        declaration, allocation, context, region = _controller(run, root)
-        expected_uid = declaration.uid
+    return validate_storage_root(root.rstrip("/"))
+
+
+def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
+    allocation = _load_allocation(run) if run is not None else None
+    region = None
+    if allocation is not None:
+        if allocation.storage is not None:
+            root = f"{allocation.storage.uri}/{allocation.attempt.run}"
+            region = allocation.storage.region
+        elif root is None or root.startswith(("s3://", "r2://")):
+            raise LauncherError("this attempt records to disk; supply its retained run directory")
+    if root is None:
+        raise LauncherError("supply a run directory or bucket URI, or select a run with --run")
+    root = _normalize_root(root)
     source = storage_from_uri(root, region=region)
     body: bytes | None
     record: RunRecord | None
     try:
         body = _read(source, "run.json", 0, MAX_FILE_BYTES + 1)
     except FileNotFoundError:
-        if allocation is None or expected_uid is None:
+        if allocation is None:
             raise
         # A job can exit before it declares tracking. Only the ledger can speak for it.
         body = None
         record = None
-        address, uid = allocation.run, expected_uid
+        address, uid = allocation.attempt.run, allocation.uid
     else:
         if len(body) > MAX_FILE_BYTES:
             raise LauncherError("run.json exceeds the server's file limit")
         record = RunRecord.model_validate_json(body)
         stored_uid = record.uid
-        if stored_uid is None or (expected_uid is not None and stored_uid != expected_uid):
+        if stored_uid is None or (allocation is not None and stored_uid != allocation.uid):
             raise LauncherError("stored run.json does not match the run UID")
         uid = stored_uid
         address = run_address(record.id, record.experiment)
         if run is not None and address != run:
             raise LauncherError("stored run.json does not match the run address")
-    exited = _exit(source if record else None, allocation, context) if allocation else None
-    exit_body = exited.model_dump_json().encode() if exited else None
-
-    attempt = allocation.id if allocation else _local_attempt(source, uid)
+    attempt: RunAttempt | None
+    exited: AttemptExit | None
+    if allocation is not None:
+        attempt = allocation.attempt
+        context = allocation.context
+        exited = _stored_exit(source if record is not None else None, attempt, context)
+    else:
+        attempt = None
+        exited = None
+        context = AttemptContext(
+            machine="stored run",
+            hardware=None,
+            max_attempts=None,
+            until=None,
+            source=None,
+            config=None,
+        )
     shared = not root.startswith("file://") or loopback(signer.origin)
     target = signer.issue(
         run=address,
         run_uid=uid,
-        attempt=attempt,
-        attempt_number=allocation.number if allocation else None,
+        attempt=attempt.id if attempt else _local_attempt(source, uid),
+        attempt_number=attempt.number if attempt else None,
         expires=int(time.time()) + 3600,
         context=context,
         storage_root=root if record and shared else None,
-        repair=sha256(exit_body).hexdigest() if exit_body is not None else "files",
+        repair=True,
     )
     if record is None or body is None:
-        assert exit_body is not None
-        _post_json(target, "/api/attempts/exit", exit_body)
+        assert exited is not None
+        post_exit(target, exited, seconds=None)
         return uid
     versions = source.versions("")
     version = _version(versions, "run.json")
     assert version.modified is not None
     post_file(target, "run.json", body, version.modified, seconds=None)
-    if exit_body is not None:
-        _post_json(target, "/api/attempts/exit", exit_body)
-    _publish_files(target, source, record, versions, allocation.id if allocation else None)
+    if exited is not None:
+        post_exit(target, exited, seconds=None)
+    _publish_files(target, source, record, versions, attempt.id if attempt else None)
     return uid
 
 
@@ -169,7 +192,9 @@ def _local_attempt(source: Storage, uid: str) -> str:
     return f"stored-{uid}"
 
 
-def _exit(source: Storage | None, attempt: RunAttempt, context: AttemptContext) -> AttemptExit:
+def _stored_exit(
+    source: Storage | None, attempt: RunAttempt, context: AttemptContext
+) -> AttemptExit:
     receipt = None
     if source is not None and not isinstance(source, DirectoryStorage):
         with suppress(FileNotFoundError):
@@ -181,19 +206,12 @@ def _exit(source: Storage | None, attempt: RunAttempt, context: AttemptContext) 
         if worker is not None and (attempt.finished_at is None or attempt.outcome == "lost")
         else attempt
     )
-    if facts.finished_at is None or facts.outcome is None:
-        raise LauncherError(f"{attempt.run} has an active attempt with no recorded exit")
-    return AttemptExit(
-        started_at=attempt.started_at or (receipt.started_at if receipt else None),
-        finished_at=facts.finished_at,
-        outcome=facts.outcome,
-        cause=facts.cause,
-        exit_code=facts.exit_code,
-        clocks=facts.clocks,
-        tally=facts.tally,
-        context=context,
+    return build_exit(
+        attempt,
+        facts,
+        context,
+        started_at=receipt.started_at if receipt else None,
         console=_console(source, attempt.id, receipt) if source and receipt else None,
-        delivered=receipt.delivered if receipt and worker else None,
     )
 
 
@@ -337,7 +355,13 @@ def _publish_files(
             objects=tuple(objects),
             requires_tournament=tournament in versions,
         )
-        _post_json(target, "/api/blocks", seal.model_dump_json().encode())
+        post_evidence(
+            target,
+            "/api/blocks",
+            seal.model_dump_json().encode(),
+            {"Content-Type": "application/json"},
+            seconds=None,
+        )
 
 
 def _locate(
@@ -356,14 +380,4 @@ def _locate(
         packed_digest = digest.hexdigest()
     return BlockObject(
         key=key, sha256=packed_digest, size_bytes=version.size, modified_at=version.modified
-    )
-
-
-def _post_json(target: ServerGrantTarget, route: str, body: bytes) -> None:
-    post_evidence(
-        target,
-        route,
-        body,
-        {"Content-Type": "application/json"},
-        seconds=None,
     )

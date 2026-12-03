@@ -31,6 +31,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from http.client import HTTPException
 from itertools import chain
 from pathlib import Path
 from typing import get_args
@@ -113,20 +114,24 @@ from etude.launch.scheduler.placement import (
     validate_rental_job,
 )
 from etude.launch.schemas import (
+    Finished,
     Observation,
     Packet,
     Progress,
     Work,
+    build_exit,
+    describe_attempt,
 )
 from etude.launch.storage.download import StoredContentMismatch
 from etude.launch.storage.s3 import longest_grant
 from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
 from etude.push import (
-    AttemptContext,
     ServerGrantTarget,
     ServerSigner,
+    SupersededAttempt,
     loopback,
+    post_exit,
     validate_storage_root,
 )
 from etude.records import Cause, Outcome, RunRecord, RunSubmission
@@ -145,6 +150,7 @@ _JOB_LOG_SECONDS = 30.0
 # A log read without a supply's `log_seconds`: one stalled bucket must not hold
 # the pass that ends every other machine at its deadline.
 _LOG_SECONDS = 30.0
+_EXIT_SECONDS = 1.0
 _PACE_MIN = 1.0
 _PACE_MAX = 10.0
 _BILL_INTERVAL = timedelta(hours=1)
@@ -2426,7 +2432,8 @@ class Scheduler:
             )
             self._store.record_refusal(session, now, sanitize(str(error)) or "no reason given")
             for attempt in self._store.attempts(session=session.id):
-                self._store.fail_before_start(attempt, CAPACITY_REFUSED, now)
+                if attempt.outcome is None:
+                    self._fail_before_start(session, attempt, CAPACITY_REFUSED, now)
             return True
         except Exception as error:  # noqa: BLE001
             self._diagnose(
@@ -2566,7 +2573,7 @@ class Scheduler:
                     error,
                     attempt=attempt.id,
                 )
-                self._store.fail_before_start(attempt, "input_undelivered", self._clock())
+                self._fail_before_start(session, attempt, "input_undelivered", self._clock())
                 return False
         self._relayed.add(attempt.id)
         return True
@@ -2660,7 +2667,6 @@ class Scheduler:
     def _server_grant(
         self, signer: ServerSigner, attempt: RunAttempt, session: Session, run: RunRecord, uid: str
     ) -> ServerGrantTarget:
-        spec = run.launch.spec
         delivery = self._store.supply(session.supply).delivery_seconds
         rental = self._store.rental_for(session)
         expires = (
@@ -2695,14 +2701,7 @@ class Scheduler:
             attempt_number=attempt.number,
             expires=int(expires.timestamp()),
             storage_root=root,
-            context=AttemptContext(
-                machine=session.machine,
-                hardware=str(session.hardware) if session.hardware else None,
-                max_attempts=spec.max_attempts,
-                until=spec.until,
-                source=spec.revision,
-                config=sanitize(spec.config) if spec.config else spec.config,
-            ),
+            context=describe_attempt(session, run),
         )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> None:
@@ -2818,7 +2817,7 @@ class Scheduler:
                 # window: none was made, so none is paid for or holds the pool.
                 for attempt in attempts:
                     if attempt.outcome is None:
-                        self._store.finish(attempt, now, "lost", cause="create_unconfirmed")
+                        self._fail_before_start(session, attempt, "create_unconfirmed", now)
                 self._store.record_refusal(session, now, None)
             return
         if not attempts and (rental is None or not rental.kept):
@@ -3010,17 +3009,20 @@ class Scheduler:
             outcome = seen.outcome
             if outcome == "cancelled" and run.launch.cancel_requested_at is None:
                 outcome = "over_budget"
-            self._store.finish(
+            self._finish_attempt(
+                session,
                 attempt,
-                seen.finished_at,
-                outcome,
-                cause=seen.cause,
-                clocks=seen.clocks,
-                outputs=seen.outputs,
-                exit_code=seen.exit_code,
-                prepared=seen.prepared,
-                tally=seen.tally,
-                writers=seen.writers,
+                Finished(
+                    finished_at=seen.finished_at,
+                    outcome=outcome,
+                    cause=seen.cause,
+                    clocks=seen.clocks,
+                    outputs=seen.outputs,
+                    exit_code=seen.exit_code,
+                    prepared=seen.prepared,
+                    tally=seen.tally,
+                    writers=seen.writers,
+                ),
             )
             self._diagnose(
                 "execution",
@@ -3053,16 +3055,20 @@ class Scheduler:
                     if isinstance(supply, OnDemand) and supply.template.spot:
                         cause = "spot_machine_lost"
                 message = f"attempt lost ({cause}); final exit status not received"
-            self._store.finish(
+            self._finish_attempt(
+                session,
                 attempt,
-                now,
-                outcome,
-                cause=cause,
-                clocks=seen.clocks if seen else attempt.clocks,
-                outputs=seen.outputs if seen else attempt.outputs,
-                prepared=seen.prepared if seen else None,
-                tally=seen.tally if seen else attempt.tally,
-                writers=seen.writers if seen else attempt.writers,
+                Finished(
+                    finished_at=now,
+                    outcome=outcome,
+                    cause=cause,
+                    clocks=seen.clocks if seen else attempt.clocks,
+                    outputs=seen.outputs if seen else attempt.outputs,
+                    exit_code=None,
+                    prepared=seen.prepared if seen else None,
+                    tally=seen.tally if seen else attempt.tally,
+                    writers=seen.writers if seen else attempt.writers,
+                ),
             )
             self._diagnose("execution", message, session=session.id, attempt=attempt.id)
         else:
@@ -3070,6 +3076,63 @@ class Scheduler:
                 self._store.record_progress(attempt, seen.clocks, seen.tally, seen.writers)
             if run.launch.cancel_requested_at is not None or self._remaining(run, now).usd <= 0:
                 self._service(session).stop(session.id, attempt.id)
+
+    def _fail_before_start(
+        self, session: Session, attempt: RunAttempt, cause: Cause, at: datetime
+    ) -> None:
+        if attempt.started_at is not None:
+            raise LauncherError(f"attempt {attempt.id} already started")
+        self._finish_attempt(
+            session,
+            attempt,
+            Finished(
+                finished_at=at, outcome="lost", cause=cause, clocks={}, outputs=(), exit_code=None
+            ),
+        )
+
+    def _finish_attempt(self, session: Session, attempt: RunAttempt, finished: Finished) -> None:
+        self._store.finish(
+            attempt,
+            finished.finished_at,
+            finished.outcome,
+            cause=finished.cause,
+            clocks=finished.clocks,
+            outputs=finished.outputs,
+            exit_code=finished.exit_code,
+            prepared=finished.prepared,
+            tally=finished.tally,
+            writers=finished.writers,
+        )
+        # The ledger has settled. Publishing its exit is best effort and reads no run files.
+        try:
+            signer = ServerSigner.configured()
+            if signer is None:
+                return
+            run = self._store.run(attempt.run)
+            if run.uid is None:
+                return
+            context = describe_attempt(session, run)
+            target = signer.issue(
+                run=attempt.run,
+                run_uid=run.uid,
+                attempt=attempt.id,
+                attempt_number=attempt.number,
+                expires=int(time.time()) + 60,
+                context=context,
+                storage_root=None,
+                repair=True,
+            )
+            post_exit(target, build_exit(attempt, finished, context), seconds=_EXIT_SECONDS)
+        except SupersededAttempt:
+            return
+        except (LauncherError, OSError, HTTPException, ValueError) as error:
+            self._diagnose(
+                "Etude Server",
+                "could not publish attempt exit",
+                error,
+                session=session.id,
+                attempt=attempt.id,
+            )
 
     # Reading the records
 

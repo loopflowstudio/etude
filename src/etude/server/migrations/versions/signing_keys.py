@@ -11,7 +11,7 @@ def upgrade() -> None:
         CREATE TABLE signing_keys (
             -- The public key's fingerprint, as `etude.push.key_id` derives it.
             key_id text PRIMARY KEY,
-            -- The issuer; it outlives any one key, so rotation keeps its runs.
+            -- Who the runs belong to. An owner can have more than one key.
             owner text NOT NULL,
             public_key bytea NOT NULL UNIQUE,
             -- Storage-root prefixes its grants may name, with literal bucket keys;
@@ -21,5 +21,4 @@ def upgrade() -> None:
             revoked_at timestamptz
         )
     """)
-    # NULL for runs pushed before keys; the first signed write binds it.
-    op.execute("ALTER TABLE runs ADD COLUMN owner text")
+    op.execute("ALTER TABLE runs ADD COLUMN owner text NOT NULL")

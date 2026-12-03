@@ -7,7 +7,6 @@ Bucket evaluation blocks and outcomes follow canonical delivery.
 from __future__ import annotations
 
 import os
-import re
 import secrets
 import socket
 import sys
@@ -18,15 +17,14 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO
-from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
 from etude.carriage import Publication, open_directory, open_regular_file
-from etude.deadline import call, limit_time, remaining
+from etude.deadline import limit_time, remaining
 from etude.errors import explain, sanitize
 from etude.push import (
     MAX_FILE_BYTES,
@@ -34,13 +32,18 @@ from etude.push import (
     AttemptObservation,
     BlockObject,
     ConsoleObservation,
+    EvidencePending,
+    EvidenceRefused,
     SealedBlock,
     ServerGrantTarget,
     ServerSigner,
+    SupersededAttempt,
     evaluation_file,
     evaluation_object,
     loopback,
     member_folder,
+    post_evidence,
+    post_file,
     run_file,
     split_run_key,
 )
@@ -50,18 +53,6 @@ from etude.spec import Until
 LOCAL_ATTEMPT = ".server-attempt"
 
 _Version = tuple[int, int, int]  # inode, mtime_ns and size of one local file
-
-
-class _InTransit(ValueError):
-    """The server needs more evidence before it can accept this delivery."""
-
-
-class SupersededAttempt(Exception):
-    """The server has accepted a newer attempt for this run."""
-
-
-class _Refused(ValueError):
-    """The server refused this file version and may accept a rewrite."""
 
 
 @dataclass(frozen=True)
@@ -227,7 +218,7 @@ class AttemptPublisher:
             except FileNotFoundError:
                 # Files can disappear after selection when metrics compact.
                 continue
-            except _InTransit:
+            except EvidencePending:
                 pending = True
             except ValueError as error:
                 failure = explain(error)
@@ -363,12 +354,12 @@ class AttemptPublisher:
             stream, info = files.pop(key)
             try:
                 if block and self._target().storage_root is None:
-                    raise _Refused("no storage root for evaluation blocks")
+                    raise EvidenceRefused("no storage root for evaluation blocks")
                 body = stream.read(MAX_FILE_BYTES + 1) if info.st_size <= MAX_FILE_BYTES else None
                 if body is None or len(body) > MAX_FILE_BYTES:
                     if block:
-                        raise _Refused("evaluation block index exceeds Etude Server limit")
-                    raise _Refused("evidence exceeds Etude Server inline limit")
+                        raise EvidenceRefused("evaluation block index exceeds Etude Server limit")
+                    raise EvidenceRefused("evidence exceeds Etude Server inline limit")
                 if key == "outcome.json" and root_outcome is not None and body != root_outcome:
                     return  # A later bucket delivery owns the rewritten outcome.
                 modified = datetime.fromtimestamp(info.st_mtime, UTC)
@@ -376,7 +367,7 @@ class AttemptPublisher:
                     self._send_block(key, body, modified, files)
                 else:
                     self._send_file(key, body, modified)
-            except _Refused as error:
+            except EvidenceRefused as error:
                 self._refused[key] = version
                 print(f"Etude Server: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
                 return
@@ -410,75 +401,6 @@ class AttemptPublisher:
         post_file(self._target(), key, body, modified)
 
 
-def post_file(
-    target: ServerGrantTarget,
-    key: str,
-    body: bytes,
-    modified: datetime,
-    *,
-    seconds: float | None = 5,
-) -> None:
-    post_evidence(
-        target,
-        "/api/files",
-        body,
-        {
-            "Content-Type": "application/octet-stream",
-            "X-Etude-Key": key,
-            "X-Etude-Sha256": sha256(body).hexdigest(),
-            "X-Etude-Modified-At": modified.isoformat(),
-        },
-        seconds=seconds,
-    )
-
-
-def post_evidence(
-    target: ServerGrantTarget,
-    route: str,
-    body: bytes,
-    headers: dict[str, str],
-    *,
-    seconds: float | None = 5,
-) -> None:
-    # Even a peer that slowly drips bytes cannot hold up final delivery.
-    with limit_time(seconds):
-        call(lambda: _exchange(target, route, body, headers))
-
-
-def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[str, str]) -> None:
-    url = urlsplit(target.origin)
-    assert url.hostname is not None
-    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-    # A single exchange never follows a redirect carrying the grant.
-    client = connection(url.hostname, url.port, timeout=remaining())
-    try:
-        client.request("POST", route, body, {**headers, "Authorization": "Bearer " + target.token})
-        with client.getresponse() as response:
-            if response.status == 200:
-                return
-            code = response.read(128).decode("ascii", errors="replace")
-            if response.status == 409 and code in (
-                "server_block_objects_undelivered",
-                "server_block_prerequisites_pending",
-            ):
-                raise _InTransit(code)
-            if response.status == 503 and code == "server_block_storage_unavailable":
-                raise _InTransit(code)
-            if response.status == 409 and code == "superseded_attempt":
-                raise SupersededAttempt
-            if response.status in (409, 413, 422):
-                suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
-                raise _Refused(f"Etude Server refused {route} (HTTP {response.status}{suffix})")
-            if response.status == 401:
-                raise HTTPException(
-                    "Etude Server rejected this attempt's grant (HTTP 401); "
-                    "check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
-                )
-            raise HTTPException(f"Etude Server returned HTTP {response.status}")
-    finally:
-        client.close()
-
-
 def _delivered_keys(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:
     """The delivered block indexes, then the outcomes that close them."""
     scopes = {"", *members}
@@ -499,7 +421,7 @@ def _delivered_keys(delivered: tuple[str, ...], members: tuple[str, ...]) -> lis
 
 def _locate(key: str, stream: BinaryIO, stat: os.stat_result) -> BlockObject:
     if not stat.st_size:
-        raise _Refused("empty sealed object")
+        raise EvidenceRefused("empty sealed object")
     digest = sha256()
     while piece := stream.read(1024 * 1024):
         remaining()
