@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 import os
+import re
 import secrets
 import select
 import shlex
@@ -62,7 +63,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
+from etude.page import DEFAULT_REPORT, CardChart, Page, RunCharts, experiment_files, run_chart_data
 from etude.push import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
@@ -230,15 +231,22 @@ def _observation_version(html: str) -> str:
     return html.split('data-version="', 1)[1].split('"', 1)[0]
 
 
-def _card_charts(html: str) -> dict[str, list[dict[str, object]]]:
+def _card_charts(html: str) -> dict[str, CardChart]:
     charts = {}
     for article in html.split('data-experiment="')[1:]:
         name, _, body = article.partition('"')
         body = body.split("</article>", 1)[0]
-        _, _, payload = body.partition('<div class="card-charts"><script type="application/json">')
+        _, _, payload = body.partition(
+            '<figure class="card-charts"><script type="application/json">'
+        )
         if payload:
-            charts[name] = json.loads(payload.split("</script>", 1)[0])
+            assert body.count("<figure") == 1
+            charts[name] = CardChart.model_validate_json(payload.split("</script>", 1)[0])
     return charts
+
+
+def _card_versions(html: str) -> dict[str, str]:
+    return dict(re.findall(r'data-experiment="([^"]+)" data-chart-version="([^"]+)"', html))
 
 
 def _post(
@@ -1343,7 +1351,7 @@ def report() -> Report:
         assert "Revised loss" in _get(origin)
 
 
-def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
+def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_behind(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recipe = tmp_path / "lab.py"
@@ -1354,7 +1362,8 @@ def report() -> Report:
         score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
         evals=(Curve(title="Future ladder", matches=Matches(tournament="future")),
                Curve(title="Score vs heuristic")),
-        ml=(Series(title="Total loss", keys=("loss",)),),
+        ml=(Series(title="Total loss", keys=("loss", "val_loss"), unit="nats"),),
+        baseline="large",
         labels={"small": "Small model", "large": "Large model"},
     )
 """)
@@ -1370,14 +1379,22 @@ def report() -> Report:
                 exp=int(time.time()) + 60, storage_root=folder.as_uri() if folder else None,
             ).sign(secret)  # fmt: skip
 
-        for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
-            address = f"{experiment}/{job}@0"
+        for experiment, job, seed, metrics in (
+            ("lab", "large", 0, ("val_loss",)),
+            ("lab", "large", 1, ("loss", "val_loss")),
+            ("lab", "small", 0, ("loss",)),
+            ("lab", "small", 1, ("loss", "val_loss")),
+            ("training", "a", 0, ("cost",)),
+            ("training", "b", 0, ("loss",)),
+            ("training", "c", 0, ("loss",)),
+        ):
+            address = f"{experiment}/{job}@{seed}"
             with open_run(
-                experiment=experiment, run=f"{job}@0", job=job, seed=0, clocks=["steps"],
+                experiment=experiment, run=f"{job}@{seed}", job=job, seed=seed, clocks=["steps"],
                 directory=root,
             ) as run:  # fmt: skip
                 for step in (1, 2):
-                    run.log({"loss": 3 - step}, steps=step)
+                    run.log({key: 3 - step for key in metrics}, steps=step)
                     if experiment == "lab":
                         weights = run.out / f"weights-{step}"
                         weights.write_text(f"{job}-{step}")
@@ -1397,11 +1414,21 @@ def report() -> Report:
                     assert _post(origin, grant, key, path.read_bytes()) == 200
 
         report_url = origin + "/experiments/lab/report"
-        _get(report_url)
         home = origin + "/"
-        initial = _card_charts(_get(home))
-        assert [p["title"] for p in initial["lab"]] == ["Total loss"] * 2
-        assert [p["title"] for p in initial["training"]] == ["loss"]
+        html = _get(home)
+        initial = _card_charts(html)
+        versions = _card_versions(html)
+        assert "Update report" not in html
+        chart = initial["lab"]
+        assert (chart.kind, chart.title, chart.metric, chart.value) == (
+            "training", "Total loss", "loss", "1 nats",
+        )  # fmt: skip
+        assert [(t.owner, t.run) for t in chart.series] == [
+            ("large", "large@1"), ("small", "small@0"), ("small", "small@1"),
+        ]  # fmt: skip
+        chart = initial["training"]
+        assert chart.title == chart.metric == "loss"
+        assert [t.run for t in chart.series] == ["b@0", "c@0"]
 
         env = Environment(name="duel", files="0" * 64)
         address = "lab/eval@0"
@@ -1413,6 +1440,16 @@ def report() -> Report:
         grant = token(address, _run_uid(folder), folder)
         for key in ("run.json", "environment.json"):
             assert _post(origin, grant, key, (folder / key).read_bytes()) == 200
+        poll = home + "?observe=1"
+        observation = _get(poll)
+        assert observation.count("Update report") == 1
+        assert _card_versions(observation) == versions
+        assert "Update report" in _get(home)
+        _get(report_url)
+        observation = _get(poll)
+        assert "Update report" not in observation and "Evaluations as of" not in observation
+        assert _card_versions(observation) == versions
+
         for index in folder.glob("blocks/*/block.json"):
             block = Block.model_validate_json(index.read_bytes())
             objects = {
@@ -1423,12 +1460,16 @@ def report() -> Report:
                 origin, grant, file_key(block.name, index.name), index.read_bytes(), objects
             ) == (200, "")
 
-        poll = home + "?observe=1"
-        before = _observation_version(_get(poll))
+        observation = _get(poll)
+        before = _observation_version(observation)
+        assert '<a href="/experiments/lab#report">Update report</a>' in observation
+        assert observation.count("Update report") == 1
+        assert _card_versions(observation) == versions
+        assert "Update report" in _get(home)
         assert _card_charts(_get(home)) == initial
         _get(report_url)
         # The primary score is still pending, so the reports index keeps its training headline.
-        assert "<td>loss 1</td>" in _get(origin + "/reports")
+        assert "<td>loss 1 nats</td>" in _get(origin + "/reports")
 
         def unexpected_read(*args: object, **kwargs: object) -> None:
             raise AssertionError("Experiment cards must read only their Postgres projection")
@@ -1442,24 +1483,45 @@ def report() -> Report:
             offset = log.stat().st_size
             observation = _get(poll)
             sql = log.read_bytes()[offset:].decode()
+            status = _get(origin + "/status")
         assert _observation_version(observation) == _observation_version(html) != before
         assert "Last push" in observation and "application/json" not in observation
-        assert sql.count(": SELECT") == 4 and "SELECT experiment,built_at,NULL FROM reports" in sql
-        assert all(blob not in sql for blob in ("card_chart", "html", "run_charts", "run_files"))
+        assert "Evaluations as of" in observation and "Update report" not in observation
+        assert sql.count(": SELECT") == 4
+        assert "SELECT experiment,built_at,NULL,card_chart IS NOT NULL" in sql
+        assert all(blob not in sql for blob in ("html", "run_charts", "run_files"))
         assert "NULL AS headline" in sql
+        built = _card_versions(observation)
+        assert built == _card_versions(status) == _card_versions(html)
+        assert built["lab"] != versions["lab"] and built["training"] == versions["training"]
         assert updated["training"] == initial["training"]
-        assert sorted(updated["lab"], key=lambda panel: str(panel["curves"])) == [
-            {
-                "title": "Score vs heuristic",
-                "clock": "steps",
-                "range": [0, 1],
-                "reference": 0.5,
-                "curves": {
-                    "Score vs heuristic": {"owner": label, "x": [1, 2], "mean": values, "last": 1}
-                },
-            }
-            for label, values in (("Large model · 1 run", [1, 1]), ("Small model · 1 run", [0, 1]))
+        chart = updated["lab"]
+        assert (chart.kind, chart.title, chart.metric, chart.value, chart.clock) == (
+            "evaluation", "Score vs heuristic", "plays.won", "1", "steps",
+        )  # fmt: skip
+        assert chart.range == (0, 1) and chart.reference == 0.5
+        assert [(t.owner, t.x, t.mean) for t in chart.series] == [
+            ("Large model · 2 runs", [1, 2], [1, 1]),
+            ("Small model · 2 runs", [1, 2], [0, 1]),
         ]
+        assert chart.baseline == (0,)
+
+        # Accepted evidence changes freshness independently of the mounted report chart.
+        with open_run(experiment="lab", run="new@0", job="new", seed=0, clocks=["steps"],
+                      directory=root):  # fmt: skip
+            pass
+        folder = root / "lab/new@0"
+        grant = token("lab/new@0", _run_uid(folder))
+        assert _post(origin, grant, "run.json", (folder / "run.json").read_bytes()) == 200
+        for url in (home, poll, origin + "/status"):
+            stale = _get(url)
+            assert "Update report" in stale and "Evaluations as of" not in stale
+            assert _card_versions(stale) == built
+        assert _card_charts(_get(home)) == updated
+        _get(report_url)
+        rebuilt = _get(poll)
+        assert "Evaluations as of" in rebuilt and "Update report" not in rebuilt
+        assert _card_versions(rebuilt)["lab"] != built["lab"]
 
 
 def test_server_serves_health_while_startup_reconciles(
@@ -3148,7 +3210,7 @@ with track(clocks=["steps"]) as run:
         table_page = _get(table_url)
         assert table_page.count("second 4") == 2 and "first 3" not in table_page
         cards = _get(origin + "/status")
-        assert len(_card_charts(cards)["grouped"]) == 2
+        assert len(_card_charts(cards)["grouped"].series) == 2
         file.write_text("raise ValueError('invalid declaration')\n")
         with pytest.raises(HTTPError) as failed:
             urlopen(Request(origin + report, data=b""), timeout=10)

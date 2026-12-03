@@ -315,7 +315,7 @@ class Failure(Record):
 @dataclass(frozen=True)
 class ReportPreview:
     headline: str | None
-    chart: tuple[CardPanel, ...]
+    chart: CardChart | None
 
 
 class Page(Record):
@@ -365,9 +365,9 @@ class Page(Record):
         """The first drawable curve for cards and the primary score for the reports index."""
         primary = self._primary_curve()
         if primary is None or not self.scores:
-            return ReportPreview(self._training_headline(), ())
+            return ReportPreview(self._training_headline(), None)
         default_selection = next(_selection_choices(self.selections), None)
-        chart: tuple[CardPanel, ...] = ()
+        chart = None
         headline = None
         for i, panel in enumerate(self.report.evals):
             if not isinstance(panel, Curve) or (chart and i != primary):
@@ -377,19 +377,12 @@ class Page(Record):
             if selection is None:
                 continue
             score = self._curve_score(i)
-            panels = _evaluation_panels(self, panel, score, selection)
-            if not panels:
+            drawn = _evaluation_chart(self, panel, score, selection)
+            if drawn is None:
                 continue
-            chart = chart or panels
+            chart = chart or drawn
             if i == primary:
-                measure = self.scores[score]
-                values = [
-                    trace.last
-                    for p in panels
-                    for trace in p.curves.values()
-                    if trace.last is not None
-                ]
-                headline = f"{measure.table}.{measure.value} {_value_range(values)}"
+                headline = f"{drawn.metric} {drawn.value}"
         return ReportPreview(headline or self._training_headline(), chart)
 
     def headline(self) -> str | None:
@@ -435,9 +428,7 @@ class _Evaluated:
     config: str | None = None
 
 
-def _evaluation_panels(
-    page: Page, panel: Curve, score: int, selection: int
-) -> tuple[CardPanel, ...]:
+def _evaluation_chart(page: Page, panel: Curve, score: int, selection: int) -> CardChart | None:
     """Draw the default selection, aligning all seeds at each checkpoint."""
     external = [p for p in page.players if p.placed and p.run is None]
     clocks = dict.fromkeys(k for p in external for k in p.at)
@@ -447,7 +438,7 @@ def _evaluation_panels(
     )
     values = _scored_marks(page, score, selection, clock)
     if not values:
-        return ()
+        return None
     lines: dict[str, dict[float, _Evaluated | None]] = defaultdict(dict)
     for player in external:
         if clock is not None and clock in player.at:
@@ -463,33 +454,49 @@ def _evaluation_panels(
         runs[mark.run][mark.align] = scored
 
     labels = page.report.labels
-    groups: list[tuple[str, list[dict[float, _Evaluated | None]]]] = []
+    baseline = page.report.baseline
+    series: list[CardTrace] = []
+    dotted = []
     for job in page.training.jobs:
         label = labels.get(job.name)
         if label is None and job.launch in labels:
             label = labels[job.launch] + job.name[len(job.launch) :]
         if label is not None and job.label.startswith(job.name):
             label += job.label[len(job.name) :]
-        groups.append((job.label if label is None else label, [runs[name] for name in job.runs]))
+        trace = _evaluation_trace(
+            job.label if label is None else label, [runs[name] for name in job.runs]
+        )
+        if trace is not None:
+            if baseline in (job.name, job.launch):
+                dotted.append(len(series))
+            series.append(trace)
     for line, marks in sorted(lines.items(), key=lambda item: (not item[0], item[0])):
         name = line or "checkpoints with no job"
-        groups.append((labels.get(name, name), [marks]))
+        if (trace := _evaluation_trace(labels.get(name, name), [marks])) is not None:
+            if baseline == name:
+                dotted.append(len(series))
+            series.append(trace)
 
+    if not series:
+        return None
     measure = page.scores[score]
-    return tuple(
-        CardPanel(
-            title=panel.title,
-            clock=clock or "checkpoint",
-            range=measure.range,
-            reference=measure.reference,
-            curves={panel.title: trace},
-        )
-        for label, members in groups
-        if (trace := _evaluation_trace(label, members)) is not None
+    return CardChart(
+        kind="evaluation",
+        title=panel.title,
+        metric=f"{measure.table}.{measure.value}",
+        value=_value_range([trace.last for trace in series if trace.last is not None]),
+        clock=clock or "checkpoint",
+        unit=measure.unit,
+        range=measure.range,
+        reference=measure.reference,
+        baseline=tuple(dotted),
+        series=tuple(series),
     )
 
 
-def _evaluation_trace(label: str, members: list[dict[float, _Evaluated | None]]) -> Trace | None:
+def _evaluation_trace(
+    label: str, members: list[dict[float, _Evaluated | None]]
+) -> CardTrace | None:
     by_position: dict[float, list[_Evaluated]] = defaultdict(list)
     for marks in members:
         for position, scored in marks.items():
@@ -516,7 +523,7 @@ def _evaluation_trace(label: str, members: list[dict[float, _Evaluated | None]])
         return None
     if len(points) > BUCKETS:
         points = [points[i * (len(points) - 1) // (BUCKETS - 1)] for i in range(BUCKETS)]
-    return Trace(
+    return CardTrace(
         owner=label, x=[x for x, _ in points], mean=[y for _, y in points], last=points[-1][1]
     )
 
@@ -1187,22 +1194,40 @@ def read_report(file: Path, accepted: ReportDeclaration | None) -> ReportDeclara
     return ReportDeclaration(report=loaded.report, sources=loaded.sources)
 
 
-class CardPanel(Record):
-    """Curves that can share an axis on an experiment card."""
+class CardTrace(Trace):
+    """A job line, with the run's display address when the line represents a seed."""
 
+    run: str | None = None
+
+
+class CardChart(Record):
+    """The measured curve on an experiment card and its formatted endpoint."""
+
+    kind: Literal["evaluation", "training"]
     title: str
+    metric: str
+    value: str
     clock: str
     unit: str = ""
     log: bool = False
     range: tuple[float, float] | None = None
     reference: float | None = None
-    curves: dict[str, Trace]
+    baseline: tuple[int, ...] = ()
+    series: tuple[CardTrace, ...]
 
 
-class Headline(CardPanel):
+class Headline(Record):
     """One run's card curves and latest metrics, ranked across runs on the report clock."""
 
     order: int
+    title: str
+    clock: str
+    unit: str = ""
+    log: bool = False
+    job: str | None = None
+    # A Series keeps the declared key order even if this run never logged some keys.
+    keys: tuple[str, ...] = ()
+    curves: dict[str, Trace]
 
     def latest(self) -> list[str]:
         """Latest value of each drawable metric, labelled for the run table."""
@@ -1226,7 +1251,7 @@ def _preview_panels(report: Report, data: Training, clock: str) -> tuple[MetricP
     return report.ml
 
 
-def _headline(report: Report, data: Training, clock: str) -> Headline | None:
+def _headline(report: Report, data: Training, clock: str, *, job: str | None) -> Headline | None:
     measured = data.series.get(clock, {})
     logged = set(data.metrics)
     panels = _preview_panels(report, data, clock)
@@ -1273,6 +1298,8 @@ def _headline(report: Report, data: Training, clock: str) -> Headline | None:
             clock=clock,
             unit=unit,
             log=isinstance(panel, Series) and panel.scale == "log",
+            job=job,
+            keys=panel.keys if isinstance(panel, Series) else (),
             curves=curves,
         )
     return None
@@ -1317,10 +1344,11 @@ def run_chart_data(storage: Storage, data: RunData, report: Report, clock: str) 
     # so its overview and headline also fall back to metrics no panel names.
     report = report.model_copy(update={"other_metrics": True})
     page = _assemble(data.experiment, None, storage, report, None, (), [data], _Evals())
+    job = (data.file.job_name or data.file.job) if data.file else None
     return RunCharts(
         _payload(page.model_dump(mode="json") | {"run_charts": True}, None),
         _payload(_overview(page).model_dump(mode="json") | {"run_charts": True}, None),
-        _headline(report, page.training, clock),
+        _headline(report, page.training, clock, job=job),
     )
 
 

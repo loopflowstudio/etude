@@ -293,12 +293,14 @@ plots and appears in hover tooltips while the legend shows the first five plus
 - **Evaluation cards** show the primary evaluation curve once the experiment's
   report builds, including any declared reference line or range and dotted
   baseline. One footer line pairs the latest push with the report build time
-  (`Last push 12 s ago · Evaluations as of 14:02`).
+  (`Last push 12 s ago · Evaluations as of 14:02 UTC`), with the date for
+  reports built on an earlier UTC day.
 - **Training cards** merge matching runs onto one chart before an evaluation
   report has a drawable curve (or when a fresh report has tables only). Etude
   picks the first drawable key of the first drawable ML `Series` panel in
   `report()` order, or the ungrouped metric shared by the most runs when no
-  authored series has data.
+  authored series has data. Among tied metrics, the run with the most recent
+  first push decides which one to show.
 - **Behind evaluations.** When an experiment has an evaluation run whose report
   has not been built yet—or has been overtaken by newer runs, metric blocks or
   evaluation blocks—the footer replaces the report time with **Update report**,

@@ -35,9 +35,12 @@ function chartBrowser(hash = "", overview = null) {
     replaceChildren(...children) { this.text = ""; this.children = children; }
     setAttribute(key, value) { (this.attributes ??= {})[key] = value; }
     addEventListener() {}
+    matches() { return true; }
+    getBoundingClientRect() { return {left: 0, top: 0}; }
   }
   const elements = new Map(), plots = [];
   const document = {
+    body: new Element(),
     createElement: () => new Element(),
     querySelectorAll: () => [],
     querySelector: selector => selector === ".run-overview" && overview
@@ -46,13 +49,17 @@ function chartBrowser(hash = "", overview = null) {
   };
   const location = new URL("http://localhost/runs/test?tab=charts" + hash);
   const browser = vm.createContext({
-    document, devicePixelRatio: 1, URLSearchParams, location,
+    document, innerWidth: 1200, innerHeight: 800, devicePixelRatio: 1, URLSearchParams, location,
     history: {replaceState(_state, _title, url) { location.href = new URL(url, location).href; }}, addEventListener() {},
-    getComputedStyle: () => ({getPropertyValue: () => "#112233"}),
+    getComputedStyle: () => ({getPropertyValue: name => name.startsWith("--j") ? name : "#112233"}),
     IntersectionObserver: class { observe() {} },
     uPlot: class {
-      constructor(options, values) { this.over = new Element(); plots.push({options, values}); }
-      destroy() {}
+      constructor(options, values) {
+        this.over = new Element();
+        this.width = options.width;
+        plots.push({options, values, instance: this});
+      }
+      destroy() { this.destroyed = true; }
     },
   });
   vm.runInContext(fs.readFileSync("src/etude/page_assets/charts.js", "utf8"), browser);
@@ -77,42 +84,93 @@ function renderPage(data, hash = "", overview = null) {
   return {location, click, controls: id => document.getElementById(id + "-controls").textContent, text: document.getElementById("evals-body").textContent, plots, sectionText: id => document.getElementById(id + "-body").textContent, display: id => document.getElementById(id).style.display};
 }
 
-test("experiment card captions name the metric once and keep its clock, units and scale", () => {
-  const {browser, document} = chartBrowser();
-  const host = document.createElement("div"), data = document.createElement("script");
-  const curves = {loss: {owner: "a", x: [598], mean: [299], last: 300}};
-  data.textContent = JSON.stringify([
-    {title: "loss", clock: "updates", curves},
-    {title: "Training", clock: "updates", unit: "nats", log: true, curves},
-  ]);
-  host.classList = {contains: () => false};
-  host.querySelector = () => data;
-  browser.drawExperimentCurves({querySelectorAll: () => [host]});
-  const captions = host.children.slice(1).map(figure => figure.children[0]);
-  assert.deepEqual(captions.map(c => [c.text, c.children[0].textContent]), [
-    ["loss", "updates"], ["Training", "loss · nats · log scale · updates"],
-  ]);
-  for (const figure of host.children.slice(1)) {
-    assert.equal(figure.children[1].attributes["aria-label"], "a: 300, last plotted bucket at updates 598");
-  }
+function cardFigure(document, chart) {
+  const figure = document.createElement("figure"), data = document.createElement("script");
+  data.textContent = JSON.stringify(chart);
+  figure.querySelector = () => data;
+  return figure;
+}
+
+test("training cards show one plot with a shared legend, measured key and Python endpoint", () => {
+  const {browser, document, plots} = chartBrowser();
+  const figure = cardFigure(document, {
+    kind: "training", title: "Loss", metric: "loss", clock: "updates", log: true,
+    unit: "nats", value: "0.25–300 nats",
+    series: [
+      {owner: "small", run: "small@0", x: [598], mean: [299]},
+      {owner: "small", run: "small@1", x: [598], mean: [250]},
+      ...Array.from({length: 6}, (_, i) => ({owner: "job-" + i, x: [598], mean: [0.25]})),
+    ],
+  });
+  browser.drawExperimentCurves({querySelectorAll: () => [figure]});
+  const [, caption, plot, legend] = figure.children;
+  assert.match(caption.textContent, /Loss 0.25–300 nats/);
+  assert.equal(caption.children[1].textContent, "loss · nats · log scale · updates");
+  assert.equal(plot.attributes["aria-label"], "loss over updates, current value 0.25–300 nats");
+  assert.deepEqual(legend.children.map(el => el.textContent), [" small", " job-0", " job-1", " job-2", " job-3", "+2 more"]);
+  assert.equal(plots.length, 1);
+  const {options, instance} = plots[0];
+  assert.equal(options.height, 140);
+  assert.equal(options.series[1].stroke, options.series[2].stroke);
+  assert.notEqual(options.series[2].stroke, options.series[3].stroke);
+  instance.cursor = {idx: 0, left: 0, top: 0};
+  options.hooks.setCursor[0](instance);
+  assert.match(document.body.textContent, /299 small@0.*250 small@1.*0.25 job-5/);
+
+  const neighbor = cardFigure(document, {
+    kind: "training", title: "Cost", metric: "cost", clock: "updates", value: "5",
+    series: [{owner: "plain", x: [598], mean: [5]}],
+  });
+  browser.drawExperimentCurves({querySelectorAll: () => [figure, neighbor]});
+  assert.equal(plots.length, 2);
+  browser.discardExperimentChart({querySelector: () => neighbor});
+  assert.equal(plots[1].instance.destroyed, true);
+  assert.equal(document.body.children[0].style.display, "block");
+  assert.match(document.body.textContent, /299 small@0/);
 });
 
-test("an evaluation card plots the jobs together against the score reference and range", () => {
+test("evaluation cards show the measured score, reference, range and dotted baseline", () => {
   const {browser, document, plots} = chartBrowser();
-  const host = document.createElement("div"), data = document.createElement("script");
-  const title = "Score vs heuristic";
-  data.textContent = JSON.stringify([["Small model", [0, 0.75]], ["Large model", [0.25, 1]]].map(([owner, mean]) => ({
-    title, clock: "steps", range: [0, 1], reference: 0.5,
-    curves: {[title]: {owner, x: [1, 2], mean, last: mean[1]}},
-  })));
-  host.classList = {contains: () => false};
-  host.querySelector = () => data;
-  browser.drawExperimentCurves({querySelectorAll: () => [host]});
+  const figure = cardFigure(document, {
+    kind: "evaluation", title: "Score vs heuristic", metric: "plays.won", clock: "steps",
+    value: "0.75–1", range: [0, 1], reference: 0.5, baseline: [1],
+    series: [["Small model", [0, 0.75]], ["Large model", [0.25, 1]]].map(([owner, mean]) => ({
+      owner, x: [1, 2], mean,
+    })),
+  });
+  const root = {querySelectorAll: () => [figure]};
+  browser.drawExperimentCurves(root);
+  browser.drawExperimentCurves(root);
   assert.equal(plots.length, 1);
-  const [{options, values}] = plots;
+  const [{options, values, instance}] = plots;
+  assert.match(figure.children[1].textContent, /0.75–1.*plays.won · steps/);
   assert.deepEqual(Array.from(options.series.slice(1), series => series.label), ["Small model", "Large model", "reference"]);
+  assert.deepEqual(Array.from(options.series[2].dash), [1, 4]);
   assert.deepEqual(Array.from(options.scales.y.range()), [0, 1]);
   assert.deepEqual(Array.from(values, series => Array.from(series)), [[1, 2], [0, 0.75], [0.25, 1], [0.5, 0.5]]);
+  instance.cursor = {idx: 1, left: 0, top: 0};
+  options.hooks.setCursor[0](instance);
+  assert.match(document.body.textContent, /steps 2.*1.00 Large model.*0.75 Small model/);
+  browser.discardExperimentChart({querySelector: () => figure});
+  assert.equal(instance.destroyed, true);
+  assert.equal(document.body.children[0].style.display, "none");
+});
+
+test("run details still draw each metric on its own axes", () => {
+  const {browser, document, plots} = chartBrowser();
+  const host = cardFigure(document, {
+    report: {clock: "steps", ml: [{kind: "series", title: "Loss", keys: ["a", "b"]}], perf: []},
+    training: {
+      clocks: [{name: "steps"}], metrics: ["a", "b"],
+      series: {steps: {
+        a: [{owner: "small@0", x: [1], mean: [2]}],
+        b: [{owner: "small@0", x: [1], mean: [3]}],
+      }},
+    },
+  });
+  browser.drawRunCurves({querySelectorAll: () => [host]});
+  assert.deepEqual(host.children.slice(1).map(figure => figure.children[0].textContent), ["Lossa · steps", "Lossb · steps"]);
+  assert.deepEqual(plots.map(p => Array.from(p.values[1])), [[2], [3]]);
 });
 
 test("single-series headers show the logged endpoint and grouped seeds keep their mean", () => {
@@ -870,20 +928,31 @@ test("a visible run updates dates in place and reloads only when its content cha
   assert.equal(tick, undefined); // A slow navigation must finish before another check.
 });
 
-test("a card observation updates status in place, redrawing its chart only when the cards change", async () => {
-  const chart = {};
-  const card = {dataset: {experiment: "lab"}, querySelector: () => chart};
-  const updated = {dataset: {experiment: "lab"}, querySelector: () => ({after: plot => { updated.chart = plot; }})};
-  const status = cards => ({
-    id: "experiment-status", dataset: {version: "old", refresh: "5000"},
-    querySelectorAll: () => cards, querySelector: () => null,
+test("card observations update freshness and replace only the chart whose version changes", async () => {
+  const makeCard = (experiment, chartVersion, textContent) => {
+    const footer = {textContent, contains: () => false, scrollTo() {}, replaceWith(next) { this.textContent = next.textContent; }};
+    return {
+      dataset: {experiment, chartVersion}, footer, closest: () => ({id: "experiments-open"}),
+      querySelector: () => footer, contains: () => false, scrollTo() {},
+      replaceWith(next) { visible.cards[visible.cards.indexOf(this)] = next; },
+    };
+  };
+  const status = (version, cards) => ({
+    id: "experiment-status", dataset: {version, refresh: "5000"}, cards,
+    querySelectorAll() { return this.cards; },
     contains: () => false, replaceWith: next => { visible = next; }, scrollTo() {},
   });
-  const initial = status([card]), next = status([updated]);
-  const built = status([]);
-  built.dataset.version = "report-built";
+  const lab = makeCard("lab", "training", "Last push 1 s ago");
+  const unchanged = makeCard("other", "loss", "Last push 1 s ago");
+  const initial = status("old", [lab, unchanged]);
+  let next = status("old", [
+    makeCard("lab", "training", "Update report"),
+    makeCard("other", "loss", "Last push 6 s ago"),
+  ]);
+  const fresh = makeCard("lab", "evaluation", "Evaluations as of 14:02 UTC");
+  const built = status("report-built", [fresh, makeCard("other", "loss", "Last push 7 s ago")]);
   let visible = initial, tick, redraws = 0, reloads = 0, served = next;
-  const error = {}, requests = [];
+  const error = {}, requests = [], discarded = [];
   const document = {
     querySelector: () => visible,
     getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
@@ -893,6 +962,7 @@ test("a card observation updates status in place, redrawing its chart only when 
     document, URLSearchParams, window: {addEventListener() {}},
     location: {pathname: "/", search: "", reload: () => reloads++},
     drawExperimentCurves: () => redraws++,
+    discardExperimentChart: card => discarded.push(card),
     fetch: async path => {
       requests.push(path);
       served = path === "/status" ? built : next;
@@ -903,24 +973,23 @@ test("a card observation updates status in place, redrawing its chart only when 
   vm.runInContext(fs.readFileSync("src/etude/page_assets/refresh_status.js", "utf8"), browser);
 
   await tick();
-  assert.equal(visible, next);
-  assert.equal(updated.chart, chart);
+  assert.deepEqual(visible.cards, [lab, unchanged]);
+  assert.equal(lab.footer.textContent, "Update report");
+  assert.equal(unchanged.footer.textContent, "Last push 6 s ago");
   assert.equal(redraws, 1);
-  assert.equal(reloads, 0);
-  assert.equal(error.textContent, "");
   assert.deepEqual(requests, ["/?observe=1"]);
 
-  // A built report changes the cards: fetch them whole once and redraw without a reload.
-  next.dataset.version = "report-built";
+  next = built;
   await tick();
   assert.deepEqual(requests.slice(1), ["/?observe=1", "/status"]);
-  assert.equal(visible, built);
+  assert.deepEqual(visible.cards, [fresh, unchanged]);
+  assert.deepEqual(discarded, [lab]);
+  assert.equal(unchanged.footer.textContent, "Last push 7 s ago");
   assert.equal(redraws, 2);
-  assert.equal(reloads, 0);
 
-  // The redrawn cards carry the new version, so the next matching observation keeps them.
   await tick();
   assert.deepEqual(requests.slice(3), ["/?observe=1"]);
   assert.equal(redraws, 2);
   assert.equal(reloads, 0);
+  assert.equal(error.textContent, "");
 });

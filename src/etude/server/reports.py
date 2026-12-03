@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from etude.page import Page, read_asset, render
+from etude.page import CardChart, Page, read_asset, render
 
 
 @dataclass(frozen=True)
@@ -23,13 +23,15 @@ class ReportSummary:
 @dataclass(frozen=True)
 class ServedReport(ReportSummary):
     html: str
-    card_chart: str | None
+    card_chart: CardChart | None
 
 
 @dataclass(frozen=True)
 class ReportCard:
     built: datetime
     chart: str | None
+    has_chart: bool
+    fresh: bool
 
 
 class ReportBuilds:
@@ -121,11 +123,7 @@ def render_report(
     preview = page.preview()
     return ServedReport(
         html=html,
-        card_chart=(
-            "[" + ",".join(p.model_dump_json(exclude_defaults=True) for p in preview.chart) + "]"
-            if preview.chart
-            else None
-        ),
+        card_chart=preview.chart,
         built=built,
         declaration=declaration,
         headline=preview.headline,

@@ -153,11 +153,18 @@ body:has(> #experiment-rail) { display: grid; grid-template-columns: 12rem minma
   #experiment-rail, .breadcrumbs { display: none; }
 }
 
+.grid.experiment-cards { grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 12px; margin-top: 8px; }
 .experiment-card { align-self: start; overflow-wrap: anywhere; }
+.card-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+.card-head .tag { background: var(--wash); }
 .experiment-card h3 a { color: var(--ink); font-size: 15px; }
 .experiment-card figure { margin: 12px 0 4px; }
 .experiment-card figcaption { font-weight: 500; }
+.card-chart-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+.card-chart-heading strong { font-weight: 600; }
 .experiment-card figcaption small, .experiment-card footer { display: block; color: var(--ink-2); font-size: 12px; font-weight: 400; }
+.card-legend { display: flex; gap: 3px 12px; flex-wrap: wrap; color: var(--ink-2); font-size: 12px; }
+.card-legend > span { display: inline-flex; gap: 5px; align-items: center; }
 .experiment-card p { margin: 2px 0 6px; }
 .reports-index tbody tr { position: relative; }
 .reports-index tbody tr:hover, .reports-index tbody tr:focus-within { background: var(--wash); }

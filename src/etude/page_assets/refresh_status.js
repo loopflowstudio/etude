@@ -22,7 +22,33 @@
 
   const experimentTabs = document.getElementById("experiment-tabs");
   const charts = id === "experiment-status" && typeof drawExperimentCurves === "function";
-  const draw = () => drawExperimentCurves(document.getElementById(id));
+  const draw = () => (experimentTabs ? drawRunCurves : drawExperimentCurves)(document.getElementById(id));
+
+  function refreshCards(current, next) {
+    const mounted = [...current.querySelectorAll(".experiment-card")];
+    const incoming = [...next.querySelectorAll(".experiment-card")];
+    const byName = new Map(mounted.map(card => [card.dataset.experiment, card]));
+    const sameLayout = mounted.length === incoming.length && incoming.every((card, i) =>
+      card.dataset.experiment === mounted[i].dataset.experiment &&
+      card.closest("section").id === mounted[i].closest("section").id
+    );
+    for (const card of incoming) {
+      const old = byName.get(card.dataset.experiment);
+      if (!old) continue;
+      byName.delete(card.dataset.experiment);
+      if (old.dataset.chartVersion === card.dataset.chartVersion) {
+        replace(old.querySelector(".card-status"), card.querySelector(".card-status"));
+        if (!sameLayout) card.replaceWith(old);
+      } else {
+        discardExperimentChart(old);
+        if (sameLayout) replace(old, card);
+      }
+    }
+    for (const card of byName.values()) discardExperimentChart(card);
+    if (sameLayout) current.dataset.version = next.dataset.version;
+    else replace(current, next);
+  }
+
   function showExperimentTab() {
     const report = document.getElementById("report");
     report.hidden = location.hash !== "#report";
@@ -98,15 +124,11 @@
       }
       if (version && !charts) {
         current.textContent = next.textContent;
+      } else if (version && charts) {
+        refreshCards(current, next);
+        if (redraw) draw();
+        version = next.dataset.version;
       } else if (!railOnly) {
-        if (version && !redraw) {
-          // A matching card observation carries fresh run status. Keep its mounted charts.
-          const cards = new Map([...next.querySelectorAll(".experiment-card")].map(card => [card.dataset.experiment, card]));
-          for (const card of current.querySelectorAll(".experiment-card")) {
-            const chart = card.querySelector(".card-charts");
-            if (chart) cards.get(card.dataset.experiment)?.querySelector("h3").after(chart);
-          }
-        }
         const curves = next.querySelector(".run-curves");
         const keep = mounted && curves && curves.dataset.generation === mounted.dataset.generation;
         if (keep) curves.replaceWith(mounted);
@@ -115,8 +137,7 @@
         const scroll = oldOutput?.scrollTop;
         replace(current, next);
         if (experimentTabs) rememberSelection();
-        if (charts && (!version || redraw) && !keep) draw();
-        if (redraw) version = next.dataset.version;
+        if (charts && !keep) draw();
         const tail = next.querySelector("#retained-output");
         if (tail) tail.scrollTop = follow ? tail.scrollHeight : scroll;
       }

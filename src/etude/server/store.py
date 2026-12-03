@@ -89,6 +89,12 @@ from etude.train.read import read_located
 from etude.train.records import RowTable
 
 _storage_lock = Lock()
+# The cached report and the home card judge the same accepted evidence,
+# including every experiment the report used.
+_REPORT_FRESH = """evidence=(
+    SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
+    FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
+)"""
 
 
 @lru_cache(maxsize=32)
@@ -983,11 +989,7 @@ class ServerStore:
         if not refresh:
             with self.pool.connection() as db:
                 saved = db.execute(
-                    """SELECT html,evidence=(
-                          SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
-                          FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
-                       )
-                       FROM reports WHERE experiment=%s""",
+                    f"SELECT html,{_REPORT_FRESH} FROM reports WHERE experiment=%s",
                     (experiment,),
                 ).fetchone()
             if saved and saved[1]:
@@ -1049,7 +1051,9 @@ class ServerStore:
                     report.built,
                     report.declaration,
                     report.headline,
-                    report.card_chart,
+                    report.card_chart.model_dump_json(exclude_defaults=True)
+                    if report.card_chart
+                    else None,
                     report.runs_label,
                     list(evidence.experiments),
                     Jsonb(evidence.revisions),
@@ -1081,7 +1085,7 @@ class Snapshot:
         where = "" if experiment is None else "WHERE experiment=%s"
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
-                f"""SELECT uid,address,experiment,first_push_at,job,state,last_push_at AS received,
+                f"""SELECT uid,address,experiment,first_push_at,job,kind,state,last_push_at AS received,
                        last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
                        published_rev AS revision,panel_order AS "order",
                        panel_definition || ':' || run_clock AS definition,{headline},{latest}
@@ -1093,9 +1097,10 @@ class Snapshot:
     def report_cards(self, *, observe: bool) -> dict[str, ReportCard]:
         chart = "NULL" if observe else "card_chart"
         return {
-            name: ReportCard(at, data)
-            for name, at, data in self.db.execute(
-                f"SELECT experiment,built_at,{chart} FROM reports"
+            name: ReportCard(built=at, chart=data, has_chart=has_chart, fresh=fresh)
+            for name, at, data, has_chart, fresh in self.db.execute(
+                f"""SELECT experiment,built_at,{chart},card_chart IS NOT NULL,{_REPORT_FRESH}
+                    FROM reports"""
             )
         }
 
