@@ -315,29 +315,31 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
 
 
 def capture_report(
-    experiment: ExperimentFile,
+    definition: ExperimentFile,
     state: ExperimentState | None,
     *,
+    experiment: str,
     tournaments: Sequence[TournamentRun] | None = None,
 ) -> str | None:
     """Capture the declaration on the author side. A broken report cannot stop a job."""
     try:
         declared_at = datetime.now(UTC)
-        report = declared_report(experiment)
+        report = declared_report(definition)
         if tournaments is None:
             tournaments = (
                 [
                     job.recorded(state.experiment)
-                    for job in asked(experiment.eval, state, local=True)
+                    for job in asked(definition.eval, state, local=True)
                 ]
-                if experiment.eval is not None and state is not None
+                if definition.eval is not None and state is not None
                 else ()
             )
         body = ReportDeclaration(
+            experiment=experiment,
             declared_at=declared_at,
             report=report,
-            origin=f"{experiment.file.name}:report"
-            if experiment.file and report is not None
+            origin=f"{definition.file.name}:report"
+            if definition.file and report is not None
             else None,
             tournaments=tuple(each.as_tournament() for each in tournaments),
         ).model_dump_json()

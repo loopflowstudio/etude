@@ -494,7 +494,9 @@ def _train_each(
                             observed = observe(
                                 Path(attempt.values["ETUDE_TRACK_DIR"]), label, retained=()
                             )
-                        publication = LocalPublication(signer, capture_report(definition, observed))
+                        publication = LocalPublication(
+                            signer, capture_report(definition, observed, experiment=label)
+                        )
                 publications[label] = publication
             status = _train(
                 attempt,

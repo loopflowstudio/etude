@@ -45,6 +45,7 @@ class AttemptProgress(Record):
 
 class _RunStatus(RunLink):
     experiment: str
+    owner: str
     state: str
     received: datetime
     last_progress_at: datetime | None

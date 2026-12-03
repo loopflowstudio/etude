@@ -1142,6 +1142,7 @@ def _flames(report: Report) -> tuple[str, ...]:
 class ReportDeclaration(Record):
     """The issuer's report and wanted tournaments at the time of capture."""
 
+    experiment: str = Field(pattern=SAFE_NAME.pattern)
     declared_at: AwareDatetime
     report: Report | None = None
     origin: str | None = Field(default=None, max_length=512)

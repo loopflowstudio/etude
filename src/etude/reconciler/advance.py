@@ -325,7 +325,10 @@ def advance(
                 claims.owners[match.key] = {name}
     signer = ServerSigner.configured() if target is None and (groups or to_record) else None
     server = (
-        LocalPublication(signer, capture_report(experiment, state, tournaments=tournaments))
+        LocalPublication(
+            signer,
+            capture_report(experiment, state, experiment=experiment.name, tournaments=tournaments),
+        )
         if signer
         else None
     )
@@ -385,7 +388,10 @@ def advance(
                 origin
                 and (
                     body := capture_report(
-                        experiment, state, tournaments=tournaments if evaluate else None
+                        experiment,
+                        state,
+                        experiment=experiment.name,
+                        tournaments=tournaments if evaluate else None,
                     )
                 )
                 is not None

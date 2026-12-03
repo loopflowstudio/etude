@@ -19,6 +19,7 @@ from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
+from typing import Literal
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -41,7 +42,6 @@ from etude.page import (
 )
 from etude.push import (
     CLOCK_SKEW_SECONDS,
-    REPORT_FILE,
     AttemptExit,
     AttemptObservation,
     AttemptStatus,
@@ -515,7 +515,7 @@ class ServerStore:
             max_workers=1, thread_name_prefix="etude-server-panels"
         )
         self._projection_lock = Lock()
-        self._pending_projections: dict[str, None] = {}
+        self._pending_projections: dict[tuple[Literal["run", "experiment"], str], None] = {}
         self._projecting = False
         self._closed = False
         self._keys_unavailable = False
@@ -687,9 +687,6 @@ class ServerStore:
     def accept_file(
         self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
-        if key == REPORT_FILE:
-            self._accept_report(grant, digest, body)
-            return
         file = _RunFile.read(grant, key, digest, modified, body)
         block = file.block
         uid = grant.run_uid
@@ -774,11 +771,11 @@ class ServerStore:
         if projects:
             self._queue_projection(uid)
 
-    def _queue_projection(self, uid: str) -> None:
+    def _queue_projection(self, name: str, *, scope: Literal["run", "experiment"] = "run") -> None:
         with self._projection_lock:
             if self._closed:
                 return
-            self._pending_projections[uid] = None
+            self._pending_projections[scope, name] = None
             if not self._projecting:
                 self._projecting = True
                 self._projector.submit(self._project_pending)
@@ -789,55 +786,55 @@ class ServerStore:
                 if not self._pending_projections:
                     self._projecting = False
                     return
-                uid = next(iter(self._pending_projections))
-                del self._pending_projections[uid]
+                scope, name = next(iter(self._pending_projections))
+                del self._pending_projections[scope, name]
             try:
-                self._project(uid)
+                if scope == "run":
+                    self._project(name)
+                else:
+                    self._refresh_projections(name)
             except (Exception, SystemExit) as error:
-                print(f"Etude Server: project {uid}: {explain(error)}", file=sys.stderr, flush=True)
+                print(
+                    f"Etude Server: project {name}: {explain(error)}", file=sys.stderr, flush=True
+                )
 
-    def _accept_report(self, grant: ServerGrant, digest: str, body: bytes) -> None:
-        if grant.report_sha256 != digest or sha256(body).hexdigest() != digest:
+    def accept_report(self, grant: ServerGrant, body: bytes) -> None:
+        digest = sha256(body).hexdigest()
+        if grant.report_sha256 != digest:
             raise EtudeError("server_report_grant_mismatch", 403)
         declaration = ReportDeclaration.model_validate_json(body)
         if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
             raise EtudeError("server_report_declaration_in_future", 422)
         record = declaration.model_dump(mode="json")
-        uid = grant.run_uid
-        with self._attempt(grant) as (db, _, kind):
-            run = db.execute(
-                "SELECT experiment FROM runs WHERE uid=%s AND job IS NOT NULL",
-                (uid,),
-            ).fetchone()
-            if run is None:
-                raise EtudeError("server_report_run_required", 409)
+        with self.pool.connection() as db:
+            owner = self._authorize(db, grant)
             changed = db.execute(
-                """INSERT INTO report_declarations(experiment,declared_at,sha256,report,origin,tournaments)
-                   VALUES (%s,%s,%s,%s,%s,%s)
+                """INSERT INTO report_declarations(experiment,declared_at,owner,sha256,report,origin,tournaments)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
-                   sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
+                   owner=excluded.owner,sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
                    tournaments=excluded.tournaments
                    WHERE report_declarations.declared_at<excluded.declared_at""",
                 (
-                    run[0],
+                    declaration.experiment,
                     declaration.declared_at,
+                    owner,
                     digest,
                     Jsonb(record["report"]) if declaration.report is not None else None,
                     declaration.origin,
                     Jsonb(record["tournaments"]),
                 ),
             )
-            if not changed.rowcount or kind == "evaluation":
-                return
-            db.execute("UPDATE runs SET projection_rev=projection_rev+1 WHERE uid=%s", (uid,))
-        self._queue_projection(uid)
+            redraw = bool(changed.rowcount)
+        if redraw:
+            self._queue_projection(declaration.experiment, scope="experiment")
 
-    def _panels(self, experiment: str) -> Report:
-        with self.pool.connection() as db:
-            row = db.execute(
-                "SELECT report FROM report_declarations WHERE experiment=%s",
-                (experiment,),
-            ).fetchone()
+    @staticmethod
+    def _panels(db: Connection, experiment: str) -> Report:
+        row = db.execute(
+            "SELECT report FROM report_declarations WHERE experiment=%s",
+            (experiment,),
+        ).fetchone()
         return Report.model_validate(row[0]) if row and row[0] is not None else DEFAULT_REPORT
 
     def _reconcile_projections(self) -> None:
@@ -850,7 +847,11 @@ class ServerStore:
 
     def _refresh_projections(self, experiment: str | None = None) -> None:
         # Find changed definitions from small summaries before reading any metric blocks.
-        where = "AND experiment=%s" if experiment is not None else ""
+        where = (
+            "AND experiment=%s AND kind IS DISTINCT FROM 'evaluation'"
+            if experiment is not None
+            else ""
+        )
         args: tuple[str, ...] = (experiment,) if experiment is not None else ()
         with self.pool.connection() as db:
             rows = db.execute(
@@ -865,11 +866,10 @@ class ServerStore:
         ):
             if self._closed:
                 return
-            report = None
             definition = None
             if not evaluation:
-                report = self._panels(name)
-                definition = panel_definition(report)
+                with self.pool.connection() as db:
+                    definition = panel_definition(self._panels(db, name))
             for uid, _, _, previous, revision, pending in siblings:
                 if self._closed:
                     return
@@ -883,15 +883,13 @@ class ServerStore:
                         (uid, revision),
                     ).fetchone()
                 if row is not None:
-                    self._project(uid, report=report, expected_revision=row[0])
+                    self._project(uid, expected_revision=row[0])
 
-    def _project(
-        self, uid: str, *, report: Report | None = None, expected_revision: int | None = None
-    ) -> None:
+    def _project(self, uid: str, *, expected_revision: int | None = None) -> None:
         """Publish the chart projection if it still describes the current evidence."""
         with self.snapshot() as view:
             rows = view.db.execute(
-                """SELECT projection_rev,key,sha256,modified_at,body
+                """SELECT projection_rev,key,sha256,modified_at,body,experiment,kind
                    FROM runs LEFT JOIN run_files ON runs.uid=run_files.run_uid
                      AND (key=ANY(%s) OR key ~ '^metrics/[^/]+$'
                           OR (kind IS DISTINCT FROM 'evaluation' AND starts_with(key,'checkpoints/')))
@@ -901,9 +899,10 @@ class ServerStore:
             ).fetchall()
             if not rows:
                 return
-            revision = rows[0][0]
-            files = {key: _file(digest, at, body) for _, key, digest, at, body in rows if key}
+            revision, _, _, _, _, experiment, kind = rows[0]
+            files = {key: _file(digest, at, body) for _, key, digest, at, body, _, _ in rows if key}
             storage = EvidenceSnapshot(view.db, uid, files)
+            report = DEFAULT_REPORT if kind == "evaluation" else self._panels(view.db, experiment)
         file_state = None
         try:
             record = RunRecord.model_validate_json(storage.get("run.json"))
@@ -916,7 +915,6 @@ class ServerStore:
             data = read_located(storage, run, storage.keys(""), whole_blocks=True)
             file_state = data.stored_state
             evaluation = record.kind == "evaluation"
-            report = DEFAULT_REPORT if evaluation else report or self._panels(record.experiment)
             default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
             clock = report.clock or default_clock
             charts = (
@@ -1016,7 +1014,7 @@ class ServerStore:
         with self.snapshot() as view:
             with view.db.cursor(row_factory=dict_row) as cursor:
                 row = cursor.execute(
-                    """SELECT sha256,declared_at,report,origin,tournaments FROM report_declarations
+                    """SELECT sha256,experiment,declared_at,report,origin,tournaments FROM report_declarations
                        WHERE experiment=%s""",
                     (experiment,),
                 ).fetchone()
@@ -1032,10 +1030,10 @@ class ServerStore:
         report = render_report(page, built=started)
         with self.pool.connection() as db:
             db.execute(
-                """INSERT INTO reports(experiment,html,built_at,declaration,declaration_sha256,headline,card_chart,runs_label,dependencies,evidence)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """INSERT INTO reports(experiment,html,built_at,declaration_sha256,headline,card_chart,runs_label,dependencies,evidence)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
-                   declaration=excluded.declaration,declaration_sha256=excluded.declaration_sha256,
+                   declaration_sha256=excluded.declaration_sha256,
                    headline=excluded.headline,card_chart=excluded.card_chart,
                    runs_label=excluded.runs_label,
                    dependencies=excluded.dependencies,evidence=excluded.evidence
@@ -1044,7 +1042,6 @@ class ServerStore:
                     experiment,
                     report.html,
                     report.built,
-                    report.declaration,
                     digest,
                     report.headline,
                     report.card_chart,
@@ -1079,7 +1076,7 @@ class Snapshot:
         where = "" if experiment is None else "WHERE experiment=%s"
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
-                f"""SELECT uid,address,experiment,first_push_at,job,state,last_push_at AS received,
+                f"""SELECT uid,address,experiment,owner,first_push_at,job,state,last_push_at AS received,
                        last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
                        published_rev AS revision,panel_order AS "order",
                        panel_definition || ':' || run_clock AS definition,{headline},{latest}
@@ -1099,14 +1096,15 @@ class Snapshot:
 
     def report_index(self) -> dict[str, ReportSummary]:
         return {
-            name: ReportSummary(at, declaration, headline, label)
-            for name, at, declaration, headline, label in self.db.execute(
-                "SELECT experiment,built_at,declaration,headline,runs_label FROM reports"
+            name: ReportSummary(built, declared_at, owner, headline, label)
+            for name, built, declared_at, owner, headline, label in self.db.execute(
+                """SELECT visible.experiment,built_at,declared_at,owner,headline,runs_label
+                   FROM (SELECT DISTINCT experiment FROM runs) AS visible
+                   LEFT JOIN report_declarations USING (experiment)
+                   LEFT JOIN reports USING (experiment)
+                   ORDER BY visible.experiment"""
             )
         }
-
-    def experiments(self) -> set[str]:
-        return {r[0] for r in self.db.execute("SELECT DISTINCT experiment FROM runs")}
 
     def report_ready(self, experiment: str) -> bool | None:
         row = self.db.execute(
@@ -1170,7 +1168,7 @@ class Snapshot:
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
-                f"""SELECT runs.uid,address,published_rev AS revision,accepted_rev AS evidence_revision,
+                f"""SELECT runs.uid,address,owner,published_rev AS revision,accepted_rev AS evidence_revision,
                            last_push_at AS received,last_progress_at,projection_error AS error,
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,reached,attempt_progress AS progress,run_clock,

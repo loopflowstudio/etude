@@ -24,7 +24,6 @@ from etude.deadline import limit_time, remaining
 from etude.errors import explain, sanitize
 from etude.push import (
     MAX_FILE_BYTES,
-    REPORT_FILE,
     AttemptContext,
     AttemptObservation,
     ConsoleObservation,
@@ -38,6 +37,7 @@ from etude.push import (
     member_folder,
     post_evidence,
     post_file,
+    post_report,
     run_file,
     split_run_key,
 )
@@ -206,6 +206,11 @@ class AttemptPublisher:
                 return False, observation_failure
         pending = False
         failure = None
+        if not self._report_sent and not self._stopping():
+            try:
+                self._send_report()
+            except (OSError, ValueError) as error:
+                failure = explain(error)
         skipped: set[str] = set()
         for key in self._keys(delivery=delivery):
             if self._stopping() or (not final and self._finish_by is not None):
@@ -215,8 +220,6 @@ class AttemptPublisher:
                 continue
             try:
                 sent = self._send(key, root_outcome)
-                if sent and key == "run.json" and not self._report_sent:
-                    self._send_report()
                 if not sent and name.endswith(".parquet"):
                     skipped.add(folder)
             except FileNotFoundError:
@@ -234,16 +237,14 @@ class AttemptPublisher:
         return pending, failure or observation_failure
 
     def _send_report(self) -> None:
-        target = self._target()
-        if target.report_json is not None:
-            try:
-                post_file(target, REPORT_FILE, target.report_json.encode(), datetime.now(UTC))
-            except EvidenceRefused as error:
-                print(
-                    f"Etude Server: skipped {REPORT_FILE}: {explain(error)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+        try:
+            post_report(self._target())
+        except EvidenceRefused as error:
+            print(
+                f"Etude Server: skipped report declaration: {explain(error)}",
+                file=sys.stderr,
+                flush=True,
+            )
         self._report_sent = True
 
     def _keys(self, *, delivery: Publication | None) -> Iterator[str]:

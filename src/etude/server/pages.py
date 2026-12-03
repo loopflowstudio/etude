@@ -137,29 +137,26 @@ class Pages:
         return _live_status(body, version=sha256(inputs.encode()).hexdigest()[:12])
 
     def reports(self) -> str:
-        visible = self.snapshot.experiments()
-        served = self.snapshot.report_index()
         rows = []
-        for name in sorted(visible):
-            report = served.get(name)
+        for name, report in self.snapshot.report_index().items():
             state = "Open" if name in self.open_experiments else "Completed"
-            built = (
-                f'<time datetime="{report.built.isoformat()}">{report.built:%Y-%m-%d %H:%M:%S UTC}</time>'
-                if report
-                else "Never"
+            built = _timestamp(report.built) if report.built else "Never"
+            declared = (
+                f"{_timestamp(report.declared_at)} · {escape(report.owner)}"
+                if report.declared_at is not None and report.owner is not None
+                else "Default"
             )
-            declaration = report.declaration if report else "—"
-            headline = escape(report.headline) if report and report.headline else "—"
+            headline = escape(report.headline or "—")
             rows.append(
                 f'<tr><td><a href="/experiments/{quote(name)}/report">{escape(name)}</a></td>'
-                f"<td>{state}</td><td>{built}</td><td>{escape(declaration)}</td>"
-                f"<td>{headline}</td><td>{escape(report.runs_label) if report else '—'}</td></tr>"
+                f"<td>{state}</td><td>{built}</td><td>{declared}</td>"
+                f"<td>{headline}</td><td>{escape(report.runs_label or '—')}</td></tr>"
             )
         columns = (
             "Experiment",
             "State",
             "Built at",
-            "Declared at",
+            "Report from",
             "Headline",
             "Runs drawn",
         )
@@ -208,7 +205,8 @@ class Pages:
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
                 f'<small>{escape(label)}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
-                f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td></tr>"
+                f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td>"
+                f"<td>{escape(row.owner)}</td></tr>"
             )
             if row.uid == selected:
                 found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
@@ -319,7 +317,7 @@ def _waiting_for_push() -> str:
 
 
 def _experiment_table(rows: list[str], detail: str) -> str:
-    columns = ("Run", "State", "Clock", "Latest metric", "Machine")
+    columns = ("Run", "State", "Clock", "Latest metric", "Machine", "Owner")
     runs = table(columns, rows) if rows else "<p>Waiting for the first push.</p>"
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
 
@@ -579,7 +577,16 @@ def _headline_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
 
 
 def _run_summary(chart: RunDetail, state: str) -> str:
-    facts = (chart.summary or f"Attempt {chart.attempt_number}", chart.position)
+    facts = (
+        chart.summary or f"Attempt {chart.attempt_number}",
+        chart.position,
+        f"Owner {chart.owner}",
+    )
     return " · ".join(
         (f'<span class="pill">{escape(state)}</span>', *(escape(f) for f in facts if f))
     )
+
+
+def _timestamp(at: datetime) -> str:
+    at = at.astimezone(UTC)
+    return f'<time datetime="{at.isoformat()}">{at:%Y-%m-%d %H:%M:%S UTC}</time>'

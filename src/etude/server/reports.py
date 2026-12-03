@@ -11,16 +11,20 @@ from etude.page import Page, read_asset, render
 
 @dataclass(frozen=True)
 class ReportSummary:
-    built: datetime
-    declaration: str
+    built: datetime | None
+    declared_at: datetime | None
+    owner: str | None
     headline: str | None
-    runs_label: str
+    runs_label: str | None
 
 
 @dataclass(frozen=True)
-class ServedReport(ReportSummary):
+class ServedReport:
+    built: datetime
     html: str
     card_chart: str | None
+    headline: str | None
+    runs_label: str
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,6 @@ def render_report(page: Page, *, built: datetime) -> ServedReport:
             else None
         ),
         built=built,
-        declaration=page.origin or "Default",
         headline=preview.headline,
         runs_label="Eval only"
         if page.selections and not page.training.runs

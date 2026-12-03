@@ -333,12 +333,15 @@ build from a Postgres snapshot, including baselines named by
 for DuckDB. Local commands and queued or launched jobs publish the report
 and wanted tournaments from the submitting checkout. The server uses the
 latest declaration by capture time, so retrying an older upload preserves the
-current report. To update a finished experiment's report after editing
-`report()`, start a run from the edited checkout. The next report visit uses
-the new declaration. **Refresh report** rebuilds the report and its training
-charts from accepted evidence. Experiments without a custom declaration use the
-default report. The last successful build survives report errors and server
-restarts.
+current report. To update a finished experiment after editing `report()`,
+start a run from the edited checkout. The declaration can arrive before the run
+declares tracking. The next report visit uses the new declaration, and the
+server redraws changed training charts across the experiment in the
+background. Experiment names are shared across issuers. Run rows and run pages
+show each run's owner. **Report from** on `/reports` shows the newest
+declaration's capture time and owner. **Refresh report** rebuilds from accepted
+evidence. Experiments without a custom declaration use the default report. The
+last successful build survives report errors and server restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. Charts update in the background after the server accepts
@@ -366,11 +369,9 @@ same attempt can refine the process exit.
   including compacted blocks. The bucket courier retries its closing push for
   up to 5 seconds within its remaining delivery allowance. When the controller
   settles an attempt, it sends the recorded exit, even if the machine was lost.
-  If a machine exits before a push succeeds, use `etude server publish` to
+  If a machine exits before a push succeeds, use `etude push` to
   catch up from the retained run. Read that record offline with `etude report`.
   Projection errors keep the last complete chart visible beside the error.
-  Use **Refresh report** to redraw the experiment's charts after editing or
-  repairing `report()`.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
@@ -379,13 +380,13 @@ protocols and roadmap.
 
 ```bash
 # On the controller, use the bucket or local pool folder recorded for this run.
-etude server publish --run prototype/prototype@0
+etude push --run prototype/prototype@0
 
 # For a run that wrote to an SSH host's disk, supply its retained directory.
-etude server publish /path/to/run --run prototype/prototype@0
+etude push /path/to/run --run prototype/prototype@0
 
 # For a standalone local run, use the directory containing its run.json.
-etude server publish ~/.etude/track/prototype
+etude push ~/.etude/track/prototype
 ```
 
 Use an issuer key for the original owner.
@@ -397,8 +398,8 @@ Publication checks the UID in any retained `run.json` before sending evidence.
 The controller's ledger supplies the exit after the attempt settles. Retained
 worker receipts can add a console tail and start time. A newer hosted attempt
 fences the repair. You can repeat the command as more files arrive.
-If the job exited before writing `run.json`, publication can record the
-controller's retained exit alone.
+If the job exited before writing `run.json`, `etude push` can still send the
+controller's retained exit and the report declaration captured at submission.
 
 Standalone publication uses the attempt identity saved by the local CLI, or
 imports a previously unpublished run with a UID. Its tracking files describe

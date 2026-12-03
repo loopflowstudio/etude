@@ -27,7 +27,6 @@ from etude.launch.schemas import AttemptRecord, ConsoleTail, build_exit, describ
 from etude.publisher import LOCAL_ATTEMPT
 from etude.push import (
     MAX_FILE_BYTES,
-    REPORT_FILE,
     AttemptContext,
     AttemptExit,
     ConsoleObservation,
@@ -36,6 +35,7 @@ from etude.push import (
     SupersededAttempt,
     post_exit,
     post_file,
+    post_report,
     split_run_key,
 )
 from etude.records import RunOutcome, RunRecord, RunWriter
@@ -176,19 +176,16 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
         repair=True,
         report_json=allocation.report_json if allocation else None,
     )
-    if record is None or body is None:
-        assert exited is not None
-        post_exit(target, exited, seconds=None)
-        return uid
-    versions = source.versions("")
-    version = _version(versions, "run.json")
-    assert version.modified is not None
-    post_file(target, "run.json", body, version.modified, seconds=None)
+    versions = source.versions("") if body is not None else {}
+    if body is not None:
+        version = _version(versions, "run.json")
+        assert version.modified is not None
+        post_file(target, "run.json", body, version.modified, seconds=None)
     if exited is not None:
         post_exit(target, exited, seconds=None)
-    if target.report_json:
-        post_file(target, REPORT_FILE, target.report_json.encode(), version.modified, seconds=None)
-    _publish_files(target, source, record, versions, attempt.id if attempt else None)
+    post_report(target, seconds=None)
+    if record is not None:
+        _publish_files(target, source, record, versions, attempt.id if attempt else None)
     return uid
 
 

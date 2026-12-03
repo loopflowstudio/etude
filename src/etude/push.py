@@ -34,7 +34,6 @@ from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
-REPORT_FILE = "report.json"
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
@@ -402,6 +401,18 @@ def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float 
         {"Content-Type": "application/json"},
         seconds=seconds,
     )
+
+
+def post_report(target: ServerGrantTarget, *, seconds: float | None = 5) -> None:
+    """Send the experiment declaration bound to this grant, if present."""
+    if target.report_json is not None:
+        post_evidence(
+            target,
+            "/api/experiments",
+            target.report_json.encode(),
+            {"Content-Type": "application/json"},
+            seconds=seconds,
+        )
 
 
 def post_evidence(

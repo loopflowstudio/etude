@@ -22,7 +22,6 @@ from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
-    REPORT_FILE,
     AttemptExit,
     AttemptObservation,
     ServerGrant,
@@ -40,6 +39,7 @@ from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _EVIDENCE_ROUTES = {
+    "/api/experiments": ("experiment", MAX_FILE_BYTES),
     "/api/files": ("file", MAX_FILE_BYTES),
     "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES),
     "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES),
@@ -303,6 +303,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)
                     self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
+                elif evidence == "experiment":
+                    self.server.store.accept_report(grant, data)
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)
@@ -313,8 +315,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             key = self.headers.get("X-Etude-Key", "")
             digest = self.headers.get("X-Etude-Sha256", "")
             modified = datetime.fromisoformat(self.headers.get("X-Etude-Modified-At", ""))
-            if key != REPORT_FILE:
-                split_run_key(key)
+            split_run_key(key)
             if modified.utcoffset() is None:
                 raise EtudeError("invalid_server_file", 422)
             body = self._read_body(size)

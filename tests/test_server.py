@@ -73,7 +73,6 @@ from etude.push import (
     MAX_FILE_BYTES,
     MAX_GRANT_SECONDS,
     MAX_OBSERVATION_BYTES,
-    REPORT_FILE,
     AttemptContext,
     AttemptExit,
     AttemptObservation,
@@ -539,7 +538,9 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
     early.parent.mkdir(parents=True)
     members.pop(first).rename(early)
     report = ReportDeclaration(
-        declared_at=datetime.now(UTC), report=Report(score=Score(table="plays", value="hits"))
+        experiment="grouped",
+        declared_at=datetime.now(UTC),
+        report=Report(score=Score(table="plays", value="hits")),
     ).model_dump_json()
     prefix = f"runs/{address}/"
     transport = BucketTransport()
@@ -652,7 +653,7 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
             with psycopg.connect(postgres) as db:
                 db.execute("DELETE FROM runs WHERE uid=%s", (grant.run_uid,))
                 db.execute("DELETE FROM reports WHERE experiment=%s", ("grouped",))
-            assert main(["server", "publish", bucket.uri("").rstrip("/")]) == 0
+            assert main(["push", bucket.uri("").rstrip("/")]) == 0
             assert counted.list_pages == 1
             assert {
                 key: size for key, size in counted.read.items() if key.endswith(".parquet")
@@ -1007,7 +1008,9 @@ def test_hosted_report_includes_pushed_baseline(
             address = f"{experiment}/{name}"
             root = source / address
             declaration = (
-                ReportDeclaration(declared_at=datetime.now(UTC), report=report)
+                ReportDeclaration(
+                    experiment=experiment, declared_at=datetime.now(UTC), report=report
+                )
                 .model_dump_json()
                 .encode()
             )
@@ -1015,8 +1018,10 @@ def test_hosted_report_includes_pushed_baseline(
                 origin, run=address, run_uid=_run_uid(root), attempt=name, report=declaration
             )
             token = grant.sign(KEY)
+            assert _post(origin, token, None, declaration, route="/api/experiments") == 200
+            if experiment == "baseline" and seed == 1:
+                _wait_for(lambda: "Revised loss" in _get(origin))
             assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
-            assert _post(origin, token, REPORT_FILE, declaration) == 200
             _wait_projection(postgres, grant.run_uid)
             for path in sorted(root.rglob("*")):
                 key = path.relative_to(root).as_posix()
@@ -1112,13 +1117,14 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
             assert "SELECT body FROM run_files WHERE run_uid=" in sql
 
 
-def test_file_push_projects_its_run_and_explicit_report_refresh_projects_siblings(
+def test_declaration_from_an_eval_run_redraws_the_experiments_training_runs(
     postgres: str, tmp_path: Path
 ) -> None:
     source = tmp_path / "tracking"
+    captured = datetime.now(UTC)
     with _live_server(postgres) as origin:
 
-        def push(seed: int, title: str) -> None:
+        def push_train(seed: int) -> None:
             clock = "steps"
             name = f"coin@{seed}"
             with open_run(
@@ -1127,19 +1133,8 @@ def test_file_push_projects_its_run_and_explicit_report_refresh_projects_sibling
                 run.log({"loss": seed}, **{clock: 1})
             address = f"lab/{name}"
             root = source / address
-            body = (
-                ReportDeclaration(
-                    declared_at=datetime.now(UTC),
-                    report=Report(ml=(Series(title=title, keys=("loss",)),)),
-                )
-                .model_dump_json()
-                .encode()
-            )
-            token = _claims(
-                origin, run=address, run_uid=_run_uid(root), attempt="a", report=body
-            ).sign(KEY)
+            token = _claims(origin, run=address, run_uid=_run_uid(root), attempt="a").sign(KEY)
             assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
-            assert _post(origin, token, REPORT_FILE, body) == 200
             keys = [
                 path.relative_to(root).as_posix()
                 for path in sorted((root / "metrics").iterdir())
@@ -1149,39 +1144,55 @@ def test_file_push_projects_its_run_and_explicit_report_refresh_projects_sibling
                 assert _post(origin, token, key, (root / key).read_bytes()) == 200
             _wait_projection(postgres, _run_uid(root))
 
-        def siblings() -> list[tuple[int, int, str, str]]:
+        def siblings() -> list[tuple[int, int, int, str, str]]:
             with psycopg.connect(postgres) as db:
                 return db.execute(
-                    """SELECT accepted_rev,projection_rev,panel_definition,state FROM runs
+                    """SELECT accepted_rev,projection_rev,published_rev,panel_definition,state FROM runs
                        WHERE address IN ('lab/coin@0','lab/coin@1') ORDER BY address"""
                 ).fetchall()
 
-        push(0, "Original loss")
-        push(1, "Original loss")
+        def push_report(title: str, at: datetime) -> None:
+            body = (
+                ReportDeclaration(
+                    experiment="lab",
+                    declared_at=at,
+                    report=Report(ml=(Series(title=title, keys=("loss",)),)),
+                )
+                .model_dump_json()
+                .encode()
+            )
+            token = _claims(origin, run="lab/eval@0", run_uid="evaluation", report=body).sign(KEY)
+            assert _post(origin, token, None, body, route="/api/experiments") == 200
+
+        record = RunRecord(id="lab/eval@0", experiment="lab", kind="evaluation")
+        eval_token = _claims(origin, run=record.id, run_uid="evaluation").sign(KEY)
+        assert _post(origin, eval_token, "run.json", record.model_dump_json().encode()) == 200
+        push_report("Original loss", captured)
+        push_train(0)
+        push_train(1)
         original = siblings()
         assert "Original loss" in _get(origin + "/experiments/lab/report")
-        push(3, "Revised loss")
-        assert siblings() == original
+        push_report("Revised loss", captured + timedelta(seconds=1))
 
-        url = origin + "/experiments/lab/report"
-        assert "Revised loss" in _get(url)
-        assert siblings() == original
-        with urlopen(Request(url, data=b"", headers={"Origin": origin}), timeout=5) as response:
-            assert "Revised loss" in response.read().decode()
-        revised = siblings()
-        assert all(
-            new_evidence == old_evidence
-            and new_rev == old_rev + 1
-            and new_panel != old_panel
-            and state == "finished"
-            for (new_evidence, new_rev, new_panel, state), (
-                old_evidence,
-                old_rev,
-                old_panel,
-                _,
-            ) in zip(revised, original, strict=True)
-        )
-        assert "Revised loss" in _get(origin)
+        def redrawn() -> bool:
+            return all(
+                new_evidence == old_evidence
+                and new_rev == published == old_rev + 1
+                and new_panel != old_panel
+                and state == "finished"
+                for (new_evidence, new_rev, published, new_panel, state), (
+                    old_evidence,
+                    old_rev,
+                    _,
+                    old_panel,
+                    _,
+                ) in zip(siblings(), original, strict=True)
+            )
+
+        _wait_for(redrawn)
+        for seed in (0, 1):
+            uid = _run_uid(source / f"lab/coin@{seed}")
+            assert "Revised loss" in _get(origin + f"/runs/{uid}?tab=charts")
 
 
 def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
@@ -1189,6 +1200,7 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
 ) -> None:
     declaration = (
         ReportDeclaration(
+            experiment="lab",
             declared_at=datetime.now(UTC),
             report=Report(
                 score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
@@ -1241,7 +1253,7 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
             grant = token(address, _run_uid(folder), report)
             assert _post(origin, grant, "run.json", (folder / "run.json").read_bytes()) == 200
             if report:
-                assert _post(origin, grant, REPORT_FILE, report) == 200
+                assert _post(origin, grant, None, report, route="/api/experiments") == 200
             for path in sorted(folder.rglob("*")):
                 key = path.relative_to(folder).as_posix()
                 if path.is_file() and key != "run.json" and run_file(key):
@@ -1541,60 +1553,94 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
 
 
 def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> None:
+    key = _create_issuer_key("report <owner>")
     with _live_server(postgres) as origin:
         url = origin + "/experiments/lab/report"
+        route = "/api/experiments"
+        captured = datetime.now(UTC).replace(microsecond=0)
         declaration = ReportDeclaration(
-            declared_at=datetime.now(UTC), report=Report(baseline="accepted")
+            experiment="lab", declared_at=captured, report=Report(baseline="accepted")
         )
         body = declaration.model_dump_json().encode()
-        grant = _claims(origin, attempt="a", report=body)
-        token = grant.sign(KEY)
-        assert _post(origin, token, REPORT_FILE, body) == 409
-        record = RunRecord(id=grant.run, experiment="lab", kind="training")
-        assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
-        assert _post(origin, token, REPORT_FILE, body.replace(b"accepted", b"forged")) == 403
-        assert _post(origin, _claims(origin, attempt="a").sign(KEY), REPORT_FILE, body) == 403
+        grant = _claims(origin, run="elsewhere/worker@0", attempt="a", report=body, key=key)
+        token = grant.sign(key)
+        assert _post(origin, token, None, body.replace(b'"lab"', b'"other"'), route=route) == 403
+        assert _post(origin, _claims(origin).sign(KEY), None, body, route=route) == 403
         malformed = b'{"report": "python_code"}'
         invalid = _claims(origin, attempt="a", report=malformed).sign(KEY)
-        assert _post(origin, invalid, REPORT_FILE, malformed) == 422
-        assert _post(origin, token, REPORT_FILE, body) == 200
+        assert _post(origin, invalid, None, malformed, route=route) == 422
+        assert _post(origin, token, "report.json", body) == 422
+        with ThreadPoolExecutor(8) as workers:
+            pushes = [
+                workers.submit(
+                    _post,
+                    origin,
+                    grant.model_copy(update={"run_uid": f"worker-{i}"}).sign(key),
+                    None,
+                    body,
+                    route=route,
+                )
+                for i in range(8)
+            ]
+            assert [push.result() for push in pushes] == [200] * 8
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT experiment,owner FROM report_declarations").fetchall() == [
+                ("lab", "report <owner>")
+            ]
+            assert db.execute("SELECT count(*) FROM runs").fetchone() == (0,)
+
+        assert main(["server", "key", "revoke", key.kid]) == 0
+        assert _post(origin, token, None, body, route=route) == 401
+        run_grant = _claims(origin).sign(KEY)
+        assert _post(origin, run_grant, "run.json", _DECLARATION.encode()) == 200
+        index = _get(origin + "/reports")
+        assert "<th>Report from</th>" in index and "Never" in index
+        assert (
+            f'<time datetime="{captured.isoformat()}">{captured:%Y-%m-%d %H:%M:%S UTC}</time>'
+            " · report &lt;owner&gt;"
+        ) in index
+        assert "<th>Owner</th>" in _get(origin + "/experiments/lab/status")
+        assert "Owner fixture" in _get(origin + "/runs/fixture")
         assert _training(_get(url)).report.baseline == "accepted"
 
 
 def test_hosted_report_keeps_the_newest_capture(postgres: str) -> None:
     captured = datetime.now(UTC)
+    later_issuer = _create_issuer_key("report editor")
     with _live_server(postgres) as origin:
         url = origin + "/experiments/lab/report"
+        assert _post(origin, _claims(origin).sign(KEY), "run.json", _DECLARATION.encode()) == 200
 
-        def push(uid: str, title: str, declared_at: datetime) -> int:
+        def push(issuer: IssuerKey, title: str, declared_at: datetime) -> int:
             body = (
-                ReportDeclaration(declared_at=declared_at, report=Report(baseline=title))
+                ReportDeclaration(
+                    experiment="lab", declared_at=declared_at, report=Report(baseline=title)
+                )
                 .model_dump_json()
                 .encode()
             )
-            grant = _claims(origin, run=f"lab/{uid}@0", run_uid=uid, report=body)
-            token = grant.sign(KEY)
-            run = RunRecord(id=grant.run, experiment="lab", kind="training")
-            assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
-            return _post(origin, token, REPORT_FILE, body)
+            token = _claims(origin, key=issuer, report=body).sign(issuer)
+            return _post(origin, token, None, body, route="/api/experiments")
 
-        assert push("latest", "current", captured) == 200
-        assert _training(_get(url)).report.baseline == "current"
-        assert push("older", "late", captured - timedelta(days=1)) == 200
-        assert _training(_get(url)).report.baseline == "current"
-        assert push("latest", "same time", captured) == 200
+        assert push(KEY, "current", captured) == 200
+        original = _get(url)
+        assert _training(original).report.baseline == "current"
+        assert push(later_issuer, "late", captured - timedelta(days=1)) == 200
+        assert push(later_issuer, "same time", captured) == 200
         assert (
             push(
-                "latest",
+                later_issuer,
                 "too far ahead",
                 datetime.now(UTC) + timedelta(seconds=CLOCK_SKEW_SECONDS + 60),
             )
             == 422
         )
-        assert _training(_get(url)).report.baseline == "current"
-        assert push("latest", "updated", captured + timedelta(seconds=1)) == 200
+        assert _get(url) == original
+        assert " · fixture" in _get(origin + "/reports")
+        assert push(later_issuer, "updated", captured + timedelta(seconds=1)) == 200
         assert _training(_get(url)).report.baseline == "updated"
-        assert push("latest", "current", captured) == 200
+        assert push(KEY, "current", captured) == 200
+        assert " · report editor" in _get(origin + "/reports")
         with urlopen(Request(url, data=b"", headers={"Origin": origin}), timeout=5) as response:
             assert _training(response.read().decode()).report.baseline == "updated"
 
@@ -1776,9 +1822,8 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
 def test_server_commands_refuse_a_preview_schema_revision(
     postgres: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The first preview's revision is a prefix of the packaged one, which
-    # Alembic would otherwise resolve as current and leave unchanged.
-    for revision in ("initial_server", "initial_server_reports"):
+    # Alembic can resolve a partial revision as current.
+    for revision in ("initial_server_ordered_reports", "initial_experiment"):
         with psycopg.connect(postgres) as db:
             db.execute("UPDATE alembic_version SET version_num=%s", (revision,))
         for command in (
@@ -2337,12 +2382,12 @@ def test_push_acknowledges_during_projection_and_coalesces_the_new_attempt(
     projections: list[str] = []
     chart_files: list[str] = []
 
-    def paused(store: ServerStore, experiment: str) -> Report:
+    def paused(db: psycopg.Connection, experiment: str) -> Report:
         projections.append(experiment)
         if len(projections) == 1:
             started.set()
             assert release.wait(5)
-        return panels(store, experiment)
+        return panels(db, experiment)
 
     def chart(storage: Storage, data: RunData, report: Report, clock: str) -> RunCharts:
         chart_files.extend(storage.keys(""))
@@ -2353,7 +2398,7 @@ def test_push_acknowledges_during_projection_and_coalesces_the_new_attempt(
         token = first.sign(KEY)
         assert _post(origin, token, "run.json", record) == 200
         _wait_projection(postgres, first.run_uid)
-        monkeypatch.setattr(ServerStore, "_panels", paused)
+        monkeypatch.setattr(ServerStore, "_panels", staticmethod(paused))
         monkeypatch.setattr(postgres_store, "run_chart_data", chart)
         ended = b'{"state":"finished","counters":{}}'
         try:
@@ -2927,9 +2972,9 @@ while not Path({str(finish)!r}).exists():
         with monkeypatch.context() as controller:
             controller.setenv("ETUDE_HOME", str(host))
             # The local pool's folder is the controller's own, so the ledger names it.
-            assert main(["server", "publish", "--run", address]) == 0
-            assert main(["server", "publish", str(source.root / address), "--run", address]) == 0
-            assert main(["server", "publish", str(tmp_path), "--run", address]) == 1
+            assert main(["push", "--run", address]) == 0
+            assert main(["push", str(source.root / address), "--run", address]) == 0
+            assert main(["push", str(tmp_path), "--run", address]) == 1
     expected = run_chart_data(source, read(source, "lab", "coin@0"), DEFAULT_REPORT, "steps")
     canonical = Page.model_validate_json(expected.payload, extra="ignore").training
     assert canonical.series["steps"]["loss"][0].mean == [7.0, 3.0]
@@ -3142,6 +3187,9 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             command=shlex.join([sys.executable, "train.py"]),
             repo=str(tracked_repository(tmp_path)),
             until=Until.parse("steps=3"),
+            report_json=ReportDeclaration(
+                experiment="capacity", declared_at=datetime.now(UTC)
+            ).model_dump_json(),
             max_hours=0.05,
             max_usd=Decimal(1),
         )
@@ -3188,7 +3236,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             if key.startswith(prefix):
                 source.put(key.removeprefix(prefix), data)
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        command = ["server", "publish", "--run", run, "--timeout", "10"]
+        command = ["push", "--run", run, "--timeout", "10"]
 
         original = RunRecord.model_validate_json(c.storage.objects[prefix + "run.json"])
         source.put(
@@ -3256,11 +3304,11 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert facts[1] == 0
         requests = counted.requests
         capsys.readouterr()
-        assert main([*command[:2], "s3://other-bucket/other-run", *command[2:]]) == 1
+        assert main(["push", "s3://other-bucket/other-run", *command[1:]]) == 1
         assert uri in capsys.readouterr().err
         assert (counted.list_pages, counted.requests) == (2, requests)
         assert db.execute(result).fetchone() == facts
-        assert main([*command[:2], uri + "/", *command[2:]]) == 0
+        assert main(["push", uri + "/", *command[1:]]) == 0
         assert db.execute(result).fetchone() == facts
         assert counted.list_pages == 3
         assert not any("/checkpoints/" in key and key.endswith(".pt") for key in counted.read)
@@ -3310,14 +3358,18 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             "SELECT number,controller_exit IS NOT NULL FROM attempts ORDER BY number"
         ).fetchall() == [(1, True), (2, False)]
 
-        # Even on an empty receiver, a job that never declared tracking can show its ledger exit.
+        # A job without tracking can still send its ledger exit and captured report.
         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
+        db.execute("DELETE FROM report_declarations WHERE experiment='capacity'")
         db.commit()
         source.delete("run.json")
         listings, requests = counted.list_pages, counted.requests
         assert main(command) == 0
         assert (counted.list_pages, counted.requests) == (listings, requests + 1)
         assert db.execute("SELECT key FROM run_files").fetchall() == []
+        assert db.execute("SELECT experiment,owner FROM report_declarations").fetchall() == [
+            ("capacity", "fixture")
+        ]
         assert db.execute(
             "SELECT number,producer_seq,controller_exit->>'outcome' FROM attempts"
         ).fetchall() == [(1, 0, "lost")]
@@ -3465,7 +3517,7 @@ def report() -> Report:
                   ml=(Series(title="Progress",keys=("first",)),))
 """
     file.write_text(declaration)
-    declaration_json = capture_report(read_experiment(file), None)
+    declaration_json = capture_report(read_experiment(file), None, experiment="grouped")
     assert declaration_json is not None
     file.unlink()
     recipe = tmp_path / "evaluate.py"
@@ -3626,7 +3678,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
             }[command]
             with db.cursor(row_factory=dict_row) as cursor:
                 saved = cursor.execute(
-                    "SELECT declared_at,report,origin,tournaments FROM report_declarations WHERE experiment=%s",
+                    "SELECT experiment,declared_at,report,origin,tournaments FROM report_declarations WHERE experiment=%s",
                     (experiment,),
                 ).fetchone()
             assert saved
@@ -3673,7 +3725,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                     if command == "eval":
                         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
                         db.commit()
-                        assert main(["server", "publish", str(source / address)]) == 0
+                        assert main(["push", str(source / address)]) == 0
                         _wait_projection(postgres, uid)
                         assert db.execute(
                             """SELECT state,number,producer_seq FROM runs
@@ -3730,9 +3782,9 @@ def report() -> Report:
             db.execute("DELETE FROM reports WHERE experiment='queued'")
             db.execute("DELETE FROM report_declarations WHERE experiment='queued'")
             db.execute("DELETE FROM runs WHERE experiment='queued'")
-        assert main(["server", "publish", "--run", "queued/base@1"]) == 0
+        assert main(["push", "--run", "queued/base@1"]) == 0
         assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
-        assert main(["server", "publish", "--run", "queued/base@0"]) == 0
+        assert main(["push", "--run", "queued/base@0"]) == 0
         assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
 
 

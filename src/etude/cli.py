@@ -25,7 +25,7 @@ from etude.launch.commands import Kind, ProviderKind, kind
 from etude.train.cli import checkpoints, sync
 
 app = launch_cli.app
-server_app = launch_cli._app(help="Run the shared Postgres server or publish retained evidence.")
+server_app = launch_cli._app(help="Run and administer the shared Postgres server.")
 app.add_typer(server_app, name="server")
 
 
@@ -532,9 +532,9 @@ def server_upgrade(
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
 
 
-@server_app.command("publish")
+@app.command("push")
 @kind(Kind.wait)
-def server_publish(
+def push(
     root: Annotated[str | None, typer.Argument(help="one run's directory or bucket URI")] = None,
     run: Annotated[
         str | None, typer.Option(help="run address in this controller's database")
