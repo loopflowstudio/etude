@@ -221,15 +221,13 @@ def test_strict_rental_funds_only_the_seeds_placed(tmp_path: Path, seeds: int) -
 
 
 @pytest.mark.parametrize(("increment", "share"), [(0, "0.2875"), (1, "0.46")])
-def test_group_includes_setup_and_provider_rounding(
+def test_group_includes_startup_reserve_and_provider_rounding(
     tmp_path: Path, increment: int, share: str
 ) -> None:
     b = bench(tmp_path, usd_per_hour="0.69")
     provider = ProviderService(lambda _: b.service, Safeguards(reservation_hours=increment))
     scheduler = Scheduler(b.store, {"runpod": provider}, b.clock)
-    scheduler.add_ondemand(
-        OnDemand(name="shared", template=L4, max_machines=1, slots=3, setup_seconds=900)
-    )
+    scheduler.add_ondemand(OnDemand(name="shared", template=L4, max_machines=1, slots=3))
     job = JOB.model_copy(update={"max_usd": Decimal(share)})
     short = job.model_copy(update={"max_usd": Decimal(share) - Decimal("0.0001")})
     with pytest.raises(LauncherError, match="job dollars do not cover the hours"):

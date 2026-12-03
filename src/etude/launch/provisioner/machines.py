@@ -71,6 +71,7 @@ class MachineRequest(Record):
 
 class Machines(Protocol):
     safeguards: Safeguards
+    startup_seconds: int
     owned: bool
 
     def offer(self) -> Offer: ...
@@ -94,6 +95,7 @@ class OwnedMachine(Machines):
     """An address already supplied by its owner. Ending work never deletes it."""
 
     safeguards = Safeguards()
+    startup_seconds = 0
     owned = True
 
     def __init__(self, address: str | None = None) -> None:

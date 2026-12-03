@@ -1018,6 +1018,9 @@ class Scheduler:
         placed: Sequence[RunRecord],
         records: Sequence[RunRecord],
         price: Decimal,
+        *,
+        startup_reserve: float,
+        reservation_hours: int,
     ) -> float:
         """Seconds a first-wave rental is held: its share of the hours, within the dollars.
 
@@ -1038,8 +1041,8 @@ class Scheduler:
         )
         cap = sum((budgets[r.id].usd for r in records), Decimal(0)) / machines
         return min(
-            hours * 3600 + ondemand.setup_seconds,
-            self._affordable_seconds(ondemand, price, cap),
+            hours * 3600 + startup_reserve,
+            affordable_seconds(price, cap, reservation_hours),
         )
 
     def _stage(
@@ -1294,7 +1297,7 @@ class Scheduler:
                 rate.usd_per_hour or Decimal(0),
                 now,
                 peers,
-                setup_seconds=0,
+                startup_reserve=0,
                 reservation_hours=0,
             )
             if not planned:
@@ -1343,17 +1346,19 @@ class Scheduler:
         if pool is not None:
             place_owned(pool, allow_refused=False)
         if ondemand is not None and pending:
+            provider = self._provider_service(ondemand.template.provider)
             wave = rental_wave(
                 ondemand,
                 pending,
                 budgets,
                 now,
+                startup_reserve=ondemand.startup_reserve(provider.startup_seconds),
                 offer=lambda additional: self._rentable(
                     ondemand, additional=additional, offer=offer
                 ),
                 in_use=lambda: self._in_use(ondemand),
                 longest=lambda: self._longest_rental(ondemand),
-                reservation_hours=lambda: self._safeguards(ondemand).reservation_hours,
+                reservation_hours=provider.safeguards.reservation_hours,
             )
             placements.extend(wave.placements)
             underfunded = underfunded or wave.failure == "unfunded"
@@ -2064,7 +2069,15 @@ class Scheduler:
                     return
                 now = self._clock()  # the rental's window starts after the upload
                 self._store.check_lock(supply.name)
-                life = self._life(supply, [planned.run for planned in batch], waiting, plan_price)
+                provider = self._provider_service(supply.template.provider)
+                life = self._life(
+                    supply,
+                    [planned.run for planned in batch],
+                    waiting,
+                    plan_price,
+                    startup_reserve=supply.startup_reserve(provider.startup_seconds),
+                    reservation_hours=provider.safeguards.reservation_hours,
+                )
                 if life < 1:
                     self._trouble[supply.name] = PlacementWait(
                         "budget cannot cover the provider fallback timer", blocked=True
@@ -3055,8 +3068,17 @@ class Scheduler:
         if target.rent is None:
             job.require_hours()
         else:
-            ondemand = self._store.ondemand(target.rent)
-            validate_rental_job(job, ondemand, self._longest_rental(ondemand))
+            supply = self._store.rental_supply(target.rent)
+            ondemand = supply.ondemand
+            provider = self._services.get(supply.provider_kind)
+            if provider is None:
+                raise LauncherError(f"no provider named {ondemand.template.provider!r}")
+            validate_rental_job(
+                job,
+                ondemand,
+                self._longest_rental(ondemand),
+                ondemand.startup_reserve(provider.startup_seconds),
+            )
 
     def _resumed(self, request: RunRequest) -> RunRecord:
         """Check identity and cumulative allowances before source publication or renting."""

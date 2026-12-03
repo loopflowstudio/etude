@@ -49,6 +49,7 @@ class Intent(Record):
 class EC2Machines(Machines):
     owned = False
     safeguards = Safeguards(machine_timer=True)
+    startup_seconds = 900
 
     def __init__(
         self, template: MachineTemplate, api: EC2API, zone: str | None, bucket: Bucket, prefix: str

@@ -820,9 +820,7 @@ def test_run_waits_through_a_spot_capacity_backoff(
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
     Path(args[0]).write_text(TRAINING)
-    b.scheduler.add_ondemand(
-        OnDemand(name="spot", template=L4.model_copy(update={"spot": True}), setup_seconds=0)
-    )
+    b.scheduler.add_ondemand(OnDemand(name="spot", template=L4.model_copy(update={"spot": True})))
     args[2] = "spot"
     assert main(["queue", *args]) == 0
     b.service.refuse = 1

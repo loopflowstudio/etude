@@ -653,10 +653,9 @@ counts machines.
 
 **Admission.** A new rental covers the startup reserve (30 minutes on Lium,
 15 minutes on other providers, or the on-demand's `startup_seconds` if longer)
-plus the longest placed attempt. Providers such as Lium round the bill to whole
-hours. Etude spreads
-that bill over the base window and splits each interval among the runs holding
-a place. Each run must afford its share. If one falls short, Etude replaces
+plus the longest placed attempt. Providers such as Lium reserve whole hours.
+Etude spreads that reservation over the base window and splits each interval
+among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
 the run with the largest shortfall with the next waiting run and prices the
 group again. If no group fits, launch reports `job dollars do not cover the
 hours` and rents nothing. After placement, waiting runs can fund extra time

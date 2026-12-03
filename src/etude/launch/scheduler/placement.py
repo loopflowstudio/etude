@@ -78,7 +78,7 @@ def funded_group(
     now: datetime,
     peers: Collection[Place],
     *,
-    setup_seconds: float,
+    startup_reserve: float,
     reservation_hours: int,
 ) -> tuple[PlannedRun, ...]:
     """Keep queue order, replacing the least funded place until every member fits."""
@@ -91,7 +91,7 @@ def funded_group(
             price,
             now,
             peers,
-            setup_seconds=setup_seconds,
+            startup_reserve=startup_reserve,
             reservation_hours=reservation_hours,
         )
         worst = max(group, key=lambda r: shares[r.id] - budgets[r.id].usd)
@@ -117,10 +117,11 @@ def rental_wave(
     budgets: Mapping[str, Budget],
     now: datetime,
     *,
+    startup_reserve: float,
     offer: Callable[[int], Offer | None],
     in_use: Callable[[], int],
     longest: Callable[[], float],
-    reservation_hours: Callable[[], int],
+    reservation_hours: int,
 ) -> RentalWave:
     """Place and remove pending runs, funding extensions from those still waiting."""
     placed: list[Placement] = []
@@ -142,8 +143,8 @@ def rental_wave(
             offered.usd_per_hour or Decimal(0),
             now,
             (),
-            setup_seconds=ondemand.setup_seconds,
-            reservation_hours=reservation_hours(),
+            startup_reserve=startup_reserve,
+            reservation_hours=reservation_hours,
         )
         if not planned:
             failure = "unfunded"
@@ -151,7 +152,7 @@ def rental_wave(
         placed.append(
             Placement(
                 runs=planned,
-                seconds=ondemand.setup_seconds + max(p.seconds for p in planned),
+                seconds=startup_reserve + max(p.seconds for p in planned),
                 supply=ondemand.name,
                 session=None,
                 machine=None,
@@ -169,9 +170,8 @@ def rental_wave(
             budgets[key].seconds for key in pending
         )
         cap = sum((budgets[key].usd for key in pending), Decimal(0)) / machines
-        seconds = min(longest(), ondemand.setup_seconds + work / (machines * ondemand.slots))
-        increment = reservation_hours()
-        placed = [placement.extend(seconds, cap, increment) for placement in placed]
+        seconds = min(longest(), startup_reserve + work / (machines * ondemand.slots))
+        placed = [placement.extend(seconds, cap, reservation_hours) for placement in placed]
     return RentalWave(placed, failure)
 
 
@@ -233,14 +233,16 @@ def quote_record(
     )
 
 
-def validate_rental_job(job: Job, ondemand: OnDemand, longest: float) -> None:
+def validate_rental_job(
+    job: Job, ondemand: OnDemand, longest: float, startup_reserve: float
+) -> None:
     hours = job.require_hours()
-    if hours * 3600 + ondemand.setup_seconds > longest:
+    if hours * 3600 + startup_reserve > longest:
         raise LauncherError(
             f"a job on on-demand {ondemand.name!r} may ask for at most "
-            f"{(longest - ondemand.setup_seconds) / 3600:g} hours: its storage's "
+            f"{(longest - startup_reserve) / 3600:g} hours: its storage's "
             f"grants last {longest / 3600:g} hours, including "
-            f"{ondemand.setup_seconds} setup seconds"
+            f"{startup_reserve:g} startup seconds"
         )
     if job.max_usd is None:
         raise LauncherError(
@@ -255,13 +257,14 @@ def quote_new_rental(
     now: datetime,
     *,
     longest: float,
+    startup_reserve: float,
     reservation_hours: int,
 ) -> Quote:
     """Quote an unstored on-demand through the same rental planner used by admission."""
     records: dict[str, RunRecord] = {}
     budgets: dict[str, Budget] = {}
     for run in runs:
-        validate_rental_job(run.job, ondemand, longest)
+        validate_rental_job(run.job, ondemand, longest, startup_reserve)
         assert run.id is not None and run.job.max_usd is not None
         records[run.id] = quote_record(run, run.id, now, rent=ondemand.name)
         budgets[run.id] = Budget(seconds=run.job.require_hours() * 3600, usd=run.job.max_usd)
@@ -270,10 +273,11 @@ def quote_new_rental(
         records,
         budgets,
         now,
+        startup_reserve=startup_reserve,
         offer=lambda additional: offer if additional < ondemand.max_machines else None,
         in_use=lambda: 0,
         longest=lambda: longest,
-        reservation_hours=lambda: reservation_hours,
+        reservation_hours=reservation_hours,
     )
     if not wave.placements:
         reason = (

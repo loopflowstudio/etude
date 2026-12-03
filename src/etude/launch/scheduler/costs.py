@@ -109,15 +109,15 @@ def group_shares(
     now: datetime,
     peers: Collection[Place],
     *,
-    setup_seconds: float = 0,
+    startup_reserve: float = 0,
     reservation_hours: int = 0,
 ) -> dict[str, Decimal]:
     """Price the requested limits together, including any earlier place held by a retry."""
     places = list(peers)
     for run, duration in seconds.items():
-        end = now + timedelta(seconds=setup_seconds + duration)
+        end = now + timedelta(seconds=startup_reserve + duration)
         places.append(Place(run=run, start=now, active_until=end, held_until=end))
-    window = setup_seconds + max(seconds.values())
+    window = startup_reserve + max(seconds.values())
     billed = rental_cost(price, window, reservation_hours)
     shares = dict.fromkeys(seconds, Decimal(0))
     for start, end, counts in _occupied_intervals(places):

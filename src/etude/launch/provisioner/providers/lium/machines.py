@@ -16,6 +16,8 @@ from decimal import Decimal
 from uuid import UUID
 
 from etude.deadline import limit_time, remaining
+from etude.errors import sanitize
+from etude.home import home
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.machines import (
@@ -62,28 +64,43 @@ exec(payload['code'])
 """
 
 
-def _start(pod: Pod, env: dict[str, str]) -> None:
+def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
     address = pod.address
     if address is None:
         raise ProviderUnavailable("running Lium pod has no SSH address")
+    # Lium publishes no host key. Remember the first key only for this pod.
+    known_hosts = (home() / "sessions" / session / "known_hosts").absolute()
     try:
+        known_hosts.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        known_hosts.touch(mode=0o600)
+        argv = ssh_command(address, "python3.12 -c " + shlex.quote(_START), batch=True)
+        argv[1:1] = [
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f'UserKnownHostsFile="{known_hosts}"',
+        ]
         result = subprocess.run(
-            ssh_command(address, "python3.12 -c " + shlex.quote(_START), batch=True),
+            argv,
             input=json.dumps(
                 {"env": env, "code": boot_source("etude.launch.provisioner.providers.watchdog")}
             ).encode(),
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=remaining(),
         )
     except (OSError, subprocess.SubprocessError):
         raise ProviderUnavailable("Lium SSH bootstrap reply unconfirmed") from None
     if result.returncode:
-        raise ProviderUnavailable("Lium SSH bootstrap failed; check server SSH configuration")
+        detail = " ".join(sanitize(result.stderr.decode(errors="replace")).split())
+        raise ProviderUnavailable(
+            f"Lium SSH bootstrap failed: {detail[:2048] or f'exit status {result.returncode}'}"
+        )
 
 
 class LiumMachines:
     safeguards = Safeguards(lifetime=True, reservation_hours=1)
+    startup_seconds = 1800
     owned = False
 
     def __init__(
@@ -93,8 +110,7 @@ class LiumMachines:
         self._program = Program(bucket, prefix)
 
     def offer(self) -> Offer:
-        offers = self._api.offers(self._template)
-        selected = offers[0] if offers else None
+        selected = self._api.offer(self._template)
         return Offer(
             hardware=None if selected is None else selected.hardware,
             usd_per_hour=Decimal(0) if selected is None else selected.price,
@@ -130,10 +146,9 @@ class LiumMachines:
             or "\n" in public_key
         ):
             raise Refused("LIUM_SSH_PUBLIC_KEY must contain the server's public SSH key")
-        offers = self._api.offers(self._template)  # revalidate current stock, resources and price
-        if not offers:
+        offer = self._api.offer(self._template)  # revalidate current stock, resources and price
+        if offer is None:
             raise Refused("no compatible Lium allocation")
-        offer = offers[0]
         cutoff = min(request.deadline, request.startup_deadline or request.deadline)
         now = datetime.now(UTC)
         hours = math.ceil((request.deadline - now).total_seconds() / 3600)
@@ -185,7 +200,11 @@ class LiumMachines:
                     self._api.delete(pod.id)
                     raise ProviderUnavailable("Lium allocated above the admitted hourly price")
                 with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
-                    _start(pod, self._program.prepare(request, self._template.image or STOCK_IMAGE))
+                    _start(
+                        request.session,
+                        pod,
+                        self._program.prepare(request, self._template.image or STOCK_IMAGE),
+                    )
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)
 

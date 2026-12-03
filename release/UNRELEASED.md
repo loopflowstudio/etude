@@ -31,13 +31,12 @@ $ uv run etude wait
   `OnDemand.startup_seconds`) is the one startup allowance: setting a longer
   value extends both the paid startup reserve and the startup cutoff, while a
   shorter value still cuts off an unstarted machine at `SECONDS` with the
-  provider's reserve. Because Lium reserves whole hours, its 30-minute startup
-  reserve means jobs over 30 minutes (`max_hours > 0.5`) reserve two hours of
-  `max_usd` headroom while billing stays per second. Python callers passing
-  `OnDemand(..., setup_seconds=...)` should remove `setup_seconds` (and set
+  provider's reserve. With Lium's 30-minute startup reserve, a 40-minute job
+  needs two hours of `max_usd` headroom while billing stays per second. Python
+  callers passing `OnDemand(..., setup_seconds=...)` should remove `setup_seconds` (and set
   `startup_seconds` if they need longer than the provider default). Run
-  `etude database upgrade` on existing launcher databases to strip retired
-  `setup_seconds` fields from stored on-demands.
+  `etude database upgrade` on existing launcher databases to export the previous
+  on-demand records and remove their retired `setup_seconds` fields.
 - **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
   connects with `StrictHostKeyChecking=accept-new` against a private
   per-session `known_hosts` file under the launcher's session directory (never

@@ -275,6 +275,7 @@ class ProviderService:
     safeguards: Safeguards = Safeguards()
     stock_image: bool = True
     validate: Callable[[MachineTemplate], str | None] | None = None
+    startup_seconds: int = 900
 
     def __call__(self, held: Machine | OnDemand) -> Execution:
         return self.connect(held)

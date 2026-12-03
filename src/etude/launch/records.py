@@ -333,10 +333,12 @@ class OnDemand(Record):
     startup_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     delivery_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    setup_seconds: int = 900  # added to a rental's life when its dollar caps allow
     # Where sessions on its machines keep records. Fixed when it is added:
     # None then means the provider's storage at that moment.
     storage: str | None = None
+
+    def startup_reserve(self, provider_seconds: int) -> float:
+        return max(provider_seconds, self.startup_seconds or 0)
 
 
 # Where machines come from: owned ones in a pool, or rented ones from an on-demand.
