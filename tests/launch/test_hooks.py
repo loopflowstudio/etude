@@ -114,7 +114,7 @@ def test_cleanup_never_extends_paid_window(tmp_path: Path) -> None:
     text = (home / "log").read_text()
     assert "phase cleanup: deadline" in text
     record = Finished.model_validate_json((home / "finished.json").read_text())
-    assert record.outcome == "lost" and record.cause == "machine_lost"
+    assert record.outcome == "out_of_time" and record.cause is None
 
 
 def test_hooks_affect_identity_but_cleanup_allowance_does_not() -> None:

@@ -125,6 +125,22 @@ def test_a_passing_smoke_queues_and_its_runs_record_it(
     assert not default_root().exists()
 
 
+def test_smoke_trains_and_evaluates_jobs_with_only_a_dollar_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = experiment(tmp_path / "lab")
+    file.write_text(
+        "from decimal import Decimal\n"
+        + file.read_text().replace("max_hours=0.1", 'max_usd=Decimal("2")')
+    )
+    assert main(["smoke", str(file)]) == 0
+    output = capsys.readouterr().err
+    assert "smoke train ppo: passed in" in output and "(1 checkpoint)" in output
+    assert "smoke eval ladder: passed in" in output and "(2 matches, 1 game each)" in output
+    assert "smoke report: passed in" in output
+    assert not default_root().exists()
+
+
 @pytest.mark.parametrize(
     ("step", "change", "said"),
     [

@@ -375,7 +375,7 @@ rtx5090  RTX 5090 on lium; up to 1 at once under $0.80/hour; safeguards: provide
 | Safeguard | What it is | Providers |
 | --- | --- | --- |
 | machine timer | The machine deletes itself at its deadline, with no launcher alive. | RunPod, Vast, EC2, Lambda |
-| provider lifetime | The provider removes the machine at a time set when it is made. | Lium |
+| provider lifetime | The provider removes the machine at a time set when it is made or by its runtime lifecycle. | Lium, Colab |
 | launcher cleanup | The scheduler's loop deletes it; needs that loop running. | all |
 
 RunPod's timer begins before client installation and ends the pod at the

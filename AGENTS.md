@@ -263,8 +263,9 @@ another machine comes with a counting test.
 
 Authors use `import etude` for `TrainingJob`, `EvalJob` and `ExperimentState`.
 Implementation imports use their defining module, `etude.jobs`. Both job types
-may omit `max_hours` for direct local training or evaluation. Require it
-when validating either job for launch, queue, check or smoke.
+may omit `max_hours` for direct local training or evaluation, and on Colab
+when `max_usd` is set. Require either bound for declaration checks and smoke,
+and require `max_hours` for owned pools and hourly-priced rentals.
 `etude.experiment` reads state; the worker startup path must not import either
 module. Resolve an authored callable's source through `inspect.unwrap` before
 locating its file: a decorator is

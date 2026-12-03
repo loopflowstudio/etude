@@ -107,7 +107,7 @@ while True:
 
 
 class ColabMachines(Machines):
-    safeguards = Safeguards()
+    safeguards = Safeguards(lifetime=True)
     startup_seconds = 900
     owned = False
 

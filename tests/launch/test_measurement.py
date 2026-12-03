@@ -53,7 +53,7 @@ def baseline(count: int) -> dict[str, Counts]:
     return {
         "status": Counts(database=49 * count + 1),
         "runs": Counts(database=17 * count + 1),
-        "tick": Counts(provider=count, bucket=count, database=26 * count + 22),
+        "tick": Counts(provider=count, bucket=count, database=25 * count + 22),
     }
 
 

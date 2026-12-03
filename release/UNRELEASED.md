@@ -666,10 +666,35 @@ output. Exit `2` means nothing was checked.
 `fix:` lines on declaration refusals. Job-intrinsic limits (`max_hours > 0`,
 `max_usd > 0`, `max_attempts >= 1`) are now enforced on `Job` at declaration
 time when supplied. Both `TrainingJob` and `EvalJob` can omit `max_hours` for
-direct local execution. Set it for `check`, `launch`, `queue` and `smoke`.
+direct local execution and for Colab rentals when `max_usd` is set; owned pools
+and hourly-priced providers still require `max_hours`.
 `etude guide` prints Etude's conventions, workflow, a minimal experiment file
 and the generated command list without touching a database or network. See
 [Checking an experiment](../docs/launcher.md#checking-an-experiment).
+
+## Colab jobs without `max_hours`
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> etude.TrainingJob:
+    return etude.TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("2.00"))
+```
+
+`TrainingJob` and `EvalJob` on Colab may omit `max_hours` when they set
+`max_usd`. Grouped evaluations keep hours unset if any member omits them.
+`etude check` labels these jobs `no max_hours: Colab only` and shows how
+to quote them. They can use the remaining window on a live VM. If the window
+expires or Colab reclaims the VM, the run retries from its checkpoint while
+`max_attempts` remain.
+
+At a positive CU price, the observed rate bounds each attempt by its dollar
+cap. With an unknown rate, status reports `CU rate unobserved: max_usd not enforced`.
+At $0/CU the CU balance limits renting. See
+[Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers
 
