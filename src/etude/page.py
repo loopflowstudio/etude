@@ -490,7 +490,6 @@ def _evaluation_chart(page: Page, panel: Curve, score: int, selection: int) -> C
         metric=f"{measure.table}.{measure.value}",
         value=format_value_range([trace.last for trace in series if trace.last is not None]),
         clock=clock or "checkpoint",
-        unit=measure.unit,
         range=measure.range,
         reference=measure.reference,
         baseline=tuple(dotted),

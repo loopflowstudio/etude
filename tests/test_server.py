@@ -1558,8 +1558,8 @@ def report() -> Report:
         assert built["lab"] != versions["lab"] and built["training"] == versions["training"]
         assert updated["training"] == initial["training"]
         chart = updated["lab"]
-        assert (chart.kind, chart.title, chart.metric, chart.value, chart.clock) == (
-            "evaluation", "Score vs heuristic", "plays.won", "1", "steps",
+        assert (chart.kind, chart.title, chart.metric, chart.value, chart.unit, chart.clock) == (
+            "evaluation", "Score vs heuristic", "plays.won", "1", "", "steps",
         )  # fmt: skip
         assert chart.range == (0, 1) and chart.reference == 0.5
         assert [(t.owner, t.x, t.mean) for t in chart.series] == [
