@@ -330,6 +330,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
         attempt.delivered(after)
         assert attempt._publish(final=True) == (False, None)
         assert receiver.evidence == ["run.json", "outcome.json"]
+        assert all(o.finished_at is None for o in receiver.observations)
 
 
 def _evaluation(tmp_path: Path) -> tuple[Path, Path, ServerGrantTarget]:

@@ -196,12 +196,14 @@ class AttemptPublisher:
         if not final and delivery is self._acknowledged:
             delivery = None
         root_outcome = None if delivery is None else delivery.outcome
-        if done and not self._stopping():
+        # A final courier pass can have delivered the run's outcome before an exit was recorded.
+        send_outcome = final and root_outcome is not None if self.courier else done
+        if (done or send_outcome) and not self._stopping():
             try:
                 self._send("run.json", None)
             except FileNotFoundError:
                 pass
-            if not self.courier or (root_outcome is not None and final):
+            if send_outcome:
                 try:
                     self._send("outcome.json", root_outcome)
                 except FileNotFoundError:
