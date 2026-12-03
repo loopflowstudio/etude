@@ -43,7 +43,7 @@ import time
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import Field, JsonValue, TypeAdapter
 
@@ -52,6 +52,7 @@ from etude.carriage import EVAL_BLOCK_INDEX, EVAL_BLOCK_PACK, EVAL_BLOCKS
 from etude.errors import EtudeError
 from etude.eval.records import (
     ADDED,
+    IDENTIFIER,
     ROLLUP_ROWS,
     ROLLUP_SEATED,
     TABLE_FILE,
@@ -106,8 +107,8 @@ class Block(Record):
     writer: str
     written_ns: int = Field(ge=0)
     matches: tuple[MatchRecord, ...]
-    # Tables with a `TABLE.parquet` in the block.
-    tables: tuple[Name, ...] = ()
+    # Tables with a `TABLE.parquet` in the block; their names become table names.
+    tables: tuple[Annotated[str, Field(pattern=IDENTIFIER.pattern)], ...] = ()
     # The pack, `blobs.zip`, when the block keeps blobs; each blob by its SHA256.
     pack: Content | None = None
     blobs: dict[Digest, Span] = {}

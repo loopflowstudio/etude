@@ -182,6 +182,12 @@ with evaluating(
   store, and keeps adding new blocks' on every later open. A rollup is its
   name and its definition: another definition under a held name raises
   `rollup_conflict`, so a changed rollup takes a new name.
+
+  A report runs only the rollups its declaration's tournaments name: a
+  block's other rollups are SQL from whoever sealed it, so their partial
+  totals are ignored there. Catch-up reads only the store's directory, the
+  `statsdb` folder and temporary files, and refuses a table or rollup column
+  that is not an identifier of a known type (`eval_column_refused`).
 - **Strict.** A match that returns no rows, a row with neither or both of
   `seat` and `group`, a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused

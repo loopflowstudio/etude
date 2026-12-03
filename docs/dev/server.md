@@ -94,7 +94,8 @@ through the shared cache. These paths make zero bucket listing requests.
 `pages.py` renders the live UI, and `schema.py` applies Alembic revisions from
 `migrations/`. The server derives progress time on its own clock, projects the
 receiving run after ingest and reconciles charts at startup. A custom report
-loads the trusted Python declarations under `--experiments` on the server.
+loads the trusted Python declarations under `--experiments` on the server;
+pushed eval blocks contribute rows, and only the declaration's rollups run as SQL.
 Report builds release the Postgres snapshot before fetching registered tables
 or opening DuckDB. A failed rebuild retains the last successful report.
 Experiment cards read the cached chart from Postgres. Polls read its build

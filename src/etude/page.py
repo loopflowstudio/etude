@@ -1524,6 +1524,8 @@ def _read_evals(
     from etude.eval.query import _open_statsdb  # noqa: PLC0415
 
     held, refused = _held_tournaments(wanted, state, runs, includes=report.include)
+    # Blocks may come from workers: run only rollup SQL the report's declaration states.
+    approved = frozenset(rollup.digest for each in wanted for rollup in each.definition.rollups)
     if any(inc.tournaments or inc.jobs for inc in report.include):
         scoped_listing, extra_exps, cache_suffix = _included_statsdb_listing(
             runs.source, state.experiment, report.include
@@ -1531,11 +1533,12 @@ def _read_evals(
         db = _open_statsdb(
             state.experiment,
             scoped_listing,
+            approved=approved,
             extra_experiments=extra_exps,
             cache_suffix=cache_suffix,
         )
     else:
-        db = _open_statsdb(state.experiment, runs.source)
+        db = _open_statsdb(state.experiment, runs.source, approved=approved)
     try:
         saved = _saved_checkpoints(db, offsets=offsets)
         players, placement, unplaced_checkpoints = _players(

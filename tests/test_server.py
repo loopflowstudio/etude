@@ -3476,7 +3476,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 observation = AttemptObservation.model_validate_json(body)
                 assert observation.outcome == "succeeded"
                 assert observation.console is None
-                assert secret not in body
+                assert secret.text() not in body
                 link = f"{origin}/runs/{uid}"
                 assert (
                     f"server: {link}"
@@ -3654,6 +3654,10 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
                 storage_root=root.as_uri(),
             )
             token = grant.sign(secret)
+            # Both groups' members claim one UID; each stays its own group's.
+            declared = folder / "run.json"
+            claimed = RunRecord.model_validate_json(declared.read_bytes())
+            declared.write_text(claimed.model_copy(update={"uid": "colliding"}).model_dump_json())
             header = RunRecord(
                 id=address, uid=uid, kind="evaluation", experiment="lab", members=(member,)
             )
