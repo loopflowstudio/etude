@@ -492,17 +492,19 @@ require `--hours`.
 Etude derives the rental window and attempt time limit from `max_usd`, the
 quoted hourly rate, any whole-hour reservation (such as Lium), and the storage
 grant window (36 hours on S3, 7 days on R2). The quote shows each run's funded
-attempt limit alongside its cost. An hourless job's `max_usd` pays for boot too.
-A timed job's `max_hours` start after boot. Seeds sharing a new rental pool
-their dollars, so two seeds with `max_usd=Decimal("10")` each can fund one
-ten-hour rental at $2/hour.
+attempt limit alongside its cost. A dollar-only job's `max_usd` pays for boot
+too. A job with `max_hours` gets its hours after boot. Seeds sharing a new
+rental pool their dollars, so two seeds with `max_usd=Decimal("10")` each can
+fund one ten-hour rental at $2/hour. A seed that finishes or is cancelled early
+keeps paying its share while the others run, so its status can show its whole
+cap spent; the total is always the machine's real bill.
 
 A new rental needs funding for at least one second at the quoted rate or a
 full reservation increment where required. Insufficient funding blocks `queue`
 before source staging. Launch and `--quote` show the same reason, for example
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
 
-When an hourless run reaches its attempt limit, Etude checks its remaining
+When a dollar-only run reaches its attempt limit, Etude checks its remaining
 dollars after the rental time reserved for delivery:
 
 - If the remaining dollars cannot fund a second at the rental's rate or its
@@ -512,9 +514,11 @@ dollars after the rental time reserved for delivery:
   remain. It needs a fresh rental when the previous window ends, such as at a
   storage-grant limit.
 
-Every rental window end spends one of `max_attempts` (default 3); raise
-`max_attempts` for a long dollar-capped run that will span multiple rental
-windows. On a live rental, a run without hours can take a free slot for as much
+Every attempt that ends with dollars left spends one of `max_attempts`
+(default 3); raise `max_attempts` for a long dollar-only run that will span
+multiple rental windows, or for runs sharing a machine with others that join
+later, since a join lowers the share and restarts the earlier run's attempt in
+place. On a live rental, a dollar-only run can take a free slot for as much
 of the remaining window as its dollars cover, splitting the cost with other runs
 that hold places there. Automatic rentals retire once the queue drains.
 
