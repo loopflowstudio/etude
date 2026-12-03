@@ -31,7 +31,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from http.client import HTTPException
 from itertools import chain
 from pathlib import Path
 from typing import get_args
@@ -3140,7 +3139,7 @@ class Scheduler:
             post_exit(target, build_exit(attempt, finished, context), seconds=_EXIT_SECONDS)
         except SupersededAttempt:
             return
-        except (LauncherError, OSError, HTTPException, ValueError) as error:
+        except (LauncherError, OSError, ValueError) as error:
             self._diagnose(
                 "Etude Server",
                 "could not publish attempt exit",

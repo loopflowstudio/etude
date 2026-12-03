@@ -656,7 +656,8 @@ curves, attempt state, console tails, checkpoint descriptors and evaluation
 block registrations over HTTP with attempt-scoped HMAC-SHA384 grants.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
 `ETUDE_SERVER_KEY`. Postgres stores it with AES-256-GCM encryption under
-`ETUDE_SERVER_ENCRYPTION_KEY`. A run belongs to the key's owner. A key's `--root`
+`ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can unwrap every
+active issuer key before listening. A run belongs to the key's owner. A key's `--root`
 prefixes govern server reads of evaluation objects. To change scope, issue a
 key for the same owner with the new prefixes and revoke the previous key.
 The run page names an out-of-scope block refusal while inline evidence continues.

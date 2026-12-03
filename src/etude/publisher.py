@@ -17,7 +17,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO
@@ -174,7 +173,7 @@ class AttemptPublisher:
                     pending, failure = self._publish(final)
             except SupersededAttempt:
                 return
-            except (OSError, ValueError, HTTPException) as error:
+            except (OSError, ValueError) as error:
                 failure = explain(error)
             self._diagnose(failure)
             if final and not failure and not pending:
@@ -190,7 +189,7 @@ class AttemptPublisher:
         observation_failure = None
         try:
             self._observe(state)
-        except (OSError, ValueError, HTTPException) as error:
+        except (OSError, ValueError) as error:
             observation_failure = explain(error)
         delivery = self._delivery
         if not final and delivery is self._acknowledged:
@@ -224,7 +223,7 @@ class AttemptPublisher:
                 pending = True
             except ValueError as error:
                 failure = explain(error)
-            except (OSError, HTTPException) as error:
+            except OSError as error:
                 failure = explain(error)
                 break
         if delivery is not None and not (pending or failure or self._stopping()):

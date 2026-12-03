@@ -85,6 +85,7 @@ from etude.push import (
     ServerSigner,
     decode_base64url,
     encode_base64url,
+    post_file,
     run_file,
 )
 from etude.records import (
@@ -99,6 +100,7 @@ from etude.records import (
 )
 from etude.report import Matches, Report
 from etude.run import RunListing
+from etude.server import http as server_http
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
 from etude.server.http import EtudeServer, _ServerHandler, serve
@@ -2292,10 +2294,16 @@ def test_server_requires_a_valid_encryption_key(
 
 
 @pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id"])
-def test_server_rejects_keys_with_invalid_wrapping(
-    change: str, postgres: str, monkeypatch: pytest.MonkeyPatch
+def test_server_refuses_to_start_with_an_active_key_it_cannot_unwrap(
+    change: str,
+    postgres: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    record = _DECLARATION.encode()
+    def listen(server: EtudeServer) -> None:
+        pytest.fail("the server listened with an unreadable active key")
+
+    monkeypatch.setattr(server_http, "serve", listen)
     if change == "encryption_key":
         monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
     else:
@@ -2307,8 +2315,24 @@ def test_server_rejects_keys_with_invalid_wrapping(
                     "UPDATE issuer_keys SET key_id=%s WHERE key_id=%s",
                     (IssuerKey.generate().kid, KEY.kid),
                 )
+    _create_issuer_key("other")
+    capsys.readouterr()
+    assert main(["server", "run", "--port", "0"]) == 1
+    rejected = capsys.readouterr()
+    assert "could not unwrap issuer key. Check ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err
+    assert not rejected.out
+
+
+def test_server_starts_without_unwrapping_revoked_keys(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "key", "revoke", KEY.kid]) == 0
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    active = _create_issuer_key("fixture")
     with _live_server(postgres, None) as origin:
-        assert _post(origin, _claims(origin).sign(KEY), "run.json", record) == 503
+        assert _post(origin, _claims(origin).sign(KEY), "run.json", _DECLARATION.encode()) == 401
+        grant = _claims(origin, key=active).sign(active)
+        assert _post(origin, grant, "run.json", _DECLARATION.encode()) == 200
 
 
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
@@ -2457,10 +2481,14 @@ def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Pat
         assert _post(second, _claims(second, key=key).sign(key), "run.json", declaration) == 401
 
 
-def test_unknown_keys_refresh_issuer_keys_once_per_interval(postgres: str, tmp_path: Path) -> None:
+def test_unknown_keys_refresh_issuer_keys_once_per_interval(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tick = 10.0
+    monkeypatch.setattr(postgres_store, "time", SimpleNamespace(monotonic=lambda: tick))
     log = tmp_path / "sql.log"
+    mark = log.stat().st_size
     with closing(ServerStore(postgres, None)) as store:
-        mark = log.stat().st_size
         assert store.issuer_key(KEY.kid) == KEY
         assert all(store.issuer_key(IssuerKey.generate().kid) is None for _ in range(20))
         late = _create_issuer_key("late")
@@ -2468,6 +2496,38 @@ def test_unknown_keys_refresh_issuer_keys_once_per_interval(postgres: str, tmp_p
         assert store.issuer_key(late.kid) is None
         reads = log.read_bytes()[mark:].decode().count("FROM issuer_keys WHERE revoked_at")
         assert reads == 1
+        tick += 5
+        assert store.issuer_key(late.kid) == late
+        assert log.read_bytes()[mark:].decode().count("FROM issuer_keys WHERE revoked_at") == 2
+
+
+def test_push_reports_a_failed_issuer_key_refresh(
+    postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tick = 10.0
+    monkeypatch.setattr(postgres_store, "time", SimpleNamespace(monotonic=lambda: tick))
+    with _live_server(postgres, None) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+        unreadable = _create_issuer_key("other")
+        tick += 5
+        target = ServerGrantTarget(
+            origin=origin,
+            token=_claims(origin, key=unreadable).sign(unreadable),
+            context=AttemptContext(
+                machine="local",
+                hardware=None,
+                max_attempts=None,
+                until=None,
+                source=None,
+                config=None,
+            ),
+        )
+        with pytest.raises(
+            OSError, match=r"could not load issuer keys \(HTTP 503\)\. Check the server logs\."
+        ):
+            post_file(target, "run.json", _DECLARATION.encode(), datetime.now(UTC))
+        assert "Check ETUDE_SERVER_ENCRYPTION_KEY" in capsys.readouterr().err
+        assert _post(origin, _claims(origin).sign(KEY), "run.json", _DECLARATION.encode()) == 200
 
 
 @pytest.mark.parametrize("numbered", [True, False], ids=["controller", "local"])

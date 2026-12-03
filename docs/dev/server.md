@@ -51,10 +51,12 @@ An issuer signs `ServerGrant` with its 384-bit HMAC-SHA384 key in
 in the parent process. A grant names one origin, run UID and attempt, its
 issue time and expiration, and optionally a storage root. The server uses its
 256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key with AES-256-GCM.
-The wrapping authenticates the key ID and owner. The server caches unwrapped
-keys in memory and rereads `issuer_keys` for an unknown `kid` at most every
-five seconds. The accepting transaction checks revocation and enforces the
-run's owner and the issuer key's storage scope.
+The wrapping authenticates the key ID and owner. Before listening, the server
+unwraps every active key and caches them in memory. If startup reports a key
+unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against the key saved for
+this database. The server rereads `issuer_keys` for an unknown `kid` at most
+every five seconds. The accepting transaction checks revocation and enforces
+the run's owner and the issuer key's storage scope.
 
 Controller grants carry the allocation's attempt number. Postgres assigns
 local attempts a number on their first accepted push. The run row lock

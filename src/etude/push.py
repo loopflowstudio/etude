@@ -520,10 +520,16 @@ def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[
                     f"Etude Server refused {route} (HTTP {response.status}{suffix})"
                 )
             if response.status == 401:
-                raise HTTPException(
-                    "Etude Server rejected this attempt's grant (HTTP 401); "
-                    "check that ETUDE_SERVER_KEY names an active issuer key"
+                raise OSError(
+                    "Etude Server rejected this attempt's grant (HTTP 401). "
+                    "Check that ETUDE_SERVER_KEY names an active issuer key."
                 )
-            raise HTTPException(f"Etude Server returned HTTP {response.status}")
+            if response.status == 503 and code == "server_keys_unavailable":
+                raise OSError(
+                    "Etude Server could not load issuer keys (HTTP 503). Check the server logs."
+                )
+            raise OSError(f"Etude Server returned HTTP {response.status}")
+    except HTTPException as error:
+        raise OSError(f"Invalid HTTP response from Etude Server: {error}") from None
     finally:
         client.close()

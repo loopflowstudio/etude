@@ -212,9 +212,10 @@ time or total evidence body read time (`--request-timeout`).
 experiment `report()` declarations; omit it to use the built-in default report.
 Both `server run` and `server upgrade` require a Postgres URL via
 `ETUDE_SERVER_DATABASE_URL` or `--database-url`, failing if absent. Run
-`etude server upgrade` before starting a new release. At startup the server
-checks the schema revision, serves health checks at `/healthz` and reconciles
-chart projections in the background.
+`etude server upgrade` before starting a new release. Before listening, the
+server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
+unwrap all active issuer keys. It then serves health checks at `/healthz`
+and reconciles chart projections in the background.
 
 Install `etude-sdk[server]` on the server host (it brings Postgres, Alembic and
 the S3/R2 client, alongside DuckDB from the base package for evaluation

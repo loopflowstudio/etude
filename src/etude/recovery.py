@@ -12,7 +12,6 @@ import time
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from hashlib import sha256
-from http.client import HTTPException
 from itertools import pairwise
 from pathlib import Path
 
@@ -71,7 +70,7 @@ def publish(
             return _publish(signer, root, run)
     except SupersededAttempt:
         raise LauncherError("the server already has a newer attempt for this run") from None
-    except (ValueError, OSError, HTTPException) as error:
+    except (ValueError, OSError) as error:
         raise LauncherError(str(error)) from None
 
 

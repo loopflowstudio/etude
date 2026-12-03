@@ -614,13 +614,13 @@ class ServerStore:
         self._pending_projections: dict[str, None] = {}
         self._projecting = False
         self._closed = False
-        self._keys: dict[str, _Issuer] = {}
-        self._keys_read_at = -_KEY_REFRESH_SECONDS
         self._keys_unavailable = False
         self._reading_keys = Lock()
         try:
             with self.pool.connection() as db:
                 check(db)
+                self._keys = self._read_issuer_keys(db)
+                self._keys_read_at = time.monotonic()
             self.path = path.absolute() if path else None
             self.files: dict[str, Path] = {}
             self.refresh_files()
@@ -664,14 +664,7 @@ class ServerStore:
                 self._keys_read_at = time.monotonic()
                 try:
                     with self.pool.connection() as db:
-                        rows = db.execute(
-                            """SELECT key_id,owner,wrapped_key
-                               FROM issuer_keys WHERE revoked_at IS NULL"""
-                        ).fetchall()
-                    self._keys = {
-                        kid: _Issuer(unwrap_key(self._encryption_key, kid, owner, wrapped), owner)
-                        for kid, owner, wrapped in rows
-                    }
+                        keys = self._read_issuer_keys(db)
                 except Exception as error:
                     self._keys_unavailable = True
                     print(
@@ -680,11 +673,21 @@ class ServerStore:
                         flush=True,
                     )
                 else:
+                    self._keys = keys
                     self._keys_unavailable = False
             issuer = self._keys.get(kid)
             if issuer is None and self._keys_unavailable:
                 raise EtudeError("server_keys_unavailable", 503)
             return issuer.key if issuer else None
+
+    def _read_issuer_keys(self, db: Connection) -> dict[str, _Issuer]:
+        rows: list[tuple[str, str, bytes]] = db.execute(
+            """SELECT key_id,owner,wrapped_key FROM issuer_keys WHERE revoked_at IS NULL"""
+        ).fetchall()
+        return {
+            kid: _Issuer(unwrap_key(self._encryption_key, kid, owner, wrapped), owner)
+            for kid, owner, wrapped in rows
+        }
 
     def _authorize(self, db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
         # A key row's only update is revocation. Check it in the accepting transaction.

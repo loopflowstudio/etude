@@ -3,7 +3,6 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,7 +101,9 @@ def _receiver() -> Iterator[_Receiver]:
         thread.join()
 
 
-def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_path: Path) -> None:
+def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     session = tmp_path / "sessions" / "s"
     journal = session / "attempts" / "a"
     journal.mkdir(parents=True)
@@ -140,6 +141,9 @@ def test_successful_exit_follows_its_files_through_a_brief_receiver_outage(tmp_p
             pass
         assert receiver.observations[-1].phase == "done"
         assert receiver.final_evidence == ("run.json", "outcome.json")
+    assert capsys.readouterr().err.splitlines() == [
+        "Etude Server: OSError: Etude Server returned HTTP 503"
+    ]
 
 
 def test_publisher_sends_sealed_evidence_through_linked_host_paths(tmp_path: Path) -> None:
@@ -225,7 +229,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         writer = RunWriter(writer="0123456789ab", started_ms=0, host="local")
         result.write_text(RunProgress(writers=(writer,)).model_dump_json())
         receiver.offline = True
-        with pytest.raises(HTTPException):
+        with pytest.raises(OSError, match="Etude Server returned HTTP 503"):
             observe()
         receiver.offline = False
         tick += 60
