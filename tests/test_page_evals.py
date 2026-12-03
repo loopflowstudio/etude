@@ -5,17 +5,20 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from hashlib import sha256
 from pathlib import Path
+from typing import Concatenate
 
 import duckdb
 import pytest
 from moto import mock_aws
 
+import etude.page as reports
 from etude.block_file import parse
 from etude.carriage import EVAL_BLOCK_PACK, checkpoint_file
 from etude.checkpoints import CheckpointRef
+from etude.cli import main
 from etude.controller.advance import advance
 from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError
@@ -30,14 +33,15 @@ from etude.eval.records import (
     Match,
     Player,
     Seating,
+    Suite,
     checkpoint_player,
 )
 from etude.eval.result import Result
 from etude.eval.tournament import evaluating
 from etude.experiment import observe
-from etude.page import Drawn, OutsideTournaments, Page, PanelSelection, build
+from etude.page import Absent, Drawn, OutsideTournaments, Page, PanelSelection, build
 from etude.records import ArtifactRef, Clock, Continuation, SourceKey
-from etude.report import Matches, Score
+from etude.report import Matches, Report, Score, Scorecard
 from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.train.tracking import TrainingRun
 from tests.eval.games import play, play_failing_deal_one, play_teams, play_with_evidence
@@ -1265,6 +1269,257 @@ def report():
     assert '"range": [0.0, 1.0]' in json.dumps(page.model_dump(mode="json"))
     with pytest.raises(ValueError, match="low to high"):
         Score(table="plays", value="won", range=(1, 0))
+
+
+def test_scorecard_validates_item_columns_without_adding_comparison_splits() -> None:
+    for fields in (
+        {"by": 'category"'},
+        {"item": "_item"},
+        {"details": ("bad-name",), "item": "item"},
+    ):
+        with pytest.raises(ValueError, match="pattern"):
+            Scorecard.model_validate({"by": "category", **fields})
+    with pytest.raises(ValueError, match="scorecard_details_need_item"):
+        Scorecard(by="category", details=("reason",))
+    measure = Score(table="tactics", value="solved")
+    report = Report(evals=(Scorecard(by="category", item="item", score=measure),))
+    assert report.scores() == (measure,)
+    assert report.columns() == ()
+
+
+def test_scorecard_embeds_suite_items_and_failed_policies_beside_games(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    file = experiment_file(
+        tmp_path,
+        "scorecard_suite",
+        """
+from etude.report import Curve, Matches, Report, Score, Scorecard
+
+def report():
+    tactics = Score(table="tactics", value="solved", per="trials", range=(0, 1))
+    suite = Matches(tournament="tactics")
+    return Report(
+        clock="updates",
+        labels={"small": "Small net"},
+        score=Score(table="games", value="won"),
+        evals=(
+            Curve(matches=Matches(tournament="paired")),
+            Curve(score=tactics, matches=suite),
+            Scorecard(by="category", item="item", details=("reason", "band", "nulls"),
+                      score=tactics, matches=suite),
+            Scorecard(by="category", item="missing", score=tactics, matches=suite),
+        ),
+    )
+""",
+    )
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    for name in ("small", "large"):
+        run = open_run(experiment=file.stem, run=name, job=name, clocks=CLOCKS, directory=runs)
+        save(run, tmp_path, range(100, 300, 100))
+        run.finish(timeout=30)
+    trained = tuple(c.ref for c in observe(runs, file.stem, retained=()).checkpoints)
+    expert, broken = Code(name="expert"), Code(name="broken")
+    external = outside("u300", {"updates": 300}, "external")
+    suite = Suite(name="tactics", environment=environment("probes"))
+    with evaluating(
+        suite, experiment=file.stem, checkpoints=(*trained, external.checkpoint),
+        enter=(expert, broken), directory=runs,
+    ) as active:  # fmt: skip
+        for match in active.matches:
+            if match.players == (broken,):
+                with pytest.raises(EtudeError, match="match_failed"):
+                    active.fail(match, ValueError("no moves returned"))
+                continue
+            active.store(
+                match,
+                {
+                    "tactics": [
+                        {
+                            "item": "<fork>",
+                            "category": "attack",
+                            "solved": 1,
+                            "trials": 3,
+                            "band": 2,
+                        },
+                        {
+                            "item": "pin",
+                            "category": "attack",
+                            "solved": None,
+                            "trials": 50,
+                            "reason": "position unavailable",
+                            "nulls": None,
+                        },
+                        {"item": "guard", "category": "defense", "solved": 1, "trials": 1},
+                    ]
+                },  # fmt: skip
+            )
+    paired = Benchmark(
+        name="paired",
+        environment=DUEL,
+        seatings=(Seating(name="test", players=(CheckpointSlot(), expert), games=1),),
+    )
+    with evaluating(
+        paired, experiment=file.stem, checkpoints=trained[:1], directory=runs
+    ) as active:
+        (match,) = active.matches
+        active.store(match, {"games": [{"seat": 0, "won": 1}, {"seat": 1, "won": 0}]})
+
+    query_log: list[str] = []
+
+    def trace[**P, R](
+        read: Callable[Concatenate[duckdb.DuckDBPyConnection, P], R],
+    ) -> Callable[Concatenate[duckdb.DuckDBPyConnection, P], R]:
+        def traced(db: duckdb.DuckDBPyConnection, /, *args: P.args, **kwargs: P.kwargs) -> R:
+            db.execute("set enable_logging = true")
+            result = read(db, *args, **kwargs)
+            query_log.extend(
+                message
+                for (message,) in db.sql(
+                    "select message from duckdb_logs() where type = 'QueryLog'"
+                ).fetchall()
+            )
+            return result
+
+        return traced
+
+    monkeypatch.setattr(reports, "_score_evals", trace(reports._score_evals))
+    out = tmp_path / "reports"
+    assert main(["report", str(file), "--source", str(runs), "--out", str(out)]) == 0
+    html = (out / f"{file.stem}.html").read_text()
+    payload = html.split('id="data">', 1)[1].split("</script>", 1)[0]
+    assert "<fork>" not in payload
+    page = Page.model_validate(
+        {k: v for k, v in json.loads(payload).items() if k in Page.model_fields}
+    )
+    assert sum("r join selected using (run, match)" in q for q in query_log) == 1
+    assert Absent(table="tactics", column="missing") in page.absent
+    assert Absent(table="tactics", column="nulls") not in page.absent
+    assert {page.scores[c.score].table for c in page.cells} == {"games", "tactics"}
+
+    card, missing = page.scorecards
+    assert (card.panel, card.score) == (2, 1)
+    (view,) = card.views
+    assert page.drawn[view.selection].suite and view.commit is None
+    policies = [card.matches[i] for i in view.matches]
+    placed = [page.players[m.subject] for m in policies if page.players[m.subject].placed]
+    assert {(p.run, int(p.at["updates"])) for p in placed} == {
+        ("small", 100),
+        ("small", 200),
+        ("large", 100),
+        ("large", 200),
+        (None, 300),
+    }
+    assert page.report.labels == {"small": "Small net"}
+    (failure,) = [m for m in policies if m.failure is not None]
+    assert page.players[failure.subject].name == "broken"
+    assert failure.failure is not None
+    assert page.failures[failure.failure].error == "ValueError: no moves returned"
+    assert all(m.failure is not None for m in missing.matches)
+
+    assert {(i.category, i.name) for i in card.items} == {
+        ("attack", "<fork>"),
+        ("attack", "pin"),
+        ("defense", "guard"),
+    }
+    for policy in policies:
+        if policy.failure is not None:
+            continue
+        item_rows = {card.items[i].name: j for j, i in enumerate(policy.items)}
+        pin = item_rows["pin"]
+        assert policy.values[pin] is None
+        assert policy.details["reason"][pin] == "position unavailable"
+        assert policy.details["band"][item_rows["<fork>"]] == 2
+        assert "nulls" not in policy.details
+        assert policy.opportunities is not None
+        (cell,) = [
+            c
+            for c in page.cells
+            if c.subject == policy.subject
+            and c.selection == view.selection
+            and c.score == card.score
+        ]
+        assert cell.fixed == (page.players[policy.subject].name == "expert")
+        assert (
+            cell.value
+            == sum(v for v in policy.values if v is not None)
+            / sum(p for p in policy.opportunities if p is not None)
+            == 0.5
+        )
+    (indexed,) = reports.index(runs, {file: page}).entries
+    assert indexed.page is not None and indexed.page.scorecards == ()
+
+
+def test_scorecard_views_isolate_environments_and_show_latest_evaluated_headline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    file = experiment_file(
+        tmp_path,
+        "scorecard_commits",
+        """
+from etude.report import Matches, Report, Score, Scorecard
+
+def report():
+    return Report(evals=(Scorecard(by="category", item="item",
+                  score=Score(table="tactics", value="solved", per="trials")),))
+""",
+    )
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    external = outside("u400", {"updates": 400}, "external")
+    for version, value, commit, wall_ms in (
+        ("first", 1, "a" * 40, 1000),
+        ("latest", 3, "b" * 40, 2000),
+        ("unscored", None, "c" * 40, 3000),
+    ):
+        monkeypatch.setattr("etude.eval.run._now_ms", lambda wall_ms=wall_ms: wall_ms)
+        policy = external.model_copy(
+            update={"version": external.version.model_copy(update={"commit": commit})}
+        )
+        with evaluating(
+            environment(version), experiment=file.stem, matches=[Match(players=(policy,))],
+            directory=runs, run=version,
+        ) as active:  # fmt: skip
+            (match,) = active.matches
+            active.store(
+                match,
+                {"tactics": [{"category": "attack", "item": "fork", "solved": value, "trials": 4}]},
+            )
+    page = build(runs, file)
+    (card,) = page.scorecards
+    assert {
+        view.commit: [
+            (page.environments[card.matches[i].environment].name, card.matches[i].values)
+            for i in view.matches
+        ]
+        for view in card.views
+    } == {
+        None: [("latest", (3,))],
+        "a" * 40: [("first", (1,))],
+        "b" * 40: [("latest", (3,))],
+        "c" * 40: [("unscored", (None,))],
+    }
+    assert any("1 value was also played in first" in note for note in page.notes)
+    assert page.headline() == "tactics.solved 0.75"
+
+
+def test_one_unplaced_opponent_keeps_the_paired_comparisons(tmp_path: Path) -> None:
+    file = experiment_file(tmp_path, "only_opponent")
+    with evaluating(
+        DUEL, experiment=file.stem, directory=tmp_path / "runs",
+        matches=[duel(outside("u100", {"updates": 100}), HEURISTIC)],
+    ) as active:  # fmt: skip
+        (match,) = active.matches
+        active.store(match, {"games": [{"seat": 0, "won": 1}, {"seat": 1, "won": 0}]})
+    page = build(tmp_path / "runs", file)
+    (cell,) = page.cells
+    assert not cell.fixed and cell.opponent is not None
+    assert (page.players[cell.subject].name, page.players[cell.opponent].name, cell.value) == (
+        "u100",
+        "heuristic",
+        1,
+    )
 
 
 def test_opponents_are_named_as_anchors_only_after_they_meet(tmp_path: Path) -> None:

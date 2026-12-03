@@ -25,8 +25,8 @@ tag of it, by the names `eval_jobs(state)` gives them. A curve of seatings draws
 each held checkpoint's seating value where that checkpoint stood. Matches
 held outside any tournament are offered by the Evals section's Matches control.
 Metric panels name logged metric keys. The defaults are reinforcement learning's:
-override `perf` or `ml` to name an experiment's own keys. This module imports only Pydantic and Etude's run records, so an
-experiment file can import it at no cost.
+override `perf` or `ml` to name an experiment's own keys. The declarations
+can be imported without opening an evaluation database.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
+from etude.eval.records import IDENTIFIER
 from etude.records import Record
 
 __all__ = (
@@ -44,6 +45,7 @@ __all__ = (
     "Matches",
     "Curve",
     "Matrix",
+    "Scorecard",
     "Ranking",
     "Anchors",
     "ML",
@@ -93,7 +95,7 @@ class Score(Record):
 class Matches(Record):
     """Which matches a panel counts: a tournament's, or one seating or tag of it.
 
-    `tournament` names a benchmark or round robin; `seating` names one seating
+    `tournament` names a benchmark, round robin or suite; `seating` names one seating
     of a benchmark, and `tag` the seatings tagged with it (`Seating.tags`). With
     no `tournament`, a seating or tag covers every tournament holding it, each
     match counted once, and otherwise the section's control picks one. Give the names the experiment's
@@ -147,6 +149,31 @@ class Matrix(Record):
     columns: str
     title: str | None = None
     matches: Matches | None = None
+
+
+type _Column = Annotated[str, Field(pattern=IDENTIFIER.pattern)]
+
+
+class Scorecard(Record):
+    """Single-policy scores by category, with optional item drill-down.
+
+    `by`, `item` and `details` name columns in the score's table. Null values
+    are unscored. Details are shown in the drawer enabled by `item`.
+    """
+
+    kind: Literal["scorecard"] = "scorecard"
+    by: _Column
+    item: _Column | None = None
+    details: tuple[_Column, ...] = ()
+    title: str | None = None
+    score: Score | None = None
+    matches: Matches | None = None
+
+    @model_validator(mode="after")
+    def details_need_items(self) -> Self:
+        if self.details and self.item is None:
+            raise ValueError("scorecard_details_need_item")
+        return self
 
 
 class Ranking(Record):
@@ -237,7 +264,7 @@ class Attempts(Record):
 
 
 type EvalPanel = Annotated[
-    Curve | Matrix | Ranking | Crosstable | Anchors, Field(discriminator="kind")
+    Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors, Field(discriminator="kind")
 ]
 type MetricPanel = Annotated[
     Series | Counters | Flame | Pace | Elapsed | Attempts, Field(discriminator="kind")
@@ -283,9 +310,11 @@ class Report(Record):
     ml: tuple[MetricPanel, ...] = ML
 
     def scores(self, discovered: tuple[Score, ...] = ()) -> tuple[Score, ...]:
-        """Page score order, with the section default first and each curve's measure once."""
+        """Page score order, with defaults first and each pinned measure once."""
         defaults = (self.score,) if self.score is not None else discovered
-        pinned = (p.score for p in self.evals if isinstance(p, Curve) and p.score is not None)
+        pinned = (
+            p.score for p in self.evals if isinstance(p, Curve | Scorecard) and p.score is not None
+        )
         return tuple(dict.fromkeys((*defaults, *pinned)))
 
     def columns(self) -> tuple[str, ...]:

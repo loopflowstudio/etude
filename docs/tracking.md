@@ -225,8 +225,9 @@ def report() -> etude.Report:
 - **Unscored items, failures and environments.** Rows whose score value is
   `None` count as unscored rather than misses; cells mark them with an unscored
   indicator. A policy whose whole match failed appears as a failed row with its
-  error. Policies played in more than one environment never pool: the newest
-  environment wins and older ones appear in the panel's "also played in" note.
+  error. Each policy shows its newest environment with a score. If every
+  result is unscored, it shows the newest result's items. Other environments
+  appear in the "also played in" note.
   Missing tables or required columns appear as an absent-panel notice without
   failing the build.
 - **Suite `Curve`.** Draws each training run's checkpoints across the clock as
