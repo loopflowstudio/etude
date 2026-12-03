@@ -91,11 +91,10 @@ from pydantic import JsonValue, ValidationError
 from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
 from etude.eval.records import Benchmark, Gap, Scheduled, Suite, Tournament, find_line_experiments
-from etude.eval.result import Row, Value
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
-from etude.records import BUILT_IN_NAMES, Record
+from etude.records import BUILT_IN_NAMES, Record, TableValue
 from etude.report import (
     Counters,
     Curve,
@@ -125,6 +124,7 @@ if TYPE_CHECKING:
     import duckdb
 
     from etude.eval.query import _SeatedMatch
+    from etude.eval.result import Row
     from etude.eval.tournament import Played
     from etude.jobs import ExperimentState
     from etude.launch.records import Standing
@@ -332,8 +332,8 @@ class Failure(Record):
 class ScorecardItem(Record):
     """A category and item label, shared across policies and views."""
 
-    category: Value
-    name: Value
+    category: TableValue
+    name: TableValue
 
 
 class ScorecardMatch(Record):
@@ -344,7 +344,7 @@ class ScorecardMatch(Record):
     items: tuple[int, ...] = ()
     values: tuple[float | None, ...] = ()
     opportunities: tuple[float | None, ...] | None = None
-    details: dict[str, tuple[Value, ...]] = {}
+    details: dict[str, tuple[TableValue, ...]] = {}
     failure: int | None = None  # Page.failures
 
 
@@ -2734,7 +2734,7 @@ def _scorecard_match(
     panel: Scorecard,
     score: Score,
     rows: Sequence[Row],
-    items: dict[tuple[Value, Value], int],
+    items: dict[tuple[TableValue, TableValue], int],
     details: Sequence[str],
     match: _SoloMatch,
 ) -> ScorecardMatch:
@@ -2773,7 +2773,7 @@ def _scorecard_data(
     compared: Mapping[tuple[int, str | None, int, int], int],
 ) -> tuple[ScorecardData, set[_Overlap]]:
     """Assign final indexes as views select deliveries. Shared matches are encoded once."""
-    items: dict[tuple[Value, Value], int] = {}
+    items: dict[tuple[TableValue, TableValue], int] = {}
     outcomes: list[ScorecardMatch] = []
     views: list[ScorecardView] = []
     overlaps: set[_Overlap] = set()
