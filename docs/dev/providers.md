@@ -381,20 +381,14 @@ Supply both role IDs when creating the membership. Omitting them assigns
 Workspace Member, which can launch machines. If the key expires, its expiry
 must follow the rental deadline.
 
-**Key lifecycle audit.** `LAMBDA_TERMINATE_KEY` is delivered in Lambda
-`user_data`, written with `umask 077` to root-only host tmpfs
-(`/run/etude-lambda-auth`), and invoked with `curl --tlsv1.3` by the host's
-exit trap and systemd deadline timer. It travels only to Lambda's API (which
-already holds the account) and to the host; the job container mounts neither
-`/var/lib/cloud` nor `/run` and does not receive the key in its environment.
-Etude intentionally keeps `LAMBDA_TERMINATE_KEY` out of bucket storage: every
-other secret written to a bucket expires at the rental deadline, whereas a
-Lambda service-account key has no session-scoped expiry (and best-effort bucket
-deletion is bypassed on versioned buckets). Because `user_data` is supplied to
-the host and the key can read and terminate every instance in its workspace,
-its protection is its scope (`instance-terminate` and `instance-reader` only)
-inside a dedicated Lambda workspace. Etude has yet to verify whether the job
-container can reach Lambda's instance metadata or whether it serves `user_data`.
+That key reaches the machine. It can read and terminate every instance in its
+workspace, so scope it to `instance-terminate` and `instance-reader` and give
+Etude a workspace of its own when the account is shared with other work. The
+key travels in Lambda `user_data` to root-only host tmpfs
+(`/run/etude-lambda-auth`); it is not written to the bucket, and the job
+container receives it neither in its environment nor through a mount. Whether
+the container can read `user_data` from Lambda's instance metadata is
+unverified.
 
 `--gpu` is Lambda's description of the GPU, quoted, as its instance types list
 it. A name Lambda does not use is answered with the ones it does:
