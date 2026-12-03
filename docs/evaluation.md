@@ -31,9 +31,11 @@ seats the same checkpoint on both sides and names the seating `self`.
 order. Give each short job a distinct `name=` when one declaration returns
 several tournaments. One job can take the experiment's name by default.
 
-Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
-a custom game environment, seat orders, seating names or tags, or a round robin.
-This example expands a short job named `prediction` with `games=100`,
+Use an explicit `Benchmark`, `RoundRobin` or `Suite` with `tournament=` when you
+need a custom game environment, seat orders, seating names or tags, a round
+robin, or a versioned single-policy suite. Omitting `vs=` on `EvalJob` builds a
+single-policy `Suite`; see [Single-policy suites](#single-policy-suites).
+This example expands a short benchmark named `prediction` with `games=100`,
 `base_seed=42` and the `fair` baseline as its opponent. Its `play` takes `Match[Rules]`.
 
 ```python
@@ -61,10 +63,12 @@ mapping. If the short job supplied a config, pass that config to the seating.
 
 `Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
 checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
-(pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
-as the subject: both sides contribute results, and your report chooses whose
-score to show. With `tournament=`, set the game environment and seating options
-on the tournament. On every job, `environment=` sets process variables.
+(pass `enter=(a, b, c)` instead of `checkpoints=`). `Suite` generates one 1-seat
+match per checkpoint and per player in `enter=`. Neither `Benchmark` nor
+`RoundRobin` designates a player as the subject: both sides contribute results,
+and your report chooses whose score to show. With `tournament=`, set the game
+environment and seating options on the tournament. On every job, `environment=`
+sets process variables.
 
 An `EvalJob` declares the match generator and how to play: pass `play=` for a
 one-match function `def play(match) -> Tables`, or `play_batch=` for a
@@ -77,6 +81,104 @@ and `etude smoke`. Compatible jobs share compute automatically; see
 
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
 Re-run the same command to play the remaining matches.
+
+## Single-policy suites
+
+Use `etude.Suite` for deterministic position, puzzle or probe suites where each
+policy is scored alone rather than against an opponent:
+
+```python
+import etude
+
+TACTICS = etude.Suite(
+    name="tactics-v3",
+    environment=etude.environment("tactics", config={"suite": "v3"}),
+)
+
+
+def score_tactics(match: etude.Match) -> etude.Tables:
+    (player,) = match.players
+    rows = []
+    for item in load_suite("v3"):
+        outcome = evaluate_item(player, item, seed=match.seed)
+        rows.append(
+            {
+                "item": item.name,
+                "category": item.category,
+                "solved": outcome.solved,  # None when unscored
+                "trials": outcome.trials,
+                "reason": outcome.reason,
+            }
+        )
+    return {"tactics": rows}
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        tournament=TACTICS,
+        play=score_tactics,
+        checkpoints=state.checkpoints,
+        enter=(etude.Code(name="random"), etude.Code(name="heuristic")),
+        max_hours=0.5,
+    )
+```
+
+For a quick unversioned suite without declaring `Suite(...)` separately, omit
+`vs=` and `tournament=`:
+
+```python
+import etude
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=score_tactics,
+        checkpoints=state.checkpoints,
+        enter=(etude.Code(name="random"), etude.Code(name="heuristic")),
+        max_hours=0.5,
+    )
+```
+
+```text
+$ uv run etude check tactics.py --source ./runs
+tactics.py: ok, from local runs in ./runs
+eval
+  tactics-v3  suite  2 checkpoints, 2 entrants  4 matches  4 games  max_hours 0.5  no max_usd: owned pools only
+$ uv run etude eval tactics.py --source ./runs
+etude: tactics-v3: 4/4 matches played, 3s elapsed
+$ uv run etude eval tactics.py --source ./runs
+nothing to play
+```
+
+- **One match per policy.** Every checkpoint in `checkpoints=` fills
+  `Suite.seat` (default `etude.CheckpointSlot()`, or a frozen author wrapper
+  around `CheckpointSlot()` with no relative seats) and every player in `enter=`
+  plays directly as given. Each gets one 1-seat match (`index=0`,
+  `len(match.players) == 1`) keyed by `(player.key, config, base_seed, 0)` in
+  the suite's environment. `play_batch` works the same way.
+- **Version in the environment and tournament name.** Put the suite's version or
+  content identity in `Suite.environment` via `config=` or `files=` so different
+  suite versions never pool or reuse each other's matches. Put the version in
+  `Suite.name` as well: changing an environment under an existing tournament
+  name raises `tournament_conflict`, so bumping a suite version uses a new
+  tournament name (such as `"tactics-v4"`).
+- **Short form.** Omitting `vs=` and `tournament=` builds a `Suite` named for
+  the experiment (`name=` overrides) using `etude.environment(play)`,
+  `config=` from `Match[Rules]` (or `{}`), and `base_seed=0`. Passing `games=`
+  without `vs=` is refused because a suite always plays one match per policy.
+  To reuse short-form results when expanding to an explicit `Suite`, keep the
+  same `name`, `environment=etude.environment(play)`, `config` and `base_seed`.
+- **Rows and unscored items.** Return one row per item in an author-named table;
+  on a 1-seat match, omitting both `seat` and `group` defaults `seat` to `0`.
+  Set the score value column (`solved` above) to `None` for an unscored item so
+  it is excluded from rates rather than counted as a miss, and put any
+  explanation in a detail column (`reason`).
+- **Coexistence and reuse.** `Suite` jobs and paired `Benchmark` jobs coexist in
+  one `eval_jobs(state)`, share worker pools and rented machines automatically
+  when compatible, and write their tables side by side in `statsdb`. Re-running
+  `etude eval` skips delivered policies; adding new checkpoints or `enter=`
+  players plays only the new matches. Pair a suite with `Scorecard` and `Curve`
+  in `report()`; see [Single-policy suites and scorecards](tracking.md#single-policy-suites-and-scorecards).
 
 ## Grouping and shared matches
 
@@ -401,7 +503,8 @@ Return `Tables`, a mapping of table names to rows (or `Result(tables=...,
 blobs=..., execution=...)` from `etude.eval.result` when keeping blobs or
 execution provenance). Use plain identifier names for tables/columns. A row may
 name `seat` (zero-based player position), `game` (if your domain has subgames),
-or `group` for a team result. Group `all` contains every seat. Etude adds `run`
+or `group` for a team result. On a 1-seat match, omitting both `seat` and
+`group` defaults `seat` to `0`. Group `all` contains every seat. Etude adds `run`
 and `match`; every successful match must return rows.
 
 ```python

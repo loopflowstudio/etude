@@ -73,13 +73,20 @@ uv run etude run experiment.py --open
   (or `def play_batch(matches: Sequence[etude.Match[Rules]], emit: etude.Emit[Rules]) -> None`
   for vectorized engines), never `async def play`. Use
   `etude.EvalJob(play=..., checkpoints=state.checkpoints, vs=..., games=...)`
-  for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
-  to share an environment across evaluations or include the game's source files in its
-  identity. When expanding a short job, use `etude.environment(play)` and keep
+  for a short paired benchmark, or omit `vs=` (and `games=`) for a single-policy
+  `etude.Suite` that plays one 1-seat match per checkpoint and per player in
+  `enter=`. On a 1-seat match, omitting `seat` and `group` on returned rows
+  defaults `seat` to `0`. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
+  or `etude.Suite(name=..., environment=etude.environment(..., config=...))`
+  to share or version an environment (include the suite's version in both its
+  `Environment` and tournament `name`) or include source files in its identity.
+  When expanding a short job, use `etude.environment(play)` and keep
   the tournament name, seating name, players and base seed to reuse completed
-  matches. Set `etude.Seating(..., config=Rules())` if the short job took its
+  matches. Set `etude.Seating(..., config=Rules())` if a short benchmark took its
   defaults from `Match[Rules]`, or pass the config the short job supplied.
-  `vs=etude.CheckpointSlot()` creates a `self` seating. Ctrl-C during `etude eval`
+  `vs=etude.CheckpointSlot()` creates a `self` seating. Pair a suite with
+  `etude.report.Scorecard(by=..., item=..., details=...)` and `Curve` in
+  `report()`. Ctrl-C during `etude eval`
   exits 75 and keeps completed matches. Eval workers are persistent spawned
   processes, so `play`, `play_batch` and player wrapper records must be
   importable top-level definitions in a `.py` module. Cache loaded models in

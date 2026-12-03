@@ -115,12 +115,13 @@ Added, replaced and deleted records show up on the next build.
 
 The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
-Each curve can pin its own score. Curves without one use the report score.
-Curves draw training progress; `Matrix(rows=..., columns=...)` and `Ranking(by=...)`
-use your table columns. `Matches(tournament=..., seating=...)` selects a panel's
-matches; `tag=` selects tagged seatings. Omit seating to show scores for any
-player chosen in the report. A composed player remains a whole player, even if
-its leaves share models with another composition.
+Each curve or scorecard can pin its own score; panels without one use the report
+score. Curves draw training progress; `Scorecard(by=..., item=..., details=...)`
+breaks a single-policy suite down by category and item; `Matrix(rows=..., columns=...)`
+and `Ranking(by=...)` use your table columns. `Matches(tournament=..., seating=...)`
+selects a panel's matches; `tag=` selects tagged seatings. Omit seating to show
+scores for any player chosen in the report. A composed player remains a whole
+player, even if its leaves share models with another composition.
 
 ```python
 from etude.report import Curve, Matches
@@ -166,6 +167,71 @@ Use `perf` and `ml` to choose metric panels for your own learning system.
 measurements. See the [report declarations](../src/etude/report.py) for the
 supported panel fields and [record semantics](dev/tracking.md) when developing
 Etude itself.
+
+### Single-policy suites and scorecards
+
+Pair a [single-policy suite](evaluation.md#single-policy-suites) with `Curve`
+and `Scorecard` in `report()` alongside paired game evaluations:
+
+```python
+import etude
+from etude.report import Curve, Matches, Scorecard
+
+
+def report() -> etude.Report:
+    tactics = etude.Score(
+        table="tactics",
+        value="solved",
+        per="trials",
+        range=(0.0, 1.0),
+        unit="trials",
+    )
+    return etude.Report(
+        score=etude.Score(table="scores", value="won", reference=0.5),
+        evals=(
+            Curve(title="Win rate"),
+            Curve(
+                title="Tactics solve rate",
+                score=tactics,
+                matches=Matches(tournament="tactics-v3"),
+            ),
+            Scorecard(
+                title="Tactics competency",
+                by="category",
+                item="item",
+                details=("band", "reason"),
+                score=tactics,
+                matches=Matches(tournament="tactics-v3"),
+            ),
+        ),
+    )
+```
+
+- **Scorecard layout.** Renders a policy × category heat table for `by=` beside
+  an `Overall` column (which matches the suite `Curve`'s point for the same
+  checkpoint). Category headers show item counts, and cells display rate and
+  fraction with sequential heat colouring in light and dark themes. Use the
+  `Policies × Categories` / `Categories × Policies` toggle to transpose the
+  grid.
+- **Row grouping and order.** Entrant rows (`enter=` code or unplaced players)
+  group together ordered by overall score. Checkpoint rows group by training run
+  (respecting job visibility and `Report.labels`) ordered by the selected Evals
+  clock; external eval-only checkpoints appear on their own lines.
+- **Item drill-down.** Pass `item=` to make cells (including `Overall`) clickable
+  and keyboard-accessible, opening a drawer of the cell's items with `solved`,
+  `partial`, `missed` and `unscored` status pills, an `All / Missed` filter when
+  both exist, and any non-null columns listed in `details=` (`details=` requires
+  `item=`). Omit `item=` for a summary grid without a drawer.
+- **Unscored items, failures and environments.** Rows whose score value is
+  `None` count as unscored rather than misses; cells mark them with an unscored
+  indicator. A policy whose whole match failed appears as a failed row with its
+  error. Policies played in more than one environment never pool: the newest
+  environment wins and older ones appear in the panel's "also played in" note.
+  Missing tables or required columns appear as an absent-panel notice without
+  failing the build.
+- **Suite `Curve`.** Draws each training run's checkpoints across the clock as
+  usual, draws suite entrants as dashed horizontal reference lines, and omits
+  `"vs all opponents"`.
 
 ## Live view
 
@@ -239,9 +305,9 @@ listing, then **Not started**. **Never** means this view has yet to build it.
 After a successful build, the row shows its UTC build time, the declaration
 file’s Git revision (**Working tree** for a local version, **Default** for
 the built-in report), and **Runs drawn** (a training run count or **Eval only**).
-**Headline** shows the primary evaluation curve’s score at each job’s or
-external line’s latest evaluated checkpoint. Before there is a score it uses
-the first drawable ML series, including ungrouped metrics. Different latest
+**Headline** shows the primary evaluation curve’s (or scorecard’s) score at each
+job’s or external line’s latest evaluated checkpoint. Before there is a score it
+uses the first drawable ML series, including ungrouped metrics. Different latest
 values appear as a low–high range. These build details stay with the
 served report until a successful refresh. If a run file listing or launcher
 read fails, Reports shows the error above the last known rows. Restarting

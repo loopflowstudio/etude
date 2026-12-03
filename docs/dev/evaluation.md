@@ -132,7 +132,8 @@ with evaluating(
   also specify `games`. Seat swaps belong inside `play`. Group `all` holds
   every seat and the same player can occupy multiple seats.
 - **Rows are yours.** `play` returns any tables. Each row names a `seat`
-  (its position in `match.players`) or a `group` of its match; Etude adds `run` and `match`. Values are
+  (its position in `match.players`) or a `group` of its match; on a 1-seat
+  match, omitting both defaults `seat` to `0`. Etude adds `run` and `match`. Values are
   numbers, text, booleans or nulls. A game's own seat numbering, when it
   differs from the match's, goes in `game_seat`.
 - **Blobs.** Bytes a match keeps beside its rows, such as a game's replay
@@ -182,8 +183,9 @@ with evaluating(
   store, and keeps adding new blocks' on every later open. A rollup is its
   name and its definition: another definition under a held name raises
   `rollup_conflict`, so a changed rollup takes a new name.
-- **Strict.** A match that returns no rows, a row with neither or both of
-  `seat` and `group`, a seat or group the match lacks, a column named
+- **Strict.** A match that returns no rows, a row with both `seat` and `group`,
+  a multi-seat row with neither `seat` nor `group` (1-seat matches default
+  `seat = 0`), a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused
   or raising match is recorded as failed with its error, nothing else of it
   is stored. An ordinary `play` exception or `emit(match, error)` fails one
@@ -379,6 +381,17 @@ stopped run's outcome intact.
   the players given once per config; seat swaps belong inside `play`.
   `evaluating(round_robin)` then plays every pair of every entrant so far that no
   eval run delivered, such as a late entrant against the earlier ones.
+- **Suites.** `Suite(name=..., environment=..., config=..., seat=CheckpointSlot(),
+  base_seed=0, rollups=())` (`kind = "suite"`) plays one 1-seat match (`index=0`)
+  per held checkpoint (filling `seat`, which must contain a `CheckpointSlot` and
+  no relative seats) and one per player in `enter=`, deduplicated by player key.
+  Entrants union across eval runs through `TournamentRun.entrants`, as for a
+  round robin. `Match` keys and serialization are unchanged
+  (`(player.key, config, base_seed, 0)` within the suite's environment); a
+  suite's version lives in its `Environment` and tournament name, and a changed
+  environment under the same name raises `tournament_conflict`.
+  `evaluating(suite, checkpoint=..., enter=...)` and `scores` handle suites
+  alongside benchmarks and round robins.
 - **CheckpointSlot for an experiment.** A tournament only decides which matches to
   play. `evaluating(..., experiment=...)` makes its eval run the experiment's, so
   its results sit beside the experiment's training runs and their
@@ -434,7 +447,8 @@ the experiment, beside Etude's own:
 `config.KEY` column per scalar config key, dotted when nested), `matches`
 (`newest = 1` marks the record that counts: of a match's done records in its
 environment, the latest), `seats`,
-`groups`, `tournaments` (with any `conflict` among its eval runs), `schedule`
+`groups`, `tournaments` (with `format` `'benchmark'`, `'round_robin'` or
+`'suite'`, and any `conflict` among its eval runs), `schedule`
 (every match a tournament calls for, with its seating and checkpoint) and
 `training_checkpoints` (every checkpoint a training run under the source
 recorded, with its `at`, joined to players and the schedule by `checkpoint`, its key) and
