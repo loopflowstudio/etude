@@ -118,10 +118,14 @@ file's own training flags.
 An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
 Later passes see new checkpoints and submit their eval matches. Supply a
-positive, finite `max_hours` on every job for `check`, `launch`, `queue`,
-`smoke` and launched `run`. Jobs that can rent also need `max_usd`. Training
-seeds make independent runs. Eval seeds are indices in the match generator's
-panel.
+positive, finite `max_hours` on every job for owned pools and hourly-priced
+rentals, and `max_usd` on every job that can rent. Jobs targeting
+[Google Colab](dev/providers.md#google-colab) may omit `max_hours` when
+`max_usd` is set: each run gets the time its dollars buy up to the rental's
+storage-grant window, and a live Colab VM keeps taking queued hour-less runs
+until the queue drains. `check`, `launch`, `queue`, `smoke` and launched `run`
+refuse a job that omits both `max_hours` and `max_usd`. Training seeds make
+independent runs. Eval seeds are indices in the match generator's panel.
 
 Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
@@ -179,7 +183,7 @@ renamed declarations, `training_jobs()`, `eval_jobs(state)`, `train(config)`,
 and `report()`. In a file without `training_jobs()`, `check` validates a
 `train(config)` recipe's config type and verifies that a fully defaulted
 config survives a JSON round trip. Both the short `EvalJob(vs=..., games=...)`
-and explicit `tournament=` forms require `max_hours`, even when no
+and explicit `tournament=` forms require `max_hours` or `max_usd`, even when no
 checkpoints are available yet.
 Run `etude check FILE --help` to see the flags defined by `training_jobs()`.
 Pass those flags after `FILE`.
@@ -196,14 +200,19 @@ file for `etude report FILE`.
   quote a GPU rental.
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
-  renting refuses them).
+  renting refuses them). Jobs without `max_hours` (with `max_usd` set) are
+  noted as `no max_hours: rentals only` and omitted from the machine-hours
+  total; local runs and [Google Colab](dev/providers.md#google-colab) rentals
+  accept them, while owned pools and hourly-priced providers refuse them with
+  `needs max_hours`.
 - **JSON and exit codes.** `--format json` prints one JSON object on stdout
   with `file`, `experiment`, `ok`, `issues`, `training`, `evals`, `source`,
   `kind` and `eval_skipped`. `file` keeps the supplied path. Each issue has
   `severity`, `file`, `line`, `message` and `fix`. Issue paths inside the
   working directory are relative, as in text output. `kind` is `experiment`,
   `local_recipe` or `report_only`. `eval_skipped` indicates that evaluation
-  needs training declarations to pass. Dollar caps are decimal strings.
+  needs training declarations to pass. Dollar caps are decimal strings, and
+  omitted `max_hours` or `max_usd` values serialize as `null`.
   Exit status is `0` when there are no errors, `1` when the file has errors,
   and `2` when nothing was checked (unusable file, source or command-line option).
   `launch`, `queue`, `smoke`, `train` and `eval` also exit `2` for unusable
@@ -386,7 +395,7 @@ $ uv run etude availability pod-spot
 pod-spot  none available: Etude rents no spot machines from RunPod  0 of 1 in use  not rentable now  asked 2026-11-17 19:03:40 UTC
 ```
 
-Each job has its own `max_hours` and `max_usd` cap; use `etude limit set` to
+Each job sets its own `max_hours` (optional on Colab) and `max_usd` cap; use `etude limit set` to
 bound an experiment's total across launches ([Spending limits](#spending-limits)).
 Quotes rent nothing. A rental has an independent deadline guardian, but a
 provider outage can delay deletion and billing can exceed admission estimates.
