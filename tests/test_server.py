@@ -1644,11 +1644,14 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
         url = f"{origin}/runs/{grant.run_uid}"
         _wait_for(lambda: '-running"' in _get(url + "?observe=1"))
         assert "<code>outcome.json</code>" not in _get(url + "?tab=files")
-        outcome.write_text(RunOutcome(state="finished", counters=RunCounters()).model_dump_json())
+        finished = RunOutcome(state="finished", counters=RunCounters()).model_dump_json()
+        outcome.write_text(finished)
         os.utime(outcome, (claimed.timestamp(), claimed.timestamp()))
         courier.carry_out(final=True)
-        assert '<span class="pill">finished</span>' in _get(url)
+        assert transport.objects[prefix + "outcome.json"] == finished.encode()
         assert "<code>outcome.json</code>" in _get(url + "?tab=files")
+        _wait_projection(postgres, grant.run_uid)
+        assert '<span class="pill">finished</span>' in _get(url)
 
 
 def test_refused_optional_files_leave_the_result_complete(
