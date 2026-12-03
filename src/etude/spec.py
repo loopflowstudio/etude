@@ -246,10 +246,6 @@ class Job(Record):
     # How to run it tiny before spending (`etude smoke`). Not part of its identity:
     # changing it does not make a new job.
     smoke: SmokeForm | None = None
-    # Issuer-authored display metadata, excluded from scientific identity.
-    report_json: str | None = Field(
-        default=None, repr=False, exclude_if=lambda value: value is None
-    )
 
     def plain(self) -> Job:
         """The frozen executable form stored and sent by the scheduler."""

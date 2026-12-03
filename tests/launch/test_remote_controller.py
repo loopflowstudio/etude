@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from etude.cli import main
 from etude.errors import LauncherError
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.launch.client import (
     _open,
     cancel,
@@ -53,6 +54,7 @@ class RemoteLauncher:
     local: Path
     operations: list[str] = field(default_factory=list)
     observations: list[RunObservation] = field(default_factory=list)
+    environment: dict[str, str] = field(default_factory=dict)
 
 
 @pytest.fixture
@@ -65,6 +67,8 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
         with monkeypatch.context() as scope:
             scope.setenv("ETUDE_CONTROLLER_LOCAL", "1")
             scope.setenv("ETUDE_HOME", str(tmp_path / "backend"))
+            for name, value in remote.environment.items():
+                scope.setenv(name, value)
             scope.setattr("etude.launch.cli.default", lambda: remote.backend.scheduler)
             if data := options.get("input"):
                 assert isinstance(data, bytes)
@@ -90,6 +94,32 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
     monkeypatch.setenv("ETUDE_HOME", str(remote.local))
     (remote.local / "server").write_text("fixture")
     return remote
+
+
+def test_experiment_push_records_one_request_on_the_ssh_controller(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_launcher: RemoteLauncher,
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    remote_launcher.environment.update(
+        ETUDE_SERVER_URL="https://etude.example", ETUDE_SERVER_KEY=IssuerKey.generate().text()
+    )
+    recipe = tmp_path / "report_only.py"
+    recipe.write_text(
+        'from etude.report import Report\n\ndef report() -> Report:\n    return Report(baseline="edited")\n'
+    )
+    assert main(["push", "--experiment", str(recipe), "--name", "project"]) == 0
+    assert capsys.readouterr().out == "project  queued for server push\n"
+    assert remote_launcher.operations == ["queue_experiment"]
+    assert not launcher_file(remote_launcher.local).exists()
+    pending = remote_launcher.backend.store.pending_experiment(after="")
+    assert pending is not None and pending.experiment == "project"
+    declaration = ExperimentDeclaration.model_validate_json(pending.body)
+    assert declaration.report is not None and declaration.report.baseline == "edited"
+    assert remote_launcher.backend.scheduler.runs() == ()
 
 
 def test_remote_commands_use_one_exchange_without_local_database(

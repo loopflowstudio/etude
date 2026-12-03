@@ -23,8 +23,9 @@ from etude.push import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptExit,
+    AttemptGrant,
     AttemptObservation,
-    ServerGrant,
+    ExperimentGrant,
     split_run_key,
 )
 from etude.server.pages import (
@@ -280,7 +281,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            grant = ServerGrant.verify(token, self.server.store.issuer_key, self.server.origin)
+            kind = ExperimentGrant if evidence == "experiment" else AttemptGrant
+            grant = kind.verify(token, self.server.store.issuer_key, self.server.origin)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes
@@ -299,12 +301,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 data = self._read_body(size)
                 if len(data) != size:
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
-                if evidence == "exit":
+                if isinstance(grant, ExperimentGrant):
+                    self.server.store.accept_experiment(grant, data)
+                elif evidence == "exit":
                     if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)
                     self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
-                elif evidence == "experiment":
-                    self.server.store.accept_report(grant, data)
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)
@@ -321,6 +323,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             body = self._read_body(size)
             if len(body) != size or sha256(body).hexdigest() != digest:
                 raise EtudeError("server_file_digest_mismatch", 422)
+            assert isinstance(grant, AttemptGrant)
             self.server.store.accept_file(grant, key, digest, modified, body)
         except EtudeError as error:
             return self._reply(error.status, error.code)

@@ -34,6 +34,7 @@ from etude.launch.remote_controller import retained_scheduler
 from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
+from etude.push import ExperimentCapture
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
 
@@ -126,6 +127,7 @@ class AutomaticRental:
         experiment: str,
         *,
         queued: bool,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         remaining()
         require_spending_limit(experiment, client.limit(experiment))
@@ -153,6 +155,7 @@ class AutomaticRental:
             rental.account,
             rental.ondemand,
             queued=queued,
+            declaration=declaration,
         )
 
     def _matches(self, ondemand: OnDemand, account: Provider, gpu: str | None) -> bool:

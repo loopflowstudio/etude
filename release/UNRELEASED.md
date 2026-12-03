@@ -671,15 +671,16 @@ and print `server:` links.
   refresh uses the server's origin. Charts update in the background after
   a successful push. Remote Postgres requires `sslmode=verify-full`.
   HTTPS responses carry HSTS, and all responses include browser security headers.
-- **Pushed report declarations.** Local commands and queued jobs publish
-  `report()` panels and wanted tournaments to `POST /api/experiments`. The
-  signed declaration names its experiment and can arrive before run evidence.
-  Start a run from the edited checkout to update the report and redraw changed
-  training charts for the whole experiment. The newest capture wins across
-  issuers. Run pages and rows show the run owner, and **Report from** shows
-  who captured the report and when. The server builds from Postgres with the
-  server extra and encryption key. Your checkout and bucket credentials stay
-  with the processes running, submitting or replaying jobs.
+- **Publish an experiment declaration.** Run `etude push --experiment FILE`
+  after editing `report()`, including after every run has finished. The issuer
+  signs the declaration's exact bytes with a short-lived experiment grant.
+  Local commands send a capture before starting work. Launch and queue
+  submissions save it for the controller to retry independently of attempts.
+  The newest capture wins across issuers and redraws changed training charts.
+  **Report from** shows who captured the declaration and when. The server
+  builds from Postgres with the server extra and encryption key. Your checkout
+  and bucket credentials stay with the processes running, submitting or
+  replaying jobs.
 - **Recover runs after a server outage.** The controller posts each settled
   attempt's exit. Run `etude push --run RUN` on the controller to replay
   the exit and retained bucket evidence after an outage. For a disk-backed or

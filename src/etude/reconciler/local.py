@@ -33,11 +33,11 @@ from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
 from etude.launch import client
-from etude.publisher import LocalPublication, publish_local
+from etude.publisher import publish_local
 from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
-    capture_report,
     format_known_run,
+    publish_local_experiment,
     read_training_jobs,
     require_training_options,
     select_runs,
@@ -93,6 +93,18 @@ def train(
     complete = reattach is not None
     label = definition.name
     base = directory if directory is not None else default_root()
+    signer = ServerSigner.configured()
+    published: set[str] = set()
+
+    def publish(label: str, state: ExperimentState | None = None) -> None:
+        if signer is None or label in published:
+            return
+        published.add(label)
+        with redirect_stdout(sys.stderr) if json_output else nullcontext():
+            if definition.eval is not None and (state is None or state.experiment != label):
+                state = observe(base, label, retained=())
+            publish_local_experiment(signer, definition, state, experiment=label)
+
     if definition.training is not None:
         # A direct train in the default directory knows the local launcher's
         # allocations, including runs cancelled before their first save.
@@ -117,6 +129,8 @@ def train(
                 requests = select_runs(requests, job=job, seed=seed)
             if complete and until is not None and len(requests) != 1:
                 raise LauncherError("select one run with --job and --seed")
+            for name in dict.fromkeys(request.job.experiment or label for request in requests):
+                publish(name, state)
             with TemporaryDirectory(prefix="etude-inputs-") as folder:
                 prepared: list[_Training | _Finished] = []
                 refusals: list[str] = []
@@ -194,9 +208,7 @@ def train(
                         refusals.append(f"{request.id}: {error}")
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
-                status = _train_each(
-                    prepared, definition, state, json_output=json_output, reattach=reattach
-                )
+                status = _train_each(prepared, signer, json_output=json_output, reattach=reattach)
             if status == 75 or not complete:
                 return status
             failed |= status != 0
@@ -214,6 +226,7 @@ def train(
             fix="def train(config: Config) -> None:",
             at=SourceLocation(file, 1),
         )
+    publish(label)
     if reattach is not None:
         for prior in observe(base, label, retained=()).runs:
             if prior.address != label:
@@ -243,8 +256,7 @@ def train(
                 start_if_missing=complete and until is None,
             )
         ],
-        definition,
-        None,
+        signer,
         json_output=json_output,
         reattach=reattach,
     )
@@ -455,15 +467,13 @@ def _check_parents(
 
 def _train_each(
     attempts: list[_Training | _Finished],
-    definition: ExperimentFile,
-    state: ExperimentState | None,
+    signer: ServerSigner | None,
     *,
     json_output: bool,
     reattach: str | None,
 ) -> int:
     """End at a saved stop; an experiment run can continue after a recipe fails."""
     failed = False
-    publications: dict[str, LocalPublication | None] = {}
     for attempt in attempts:
         if isinstance(attempt, _Finished):
             finished = f"finished at {attempt.position}"
@@ -481,26 +491,9 @@ def _train_each(
                 _print_outcome(attempt.address, attempt.experiment, stopped=False)
             continue
         try:
-            label = attempt.experiment
-            if label not in publications:
-                signer = ServerSigner.configured()
-                publication = None
-                if signer is not None:
-                    with redirect_stdout(sys.stderr) if json_output else nullcontext():
-                        observed = state
-                        if definition.eval is not None and (
-                            state is None or state.experiment != label
-                        ):
-                            observed = observe(
-                                Path(attempt.values["ETUDE_TRACK_DIR"]), label, retained=()
-                            )
-                        publication = LocalPublication(
-                            signer, capture_report(definition, observed, experiment=label)
-                        )
-                publications[label] = publication
             status = _train(
                 attempt,
-                server=publications[label],
+                server=signer,
                 json_output=json_output,
                 complete=reattach is not None,
             )
@@ -527,7 +520,7 @@ def _train_each(
 
 
 def _train(
-    attempt: _Training, *, server: LocalPublication | None, json_output: bool, complete: bool
+    attempt: _Training, *, server: ServerSigner | None, json_output: bool, complete: bool
 ) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
     recipe, settings = attempt.recipe, attempt.settings
@@ -554,7 +547,7 @@ def _train(
         print(attempt.address, flush=True)
     print_server(
         uid,
-        origin=server.signer.origin if server else None,
+        origin=server.origin if server else None,
         file=sys.stderr if json_output else sys.stdout,
     )
     stopped = False

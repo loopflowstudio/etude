@@ -64,6 +64,7 @@ from etude.launch.records import (
     require_spending_limit,
 )
 from etude.launch.usage import Transfer
+from etude.push import ExperimentCapture
 from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.spec import Job, Record, Smoke, SourcePosition
 
@@ -1112,6 +1113,7 @@ class Database:
         *,
         launch: str,
         clock: Callable[[], datetime],
+        declaration: ExperimentCapture | None = None,
     ) -> None:
         with self._together():
             for supply in {self.session(a.session).supply for a in attempts}:
@@ -1165,7 +1167,43 @@ class Database:
                 )
 
             self._place(attempts)
+            if declaration is not None:
+                self.retain_experiment(declaration)
             self._save_launch(evidence.model_copy(update={"state": "admitted"}))
+
+    def retain_experiment(self, declaration: ExperimentCapture) -> None:
+        self._write(
+            """INSERT INTO experiment_declarations (experiment, declared_at, body)
+               VALUES (?, ?, ?)
+               ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
+               body=excluded.body, pushed_at=NULL
+               WHERE experiment_declarations.declared_at < excluded.declared_at""",
+            (
+                declaration.experiment,
+                declaration.declared_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                declaration.body,
+            ),
+        )
+
+    def pending_experiment(self, *, after: str) -> ExperimentCapture | None:
+        row = self._db.execute(
+            """SELECT experiment, declared_at, body FROM experiment_declarations
+               WHERE pushed_at IS NULL AND experiment > ? ORDER BY experiment LIMIT 1""",
+            (after,),
+        ).fetchone()
+        return ExperimentCapture.model_validate(dict(row)) if row else None
+
+    def mark_experiment_pushed(self, declaration: ExperimentCapture, at: datetime) -> None:
+        # The request ran outside the transaction. A concurrent capture may have replaced it.
+        self._write(
+            """UPDATE experiment_declarations SET pushed_at=?
+               WHERE experiment=? AND declared_at=? AND pushed_at IS NULL""",
+            (
+                at.isoformat(),
+                declaration.experiment,
+                declaration.declared_at.astimezone(UTC).isoformat(timespec="microseconds"),
+            ),
+        )
 
     def cancel(self, run: RunRecord, at: datetime) -> None:
         self._change("runs", run.id, run.launch.version, cancel_requested_at=at.isoformat())

@@ -540,8 +540,24 @@ def push(
         str | None, typer.Option(help="run address in this controller's database")
     ] = None,
     timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+    experiment: Annotated[
+        Path | None, typer.Option(help="capture the experiment declaration from this Python file")
+    ] = None,
+    name: Annotated[str | None, typer.Option(help="override the experiment file's stem")] = None,
+    source: SourceOption = None,
 ) -> None:
-    """Recover a run's retained evidence and its recorded controller exit, if available."""
+    """Send an experiment declaration or recover one run's retained evidence."""
+    if experiment is not None:
+        if root is not None or run is not None:
+            raise typer.BadParameter("--experiment cannot be combined with ROOT or --run")
+        # Entry points load only the command being run.
+        from etude.reconciler.declarations import push_experiment
+
+        push_experiment(experiment, name=name, source=source, timeout=timeout)
+        return
+    if name is not None or source is not None:
+        raise typer.BadParameter("--name and --source require --experiment")
+    # Entry points load only the command being run.
     from etude.push import configured_origin, print_server
     from etude.recovery import publish
 
@@ -732,13 +748,16 @@ def eval_experiment(
     require_eval(definition)
     storage = open_source(source)
     try:
+        first = True
         while True:
             advance(
                 definition,
                 source=storage,
                 retry_failed=retry_failed,
                 scoped=source is None,
+                declare_local=first,
             ).require_eval_delivery()
+            first = False
             if watch is None:
                 break
             time.sleep(watch)
@@ -886,7 +905,15 @@ _HERE = (
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if argv and argv[0] not in _HERE and not {"--help", "-h"} & set(argv):
+        experiment_push = argv[:1] == ["push"] and any(
+            arg.partition("=")[0] == "--experiment" for arg in argv[1:]
+        )
+        if (
+            argv
+            and argv[0] not in _HERE
+            and not experiment_push
+            and not {"--help", "-h"} & set(argv)
+        ):
             # Entry points import only the command being run (AGENTS.md).
             from etude.launch import remote_controller
 

@@ -45,11 +45,13 @@ covers the full local setup and the live pages.
   console tails and reports. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 
-An issuer signs `ServerGrant` with its 384-bit HMAC-SHA384 key in
+An issuer signs `AttemptGrant` and `ExperimentGrant` with its 384-bit HMAC-SHA384 key in
 `ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
-in the parent process. A grant names one origin, run UID and attempt, its
-issue time and expiration. The server uses its
-256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key with AES-256-GCM.
+in the parent process. Both grants name one origin, issue time and expiration.
+An attempt grant names a run UID and attempt. An experiment grant names the
+experiment and the SHA256 of the exact declaration bytes and lasts 60 seconds.
+The server uses its 256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key
+with AES-256-GCM.
 The wrapping authenticates the key ID and owner. Before listening, the server
 unwraps every active key and caches them in memory. If startup reports a key
 unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against the key saved for
@@ -75,9 +77,10 @@ Version 1 uses HMAC-SHA384.
 Once released, security-sensitive changes to claims require a new protocol version.
 The `repair` claim authorizes a numbered controller exit and prevents an
 unnumbered repair from starting a new attempt on an existing run.
-The optional `report_sha256` claim authorizes one exact report declaration.
-It covers the experiment name, capture time `declared_at`, report panels and
-wanted tournaments, including rollup definitions.
+Only an `ExperimentGrant` authorizes `POST /api/experiments`. Its digest covers
+the capture time `declared_at`, report panels and wanted tournaments,
+including rollup definitions. The server checks the body against the signed
+experiment name and digest. Workers receive attempt grants only.
 Portable `run.json` and `outcome.json` accept additive top-level fields.
 The server retains the submitted bytes and validates the fields it understands.
 
@@ -85,7 +88,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
-| `POST /api/experiments` | Issuer-authorized `ReportDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
+| `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 
 Each attempt has one publisher. Local commands and directory or SSH workers
@@ -97,14 +100,17 @@ Directory and SSH workers clear them before starting. The last push prioritizes
 the terminal observation and root outcome ahead of buffered files, and retries
 within five seconds of the remaining delivery allowance.
 
-The submitting CLI reads the experiment's Python declarations. The controller
-retains the resulting report JSON with the queued job and binds its digest
-to the private attempt grant. Local commands do the same in their parent
-process. The server accepts a declaration independently of run evidence and
-records the issuer key's owner alongside it. Experiment names are shared
-across issuers. The declaration replaces the experiment's previous one only
-when its capture time is later. The server rejects capture times more than
-300 seconds ahead of its clock, using the same allowance as grant issuance.
+The submitting CLI captures the experiment's Python declarations. Local commands
+post once from the parent before starting work. For queued and launched runs,
+the controller commits the exact declaration JSON in `experiment_declarations`
+with admission. The scheduler spends up to one second per pass sending
+pending declarations after machine work. It marks a capture sent after
+receiving an acknowledgment, conditional on that capture still being current.
+A failed or unconfirmed push stays pending. The server records the issuer
+key's owner. Experiment names are shared across issuers. A declaration replaces
+the previous one only when its capture time is later. The server rejects capture
+times more than 300 seconds ahead of its clock, using the same allowance as
+grant issuance.
 
 The scheduler posts the ledger exit once after settling an attempt. It gives
 the request up to one second and records failures in the run's diagnostics.
@@ -116,10 +122,12 @@ or the controller's own `track` folder for the local pool. Any `ROOT` supplied
 must match that root. For an SSH host's disk, pass the retained directory as `ROOT`. The
 command verifies the canonical `run.json` UID before replaying retained files
 through the regular ingest routes. The ledger supplies the exit when the
-attempt has settled and supplies its report declaration when present.
+attempt has settled.
 A worker receipt can supply a console tail and start time.
 When the run never wrote `run.json`, the command can still send the ledger
-exit and any report declaration captured at submission.
+exit. `etude push --experiment FILE` sends a fresh capture from the current
+checkout. An SSH controller holding the issuer key records that capture for
+its scheduler to send.
 The exit endpoint preserves the worker sequence and console cursors.
 Ownership and attempt fencing apply to run evidence. Only the explicit
 `etude push` command lists storage, from the client.
@@ -141,16 +149,15 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files, sealed training metrics and evaluation files |
 | `run_charts` | Projected training series |
-| `report_declarations` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
+| `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
 
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, and `schema.py` applies Alembic revisions from
 `migrations/`. For a database created before the first server release, create
 a fresh database, run `etude server upgrade` and create issuer keys for each
-owner. Replay retained evidence with `etude push`. Start a run from the
-checkout to capture a new declaration if a preview declaration has no
-`experiment` or `declared_at` field.
+owner. Replay retained run evidence with `etude push` and capture the current
+experiment declaration with `etude push --experiment FILE`.
 The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. A single background projector coalesces
 pending chart rebuilds by run UID and experiment. A new declaration triggers

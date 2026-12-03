@@ -14,6 +14,7 @@ from etude.launch.remote_controller import read_limit, retained_scheduler, selec
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import freeze
 from etude.launch.storage.s3 import require_grant_credentials
+from etude.push import ExperimentCapture
 from etude.spec import RunRequest
 
 
@@ -23,7 +24,12 @@ class LaunchTarget(Protocol):
     def preview(self, runs: list[RunRequest]) -> Quote: ...
 
     def submit(
-        self, runs: list[RunRequest], experiment: str, *, queued: bool
+        self,
+        runs: list[RunRequest],
+        experiment: str,
+        *,
+        queued: bool,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]: ...
 
 
@@ -73,7 +79,14 @@ class ConfiguredTarget:
             raise LauncherError("target has several storages; give --source")
         return next(iter(by_uri.values()), None)
 
-    def submit(self, runs: list[RunRequest], experiment: str, *, queued: bool) -> tuple[str, ...]:
+    def submit(
+        self,
+        runs: list[RunRequest],
+        experiment: str,
+        *,
+        queued: bool,
+        declaration: ExperimentCapture | None = None,
+    ) -> tuple[str, ...]:
         prepared = runs
         if not selected():
             if not queued:
@@ -83,7 +96,7 @@ class ConfiguredTarget:
                 remaining()
                 client.writable()
         submit = client.queue if queued else client.launch
-        return submit(prepared, self.pool, rent=self.rent)
+        return submit(prepared, self.pool, rent=self.rent, declaration=declaration)
 
     def _require_grant(self) -> None:
         if self.pool is not None and self.rent is None:

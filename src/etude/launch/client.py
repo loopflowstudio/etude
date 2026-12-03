@@ -70,6 +70,7 @@ from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.s3 import Bucket, _send, open_bucket
 from etude.launch.storage.transport import HTTPReply, Send, observe
 from etude.launch.usage import Usage
+from etude.push import ExperimentCapture
 from etude.spec import Job, RunRequest
 
 __all__ = (
@@ -267,8 +268,9 @@ def queue(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    return _client().queue(runs, pool, rent=rent)
+    return _client().queue(runs, pool, rent=rent, declaration=declaration)
 
 
 def launch(
@@ -276,8 +278,9 @@ def launch(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    return _client().launch(runs, pool, rent=rent)
+    return _client().launch(runs, pool, rent=rent, declaration=declaration)
 
 
 def quote(

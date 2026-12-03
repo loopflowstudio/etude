@@ -37,7 +37,6 @@ from etude.push import (
     member_folder,
     post_evidence,
     post_file,
-    post_report,
     run_file,
     split_run_key,
 )
@@ -78,7 +77,6 @@ class AttemptPublisher:
         self._root = root
         self._target = target
         self._record: RunRecord | None = None
-        self._report_sent = False
         self._sent: dict[str, _Version] = {}
         # A refused version can only be retried after a rewrite.
         self._refused: dict[str, _Version] = {}
@@ -206,11 +204,6 @@ class AttemptPublisher:
                 return False, observation_failure
         pending = False
         failure = None
-        if not self._report_sent and not self._stopping():
-            try:
-                self._send_report()
-            except (OSError, ValueError) as error:
-                failure = explain(error)
         skipped: set[str] = set()
         for key in self._keys(delivery=delivery):
             if self._stopping() or (not final and self._finish_by is not None):
@@ -235,17 +228,6 @@ class AttemptPublisher:
         if delivery is not None and not (pending or failure or self._stopping()):
             self._acknowledged = delivery
         return pending, failure or observation_failure
-
-    def _send_report(self) -> None:
-        try:
-            post_report(self._target())
-        except EvidenceRefused as error:
-            print(
-                f"Etude Server: skipped report declaration: {explain(error)}",
-                file=sys.stderr,
-                flush=True,
-            )
-        self._report_sent = True
 
     def _keys(self, *, delivery: Publication | None) -> Iterator[str]:
         yield "run.json"
@@ -389,15 +371,9 @@ def _names(directory: Path) -> list[str]:
         return []
 
 
-@dataclass(frozen=True)
-class LocalPublication:
-    signer: ServerSigner
-    report_json: str | None = None
-
-
 @contextmanager
 def publish_local(
-    server: LocalPublication,
+    server: ServerSigner,
     run: str,
     root: Path,
     *,
@@ -426,13 +402,12 @@ def publish_local(
         nonlocal issued, renew_at
         now = int(time.time())
         if issued is None or now >= renew_at:
-            issued = server.signer.issue(
+            issued = server.issue(
                 run=run,
                 run_uid=run_uid,
                 attempt=attempt,
                 expires=now + 3600,
                 context=context,
-                report_json=server.report_json,
             )
             renew_at = now + 1800
         return issued

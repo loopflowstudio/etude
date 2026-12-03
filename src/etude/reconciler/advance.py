@@ -37,12 +37,12 @@ from etude.launch.listing import show_quote
 from etude.launch.records import Standing
 from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
-from etude.publisher import LocalPublication
 from etude.push import ServerSigner, print_server
 from etude.reconciler.declarations import (
     asked,
-    capture_report,
+    capture_for_submission,
     format_known_run,
+    publish_local_experiment,
     read_training_jobs,
     require_checkout,
     select_runs,
@@ -139,6 +139,7 @@ def advance(
     until: Until | None = None,
     scoped: bool = False,
     retained: tuple[Standing, ...] | None = None,
+    declare_local: bool = True,
 ) -> Pass:
     """One pass. Existing addresses stay put; explicit retries preserve delivered matches.
 
@@ -323,15 +324,11 @@ def advance(
             )
             for match in pending:
                 claims.owners[match.key] = {name}
-    signer = ServerSigner.configured() if target is None and (groups or to_record) else None
-    server = (
-        LocalPublication(
-            signer,
-            capture_report(experiment, state, experiment=experiment.name, tournaments=tournaments),
+    server = ServerSigner.configured() if target is None and not quote else None
+    if server is not None and declare_local:
+        publish_local_experiment(
+            server, experiment, state, experiment=experiment.name, tournaments=tournaments
         )
-        if signer
-        else None
-    )
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
@@ -384,25 +381,14 @@ def advance(
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
             origin = server_url()
-            if (
-                origin
-                and (
-                    body := capture_report(
-                        experiment,
-                        state,
-                        experiment=experiment.name,
-                        tournaments=tournaments if evaluate else None,
-                    )
+            captured = (
+                capture_for_submission(
+                    experiment, state, tournaments=tournaments if evaluate else None
                 )
-                is not None
-            ):
-                planned = [
-                    request.model_copy(
-                        update={"job": request.job.model_copy(update={"report_json": body})}
-                    )
-                    for request in planned
-                ]
-            submitted = target.submit(planned, experiment.name, queued=queued)
+                if origin
+                else None
+            )
+            submitted = target.submit(planned, experiment.name, queued=queued, declaration=captured)
             placed: dict[str | None, Standing] = {
                 item.record.id: item for item in client.standing(experiment.name)
             }
@@ -455,7 +441,7 @@ def _play_here(
     state: ExperimentState,
     source: Storage,
     directory: Path | str | None,
-    server: LocalPublication | None,
+    server: ServerSigner | None,
 ) -> tuple[EvalResult, ...]:
     """Play with the same verified artifacts a launched run receives as inputs."""
     with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:

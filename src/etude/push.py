@@ -1,8 +1,7 @@
-"""Etude Server push protocol: attempt grants, evidence bodies and HTTP delivery.
+"""Etude Server push protocol: grants, evidence bodies and HTTP delivery.
 
-An issuer (a controller or a CLI run) signs one grant per attempt with its
-HMAC key from `ETUDE_SERVER_KEY`. The server verifies the grant and checks
-the issuer's owner before accepting evidence.
+An issuer signs grants for attempts and experiment declarations with its
+HMAC key from `ETUDE_SERVER_KEY`. Only attempt grants go to workers.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated, Literal, Self, TextIO
+from typing import Annotated, ClassVar, Literal, Self, TextIO
 from urllib.parse import quote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_validator
@@ -105,6 +104,7 @@ ServerOrigin = Annotated[str, AfterValidator(_origin)]
 
 # A grant names its attempt's deadline; longer windows are reissued, never trusted.
 MAX_GRANT_SECONDS = 30 * 24 * 3600
+_EXPERIMENT_GRANT_SECONDS = 60
 # Issuer and server clocks may disagree by this much about signed timestamps.
 CLOCK_SKEW_SECONDS = 300
 _KEY_PREFIX = "etudekey_"
@@ -154,32 +154,15 @@ class IssuerKey:
         return hmac.digest(self.secret, message, "sha384")
 
 
-class ServerGrant(Record):
-    """The claims an issuer signs for one attempt; `origin` is the server it is meant for."""
-
+class _Grant(Record):
     model_config = ConfigDict(extra="forbid", strict=True)
+    _max_seconds: ClassVar[int]
 
     v: Literal[1]
     kid: str
     origin: ServerOrigin
     iat: int
     exp: int
-    run: str
-    run_uid: RunUid
-    attempt: str
-    attempt_number: int | None = Field(
-        default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
-    )
-    # Authorize numbered controller exits and prevent unnumbered repairs from
-    # starting a new attempt on an existing run.
-    repair: bool = Field(default=False, exclude_if=lambda value: not value)
-    # Workers can deliver only the report declaration selected by the issuer.
-    report_sha256: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    @property
-    def experiment(self) -> str:
-        """Experiment inferred from the address before its run record arrives."""
-        return self.run.partition("/")[0].partition("@")[0]
 
     def sign(self, key: IssuerKey) -> str:
         if key.kid != self.kid:
@@ -190,7 +173,7 @@ class ServerGrant(Record):
     @classmethod
     def verify(
         cls, token: str, find_key: Callable[[str], IssuerKey | None], audience: str | None
-    ) -> ServerGrant:
+    ) -> Self:
         """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
 
         `find_key` returns an issuer key or None; its own failures propagate.
@@ -210,11 +193,47 @@ class ServerGrant(Record):
         if (
             grant.exp <= now
             or grant.iat > now + CLOCK_SKEW_SECONDS
-            or grant.exp - grant.iat > MAX_GRANT_SECONDS
+            or not 0 < grant.exp - grant.iat <= cls._max_seconds
             or (grant.origin != audience if audience else not loopback(grant.origin))
         ):
             raise EtudeError("server_grant_refused", 403)
         return grant
+
+
+class AttemptGrant(_Grant):
+    """Authority to send evidence for one run attempt."""
+
+    _max_seconds = MAX_GRANT_SECONDS
+    run: str
+    run_uid: RunUid
+    attempt: str
+    attempt_number: int | None = Field(
+        default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
+    )
+    # Authorize numbered controller exits and prevent unnumbered repairs from
+    # starting a new attempt on an existing run.
+    repair: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @property
+    def experiment(self) -> str:
+        """Experiment inferred from the address before its run record arrives."""
+        return self.run.partition("/")[0].partition("@")[0]
+
+
+class ExperimentGrant(_Grant):
+    """Short-lived authority to deliver one exact experiment declaration."""
+
+    _max_seconds = _EXPERIMENT_GRANT_SECONDS
+    experiment: str = Field(pattern=SAFE_NAME.pattern)
+    sha256: Digest
+
+
+class ExperimentCapture(Record):
+    """Serialized declaration with the fields the issuer uses to order and sign it."""
+
+    experiment: str = Field(pattern=SAFE_NAME.pattern)
+    declared_at: AwareDatetime
+    body: str = Field(repr=False, max_length=MAX_FILE_BYTES)
 
 
 def configured_origin() -> str | None:
@@ -264,10 +283,9 @@ class ServerSigner:
         expires: int,
         context: AttemptContext,
         repair: bool = False,
-        report_json: str | None = None,
     ) -> ServerGrantTarget:
         now = int(time.time())
-        grant = ServerGrant(
+        grant = AttemptGrant(
             v=1,
             kid=self.key.kid,
             origin=self.origin,
@@ -278,13 +296,11 @@ class ServerSigner:
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
             repair=repair,
-            report_sha256=sha256(report_json.encode()).hexdigest() if report_json else None,
         )
         return ServerGrantTarget(
             origin=self.origin,
             token=grant.sign(self.key),
             context=context,
-            report_json=report_json,
         )
 
 
@@ -345,9 +361,6 @@ class ServerGrantTarget(Record):
     origin: ServerOrigin
     token: str = Field(repr=False)
     context: AttemptContext
-    report_json: str | None = Field(
-        default=None, repr=False, exclude_if=lambda value: value is None
-    )
 
     def place(self, session: Path, attempt: str) -> None:
         folder = session / ".server"
@@ -403,16 +416,31 @@ def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float 
     )
 
 
-def post_report(target: ServerGrantTarget, *, seconds: float | None = 5) -> None:
-    """Send the experiment declaration bound to this grant, if present."""
-    if target.report_json is not None:
-        post_evidence(
-            target,
-            "/api/experiments",
-            target.report_json.encode(),
-            {"Content-Type": "application/json"},
-            seconds=seconds,
-        )
+def post_experiment(
+    signer: ServerSigner, capture: ExperimentCapture, *, seconds: float | None
+) -> None:
+    """Sign and send the declaration while the issuer holds the key."""
+    data = capture.body.encode()
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("experiment declaration exceeds the server's file limit")
+    now = int(time.time())
+    grant = ExperimentGrant(
+        v=1,
+        kid=signer.key.kid,
+        origin=signer.origin,
+        iat=now,
+        exp=now + _EXPERIMENT_GRANT_SECONDS,
+        experiment=capture.experiment,
+        sha256=sha256(data).hexdigest(),
+    )
+    _post(
+        grant.origin,
+        grant.sign(signer.key),
+        "/api/experiments",
+        data,
+        {"Content-Type": "application/json"},
+        seconds=seconds,
+    )
 
 
 def post_evidence(
@@ -423,19 +451,31 @@ def post_evidence(
     *,
     seconds: float | None = 5,
 ) -> None:
+    _post(target.origin, target.token, route, body, headers, seconds=seconds)
+
+
+def _post(
+    origin: str,
+    token: str,
+    route: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    seconds: float | None,
+) -> None:
     # Even a peer that slowly drips bytes cannot hold up final delivery.
     with limit_time(seconds):
-        call(lambda: _exchange(target, route, body, headers))
+        call(lambda: _exchange(origin, token, route, body, headers))
 
 
-def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[str, str]) -> None:
-    url = urlsplit(target.origin)
+def _exchange(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+    url = urlsplit(origin)
     assert url.hostname is not None
     connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
     # A single exchange never follows a redirect carrying the grant.
     client = connection(url.hostname, url.port, timeout=remaining())
     try:
-        client.request("POST", route, body, {**headers, "Authorization": "Bearer " + target.token})
+        client.request("POST", route, body, {**headers, "Authorization": "Bearer " + token})
         with client.getresponse() as response:
             if response.status == 200:
                 return
@@ -451,7 +491,7 @@ def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[
                 )
             if response.status == 401:
                 raise OSError(
-                    "Etude Server rejected this attempt's grant (HTTP 401). "
+                    f"Etude Server rejected the grant for {route} (HTTP 401). "
                     "Check that ETUDE_SERVER_KEY names an active issuer key."
                 )
             if response.status == 503 and code == "server_keys_unavailable":

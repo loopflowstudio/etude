@@ -56,7 +56,6 @@ from etude.launch.records import (
     STOCK_IMAGE,
     TRY_EXEMPT,
     Availability,
-    Cause,
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
@@ -126,10 +125,12 @@ from etude.launch.storage.s3 import longest_grant
 from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
 from etude.push import (
+    ExperimentCapture,
     ServerGrantTarget,
     ServerSigner,
     SupersededAttempt,
     post_exit,
+    post_experiment,
 )
 from etude.records import Cause, Outcome, RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest, expand_runs, job_id
@@ -147,7 +148,7 @@ _JOB_LOG_SECONDS = 30.0
 # A log read without a supply's `log_seconds`: one stalled bucket must not hold
 # the pass that ends every other machine at its deadline.
 _LOG_SECONDS = 30.0
-_EXIT_SECONDS = 1.0
+_SERVER_PUSH_SECONDS = 1.0
 _PACE_MIN = 1.0
 _PACE_MAX = 10.0
 _BILL_INTERVAL = timedelta(hours=1)
@@ -417,11 +418,21 @@ class Scheduler:
         ondemand: OnDemand,
         *,
         queued: bool,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         """Configure a rental target and enforce its ceiling while claiming a launch."""
         with self._store.configuring_rental(storage, account, ondemand):
             launch = self.prepare_launch(runs, rent=ondemand.name, require_ceiling=True)
-        return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
+        return self.submit_launch(
+            launch.id, launch.addressed(runs), queued=queued, declaration=declaration
+        )
+
+    def queue_experiment(self, declaration: ExperimentCapture) -> str:
+        """Record an experiment declaration for delivery by the controller loop."""
+        if ServerSigner.configured() is None:
+            raise LauncherError("configure ETUDE_SERVER_URL and ETUDE_SERVER_KEY on the controller")
+        self._store.retain_experiment(declaration)
+        return declaration.experiment
 
     def rental_counts(self) -> Counter[str]:
         """Unsettled rentals by supply, for choosing among automatic targets."""
@@ -755,9 +766,10 @@ class Scheduler:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         """Record runs for the next free slots, without requiring capacity now."""
-        return self._submit(expand_runs(runs), pool, rent, queued=True)
+        return self._submit(expand_runs(runs), pool, rent, queued=True, declaration=declaration)
 
     def launch(
         self,
@@ -765,9 +777,10 @@ class Scheduler:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         """Place the runs that fit now and queue the rest; refuse if none fit."""
-        return self._submit(expand_runs(runs), pool, rent, queued=False)
+        return self._submit(expand_runs(runs), pool, rent, queued=False, declaration=declaration)
 
     def quote(
         self,
@@ -830,10 +843,18 @@ class Scheduler:
             )
 
     def _submit(
-        self, runs: Sequence[RunRequest], pool: str | None, rent: str | None, *, queued: bool
+        self,
+        runs: Sequence[RunRequest],
+        pool: str | None,
+        rent: str | None,
+        *,
+        queued: bool,
+        declaration: ExperimentCapture | None,
     ) -> tuple[str, ...]:
         launch = self.prepare_launch(runs, pool, rent=rent)
-        return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
+        return self.submit_launch(
+            launch.id, launch.addressed(runs), queued=queued, declaration=declaration
+        )
 
     def _address_requests(
         self, runs: Sequence[RunRequest], target: Target
@@ -902,6 +923,7 @@ class Scheduler:
         *,
         queued: bool,
         retain_source: Callable[[], None] | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         launch = self._store.finish_preparation(identity, self._clock)
         ids = tuple(request.run for request in launch.requests)
@@ -944,9 +966,11 @@ class Scheduler:
                 ),
             )
             if queued:
-                self._store.launch(records, launch=launch.id, clock=self._clock)
+                self._store.launch(
+                    records, launch=launch.id, clock=self._clock, declaration=declaration
+                )
             else:
-                self._admit(records, launch.id)
+                self._admit(records, launch.id, declaration)
         except BaseException as error:
             if self._store.launch_evidence(launch.id).state == "admitted":
                 self._diagnose(
@@ -1036,7 +1060,9 @@ class Scheduler:
                 self._store.renew_launch(launch, self._clock, state="admitting")
             service.stage(repo, commit)
 
-    def _admit(self, records: Sequence[RunRecord], launch: str) -> None:
+    def _admit(
+        self, records: Sequence[RunRecord], launch: str, declaration: ExperimentCapture | None
+    ) -> None:
         target = Target(pool=records[0].launch.pool, rent=records[0].launch.rent)
         names = [name for name in (target.pool, target.rent) if name is not None]
         if target.rent is not None:
@@ -1157,7 +1183,9 @@ class Scheduler:
                 ):
                     raise LauncherError("capacity expired during launch; etude queue would wait")
                 # Runs and claims become visible together, under the same locks.
-                self._store.launch(records, attempts, launch=launch, clock=self._clock)
+                self._store.launch(
+                    records, attempts, launch=launch, clock=self._clock, declaration=declaration
+                )
             except BaseException:
                 for session in made:
                     try:
@@ -1791,6 +1819,29 @@ class Scheduler:
                         self._trouble.pop(supply.name, None)
                         continue
         self._store.expire_launches(self._clock)
+        self._push_experiments()
+
+    def _push_experiments(self) -> None:
+        try:
+            signer = ServerSigner.configured()
+        except LauncherError as error:
+            self._diagnose("Etude Server", "could not push experiment declarations", error)
+            return
+        if signer is None:
+            return
+        # Declarations share one small allowance after machine work has settled.
+        after = ""
+        with limit_time(_SERVER_PUSH_SECONDS):
+            while declaration := self._store.pending_experiment(after=after):
+                after = declaration.experiment
+                try:
+                    post_experiment(signer, declaration, seconds=None)
+                except (OSError, ValueError) as error:
+                    self._diagnose("Etude Server", f"could not push experiment {after}", error)
+                    if isinstance(error, TimeoutError):
+                        break
+                else:
+                    self._store.mark_experiment_pushed(declaration, self._clock())
 
     def _tick_supply(self, supply: Supply, now: datetime) -> None:
         for session in self._store.unsettled_sessions():
@@ -2634,7 +2685,6 @@ class Scheduler:
             attempt_number=attempt.number,
             expires=int(expires.timestamp()),
             context=describe_attempt(session, run),
-            report_json=run.launch.spec.report_json,
         )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> None:
@@ -3104,7 +3154,7 @@ class Scheduler:
                 context=context,
                 repair=True,
             )
-            post_exit(target, build_exit(attempt, finished, context), seconds=_EXIT_SECONDS)
+            post_exit(target, build_exit(attempt, finished, context), seconds=_SERVER_PUSH_SECONDS)
         except SupersededAttempt:
             return
         except (LauncherError, OSError, ValueError) as error:

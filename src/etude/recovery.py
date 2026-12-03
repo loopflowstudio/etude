@@ -35,7 +35,6 @@ from etude.push import (
     SupersededAttempt,
     post_exit,
     post_file,
-    post_report,
     split_run_key,
 )
 from etude.records import RunOutcome, RunRecord, RunWriter
@@ -51,7 +50,6 @@ class _Allocation:
     context: AttemptContext
     root: str | None
     region: str | None
-    report_json: str | None
 
 
 def publish(
@@ -92,7 +90,6 @@ def _load_allocation(run: str) -> _Allocation:
             context=describe_attempt(session, declaration),
             root=root,
             region=region,
-            report_json=declaration.launch.spec.report_json,
         )
 
 
@@ -174,7 +171,6 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
         expires=int(time.time()) + 3600,
         context=context,
         repair=True,
-        report_json=allocation.report_json if allocation else None,
     )
     versions = source.versions("") if body is not None else {}
     if body is not None:
@@ -183,7 +179,6 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
         post_file(target, "run.json", body, version.modified, seconds=None)
     if exited is not None:
         post_exit(target, exited, seconds=None)
-    post_report(target, seconds=None)
     if record is not None:
         _publish_files(target, source, record, versions, attempt.id if attempt else None)
     return uid

@@ -330,13 +330,25 @@ a clock or smoothing preserves the choice in the URL across refreshes.
 the experiment report. The first visit and visits after new evidence arrives
 build from a Postgres snapshot, including baselines named by
 `Report(include=...)`. Evaluation tables are fetched from Postgres as needed
-for DuckDB. Local commands and queued or launched jobs publish the report
-and wanted tournaments from the submitting checkout. The server uses the
-latest declaration by capture time, so retrying an older upload preserves the
-current report. To update a finished experiment after editing `report()`,
-start a run from the edited checkout. The declaration can arrive before the run
-declares tracking. The next report visit uses the new declaration, and the
-server redraws changed training charts across the experiment in the
+for DuckDB. Publish an edited report for a finished experiment with `etude push`.
+
+```bash
+etude push --experiment prototype.py
+```
+
+Use `--name` if the experiment was run under a different name, and `--source`
+if `eval_jobs(state)` needs runs from an explicit directory or bucket. The
+command captures the current checkout. With an issuer key here it waits for the
+server to accept the declaration. With an SSH controller holding the key, it
+records the declaration there for the controller loop to send.
+
+Local `etude run`, `etude train` and `etude eval` try once from the parent before
+starting work and continue if delivery fails. `etude launch` and `etude queue`
+save the declaration with the submission. The controller loop retries pending
+declarations independently of attempts. A continuation uses its experiment's
+current declaration. The newest signed capture wins across issuers, including
+after a retry. The next report visit uses the new declaration, and the server
+redraws changed training charts across the experiment in the
 background. Experiment names are shared across issuers. Run rows and run pages
 show each run's owner. **Report from** on `/reports` shows the newest
 declaration's capture time and owner. **Refresh report** rebuilds from accepted
@@ -399,7 +411,8 @@ The controller's ledger supplies the exit after the attempt settles. Retained
 worker receipts can add a console tail and start time. A newer hosted attempt
 fences the repair. You can repeat the command as more files arrive.
 If the job exited before writing `run.json`, `etude push` can still send the
-controller's retained exit and the report declaration captured at submission.
+controller's retained exit. Use `etude push --experiment FILE` to restore the
+report declaration from your current checkout.
 
 Standalone publication uses the attempt identity saved by the local CLI, or
 imports a previously unpublished run with a UID. Its tracking files describe

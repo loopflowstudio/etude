@@ -77,8 +77,8 @@ from etude.eval.records import (
 from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
 from etude.identity import run_address
-from etude.publisher import LocalPublication, publish_local
-from etude.push import print_server
+from etude.publisher import publish_local
+from etude.push import ServerSigner, print_server
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations, run_key
 from etude.stopping import Stopped
@@ -209,7 +209,7 @@ def _open_evaluation(
     resume: bool = False,
     assigned: bool = True,
     progress: _Report | None = None,
-    server: LocalPublication | None = None,
+    server: ServerSigner | None = None,
 ) -> Iterator[EvalRun]:
     """Open the run once. A tournament also records the definition it will resume."""
     if isinstance(definition, TournamentRun):
@@ -238,7 +238,7 @@ def _open_evaluation(
         address = run_address(declared.record.id, experiment)
         uid = declared.record.uid
         assert uid is not None
-        print_server(uid, origin=server.signer.origin)
+        print_server(uid, origin=server.origin)
         publishing = publish_local(
             server,
             address,
@@ -295,7 +295,7 @@ def _open_play(
     storages: Sequence[Storage] = (),
     assigned: bool = False,
     progress: _Report | None = None,
-    server: LocalPublication | None = None,
+    server: ServerSigner | None = None,
 ) -> Iterator[Playing]:
     """Open an explicitly addressed game queue, with or without a tournament."""
     with _open_evaluation(
@@ -575,7 +575,7 @@ class StoredRuns:
         *,
         directory: Path | str | None,
         source: Storage,
-        server: LocalPublication | None = None,
+        server: ServerSigner | None = None,
     ) -> bool:
         """Write the tournament record without playing matches. Return whether it was written."""
         # Author config models become JSON values in stored holds. Name and compare

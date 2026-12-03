@@ -2,7 +2,7 @@
 
 from alembic import op
 
-revision = "initial_experiment_reports"
+revision = "initial_server_experiments"
 down_revision = None
 
 
@@ -99,7 +99,7 @@ def upgrade() -> None:
         )
     """)
     op.execute("""
-        CREATE TABLE report_declarations (
+        CREATE TABLE experiments (
             experiment text PRIMARY KEY,
             declared_at timestamptz NOT NULL,
             owner text NOT NULL,

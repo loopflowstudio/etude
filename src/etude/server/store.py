@@ -32,10 +32,10 @@ from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError, explain
 from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import resume_conflicts, run_address
 from etude.page import (
     DEFAULT_REPORT,
-    ReportDeclaration,
     _build_page,
     _ReportRuns,
     run_chart_data,
@@ -43,10 +43,11 @@ from etude.page import (
 from etude.push import (
     CLOCK_SKEW_SECONDS,
     AttemptExit,
+    AttemptGrant,
     AttemptObservation,
     AttemptStatus,
+    ExperimentGrant,
     IssuerKey,
-    ServerGrant,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -261,7 +262,7 @@ def _report_evidence(
     return _ReportEvidence(_report_listing(db, experiment, files), experiments, revisions)
 
 
-def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str | None, bool]:
+def _lock_run(db: Connection, grant: AttemptGrant, owner: str) -> tuple[int, str | None, bool]:
     """Lock an existing run and resolve the grant's number, kind and registration."""
     uid, signed = grant.run_uid, grant.attempt_number
     row: tuple[int, str | None, str, str] | None = db.execute(
@@ -295,7 +296,7 @@ def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str 
 
 
 def _register_attempt(
-    db: Connection, grant: ServerGrant, owner: str
+    db: Connection, grant: AttemptGrant, owner: str
 ) -> tuple[int, str | None, bool]:
     """Register the attempt in the transaction accepting its first push."""
     uid = grant.run_uid
@@ -393,7 +394,7 @@ class _RunFile:
 
     @classmethod
     def read(
-        cls, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
+        cls, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> _RunFile:
         member, name = split_run_key(key)
         block = parse(name)
@@ -576,29 +577,29 @@ class ServerStore:
             for kid, owner, wrapped in rows
         }
 
-    def _authorize(self, db: Connection, grant: ServerGrant) -> str:
+    def _authorize(self, db: Connection, kid: str) -> str:
         # A key row's only update is revocation. Check it in the accepting transaction.
-        issuer = self._keys.get(grant.kid)
+        issuer = self._keys.get(kid)
         if issuer is not None:
             row: tuple[int] | None = db.execute(
                 """SELECT 1 FROM issuer_keys
                    WHERE key_id=%s AND revoked_at IS NULL""",
-                (grant.kid,),
+                (kid,),
             ).fetchone()
             if row is not None:
                 return issuer.owner
         raise EtudeError("server_key_revoked", 401)
 
     @contextmanager
-    def _attempt(self, grant: ServerGrant) -> Iterator[tuple[Connection, int, str | None]]:
+    def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
         with self.pool.connection() as db:
-            owner = self._authorize(db, grant)
+            owner = self._authorize(db, grant.kid)
             number, kind, pending = _register_attempt(db, grant, owner)
             yield db, number, kind
         if pending:
             self._queue_projection(grant.run_uid)
 
-    def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
+    def accept_observation(self, grant: AttemptGrant, observation: AttemptObservation) -> None:
         position = observation.console.position if observation.console else -1
         finished = observation.phase == "done"
         body = Jsonb(observation.model_dump(mode="json"))
@@ -653,7 +654,7 @@ class ServerStore:
                 ),
             )
 
-    def accept_exit(self, grant: ServerGrant, exited: AttemptExit) -> None:
+    def accept_exit(self, grant: AttemptGrant, exited: AttemptExit) -> None:
         """Retain controller facts under the existing fence and leave producer cursors alone."""
         uid = grant.run_uid
         # A controller can record a ledger exit before a job starts tracking.
@@ -685,7 +686,7 @@ class ServerStore:
                 )
 
     def accept_file(
-        self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
+        self, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
         file = _RunFile.read(grant, key, digest, modified, body)
         block = file.block
@@ -798,23 +799,25 @@ class ServerStore:
                     f"Etude Server: project {name}: {explain(error)}", file=sys.stderr, flush=True
                 )
 
-    def accept_report(self, grant: ServerGrant, body: bytes) -> None:
+    def accept_experiment(self, grant: ExperimentGrant, body: bytes) -> None:
         digest = sha256(body).hexdigest()
-        if grant.report_sha256 != digest:
-            raise EtudeError("server_report_grant_mismatch", 403)
-        declaration = ReportDeclaration.model_validate_json(body)
+        if grant.sha256 != digest:
+            raise EtudeError("server_experiment_grant_mismatch", 403)
+        declaration = ExperimentDeclaration.model_validate_json(body)
+        if grant.experiment != declaration.experiment:
+            raise EtudeError("server_experiment_grant_mismatch", 403)
         if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
-            raise EtudeError("server_report_declaration_in_future", 422)
+            raise EtudeError("server_experiment_declaration_in_future", 422)
         record = declaration.model_dump(mode="json")
         with self.pool.connection() as db:
-            owner = self._authorize(db, grant)
+            owner = self._authorize(db, grant.kid)
             changed = db.execute(
-                """INSERT INTO report_declarations(experiment,declared_at,owner,sha256,report,origin,tournaments)
+                """INSERT INTO experiments(experiment,declared_at,owner,sha256,report,origin,tournaments)
                    VALUES (%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
                    owner=excluded.owner,sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
                    tournaments=excluded.tournaments
-                   WHERE report_declarations.declared_at<excluded.declared_at""",
+                   WHERE experiments.declared_at<excluded.declared_at""",
                 (
                     declaration.experiment,
                     declaration.declared_at,
@@ -832,7 +835,7 @@ class ServerStore:
     @staticmethod
     def _panels(db: Connection, experiment: str) -> Report:
         row = db.execute(
-            "SELECT report FROM report_declarations WHERE experiment=%s",
+            "SELECT report FROM experiments WHERE experiment=%s",
             (experiment,),
         ).fetchone()
         return Report.model_validate(row[0]) if row and row[0] is not None else DEFAULT_REPORT
@@ -991,7 +994,7 @@ class ServerStore:
                           SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
                           FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
                        ) AND declaration_sha256 IS NOT DISTINCT FROM (
-                          SELECT sha256 FROM report_declarations WHERE experiment=reports.experiment
+                          SELECT sha256 FROM experiments WHERE experiment=reports.experiment
                        )
                        FROM reports WHERE experiment=%s""",
                     (experiment,),
@@ -1014,12 +1017,12 @@ class ServerStore:
         with self.snapshot() as view:
             with view.db.cursor(row_factory=dict_row) as cursor:
                 row = cursor.execute(
-                    """SELECT sha256,experiment,declared_at,report,origin,tournaments FROM report_declarations
+                    """SELECT sha256,experiment,declared_at,report,origin,tournaments FROM experiments
                        WHERE experiment=%s""",
                     (experiment,),
                 ).fetchone()
             digest = row.pop("sha256") if row else None
-            loaded = ReportDeclaration.model_validate(row) if row else None
+            loaded = ExperimentDeclaration.model_validate(row) if row else None
             report_definition = (loaded.report if loaded else None) or DEFAULT_REPORT
             full = {experiment, *(inc.experiment for inc in report_definition.include)}
             lines = find_line_experiments(loaded.tournaments) if loaded else set()
@@ -1100,7 +1103,7 @@ class Snapshot:
             for name, built, declared_at, owner, headline, label in self.db.execute(
                 """SELECT visible.experiment,built_at,declared_at,owner,headline,runs_label
                    FROM (SELECT DISTINCT experiment FROM runs) AS visible
-                   LEFT JOIN report_declarations USING (experiment)
+                   LEFT JOIN experiments USING (experiment)
                    LEFT JOIN reports USING (experiment)
                    ORDER BY visible.experiment"""
             )

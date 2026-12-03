@@ -54,7 +54,7 @@ from etude.launch.ssh import (
 )
 from etude.launch.storage.files import write
 from etude.launch.usage import Usage
-from etude.push import ServerOrigin, configured_origin
+from etude.push import ExperimentCapture, ServerOrigin, configured_origin
 from etude.records import RunRecord
 from etude.spec import Job, Record, RunRequest, expand_runs
 
@@ -113,6 +113,7 @@ class SubmissionRequest(Record):
     operation: Literal["launch", "prepare_launch", "quote", "missing_sources"]
     submission: LaunchInput
     refresh: bool = True  # a quote may use only retained machine state
+    declaration: ExperimentCapture | None = None
 
 
 class FailLaunchRequest(Record):
@@ -134,6 +135,11 @@ class RunOperation(Record):
 
 class ServerURLRequest(Record):
     operation: Literal["server_url"] = "server_url"
+
+
+class ExperimentRequest(Record):
+    operation: Literal["queue_experiment"] = "queue_experiment"
+    declaration: ExperimentCapture
 
 
 class StandingRequest(Record):
@@ -238,6 +244,7 @@ type Request = Annotated[
     | RunOperation
     | StandingRequest
     | ServerURLRequest
+    | ExperimentRequest
     | RunObservationRequest
     | StorageRequest
     | LimitsRequest
@@ -436,7 +443,9 @@ class PythonClient:
                     sources[key] = Source.read(*key)
         return prepared.model_copy(update={"sources": tuple(sources.values())})
 
-    def _submit(self, submission: LaunchInput) -> tuple[str, ...]:
+    def _submit(
+        self, submission: LaunchInput, declaration: ExperimentCapture | None
+    ) -> tuple[str, ...]:
         launch = Launch.model_validate_json(
             self._request(SubmissionRequest(operation="prepare_launch", submission=submission))
         )
@@ -454,7 +463,11 @@ class PythonClient:
             raise LaunchError(launch.id, ids, message) from error
         try:
             return TypeAdapter(tuple[str, ...]).validate_json(
-                self._request(SubmissionRequest(operation="launch", submission=prepared))
+                self._request(
+                    SubmissionRequest(
+                        operation="launch", submission=prepared, declaration=declaration
+                    )
+                )
             )
         except Exception as error:
             # Once submitted, a lost reply can mean the runs were admitted.
@@ -466,9 +479,11 @@ class PythonClient:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         return self._submit(
-            LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent, queued=True)
+            LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent, queued=True),
+            declaration,
         )
 
     def launch(
@@ -477,8 +492,16 @@ class PythonClient:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
-        return self._submit(LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent))
+        return self._submit(
+            LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent), declaration
+        )
+
+    def queue_experiment(self, declaration: ExperimentCapture) -> str:
+        return TypeAdapter(str).validate_json(
+            self._request(ExperimentRequest(declaration=declaration))
+        )
 
     def quote(
         self,
@@ -604,7 +627,10 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 runs,
                 queued=submission.queued,
                 retain_source=submission.retain_sources,
+                declaration=request.declaration,
             )
+        case ExperimentRequest():
+            response = scheduler.queue_experiment(request.declaration)
         case SubmissionRequest(operation="quote", submission=submission, refresh=refresh):
             response = scheduler.quote(
                 submission.runs,

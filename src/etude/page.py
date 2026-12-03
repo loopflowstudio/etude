@@ -86,10 +86,11 @@ from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import AwareDatetime, Field, JsonValue, ValidationError
+from pydantic import JsonValue, ValidationError
 
 from etude.errors import EtudeError, explain
 from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
@@ -982,7 +983,7 @@ def _save_cached_page(path: Path, key: str, page: Page) -> None:
 
 def _build_page(
     experiment: str,
-    loaded: _ReportFile | ReportDeclaration | None,
+    loaded: _ReportFile | ExperimentDeclaration | None,
     runs: _ReportRuns,
     *,
     retained: tuple[Standing, ...] | None = None,
@@ -1020,7 +1021,7 @@ def _build_page(
     offsets = _start_offsets(source, trained) if report.displace_starts else {}
     state = None
     wanted: Sequence[Tournament] = (
-        loaded.tournaments if isinstance(loaded, ReportDeclaration) else ()
+        loaded.tournaments if isinstance(loaded, ExperimentDeclaration) else ()
     )
     has_included_evals = any(inc.tournaments for inc in report.include)
     if (
@@ -1137,16 +1138,6 @@ def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
 
 def _flames(report: Report) -> tuple[str, ...]:
     return tuple(panel.prefix for panel in (*report.perf, *report.ml) if isinstance(panel, Flame))
-
-
-class ReportDeclaration(Record):
-    """The issuer's report and wanted tournaments at the time of capture."""
-
-    experiment: str = Field(pattern=SAFE_NAME.pattern)
-    declared_at: AwareDatetime
-    report: Report | None = None
-    origin: str | None = Field(default=None, max_length=512)
-    tournaments: tuple[Tournament, ...] = ()
 
 
 class _ReportFile:

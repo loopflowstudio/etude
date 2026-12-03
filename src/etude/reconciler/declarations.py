@@ -8,6 +8,8 @@ RunRequests preserve their ids; Jobs expand to full experiment/job@seed addresse
 from __future__ import annotations
 
 import inspect
+import os
+import shlex
 import sys
 import typing
 from collections.abc import Callable, Sequence
@@ -19,14 +21,16 @@ from typing import cast
 import typer
 from typer.main import get_command
 
+from etude.deadline import limit_time
 from etude.errors import EtudeError, LauncherError, explain
 from etude.eval.records import TournamentRun
 from etude.experiment import observe
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import EvalJob, ExperimentState, TrainingJob, TrainingRunSummary, evaluation_group
-from etude.page import ReportDeclaration
-from etude.push import MAX_FILE_BYTES
+from etude.launch.remote_controller import PythonClient, selected
+from etude.push import ExperimentCapture, ServerSigner, post_experiment
 from etude.reconciler.diagnostics import declaration
 from etude.reconciler.experiment import (
     EvalFunction,
@@ -34,6 +38,7 @@ from etude.reconciler.experiment import (
     declared_report,
     read_experiment,
 )
+from etude.reconciler.source import open_source
 from etude.spec import Job, RunRequest, declared_address, expand_runs
 from etude.storage import default_root
 
@@ -314,40 +319,101 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
     return jobs
 
 
-def capture_report(
+def capture_experiment(
     definition: ExperimentFile,
     state: ExperimentState | None,
     *,
     experiment: str,
     tournaments: Sequence[TournamentRun] | None = None,
-) -> str | None:
-    """Capture the declaration on the author side. A broken report cannot stop a job."""
-    try:
-        declared_at = datetime.now(UTC)
-        report = declared_report(definition)
-        if tournaments is None:
-            tournaments = (
-                [
-                    job.recorded(state.experiment)
-                    for job in asked(definition.eval, state, local=True)
-                ]
-                if definition.eval is not None and state is not None
-                else ()
-            )
-        body = ReportDeclaration(
-            experiment=experiment,
-            declared_at=declared_at,
-            report=report,
-            origin=f"{definition.file.name}:report"
-            if definition.file and report is not None
-            else None,
-            tournaments=tuple(each.as_tournament() for each in tournaments),
-        ).model_dump_json()
-        if len(body.encode()) > MAX_FILE_BYTES:
-            raise ValueError("report declaration exceeds the server's file limit")
-        return body
-    except (Exception, SystemExit) as error:
-        print(
-            "Etude Server: could not declare report: " + explain(error), file=sys.stderr, flush=True
+) -> ExperimentCapture:
+    """Capture the panels and wanted tournaments in the submitting checkout."""
+    declared_at = datetime.now(UTC)
+    report = declared_report(definition)
+    if tournaments is None:
+        tournaments = (
+            [job.recorded(state.experiment) for job in asked(definition.eval, state, local=True)]
+            if definition.eval is not None and state is not None
+            else ()
         )
+    return ExperimentDeclaration(
+        experiment=experiment,
+        declared_at=declared_at,
+        report=report,
+        origin=f"{definition.file.name}:report" if definition.file and report is not None else None,
+        tournaments=tuple(each.as_tournament() for each in tournaments),
+    ).capture()
+
+
+def capture_for_submission(
+    definition: ExperimentFile,
+    state: ExperimentState,
+    *,
+    tournaments: Sequence[TournamentRun] | None,
+) -> ExperimentCapture | None:
+    """An invalid display declaration cannot stop a job submission."""
+    try:
+        return capture_experiment(
+            definition, state, experiment=definition.name, tournaments=tournaments
+        )
+    except (Exception, SystemExit) as error:
+        _declaration_failed(definition, error)
         return None
+
+
+def publish_local_experiment(
+    signer: ServerSigner,
+    definition: ExperimentFile,
+    state: ExperimentState | None,
+    *,
+    experiment: str,
+    tournaments: Sequence[TournamentRun] | None = None,
+) -> None:
+    """Give the parent one bounded chance to publish before running local work."""
+    try:
+        body = capture_experiment(definition, state, experiment=experiment, tournaments=tournaments)
+        post_experiment(signer, body, seconds=1.0)
+    except (Exception, SystemExit) as error:
+        _declaration_failed(definition, error, experiment=experiment)
+
+
+def push_experiment(
+    path: Path, *, name: str | None, source: str | None, timeout: float | None
+) -> None:
+    """Capture from this checkout, then push here or record the SSH controller's ask."""
+    controller = selected()
+    signer = (
+        ServerSigner.configured()
+        if controller is None or "ETUDE_SERVER_KEY" in os.environ
+        else None
+    )
+    if signer is None and controller is None:
+        raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to push an experiment")
+    with limit_time(timeout):
+        definition = read_experiment(path.resolve(), experiment=name)
+        state = (
+            observe(open_source(source), definition.name, retained=()) if definition.eval else None
+        )
+        body = capture_experiment(definition, state, experiment=definition.name)
+        if signer is not None:
+            post_experiment(signer, body, seconds=None)
+            print(f"{body.experiment}  pushed")
+        else:
+            assert controller is not None
+            accepted = PythonClient(controller).queue_experiment(body)
+            print(f"{accepted}  queued for server push")
+
+
+def _declaration_failed(
+    definition: ExperimentFile, error: BaseException, *, experiment: str | None = None
+) -> None:
+    args = ["etude", "push", "--experiment", str(definition.file or "FILE")]
+    label = experiment or definition.name
+    if definition.file is not None and label != definition.file.stem:
+        args += ["--name", label]
+    retry = shlex.join(args)
+    print(
+        f"Etude Server: could not publish experiment declaration: {explain(error).splitlines()[0]}. "
+        f"Retry with {retry}",
+        file=sys.stderr,
+        flush=True,
+    )

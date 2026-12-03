@@ -54,9 +54,10 @@ from etude.eval.query import _CHECKPOINT_PRODUCERS, _open_statsdb, statsdb
 from etude.eval.records import Environment, Match, Rollup, Version, checkpoint_player
 from etude.eval.result import Result, Row
 from etude.eval.tournament import StoredRuns, _open_evaluation
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_executor
-from etude.launch.records import OnDemand
+from etude.launch.records import OnDemand, Pool
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import AttemptRecord, Bootstrap, Delivery, Finished, Inbox, Packet, Work
@@ -67,7 +68,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.page import DEFAULT_REPORT, Page, ReportDeclaration, RunCharts, run_chart_data
+from etude.page import DEFAULT_REPORT, Page, RunCharts, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
     MAX_FILE_BYTES,
@@ -75,18 +76,20 @@ from etude.push import (
     MAX_OBSERVATION_BYTES,
     AttemptContext,
     AttemptExit,
+    AttemptGrant,
     AttemptObservation,
     ConsoleObservation,
+    ExperimentGrant,
     IssuerKey,
-    ServerGrant,
     ServerGrantTarget,
     ServerSigner,
     decode_base64url,
     encode_base64url,
+    post_experiment,
     post_file,
     run_file,
 )
-from etude.reconciler.declarations import capture_report
+from etude.reconciler.declarations import capture_experiment
 from etude.reconciler.experiment import read_experiment
 from etude.records import (
     ArtifactRef,
@@ -139,10 +142,9 @@ def _claims(
     attempt: str = "first",
     attempt_number: int | None = 1,
     repair: bool = False,
-    report: bytes | None = None,
-) -> ServerGrant:
+) -> AttemptGrant:
     now = int(time.time())
-    return ServerGrant(
+    return AttemptGrant(
         v=1,
         kid=key.kid,
         origin=origin,
@@ -153,8 +155,20 @@ def _claims(
         attempt=attempt,
         attempt_number=attempt_number,
         repair=repair,
-        report_sha256=sha256(report).hexdigest() if report is not None else None,
     )
+
+
+def _experiment_token(origin: str, experiment: str, body: bytes, *, key: IssuerKey = KEY) -> str:
+    now = int(time.time())
+    return ExperimentGrant(
+        v=1,
+        kid=key.kid,
+        origin=origin,
+        iat=now,
+        exp=now + 60,
+        experiment=experiment,
+        sha256=sha256(body).hexdigest(),
+    ).sign(key)
 
 
 @pytest.fixture
@@ -412,7 +426,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
     post = ServerStore.accept_observation
     replacement = threading.Event()
 
-    def observe(view: ServerStore, grant: ServerGrant, observation: AttemptObservation) -> None:
+    def observe(view: ServerStore, grant: AttemptGrant, observation: AttemptObservation) -> None:
         post(view, grant, observation)
         if grant.attempt == work.attempt:
             replacement.set()
@@ -537,11 +551,11 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
     early = root / first
     early.parent.mkdir(parents=True)
     members.pop(first).rename(early)
-    report = ReportDeclaration(
+    declared = ExperimentDeclaration(
         experiment="grouped",
         declared_at=datetime.now(UTC),
         report=Report(score=Score(table="plays", value="hits")),
-    ).model_dump_json()
+    )
     prefix = f"runs/{address}/"
     transport = BucketTransport()
     form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
@@ -554,12 +568,12 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
     )
     with _live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
-        grant = _claims(origin, run=address, attempt="a", report=report.encode())
+        post_experiment(ServerSigner(origin, KEY), declared.capture(), seconds=5)
+        grant = _claims(origin, run=address, attempt="a")
         token = grant.sign(KEY)
         ServerGrantTarget(
             origin=origin,
             token=token,
-            report_json=report,
             context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
@@ -699,7 +713,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
     tail_received = threading.Event()
     accept_file = ServerStore.accept_file
 
-    def receive(view: ServerStore, grant: ServerGrant, observation: AttemptObservation) -> None:
+    def receive(view: ServerStore, grant: AttemptGrant, observation: AttemptObservation) -> None:
         if observation.console and "Reaped during training" in observation.console.body:
             observing.set()
             assert release_observation.wait(5)
@@ -707,7 +721,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
 
     def receive_file(
         view: ServerStore,
-        grant: ServerGrant,
+        grant: AttemptGrant,
         key: str,
         digest: str,
         modified: datetime,
@@ -1008,17 +1022,18 @@ def test_hosted_report_includes_pushed_baseline(
             address = f"{experiment}/{name}"
             root = source / address
             declaration = (
-                ReportDeclaration(
+                ExperimentDeclaration(
                     experiment=experiment, declared_at=datetime.now(UTC), report=report
                 )
                 .model_dump_json()
                 .encode()
             )
-            grant = _claims(
-                origin, run=address, run_uid=_run_uid(root), attempt=name, report=declaration
-            )
+            grant = _claims(origin, run=address, run_uid=_run_uid(root), attempt=name)
             token = grant.sign(KEY)
-            assert _post(origin, token, None, declaration, route="/api/experiments") == 200
+            experiment_token = _experiment_token(origin, experiment, declaration)
+            assert (
+                _post(origin, experiment_token, None, declaration, route="/api/experiments") == 200
+            )
             if experiment == "baseline" and seed == 1:
                 _wait_for(lambda: "Revised loss" in _get(origin))
             assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
@@ -1117,9 +1132,7 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
             assert "SELECT body FROM run_files WHERE run_uid=" in sql
 
 
-def test_declaration_from_an_eval_run_redraws_the_experiments_training_runs(
-    postgres: str, tmp_path: Path
-) -> None:
+def test_experiment_declaration_redraws_training_runs(postgres: str, tmp_path: Path) -> None:
     source = tmp_path / "tracking"
     captured = datetime.now(UTC)
     with _live_server(postgres) as origin:
@@ -1153,7 +1166,7 @@ def test_declaration_from_an_eval_run_redraws_the_experiments_training_runs(
 
         def push_report(title: str, at: datetime) -> None:
             body = (
-                ReportDeclaration(
+                ExperimentDeclaration(
                     experiment="lab",
                     declared_at=at,
                     report=Report(ml=(Series(title=title, keys=("loss",)),)),
@@ -1161,7 +1174,7 @@ def test_declaration_from_an_eval_run_redraws_the_experiments_training_runs(
                 .model_dump_json()
                 .encode()
             )
-            token = _claims(origin, run="lab/eval@0", run_uid="evaluation", report=body).sign(KEY)
+            token = _experiment_token(origin, "lab", body)
             assert _post(origin, token, None, body, route="/api/experiments") == 200
 
         record = RunRecord(id="lab/eval@0", experiment="lab", kind="evaluation")
@@ -1199,7 +1212,7 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     declaration = (
-        ReportDeclaration(
+        ExperimentDeclaration(
             experiment="lab",
             declared_at=datetime.now(UTC),
             report=Report(
@@ -1220,15 +1233,16 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
     heuristic = pair(tmp_path)[1].model_copy(update={"name": "heuristic"})
     with _live_server(postgres) as origin:
 
-        def token(address: str, uid: str, report: bytes | None = None) -> str:
+        def token(address: str, uid: str) -> str:
             return _claims(
                 origin,
                 run=address,
                 run_uid=uid,
                 attempt="a",
-                report=report,
             ).sign(KEY)
 
+        declared = _experiment_token(origin, "lab", declaration)
+        assert _post(origin, declared, None, declaration, route="/api/experiments") == 200
         for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
             address = f"{experiment}/{job}@0"
             with open_run(
@@ -1249,11 +1263,8 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                             )
                         )
             folder = root / address
-            report = declaration if experiment == "lab" else None
-            grant = token(address, _run_uid(folder), report)
+            grant = token(address, _run_uid(folder))
             assert _post(origin, grant, "run.json", (folder / "run.json").read_bytes()) == 200
-            if report:
-                assert _post(origin, grant, None, report, route="/api/experiments") == 200
             for path in sorted(folder.rglob("*")):
                 key = path.relative_to(folder).as_posix()
                 if path.is_file() and key != "run.json" and run_file(key):
@@ -1558,33 +1569,36 @@ def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> Non
         url = origin + "/experiments/lab/report"
         route = "/api/experiments"
         captured = datetime.now(UTC).replace(microsecond=0)
-        declaration = ReportDeclaration(
+        declaration = ExperimentDeclaration(
             experiment="lab", declared_at=captured, report=Report(baseline="accepted")
         )
         body = declaration.model_dump_json().encode()
-        grant = _claims(origin, run="elsewhere/worker@0", attempt="a", report=body, key=key)
-        token = grant.sign(key)
+        token = _experiment_token(origin, "lab", body, key=key)
         assert _post(origin, token, None, body.replace(b'"lab"', b'"other"'), route=route) == 403
-        assert _post(origin, _claims(origin).sign(KEY), None, body, route=route) == 403
+        assert _post(origin, _claims(origin).sign(KEY), None, body, route=route) == 401
+        wrong_name = _experiment_token(origin, "other", body, key=key)
+        assert _post(origin, wrong_name, None, body, route=route) == 403
+        modified = declaration.model_copy(update={"report": Report(baseline="different panels")})
+        assert _post(origin, token, None, modified.model_dump_json().encode(), route=route) == 403
         malformed = b'{"report": "python_code"}'
-        invalid = _claims(origin, attempt="a", report=malformed).sign(KEY)
+        invalid = _experiment_token(origin, "lab", malformed)
         assert _post(origin, invalid, None, malformed, route=route) == 422
-        assert _post(origin, token, "report.json", body) == 422
+        assert _post(origin, token, "run.json", body) == 401
         with ThreadPoolExecutor(8) as workers:
             pushes = [
                 workers.submit(
                     _post,
                     origin,
-                    grant.model_copy(update={"run_uid": f"worker-{i}"}).sign(key),
+                    token,
                     None,
                     body,
                     route=route,
                 )
-                for i in range(8)
+                for _ in range(8)
             ]
             assert [push.result() for push in pushes] == [200] * 8
         with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT experiment,owner FROM report_declarations").fetchall() == [
+            assert db.execute("SELECT experiment,owner FROM experiments").fetchall() == [
                 ("lab", "report <owner>")
             ]
             assert db.execute("SELECT count(*) FROM runs").fetchone() == (0,)
@@ -1613,13 +1627,13 @@ def test_hosted_report_keeps_the_newest_capture(postgres: str) -> None:
 
         def push(issuer: IssuerKey, title: str, declared_at: datetime) -> int:
             body = (
-                ReportDeclaration(
+                ExperimentDeclaration(
                     experiment="lab", declared_at=declared_at, report=Report(baseline=title)
                 )
                 .model_dump_json()
                 .encode()
             )
-            token = _claims(origin, key=issuer, report=body).sign(issuer)
+            token = _experiment_token(origin, "lab", body, key=issuer)
             return _post(origin, token, None, body, route="/api/experiments")
 
         assert push(KEY, "current", captured) == 200
@@ -1823,7 +1837,7 @@ def test_server_commands_refuse_a_preview_schema_revision(
     postgres: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Alembic can resolve a partial revision as current.
-    for revision in ("initial_server_ordered_reports", "initial_experiment"):
+    for revision in ("initial_server_ordered_reports", "initial_experiment_reports"):
         with psycopg.connect(postgres) as db:
             db.execute("UPDATE alembic_version SET version_num=%s", (revision,))
         for command in (
@@ -2862,7 +2876,7 @@ while not Path({str(finish)!r}).exists():
             token = target.token
             assert stat.S_IMODE(handoff.stat().st_mode) == 0o600
             assert token not in (session / "packet.json").read_text()
-            grant = ServerGrant.verify(token, {KEY.kid: KEY}.get, origin)
+            grant = AttemptGrant.verify(token, {KEY.kid: KEY}.get, origin)
             route = f"/runs/{grant.run_uid}?tab=charts"
             assert (grant.run, grant.attempt, grant.attempt_number) == (
                 address,
@@ -3085,7 +3099,7 @@ def test_bucket_delivery_finishes_with_view_offline(
         private = session / ".server" / f"{attempt.id}.json"
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
         grant = ServerGrantTarget.model_validate_json(private.read_bytes())
-        assert ServerGrant.verify(grant.token, {KEY.kid: KEY}.get, origin).run == run
+        assert AttemptGrant.verify(grant.token, {KEY.kid: KEY}.get, origin).run == run
         packet = Packet.model_validate_json((session / "packet.json").read_bytes())
         assert bool(packet.work) == queued
         assert all(
@@ -3187,9 +3201,6 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             command=shlex.join([sys.executable, "train.py"]),
             repo=str(tracked_repository(tmp_path)),
             until=Until.parse("steps=3"),
-            report_json=ReportDeclaration(
-                experiment="capacity", declared_at=datetime.now(UTC)
-            ).model_dump_json(),
             max_hours=0.05,
             max_usd=Decimal(1),
         )
@@ -3210,7 +3221,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
     old_target = ServerGrantTarget.model_validate_json(
         (worker_root / ".server" / f"{attempt.id}.json").read_bytes()
     )
-    old = ServerGrant.verify(old_target.token, {KEY.kid: KEY}.get, origin)
+    old = AttemptGrant.verify(old_target.token, {KEY.kid: KEY}.get, origin)
     shutil.rmtree(worker_root)
     assert not worker_root.exists()
     prefix = f"etude/t/{run}/"
@@ -3358,18 +3369,15 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             "SELECT number,controller_exit IS NOT NULL FROM attempts ORDER BY number"
         ).fetchall() == [(1, True), (2, False)]
 
-        # A job without tracking can still send its ledger exit and captured report.
+        # A job without tracking can still send its ledger exit.
         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
-        db.execute("DELETE FROM report_declarations WHERE experiment='capacity'")
         db.commit()
         source.delete("run.json")
         listings, requests = counted.list_pages, counted.requests
         assert main(command) == 0
         assert (counted.list_pages, counted.requests) == (listings, requests + 1)
         assert db.execute("SELECT key FROM run_files").fetchall() == []
-        assert db.execute("SELECT experiment,owner FROM report_declarations").fetchall() == [
-            ("capacity", "fixture")
-        ]
+        assert db.execute("SELECT experiment FROM experiments").fetchall() == []
         assert db.execute(
             "SELECT number,producer_seq,controller_exit->>'outcome' FROM attempts"
         ).fetchall() == [(1, 0, "lost")]
@@ -3517,8 +3525,7 @@ def report() -> Report:
                   ml=(Series(title="Progress",keys=("first",)),))
 """
     file.write_text(declaration)
-    declaration_json = capture_report(read_experiment(file), None, experiment="grouped")
-    assert declaration_json is not None
+    captured = capture_experiment(read_experiment(file), None, experiment="grouped")
     file.unlink()
     recipe = tmp_path / "evaluate.py"
     recipe.write_text("""from etude.jobs import hold_group
@@ -3533,7 +3540,6 @@ if __name__ == "__main__":
     job = Job(
         command=shlex.join([command_python, str(recipe)]),
         experiment="grouped",
-        report_json=declaration_json,
         max_hours=0.05,
         max_usd=Decimal(1),
     )
@@ -3541,14 +3547,26 @@ if __name__ == "__main__":
     report = "/experiments/grouped/report"
     with _server(probe) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        (address,) = scheduler.launch(request)
+        (address,) = scheduler.launch(request, declaration=captured)
         (status,) = scheduler.wait(address, every=0.05, timeout=45)
         assert status.outcome == "succeeded"
         (attempt,) = scheduler.attempts(address)
         private = host / "sessions" / attempt.session / ".server" / (attempt.id + ".json")
         target = ServerGrantTarget.model_validate_json(private.read_bytes())
         token = target.token
-        grant = ServerGrant.verify(token, {KEY.kid: KEY}.get, origin)
+        grant = AttemptGrant.verify(token, {KEY.kid: KEY}.get, origin)
+        assert set(json.loads(private.read_bytes())) == {"origin", "token", "context"}
+        assert set(json.loads(decode_base64url(token.split(".")[0]))) == {
+            "v",
+            "kid",
+            "origin",
+            "iat",
+            "exp",
+            "run",
+            "run_uid",
+            "attempt",
+            "attempt_number",
+        }
         assert address in _get(origin + "/experiments/grouped")
         for suffix in ("", "?tab=charts"):
             evaluation = _get(origin + "/runs/" + grant.run_uid + suffix)
@@ -3678,11 +3696,11 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
             }[command]
             with db.cursor(row_factory=dict_row) as cursor:
                 saved = cursor.execute(
-                    "SELECT experiment,declared_at,report,origin,tournaments FROM report_declarations WHERE experiment=%s",
+                    "SELECT experiment,declared_at,report,origin,tournaments FROM experiments WHERE experiment=%s",
                     (experiment,),
                 ).fetchone()
             assert saved
-            declaration = ReportDeclaration.model_validate(saved)
+            declaration = ExperimentDeclaration.model_validate(saved)
             assert [each.definition.name for each in declaration.tournaments] == ["comparison"]
             for address, kind, state, number, body, uid in runs:
                 assert (state, number) == ("finished", 1)
@@ -3778,14 +3796,124 @@ def report() -> Report:
                 scheduler.logs(refresh=True, run=address)
             )
             assert _training(_get(url)).report.ml == (Series(title=title, keys=("loss",)),)
+        mark = (tmp_path / "sql.log").stat().st_size
+        recipe.write_text(declaration % (command, "Edited after completion"))
+        assert main(["push", "--experiment", str(recipe)]) == 0
+        assert _training(_get(url)).report.ml == (
+            Series(title="Edited after completion", keys=("loss",)),
+        )
         with psycopg.connect(postgres) as db:
-            db.execute("DELETE FROM reports WHERE experiment='queued'")
-            db.execute("DELETE FROM report_declarations WHERE experiment='queued'")
-            db.execute("DELETE FROM runs WHERE experiment='queued'")
+            assert db.execute("SELECT count(*) FROM runs WHERE experiment='queued'").fetchone() == (
+                2,
+            )
+            assert db.execute("SELECT count(*) FROM attempts").fetchone() == (2,)
         assert main(["push", "--run", "queued/base@1"]) == 0
-        assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
-        assert main(["push", "--run", "queued/base@0"]) == 0
-        assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
+        assert _training(_get(url)).report.ml == (
+            Series(title="Edited after completion", keys=("loss",)),
+        )
+        assert (tmp_path / "sql.log").read_bytes()[mark:].count(b"INSERT INTO experiments(") == 1
+
+
+def test_controller_retries_queued_experiment_independently_of_attempts(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = tmp_path / "controller"
+    host.mkdir()
+    scheduler = local(host)
+    db = launcher_file(host)
+    monkeypatch.setattr("etude.launch.client._client", lambda: scheduler)
+    monkeypatch.setenv("ETUDE_HOME", str(host))
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    recipe = tmp_path / "pending.py"
+    recipe.write_text("""from etude import TrainingJob
+from etude.report import Report
+from tests.launch.tasks import Command, train_command
+
+def training_jobs() -> TrainingJob:
+    return TrainingJob(name="base", train=train_command, config=Command(command="true"),
+                       max_hours=1, repo=None)
+
+def report() -> Report:
+    return Report(baseline="pending panel")
+""")
+    scheduler.add_pool(Pool(name="waiting"))
+
+    def pushed_at() -> str | None:
+        with closing(sqlite3.connect(db)) as store:
+            row = store.execute(
+                "SELECT pushed_at FROM experiment_declarations WHERE experiment='pending'"
+            ).fetchone()
+        assert row is not None
+        value = row[0]
+        assert value is None or isinstance(value, str)
+        return value
+
+    source = tmp_path / "runs"
+    source.mkdir()
+    with socket.socket() as offline:
+        offline.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("ETUDE_SERVER_URL", f"http://127.0.0.1:{offline.getsockname()[1]}")
+        assert main(["queue", str(recipe), "--source", str(source), "--pool", "waiting"]) == 0
+        assert pushed_at() is None
+        with closing(sqlite3.connect(db)) as ledger:
+            failed_pushes = """SELECT count(*) FROM diagnostics
+                               WHERE json_extract(body,'$.message') LIKE 'could not push experiment pending%'"""
+            assert ledger.execute(failed_pushes).fetchone() == (0,)
+            scheduler.tick()
+            assert pushed_at() is None
+            assert ledger.execute(failed_pushes).fetchone() == (1,)
+    recipe.unlink()
+    assert scheduler.attempts("pending/base@0") == ()
+    mark = (tmp_path / "sql.log").stat().st_size
+    with _live_server(postgres) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        scheduler.tick()
+        assert pushed_at() is not None
+        scheduler.tick()
+        with psycopg.connect(postgres) as server:
+            assert server.execute("SELECT report->>'baseline' FROM experiments").fetchall() == [
+                ("pending panel",)
+            ]
+            assert server.execute("SELECT count(*) FROM attempts").fetchone() == (0,)
+    assert (tmp_path / "sql.log").read_bytes()[mark:].count(b"INSERT INTO experiments(") == 1
+
+
+def test_local_training_continues_when_declaration_push_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "runs"
+    recipe = tmp_path / "offline_train.py"
+    recipe.write_text("""from pydantic import BaseModel
+from etude import track
+from etude.report import Report
+
+class Config(BaseModel):
+    pass
+
+def train(config: Config) -> None:
+    with track(config=config, clocks=["steps"]) as run:
+        run.log({"loss": 1.0}, steps=1)
+
+def report() -> Report:
+    return Report(baseline="offline")
+""")
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    with socket.socket() as offline:
+        offline.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("ETUDE_SERVER_URL", f"http://127.0.0.1:{offline.getsockname()[1]}")
+        assert main(["train", str(recipe), "--source", str(source), "--json"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["outcome"] == "finished"
+    (warning,) = [
+        line
+        for line in output.err.splitlines()
+        if "could not publish experiment declaration" in line
+    ]
+    assert f"etude push --experiment {recipe}" in warning
+    assert (source / "offline_train" / "outcome.json").is_file()
 
 
 def test_independent_local_and_launched_runs_share_an_address(
@@ -4335,11 +4463,11 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         max_usd=Decimal(1),
     )
     post = _ServerHandler.do_POST
-    delayed: list[ServerGrant] = []
+    delayed: list[AttemptGrant] = []
 
     def receive(handler: _ServerHandler) -> None:
         token = handler.headers["Authorization"].removeprefix("Bearer ")
-        grant = ServerGrant.verify(token, {KEY.kid: KEY}.get, None)
+        grant = AttemptGrant.verify(token, {KEY.kid: KEY}.get, None)
         if grant.attempt_number == 1 and not replaying:
             if not delayed:
                 delayed.append(grant)
@@ -4519,7 +4647,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     environment = Environment(name="lab", files="0" * 64).model_dump_json().encode()
     began = datetime.now(UTC)
 
-    def grant(origin: str, number: int) -> ServerGrant:
+    def grant(origin: str, number: int) -> AttemptGrant:
         return _claims(
             origin,
             run=address,
