@@ -30,7 +30,8 @@ experiment: $0.31 of $2.00 committed, rented machines deleted
 attached while it does. Validate offline with `etude check` and `etude smoke`
 first; `etude launch --smoke` runs the declared tiny `smoke=` config, eval and
 report locally before launching. No smoke rents compute, though your own game
-code can still call paid APIs.
+code can still call paid APIs. The tiny training run uses the job's
+`max_hours` if set and has a one-hour allowance if omitted.
 
 For an `r2://` delivery source, supply `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`
 and `R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` for granting rented machines
@@ -197,7 +198,8 @@ file for `etude report FILE`.
   runs that are missing from the source. Evaluation counts remaining matches
   for the available checkpoints and entrants, taking delivered results into
   account. If the plan has work, `check` shows how to run it locally and
-  quote a GPU rental.
+  quote a rental. When a job omits `max_hours`, the quote uses
+  `etude run FILE --rent NAME --quote`, where `NAME` is a Colab on-demand.
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
   renting refuses them). Jobs without `max_hours` (with `max_usd` set) are

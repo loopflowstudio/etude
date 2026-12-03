@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from textwrap import dedent
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,7 +19,8 @@ from websockets.sync.server import ServerConnection, serve
 
 from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch import database
+from etude.jobs import evaluation_group
+from etude.launch import client, database
 from etude.launch.aws import Keys
 from etude.launch.client import _open
 from etude.launch.database import launcher_file, migrations, open_home, upgrade
@@ -927,6 +929,64 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
 
 
+def test_colab_cli_quotes_and_queues_training_and_grouped_evals_without_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    colab, storage = FakeColab(), Storage()
+    scheduler = _scheduler(tmp_path, colab, storage)
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+    monkeypatch.setattr(client, "default", lambda: scheduler)
+    repo = repository(tmp_path)
+    file = repo / "colab_experiment.py"
+    file.write_text(
+        dedent("""\
+        from decimal import Decimal
+        from pydantic import BaseModel
+        from etude import Code, EvalJob, RoundRobin, TrainingJob
+        from etude.eval.match import environment
+
+        class Config(BaseModel):
+            pass
+
+        def train(config: Config) -> None:
+            pass
+
+        def play(match):
+            return {"scores": [{"seat": 0, "score": 7}]}
+
+        def training_jobs():
+            return TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("1"))
+
+        def eval_jobs(state):
+            return [
+                EvalJob(
+                    tournament=RoundRobin(name=name, environment=environment("colab"),
+                                          config={"tournament": name}, games=1),
+                    enter=(Code(name="a"), Code(name="b")), play=play,
+                    max_hours=hours, max_usd=Decimal("2"),
+                )
+                for name, hours in (("first", None), ("second", 1))
+            ]
+        """)
+    )
+    args = [str(file), "--rent", "colab-l4", "--source", str(tmp_path / "runs")]
+    assert main(["run", *args, "--quote"]) == 0
+    quote = capsys.readouterr().out
+    assert "colab_experiment/base@0  new, would launch" in quote
+    assert "nothing rented" in quote
+    assert scheduler.runs() == ()
+    assert main(["queue", *args]) == 0
+    training, group = sorted(scheduler.runs(), key=lambda run: run.id)
+    assert training.id == "colab_experiment/base@0"
+    assert training.launch.spec.max_hours is None and training.launch.spec.max_usd == Decimal("1")
+    assert group.launch.spec.max_hours is None and group.launch.spec.max_usd == Decimal("4")
+    assert {spec.definition.name for spec in evaluation_group(group.launch.spec).evaluations} == {
+        "first",
+        "second",
+    }
+    assert colab.counts["POST /tun/m/assign"] == 0
+
+
 @pytest.mark.parametrize("kept", [False, True], ids=["grant", "hold"])
 def test_colab_without_job_hours_retries_after_the_rental_deadline(
     tmp_path: Path, kept: bool
@@ -1104,6 +1164,7 @@ def test_colab_cli_configuration_is_offline(
         assert main(["ondemands"]) == 0
         out = capsys.readouterr().out
         assert "colab-l4" in out and "L4 on colab" in out
+        assert "safeguards: provider lifetime, launcher cleanup" in out
     finally:
         _open.cache_clear()
 

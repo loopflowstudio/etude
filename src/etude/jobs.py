@@ -1084,6 +1084,7 @@ def group_evaluations(jobs: Sequence[Job], evaluations: Sequence[Evaluation]) ->
     """One compatible machine job, with checkpoint inputs deduplicated by key."""
     first = jobs[0].plain()
     inputs: dict[str, Input] = {}
+    hours = [job.max_hours for job in jobs if job.max_hours is not None]
     for job in jobs:
         for given in job.inputs:
             if given.name in inputs and inputs[given.name] != given:
@@ -1094,7 +1095,7 @@ def group_evaluations(jobs: Sequence[Job], evaluations: Sequence[Evaluation]) ->
             "name": "evals",
             "config": EvalGroup(evaluations=tuple(evaluations)).model_dump_json(),
             "inputs": tuple(inputs.values()),
-            "max_hours": sum(job.require_hours() for job in jobs),
+            "max_hours": sum(hours) if len(hours) == len(jobs) else None,
             "max_usd": None
             if any(job.max_usd is None for job in jobs)
             else sum((job.max_usd or Decimal(0) for job in jobs), Decimal(0)),

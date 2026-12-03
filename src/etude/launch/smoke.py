@@ -112,7 +112,7 @@ def smoke_train(runs: Sequence[RunRequest], folder: Path) -> list[Trained]:
     """
     distinct: dict[str, RunRequest] = {}
     for run in runs:
-        run.job.require_hours()
+        run.job.require_budget()
         distinct.setdefault(job_id(run.job), run)
     upgrade(folder, development=True)
     store = open_home(folder)
@@ -132,6 +132,9 @@ def _train(scheduler: Scheduler, key: str, run: RunRequest) -> Trained:
             job=key,
             step=SmokeStep(step="train", name=name, outcome="not_smoked", detail="no smoke form"),
         )
+    if job.max_hours is None:
+        # The temporary owned pool still needs a time allowance for the tiny run.
+        job = job.model_copy(update={"max_hours": 1.0})
     started = time.monotonic()
     (launched,) = scheduler.launch(
         RunRequest(job=job, seed=run.seed, params=dict(run.params)), "local"

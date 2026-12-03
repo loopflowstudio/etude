@@ -73,7 +73,7 @@ def read_training_jobs(
         for each in items:
             job = _training_job(each, path, function)
             if not local:
-                job.require_hours()
+                job.require_budget()
                 require_checkout(job, function)
             if jobs.setdefault(job.name, job) != job:
                 raise LauncherError(
@@ -299,6 +299,6 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
                 )
             names[name] = each._uses_short_form
             if not local:
-                each.require_hours()
+                each.require_budget()
             jobs.append(each)
     return jobs
