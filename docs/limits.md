@@ -73,7 +73,12 @@ failure recovery requires.
   fall outside the limit. A limit spanning separate launcher databases, or one
   an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). Queues and detached or interrupted `etude run` invocations require a
+  on S3). Outbound HTTPS and WSS connections from the launcher, workers and
+  guardians require TLS 1.3 with no TLS 1.2 fallback; hybrid post-quantum key
+  exchange (`X25519MLKEM768`) happens when both ends run OpenSSL 3.5 or newer
+  and is not enforced by Etude. Deleting session startup files under
+  `<prefix>/boot/<session>/` removes them from storage but does not revoke the
+  STS or R2 grants inside them before the rental deadline. Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or

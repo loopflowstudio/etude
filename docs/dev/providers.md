@@ -13,8 +13,10 @@ etude launch job.py --rent l4
 ```
 
 For Vast.ai, inject `VAST_API_KEY` in the launcher's environment (RunPod uses
-`RUNPOD_API_KEY`). Register an SSH public key in the Vast account before renting.
-Use the same experiment file and storage, with an explicit provider:
+`RUNPOD_API_KEY`). Etude connects to Vast over TLS 1.3 at
+`https://cloud.vast.ai/` (`console.vast.ai` accepts only TLS 1.2). Register an
+SSH public key in the Vast account before renting. Use the same experiment file
+and storage, with an explicit provider:
 
 ```sh
 etude provider set vast --kind vast --storage west
@@ -97,7 +99,10 @@ $ etude wait
 $ etude fetch RUN checkpoint.pt out
 ```
 
-Use a funded Lium account with `read` and `rent` permissions. Keep the private SSH
+Use a funded Lium account with `read` and `rent` permissions.
+`LIUM_SSH_PUBLIC_KEY` must not be an `ssh-rsa` key: Etude refuses `ssh-rsa`
+before writing session intent or renting, and asks for an `ssh-ed25519` key
+instead. Keep the private SSH
 key in the launcher's OpenSSH agent or configuration. Because Lium exposes no SSH
 host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-use
 (`StrictHostKeyChecking=accept-new`) with a private per-session `known_hosts` file
@@ -318,11 +323,14 @@ deletion. A fresh or missing receipt leaves an empty listing unconfirmed before
 the rental deadline. When the launcher notices a spot reclaim late, its cost
 estimate uses the quoted rate through the time it noticed the loss.
 
-Before downloading the signed, digest-checked
-session boot script, the host schedules that
+Before downloading the signed, digest-checked session boot script (with
+`curl --tlsv1.3`, using a link that expires at the startup window rather than
+the full rental), the host schedules that
 power-off for the rental's deadline; it also powers off when the worker exits
 for any reason. No credential that can delete anything is on the machine, and
-neither path needs the launcher. The scheduler's loop terminates by the
+neither path needs the launcher. Once the instance is confirmed gone or its
+creation is refused, Etude deletes `<prefix>/boot/<session>/` (both the EC2
+boot script and `bootstrap.json`). The scheduler's loop terminates by the
 `etude-session` tag as the third path, and `RunInstances` carries the session
 id (with the zone, for a request that names one) as its idempotency token, so a
 lost reply never rents a second instance.
@@ -378,9 +386,19 @@ Supply both role IDs when creating the membership. Omitting them assigns
 Workspace Member, which can launch machines. If the key expires, its expiry
 must follow the rental deadline.
 
-That key reaches the machine, where the job is your own code. It can read and
-terminate every instance in that workspace, so an account shared with other
-work should give Etude a workspace of its own.
+**Key lifecycle audit.** `LAMBDA_TERMINATE_KEY` is delivered in Lambda
+`user_data`, written with `umask 077` to root-only host tmpfs
+(`/run/etude-lambda-auth`), and invoked with `curl --tlsv1.3` by the host's
+exit trap and systemd deadline timer. It travels only to Lambda's API (which
+already holds the account) and to the host; the job container mounts neither
+`/var/lib/cloud` nor `/run` and does not receive the key in its environment.
+Etude intentionally keeps `LAMBDA_TERMINATE_KEY` out of bucket storage: every
+other secret written to a bucket expires at the rental deadline, whereas a
+Lambda service-account key has no session-scoped expiry (and best-effort bucket
+deletion is bypassed on versioned buckets). Because `user_data` is supplied to
+the host and the key can read and terminate every instance in its workspace,
+its protection is its scope (`instance-terminate` and `instance-reader` only)
+inside a dedicated Lambda workspace.
 
 `--gpu` is Lambda's description of the GPU, quoted, as its instance types list
 it. A name Lambda does not use is answered with the ones it does:
@@ -551,11 +569,34 @@ A zero limit still permits an explicit `rent`; a positive limit bounds
 concurrent rented windows. Lowering the limit leaves current windows intact.
 The limit and ceiling belong to the on-demand, so every launch that names it shares them.
 Every provider defaults to the pinned stock image
-`runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851`.
-It needs Python 3.12 on PATH. uv must also be available; when absent, boot
-fetches uv 0.8.22 for Linux x86_64 and verifies its SHA-256
+`runpod/base:2.1.1-ubuntu2604`
+(`runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`):
+Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2. It does not
+preinstall PyTorch; jobs install their own dependencies via `uv` or pin a
+framework image with `--image` / `etude ondemand image`. Custom images need
+Python 3.12 on `PATH`; when `uv` is absent, boot fetches `uv` 0.8.22 for Linux
+`x86_64` and verifies its SHA-256
 `741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf`
 before installing it. The guardian starts before either download.
+
+Every outbound launcher, worker and guardian HTTPS/WSS connection requires
+TLS 1.3 and refuses TLS 1.2 (including S3/R2 storage, provider APIs, log
+publication and Colab WebSockets). Host `curl` calls on EC2 and Lambda pass
+`--tlsv1.3`. Etude guarantees TLS 1.3, not hybrid post-quantum key exchange:
+hybrid `X25519MLKEM768` happens when both ends run OpenSSL 3.5 or newer (the
+launcher gets it from `uv`'s Python, default workers from the stock image, and
+custom images from whatever OpenSSL they ship; Python 3.12 can neither require
+nor report the group).
+
+Session startup objects carrying scoped storage grants
+(`<prefix>/boot/<session>/bootstrap.json` and EC2's
+`<prefix>/boot/<session>/<sha>`) are deleted when a machine is confirmed gone
+or creation is refused; `<prefix>/sessions/<session>/` (`packet.json`,
+`inbox.json`, receipts, `out/ended`, logs) and run outputs remain. Deletion
+removes the objects from storage and does not revoke the STS or R2 grants
+inside them, which expire at the rental deadline. An optional 1-day lifecycle
+rule on `<prefix>/boot/` provides backup expiry if a launcher stops before
+cleanup (see [Transport, images and session secrets](../launcher.md#transport-images-and-session-secrets)).
 
 The launcher stores its private package in the on-demand's storage under
 `PREFIX/programs/DIGEST.zip`, once per digest. Boot fetches it by a scoped link,
@@ -585,7 +626,13 @@ public keys as `PUBLIC_KEY`, using the account context of `RUNPOD_API_KEY`.
 For a team, register each person's public key in that team's RunPod credentials;
 each person keeps their private key. No separate Etude key setting is needed. Boot starts
 key-only OpenSSH after the guardian and before downloading the client, so SSH
-can help inspect installation problems. Custom images need `ssh-keygen` and
+can help inspect installation problems. Boot generates and serves a single
+Ed25519 host key (`ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''`)
+rather than generating RSA or ECDSA host keys. Etude does not override
+`KexAlgorithms` on SSH clients or servers; hybrid post-quantum key exchange
+preference comes from OpenSSH defaults (OpenSSH 9.0+ prefers
+`sntrup761x25519`, 10.0+ prefers `mlkem768x25519`, and the stock image ships
+10.2). Custom images need `ssh-keygen` and
 `/usr/sbin/sshd` installed. Missing keys or SSH startup failures are reported in
 the pod logs and do not stop worker startup. Launch and journal access continue
 to work independently of SSH. Etude configures SSH at boot; this change does not

@@ -650,6 +650,63 @@ Run source is a git snapshot, and restarting on edited source is an explicit
 resume/continuation decision. The [source reference](dev/launcher.md#a-runs-source-in-git)
 explains recovery and retention.
 
+## Transport, images and session secrets
+
+```sh
+# Pin a framework image when a job relies on preinstalled PyTorch:
+uv run etude ondemand image gpu pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
+
+# Optional S3 lifecycle rule to expire startup secrets after one day:
+aws s3api put-bucket-lifecycle-configuration --bucket YOUR_BUCKET \
+    --lifecycle-configuration '{
+      "Rules": [{
+        "ID": "expire-etude-boot",
+        "Status": "Enabled",
+        "Filter": {"Prefix": "etude/launch/boot/"},
+        "Expiration": {"Days": 1}
+      }]
+    }'
+```
+
+- **Default rental image.** Rented machines default to
+  `runpod/base:2.1.1-ubuntu2604` (pinned at
+  `runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`):
+  Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2. It does not
+  bundle PyTorch or other ML frameworks. Typed jobs install their own
+  dependencies from `pyproject.toml`/`uv.lock`; jobs that expect preinstalled
+  PyTorch need a pinned image through `--image` or `etude ondemand image`.
+- **TLS 1.3 and hybrid key exchange.** Every outbound HTTPS and WSS connection
+  from the launcher, workers and rental guardians requires TLS 1.3 and refuses
+  TLS 1.2, including S3 and R2 storage, provider APIs (Vast uses
+  `https://cloud.vast.ai/`), log publication, Colab WebSockets and EC2/Lambda
+  host `curl` downloads. There is no option to fall back to TLS 1.2. Etude
+  guarantees TLS 1.3, not post-quantum key exchange: hybrid `X25519MLKEM768` is
+  negotiated automatically only when both ends run OpenSSL 3.5 or newer (the
+  launcher gets it from `uv`'s Python, default rentals from the stock image,
+  and custom images from whatever OpenSSL they ship; Python 3.12 can neither
+  require nor report the negotiated group).
+- **SSH.** RunPod pods generate and serve one Ed25519 host key
+  (`ssh-keygen -t ed25519`). Lium refuses `ssh-rsa` public keys in
+  `LIUM_SSH_PUBLIC_KEY` before writing session intent; use an `ssh-ed25519`
+  key. Etude leaves SSH key-exchange selection to OpenSSH defaults (OpenSSH 9.0
+  and newer prefer hybrid post-quantum key exchange; the stock image ships
+  10.2).
+- **Session startup secrets.** Startup objects carrying scoped storage grants
+  (`<prefix>/boot/<session>/bootstrap.json` and EC2's
+  `<prefix>/boot/<session>/<sha>` boot script) are deleted from storage once
+  the machine is confirmed gone or its creation is refused. Session provenance
+  and results under `<prefix>/sessions/<session>/` (`packet.json`,
+  `inbox.json`, receipts, `out/ended`, logs) and run outputs remain. Deleting
+  those files removes them from storage; it does not revoke the STS or R2
+  grants inside them, which expire at the rental deadline either way. EC2's
+  presigned boot-script link expires at the startup window rather than the
+  rental deadline. As a backup if a launcher stops before cleanup, add a 1-day
+  expiration rule on `<prefix>/boot/` in S3 (above) or R2 (safe for multi-day
+  rentals because boot files are read only at machine startup; on versioned
+  buckets, also expire noncurrent versions). See the
+  [provider reference](dev/providers.md) for provider-specific details,
+  including the Lambda terminate-key audit.
+
 ## The server
 
 The optional SSH server keeps the scheduler running independently of this

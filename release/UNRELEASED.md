@@ -2,6 +2,51 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## TLS 1.3 floor, Ubuntu 26.04 stock image and session startup cleanup
+
+```sh
+# Jobs that relied on PyTorch preinstalled in the old stock image can pin one:
+uv run etude ondemand image gpu pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
+
+# Lium requires an Ed25519 (not ssh-rsa) public key:
+export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
+```
+
+- **Stock image moved to Ubuntu 26.04 without PyTorch.** Rented machines now
+  default to `runpod/base:2.1.1-ubuntu2604`
+  (`runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`:
+  Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2), replacing
+  `runpod/pytorch`. Typed jobs continue to install their dependencies from
+  `pyproject.toml`/`uv.lock`; jobs that relied on preinstalled system PyTorch
+  via `Runtime(python=...)` or shell commands must declare PyTorch in their
+  project or pin a PyTorch image with `etude ondemand image` / `--image`.
+- **TLS 1.3 required across launcher, workers and guardians.** Every outbound
+  HTTPS and WSS connection now refuses TLS 1.2, including S3/R2 storage,
+  provider APIs, log publication, Colab WebSockets and EC2/Lambda host `curl`
+  calls (`--tlsv1.3`). Vast now connects to `https://cloud.vast.ai/` instead of
+  the TLS 1.2-only `console.vast.ai`. Etude guarantees TLS 1.3, not hybrid
+  post-quantum key exchange: hybrid `X25519MLKEM768` happens when both ends run
+  OpenSSL 3.5 or newer (from `uv`'s Python on the launcher and the stock image
+  on workers; custom images use whatever OpenSSL they ship).
+- **SSH hardening.** RunPod pods now generate and serve one Ed25519 host key
+  (`ssh-keygen -t ed25519`) instead of RSA/ECDSA/Ed25519 keys. Lium refuses
+  `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY` before writing session intent. SSH
+  key-exchange preference stays with OpenSSH defaults (OpenSSH 10.2 in the
+  stock image prefers hybrid post-quantum key exchange).
+- **Session startup secrets removed on end or refusal.** `bootstrap.json` and
+  EC2's boot script now live under `<prefix>/boot/<session>/` and are deleted
+  from storage when the machine is confirmed gone or its creation is refused,
+  leaving `<prefix>/sessions/<session>/` (`packet.json`, `inbox.json`,
+  receipts, `out/ended`, logs) and run outputs intact. EC2's presigned
+  boot-script link now expires at the startup window rather than the rental
+  deadline. Deleting startup objects removes files from storage without
+  revoking the STS or R2 grants inside them (which expire at the rental
+  deadline); an optional 1-day lifecycle rule on `<prefix>/boot/` adds backup
+  expiry.
+
+See [Transport, images and session secrets](../docs/launcher.md#transport-images-and-session-secrets)
+and [Provider acquisition](../docs/dev/providers.md).
+
 ## Direct Lium launches, boot progress and one startup allowance
 
 ```text
