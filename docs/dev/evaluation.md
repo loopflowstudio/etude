@@ -132,8 +132,7 @@ with evaluating(
   also specify `games`. Seat swaps belong inside `play`. Group `all` holds
   every seat and the same player can occupy multiple seats.
 - **Rows are yours.** `play` returns any tables. Each row names a `seat`
-  (its position in `match.players`) or a `group` of its match; on a 1-seat
-  match, omitting both defaults `seat` to `0`. Etude adds `run` and `match`. Values are
+  (its position in `match.players`) or a `group` of its match; Etude adds `run` and `match`. Values are
   numbers, text, booleans or nulls. A game's own seat numbering, when it
   differs from the match's, goes in `game_seat`.
 - **Blobs.** Bytes a match keeps beside its rows, such as a game's replay
@@ -183,9 +182,8 @@ with evaluating(
   store, and keeps adding new blocks' on every later open. A rollup is its
   name and its definition: another definition under a held name raises
   `rollup_conflict`, so a changed rollup takes a new name.
-- **Strict.** A match that returns no rows, a row with both `seat` and `group`,
-  a multi-seat row with neither `seat` nor `group` (1-seat matches default
-  `seat = 0`), a seat or group the match lacks, a column named
+- **Strict.** A match that returns no rows, a row with neither or both of
+  `seat` and `group`, a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused
   or raising match is recorded as failed with its error, nothing else of it
   is stored. An ordinary `play` exception or `emit(match, error)` fails one

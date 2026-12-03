@@ -483,8 +483,7 @@ Return `Tables`, a mapping of table names to rows (or `Result(tables=...,
 blobs=..., execution=...)` from `etude.eval.result` when keeping blobs or
 execution provenance). Use plain identifier names for tables/columns. A row may
 name `seat` (zero-based player position), `game` (if your domain has subgames),
-or `group` for a team result. On a 1-seat match, omitting both `seat` and
-`group` defaults `seat` to `0`. Group `all` contains every seat. Etude adds `run`
+or `group` for a team result. Group `all` contains every seat. Etude adds `run`
 and `match`; every successful match must return rows.
 
 ```python
