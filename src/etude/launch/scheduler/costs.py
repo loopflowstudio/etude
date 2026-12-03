@@ -7,15 +7,36 @@ from decimal import ROUND_CEILING, Decimal
 
 from pydantic import Field
 
-from etude.launch.records import Machine, Rental, RentalCost, RunAttempt, Session, Spend
-from etude.spec import Record
+from etude.launch.records import Limit, Machine, Rental, RentalCost, RunAttempt, Session, Spend
+from etude.spec import Job, Record
 
 
 class Budget(Record):
     """What a run has left across all its attempts."""
 
-    seconds: float  # execution time
+    seconds: float = Field(allow_inf_nan=True)  # unlimited without max_hours
     usd: Decimal = Field(allow_inf_nan=True)  # attributed dollars; unlimited without max_usd
+
+    @classmethod
+    def from_job(cls, job: Job, *, elapsed: float = 0, spent: Decimal = Decimal(0)) -> "Budget":
+        hours, dollars = job.max_hours, job.max_usd
+        return cls(
+            seconds=float("inf") if hours is None else max(0, hours * 3600 - elapsed),
+            usd=Decimal("Infinity") if dollars is None else max(Decimal(0), dollars - spent),
+        )
+
+
+def attempt_limit(seconds: float, cap: Decimal, price: Decimal) -> tuple[int, Limit] | None:
+    """An attempt needs a whole second within both its time and dollar allowances."""
+    whole = int(seconds)
+    if whole < 1 or cap <= 0:
+        return None
+    if price <= 0:
+        return whole, "out_of_time"
+    paid = int(cap / price * 3600)
+    if paid < 1:
+        return None
+    return (paid, "over_budget") if paid < whole else (whole, "out_of_time")
 
 
 class Place(Record):

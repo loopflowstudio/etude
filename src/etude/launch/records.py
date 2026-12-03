@@ -627,6 +627,7 @@ class Status(Spend):
     machine: str | None = None
     hardware: Hardware | None = None
     estimated: bool = False
+    unobserved_unit: str | None = None  # latest rental has a dollar valuation but no rate
     shared: int = 1  # most runs on the latest attempt's machine at once during it
     tally: Tally | None = None
 
@@ -651,6 +652,8 @@ class Status(Spend):
 
     @property
     def formatted_spend(self) -> str:
+        if self.unobserved_unit is not None:
+            return f"{self.unobserved_unit.upper()} rate unobserved: max_usd not enforced"
         return self.format_cost(estimated=self.estimated)
 
     def facts(self) -> list[str]:

@@ -53,12 +53,13 @@ from etude.launch.records import (
     OnDemand,
     Outcome,
     Provider,
+    RunAttempt,
 )
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import AttemptRecord, Bootstrap, Work
+from etude.launch.schemas import AttemptRecord, Bootstrap, Finished, Inbox, Work
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import Bucket
+from etude.launch.storage.s3 import GRANT_LIMIT, Bucket
 from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import attempts as worker_attempts
 from etude.launch.worker.courier import Courier
@@ -264,7 +265,7 @@ def _scheduler(
     scheduler = Scheduler(store, {"colab": service}, clock=clock)
     scheduler.set_provider(
         Provider(
-            name="colab",
+            name=template.provider,
             kind="colab",
             registry="",
             storage="evidence",
@@ -777,13 +778,15 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
         ("queue", 5.0, "over_budget"),
         ("recovered queue", 5.0, "over_budget"),
         ("queue", 1.0, "out_of_time"),
+        ("launch", None, "over_budget"),
+        ("queue", None, "over_budget"),
     ],
 )
 def test_colab_records_the_limit_that_ended_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     submission: Literal["launch", "queue", "recovered queue"],
-    hours: float,
+    hours: float | None,
     outcome: Outcome,
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
@@ -830,7 +833,7 @@ def test_colab_records_the_limit_that_ended_the_run(
     courier = Courier(home, bootstrap.out, bootstrap.inbox_url, storage, bootstrap.runs)
     courier.bring_in()
     work = Work.model_validate_json((home / "work" / f"{attempt.id}.json").read_text())
-    assert work.limit_seconds == attempt.limit_seconds == min(9000, int(hours * 3600))
+    assert work.limit_seconds == attempt.limit_seconds == (3600 if hours == 1 else 9000)
 
     now += timedelta(seconds=60)  # provisioning consumes part of the rental before work starts
     expected = min(packet_deadline, now + timedelta(seconds=work.limit_seconds))
@@ -860,6 +863,132 @@ def test_colab_records_the_limit_that_ended_the_run(
     assert scheduler.read(run).rental_ended
     assert colab.counts["POST /tun/m/assign"] == 1
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
+
+
+def _finish_colab_job(
+    storage: Storage,
+    attempt: RunAttempt,
+    started_at: datetime,
+    finished_at: datetime,
+    outcome: Outcome,
+) -> None:
+    storage.objects[f"etude/launch/sessions/{attempt.session}/out/receipt"] = b"1"
+    storage.objects[f"etude/launch/{attempt.run}/attempts/{attempt.id}.json"] = (
+        AttemptRecord(
+            started_at=started_at,
+            exited=Finished(
+                finished_at=finished_at,
+                outcome=outcome,
+                cause=None,
+                clocks={},
+                outputs=(),
+                exit_code=0 if outcome == "succeeded" else -15,
+            ),
+            delivered=True,
+        )
+        .model_dump_json()
+        .encode()
+    )
+
+
+def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
+    began = now = datetime.now(UTC)
+    colab, storage = FakeColab(burn_rate=2.0), Storage()
+    scheduler = _scheduler(tmp_path, colab, storage, clock=lambda: now)
+    job = Job(command="true", repo=str(repository(tmp_path)), max_usd=Decimal("1.00"))
+    (quoted,) = scheduler.quote(job.runs(), rent="colab-l4").machines
+    assert quoted.machine is None and quoted.max_usd == 0
+    assert colab.counts["POST /tun/m/assign"] == 0
+    (first,) = scheduler.launch(job, rent="colab-l4")
+    (attempt,) = scheduler.attempts(first)
+    (cost,) = scheduler.rentals()
+    assert cost.rental.deadline == began + timedelta(seconds=GRANT_LIMIT)
+    assert attempt.limit_seconds == GRANT_LIMIT
+
+    now += timedelta(hours=1)
+    _finish_colab_job(storage, attempt, began, now, "succeeded")
+    (second,) = scheduler.queue(job, rent="colab-l4")
+    scheduler.tick()
+    (next_attempt,) = scheduler.attempts(second)
+    assert next_attempt.session == attempt.session
+    assert next_attempt.limit_seconds == GRANT_LIMIT - 3600
+
+    second_started = now
+    now += timedelta(minutes=10)
+    _finish_colab_job(storage, next_attempt, second_started, now, "succeeded")
+    scheduler.tick()
+    prefix = f"etude/launch/sessions/{attempt.session}/"
+    assert Inbox.model_validate_json(storage.objects[prefix + "inbox.json"]).finish
+    storage.objects[prefix + "out/ended"] = now.isoformat().encode()
+    scheduler.tick()
+    assert scheduler.read(first).outcome == scheduler.read(second).outcome == "succeeded"
+    assert scheduler.read(second).rental_ended
+    assert colab.counts["POST /tun/m/assign"] == 1
+    assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["grant", "hold"])
+def test_colab_without_job_hours_retries_after_the_rental_deadline(
+    tmp_path: Path, kept: bool
+) -> None:
+    began = now = datetime.now(UTC)
+    colab, storage = FakeColab(burn_rate=2.0), Storage()
+    scheduler = _scheduler(tmp_path, colab, storage, clock=lambda: now)
+    if kept:
+        scheduler.rent("colab-l4", 2)
+    (run,) = scheduler.queue(
+        Job(command="true", repo=str(repository(tmp_path)), max_usd=Decimal("1"), max_attempts=2),
+        rent="colab-l4",
+    )
+    scheduler.tick()
+    (attempt,) = scheduler.attempts(run)
+    (cost,) = scheduler.rentals()
+    window = 7200 if kept else GRANT_LIMIT
+    assert cost.rental.deadline == began + timedelta(seconds=window)
+    assert attempt.limit_seconds == window
+
+    now = cost.rental.deadline
+    _finish_colab_job(storage, attempt, began, now, "out_of_time")
+    scheduler.tick()
+    first, retry = scheduler.attempts(run)
+    assert (first.outcome, first.cause) == ("lost", "machine_lost")
+    assert retry.session != first.session and retry.limit_seconds == GRANT_LIMIT
+    assert any("rental deadline reached" in d.message for d in scheduler.diagnostics(run=run))
+
+    retry_started = now
+    now += timedelta(seconds=GRANT_LIMIT)
+    _finish_colab_job(storage, retry, retry_started, now, "out_of_time")
+    scheduler.tick()
+    status = scheduler.read(run)
+    assert (status.phase, status.outcome, status.attempts) == ("done", "lost", 2)
+    assert colab.counts["POST /tun/m/assign"] == 2
+
+
+def test_colab_quotes_and_launches_without_job_hours_on_a_priced_hold(tmp_path: Path) -> None:
+    colab = FakeColab(burn_rate=2.0)
+    scheduler = _scheduler(
+        tmp_path,
+        colab,
+        Storage(),
+        usd_per_unit=Decimal("0.10"),
+        template=MachineTemplate(provider="my-colab", gpu="L4"),
+    )
+    with pytest.raises(LauncherError, match="needs max_usd"):
+        scheduler.queue(Job(command="true"), rent="colab-l4")
+    machine = scheduler.rent("colab-l4", 2)
+    job = Job(command="true", repo=str(repository(tmp_path)), max_usd=Decimal("0.10"))
+
+    quote = scheduler.quote(job.runs(), rent="colab-l4")
+    (quoted,) = quote.machines
+    assert quoted.machine == machine and quoted.max_usd == Decimal("0.10")
+    (run,) = scheduler.launch(job, rent="colab-l4")
+    (attempt,) = scheduler.attempts(run)
+    assert (attempt.machine, attempt.limit_seconds, attempt.limit_kind) == (
+        machine,
+        1800,
+        "over_budget",
+    )
+    assert colab.counts["POST /tun/m/assign"] == 1
 
 
 def test_colab_manual_rent_respects_max_usd_and_terminate(
@@ -1028,12 +1157,18 @@ def test_unobserved_burn_rate_reports_unobserved_instead_of_zero_usd(
     scheduler = _scheduler(tmp_path, colab, Storage(), usd_per_unit=Decimal("0.10"))
     repo = repository(tmp_path)
     (run_id,) = scheduler.launch(
-        Job(command="true", repo=str(repo), max_hours=1.0, max_usd=Decimal("1.00")),
+        Job(command="true", repo=str(repo), max_usd=Decimal("1.00")),
         rent="colab-l4",
     )
     status = scheduler.read(run_id)
     assert status.unit == "cu" and status.units is None and status.estimated is True
-    assert "CU rate unobserved" in str(status)
+    assert "CU rate unobserved: max_usd not enforced" in str(status)
+    (attempt,) = scheduler.attempts(run_id)
+    (cost,) = scheduler.rentals()
+    assert attempt.limit_seconds == GRANT_LIMIT
+    assert (
+        cost.rental.deadline - scheduler.session(attempt.session).planned_at
+    ).total_seconds() == GRANT_LIMIT
     show_machines(scheduler, ended=False)
     assert "CU rate unobserved" in capsys.readouterr().out
 
