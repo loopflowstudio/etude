@@ -5,12 +5,12 @@ from dataclasses import dataclass, field
 from typing import TypeAliasType
 
 from etude.eval.records import Config, Environment, Match, _MatchConfig
-from etude.records import Record
+from etude.records import Record, TableValue
 
 __all__ = ("Tables", "Row", "Value", "Result", "Emit")
 
 
-type Value = bool | int | float | str | None
+type Value = TableValue
 type Row = Mapping[str, Value]
 type Tables = Mapping[str, Sequence[Row]]
 
