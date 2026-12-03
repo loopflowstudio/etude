@@ -37,7 +37,7 @@ uv run etude run experiment.py --open
   local or rented compute with the base install.
 - `etude server upgrade` and `etude server run [--experiments PATH]` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
-  and reports. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` where you train
+  and reports. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train
   or launch so local and launched runs push to it.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).

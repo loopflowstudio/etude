@@ -495,9 +495,6 @@ def server_run(
 ) -> None:
     """Receive live run evidence and serve charts and reports."""
     url = _server_database_url(database_url)
-    secret = os.environ.get("ETUDE_SERVER_SECRET")
-    if not secret:
-        raise ValueError("set ETUDE_SERVER_SECRET before starting the server")
     from contextlib import closing
 
     from etude.push import configured_origin
@@ -511,7 +508,7 @@ def server_run(
 
     with (
         closing(ServerStore(url, experiments)) as store,
-        EtudeServer((host, port), store, secret.encode(), origin) as server,
+        EtudeServer((host, port), store, origin) as server,
     ):
         serve(server)
 
@@ -530,6 +527,73 @@ def server_upgrade(
         upgrade(url)
     except ModuleNotFoundError as error:
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
+
+
+key_app = launch_cli._app(help="Generate issuer keys and enroll, revoke or list them.")
+server_app.add_typer(key_app, name="key")
+
+
+@key_app.command("generate")
+@kind(Kind.read)
+def key_generate() -> None:
+    """Print a new private key for ETUDE_SERVER_KEY; its public key goes to stderr."""
+    from etude.push import SigningKey, encode_key
+
+    key = SigningKey.generate()
+    print(key.text())
+    print(
+        f"public key: {encode_key(key.public)}\n"
+        "keep the private key in ETUDE_SERVER_KEY where you train or launch, and enroll the "
+        "public key with etude server key add",
+        file=sys.stderr,
+    )
+
+
+@key_app.command("add")
+@kind(Kind.wait)
+def key_add(
+    public: Annotated[str, typer.Argument(help="the public key etude server key generate printed")],
+    owner: Annotated[str, typer.Option(help="the issuer; its runs stay its own across keys")],
+    root: Annotated[
+        list[str] | None,
+        typer.Option(help="a storage-root prefix its grants may name, or * for any; repeatable"),
+    ] = None,
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Enroll an issuer's public key."""
+    from etude.server.keys import add_key
+
+    added = add_key(
+        _server_database_url(database_url), public, owner=owner, roots=tuple(root or ())
+    )
+    print(f"enrolled {added.kid} for {added.owner}")
+
+
+@key_app.command("revoke")
+@kind(Kind.wait)
+def key_revoke(
+    kid: Annotated[str, typer.Argument(help="the key id etude server key list shows")],
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Refuse a key's grants from the next request on."""
+    from etude.server.keys import revoke_key
+
+    revoked = revoke_key(_server_database_url(database_url), kid)
+    print(f"revoked {revoked.kid} of {revoked.owner}")
+
+
+@key_app.command("list")
+@kind(Kind.wait)
+def key_list(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Show enrolled keys, their owners and the storage roots they may name."""
+    from etude.server.keys import list_keys
+
+    for key in list_keys(_server_database_url(database_url)):
+        state = "revoked" if key.revoked_at else "active"
+        roots = " ".join(key.allowed_roots) or "(no storage)"
+        print(f"{key.kid}  {key.owner}  {state}  {roots}")
 
 
 @app.command()

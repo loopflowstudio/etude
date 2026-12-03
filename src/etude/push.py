@@ -1,15 +1,25 @@
-"""Etude Server push protocol: attempt grants, evidence keys and request bodies."""
+"""Etude Server push protocol: attempt grants, evidence keys and request bodies.
+
+An issuer (a controller, or a CLI run) holds an Ed25519 `SigningKey` in
+`ETUDE_SERVER_KEY` and signs one `ServerGrant` per attempt. The server enrolls
+only public keys (`etude server key add`); each key belongs to an owner and may
+name the storage roots its grants can point at.
+"""
 
 from __future__ import annotations
 
 import base64
-import hmac
+import binascii
 import os
 import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import cached_property
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated, Literal, Self, TextIO
+from typing import TYPE_CHECKING, Annotated, Literal, Self, TextIO
 from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, Field, model_validator
@@ -21,6 +31,9 @@ from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Outcome, RunUid, Tally
 from etude.spec import Record, Until
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -119,16 +132,107 @@ def validate_storage_root(value: str) -> str:
 StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 
 
+# A grant names its attempt's deadline; longer windows are reissued, never trusted.
+MAX_GRANT_SECONDS = 30 * 24 * 3600
+# Issuer and server clocks may disagree by this much about when a grant was issued.
+_CLOCK_SKEW_SECONDS = 300
+
+
+def encode_key(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def decode_key(text: str) -> bytes:
+    if not re.fullmatch(r"[A-Za-z0-9_-]*", text):
+        raise ValueError("expected unpadded base64url")
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except binascii.Error:
+        raise ValueError("expected unpadded base64url") from None
+
+
+def key_id(public: bytes) -> str:
+    """The key's fingerprint, so issuer and server agree on it without configuration."""
+    return sha256(public).hexdigest()[:16]
+
+
+def verify_signature(public: bytes, signature: bytes, message: bytes) -> bool:
+    # The worker imports this module for its grant target but never signs or
+    # verifies; cryptography loads only where grants are signed or checked.
+    from cryptography.exceptions import InvalidSignature  # noqa: PLC0415
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
+        Ed25519PublicKey,
+    )
+
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class SigningKey:
+    """An issuer's Ed25519 private key. Only its public half is enrolled on the server."""
+
+    seed: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if len(self.seed) != 32:
+            raise ValueError("an Ed25519 private key is 32 bytes")
+
+    @classmethod
+    def generate(cls) -> SigningKey:
+        return cls(os.urandom(32))
+
+    @classmethod
+    def parse(cls, text: str) -> SigningKey:
+        return cls(decode_key(text))
+
+    def text(self) -> str:
+        """The private key as `ETUDE_SERVER_KEY` holds it."""
+        return encode_key(self.seed)
+
+    @cached_property
+    def _private(self) -> Ed25519PrivateKey:
+        # Issuers only; see verify_signature.
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
+            Ed25519PrivateKey,
+        )
+
+        return Ed25519PrivateKey.from_private_bytes(self.seed)
+
+    @cached_property
+    def public(self) -> bytes:
+        from cryptography.hazmat.primitives.serialization import (  # noqa: PLC0415
+            Encoding,
+            PublicFormat,
+        )
+
+        return self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    @property
+    def kid(self) -> str:
+        return key_id(self.public)
+
+    def sign(self, message: bytes) -> bytes:
+        return self._private.sign(message)
+
+
 class ServerGrant(Record):
+    """The claims an issuer signs for one attempt; `origin` is the server it is meant for."""
+
     v: Literal[1] = 1
+    kid: str
     origin: ServerOrigin
+    iat: int = Field(default_factory=lambda: int(time.time()))
+    exp: int
     run: str
     run_uid: RunUid
     attempt: str
     attempt_number: int | None = Field(
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
-    exp: int
     storage_root: StorageRoot | None = None
 
     @property
@@ -136,21 +240,36 @@ class ServerGrant(Record):
         """Experiment inferred from the address before its run record arrives."""
         return self.run.partition("/")[0].partition("@")[0]
 
-    def sign(self, secret: bytes) -> str:
-        payload = base64.urlsafe_b64encode(self.model_dump_json().encode())
-        return payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
+    def sign(self, key: SigningKey) -> str:
+        if key.kid != self.kid:
+            raise ValueError("the grant names a different signing key")
+        payload = encode_key(self.model_dump_json().encode())
+        return payload + "." + encode_key(key.sign(payload.encode()))
 
     @classmethod
-    def verify(cls, token: str, secret: bytes, origin: str | None) -> ServerGrant:
+    def verify(
+        cls, token: str, public: Callable[[str], bytes | None], audience: str | None
+    ) -> ServerGrant:
+        """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
+
+        `public` returns an enrolled key or None; its own failures propagate.
+        Revocation, ownership and storage roots are checked where the grant is used.
+        """
         try:
             payload, signature = token.split(".")
-            expected = hmac.digest(secret, payload.encode("ascii"), "sha256").hex()
-            if not hmac.compare_digest(expected, signature):
+            grant = cls.model_validate_json(decode_key(payload))
+            key = public(grant.kid)
+            if key is None or not verify_signature(key, decode_key(signature), payload.encode()):
                 raise ValueError
-            grant = cls.model_validate_json(base64.urlsafe_b64decode(payload))
         except ValueError:
             raise EtudeError("invalid_server_grant", 401) from None
-        if grant.exp <= time.time() or origin is not None and grant.origin != origin.rstrip("/"):
+        now = time.time()
+        if (
+            grant.exp <= now
+            or grant.iat > now + _CLOCK_SKEW_SECONDS
+            or grant.exp - grant.iat > MAX_GRANT_SECONDS
+            or (grant.origin != audience if audience else not loopback(grant.origin))
+        ):
             raise EtudeError("server_grant_refused", 403)
         if (
             grant.storage_root
@@ -180,18 +299,24 @@ def print_server(uid: str | None, *, origin: str | None, file: TextIO | None = N
         print(f"server: {origin}{run_path(uid)}", file=file, flush=True)
 
 
-class ServerSigner(Record):
-    origin: ServerOrigin
-    secret: bytes = Field(repr=False, exclude=True)
+@dataclass(frozen=True)
+class ServerSigner:
+    origin: str
+    key: SigningKey
 
     @classmethod
     def configured(cls) -> Self | None:
         origin = configured_origin()
-        secret = os.environ.get("ETUDE_SERVER_SECRET")
-        if origin and secret:
-            return cls(origin=origin, secret=secret.encode())
-        if origin or secret:
-            raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET together")
+        text = os.environ.get("ETUDE_SERVER_KEY")
+        if origin and text:
+            try:
+                return cls(origin, SigningKey.parse(text))
+            except ValueError:
+                raise LauncherError(
+                    "ETUDE_SERVER_KEY must be a key from etude server key generate"
+                ) from None
+        if origin or text:
+            raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY together")
         return None
 
     def issue(
@@ -205,18 +330,21 @@ class ServerSigner(Record):
         context: AttemptContext,
         storage_root: StorageRoot | None,
     ) -> ServerGrantTarget:
+        now = int(time.time())
         grant = ServerGrant(
+            kid=self.key.kid,
             origin=self.origin,
+            iat=now,
             run=run,
             run_uid=run_uid,
             attempt=attempt,
             attempt_number=attempt_number,
-            exp=expires,
+            exp=min(expires, now + MAX_GRANT_SECONDS),
             storage_root=storage_root,
         )
         return ServerGrantTarget(
             origin=self.origin,
-            token=grant.sign(self.secret),
+            token=grant.sign(self.key),
             context=context,
             storage_root=storage_root,
         )

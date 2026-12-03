@@ -5,7 +5,8 @@ uv run --extra server etude server upgrade
 uv run --extra server etude server run --experiments examples/prototype.py
 ```
 
-Set the Postgres URL and signing secret before starting the server. The
+Set the Postgres URL and enroll each issuer's public key
+(`etude server key add`) before starting the server. The
 [tracking guide](../tracking.md#etude-server) covers deployment settings and
 the live pages.
 
@@ -20,9 +21,14 @@ the live pages.
   console tails and reports. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 
-The controller signs a grant for one origin, run UID, attempt and expiration,
-with an optional storage root. Local CLI runs sign their own grants in the
-parent process. Controller grants carry the allocation's attempt number.
+The controller signs an Ed25519 grant (`ServerGrant`) for one origin, run UID,
+attempt, issue time and expiration, with an optional storage root, using the
+private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their own grants in the
+parent process. The grant names its key by fingerprint (`kid`). The server
+caches enrolled public keys and rereads `signing_keys` for an unknown `kid` at
+most every five seconds, so unauthenticated requests cannot hold Postgres
+connections. Revocation, the key's allowed storage roots and the run's `owner`
+are checked in the transaction that accepts each push. Controller grants carry the allocation's attempt number.
 Postgres assigns local attempts a number on their first accepted push. The run row lock
 fences writes to the highest accepted number. A superseded publisher stops on
 `409 superseded_attempt`. Registering a new attempt clears the preceding
@@ -33,7 +39,8 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
 publisher and server. All three routes require a bearer grant. Local file roots
-require a loopback grant origin and listener.
+require a loopback grant origin; a server bound beyond loopback must pin its
+HTTPS origin with `ETUDE_SERVER_URL`.
 
 | Route | Body |
 | --- | --- |

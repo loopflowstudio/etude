@@ -537,7 +537,7 @@ def test_remote_queue_preserves_choice_without_local_database(
 ) -> None:
     client, remote = server
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-    monkeypatch.delenv("ETUDE_SERVER_SECRET", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     assert command("pool", "add", "waiting").returncode == 0
     path = tmp_path / "queued.py"
     path.write_text(
@@ -560,7 +560,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     shim.write_text(
         shim.read_text().replace(
             "import json, os, subprocess, sys",
-            "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://server.example', ETUDE_SERVER_SECRET='fixture')",
+            "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://server.example', ETUDE_SERVER_KEY='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')",
         )
     )
     queued = command("queue", str(path), "--pool", "waiting")

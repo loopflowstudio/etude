@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -89,6 +90,8 @@ from etude.train.read import read_located
 from etude.train.records import RowTable
 
 _storage_lock = Lock()
+# Unknown key ids reread enrollments at most this often.
+_KEY_REFRESH_SECONDS = 5.0
 
 
 @lru_cache(maxsize=32)
@@ -338,18 +341,45 @@ class _ReportLines(Exception):
         self.names = names
 
 
+def root_allowed(root: str, allowed: list[str]) -> bool:
+    """Whether a storage root lies at or below one of a key's literal prefixes."""
+    return any(
+        prefix == "*" or root == prefix or root.startswith(prefix.rstrip("/") + "/")
+        for prefix in allowed
+    )
+
+
+def _authorize(db: Connection, grant: ServerGrant) -> str:
+    """The grant's owner, read in the accepting transaction so revocation applies at once."""
+    row: tuple[str, list[str], bool] | None = db.execute(
+        "SELECT owner,allowed_roots,revoked_at IS NULL FROM signing_keys WHERE key_id=%s",
+        (grant.kid,),
+    ).fetchone()
+    if row is None or not row[2]:
+        raise EtudeError("server_key_revoked", 401)
+    owner, allowed, _ = row
+    if grant.storage_root is not None and not root_allowed(grant.storage_root, allowed):
+        raise EtudeError("server_storage_root_refused", 403)
+    return owner
+
+
 def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool]:
     """Lock an existing run and resolve the grant's number, kind and registration."""
+    owner = _authorize(db, grant)
     uid, signed = grant.run_uid, grant.attempt_number
-    row: tuple[int, str | None, str] | None = db.execute(
-        "SELECT latest_attempt_number,kind,address FROM runs WHERE uid=%s FOR UPDATE",
+    row: tuple[int, str | None, str, str | None] | None = db.execute(
+        "SELECT latest_attempt_number,kind,address,owner FROM runs WHERE uid=%s FOR UPDATE",
         (uid,),
     ).fetchone()
     if row is None:
         return signed or 1, None, False
-    latest, kind, address = row
+    latest, kind, address, bound = row
     if address != grant.run:
         raise EtudeError("run_address_mismatch", 422)
+    if bound is None:
+        db.execute("UPDATE runs SET owner=%s WHERE uid=%s", (owner, uid))
+    elif bound != owner:
+        raise EtudeError("run_owner_mismatch", 403)
     if signed is not None and signed < latest:
         raise EtudeError("superseded_attempt", 409)
     known = db.execute(
@@ -370,9 +400,12 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool
 def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | None]:
     """Register the attempt in the transaction accepting its first push."""
     uid = grant.run_uid
+    # Bind the run to its creator's owner; _lock_run refuses a missing or revoked key.
     db.execute(
-        """INSERT INTO runs(uid,address,experiment) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
-        (uid, grant.run, grant.experiment),
+        """INSERT INTO runs(uid,address,experiment,owner)
+           SELECT %s,%s,%s,owner FROM signing_keys WHERE key_id=%s
+           ON CONFLICT DO NOTHING""",
+        (uid, grant.run, grant.experiment, grant.kid),
     )
     number, kind, registered = _lock_run(db, grant)
     if registered:
@@ -526,6 +559,10 @@ class ServerStore:
             max_workers=1, thread_name_prefix="etude-server-panels"
         )
         self._closed = False
+        self._keys: dict[str, bytes] = {}
+        self._keys_read_at = -_KEY_REFRESH_SECONDS
+        self._keys_error: Exception | None = None
+        self._reading_keys = Lock()
         try:
             with self.pool.connection() as db:
                 revision = db.execute("SELECT to_regclass('alembic_version')").fetchone()
@@ -563,6 +600,36 @@ class ServerStore:
                 self.files = {file.stem: file for file in files}
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
+
+    def public_key(self, kid: str) -> bytes | None:
+        """An enrolled public key, rereading enrollments at most once per refresh interval.
+
+        Unknown key ids cannot make unauthenticated traffic hold pool connections;
+        a failed read answers every lookup in that interval as unavailable.
+        """
+        with self._reading_keys:
+            if kid not in self._keys and (
+                time.monotonic() - self._keys_read_at >= _KEY_REFRESH_SECONDS
+            ):
+                self._keys_read_at = time.monotonic()
+                try:
+                    with self.pool.connection() as db:
+                        rows = db.execute(
+                            "SELECT key_id,public_key FROM signing_keys WHERE revoked_at IS NULL"
+                        ).fetchall()
+                except Exception as error:
+                    self._keys_error = error
+                else:
+                    self._keys_error = None
+                    self._keys = {key: bytes(public) for key, public in rows}
+            if kid not in self._keys and self._keys_error is not None:
+                print(
+                    f"Etude Server: signing keys: {explain(self._keys_error)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise EtudeError("server_keys_unavailable", 503)
+            return self._keys.get(kid)
 
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
         position = observation.console.position if observation.console else -1

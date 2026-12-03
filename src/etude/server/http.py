@@ -44,13 +44,14 @@ class EtudeServer(ThreadingHTTPServer):
         self,
         address: tuple[str, int],
         store: ServerStore,
-        secret: bytes,
         origin: str | None,
     ) -> None:
         self.store = store
-        self.secret, self.origin = secret, origin
+        self.origin = origin
         super().__init__(address, _ServerHandler)
-        self.allows_file_roots = ip_address(str(self.server_address[0])).is_loopback
+        if origin is None and not ip_address(str(self.server_address[0])).is_loopback:
+            self.server_close()
+            raise ValueError("set ETUDE_SERVER_URL to the server's public origin to bind publicly")
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
         self.listen_origin = f"http://{host}:{self.server_port}"
 
@@ -172,13 +173,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            grant = ServerGrant.verify(token, self.server.secret, self.server.origin)
-            if (
-                grant.storage_root
-                and grant.storage_root.startswith("file://")
-                and not self.server.allows_file_roots
-            ):
-                raise EtudeError("server_file_root_refused", 403)
+            grant = ServerGrant.verify(token, self.server.store.public_key, self.server.origin)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes
