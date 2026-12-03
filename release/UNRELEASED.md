@@ -666,13 +666,13 @@ output. Exit `2` means nothing was checked.
 `fix:` lines on declaration refusals. Job-intrinsic limits (`max_hours > 0`,
 `max_usd > 0`, `max_attempts >= 1`) are now enforced on `Job` at declaration
 time when supplied. Both `TrainingJob` and `EvalJob` can omit `max_hours` for
-direct local execution and for Colab rentals when `max_usd` is set; owned pools
-and hourly-priced providers still require `max_hours`.
+direct local execution and for any rental target (`--gpu` or `--rent`) when
+`max_usd` is set; owned pools still require `max_hours`.
 `etude guide` prints Etude's conventions, workflow, a minimal experiment file
 and the generated command list without touching a database or network. See
 [Checking an experiment](../docs/launcher.md#checking-an-experiment).
 
-## Colab jobs without `max_hours`
+## Rental jobs without `max_hours`
 
 ```python
 from decimal import Decimal
@@ -681,19 +681,52 @@ import etude
 
 
 def training_jobs() -> etude.TrainingJob:
-    return etude.TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("2.00"))
+    return etude.TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("5.00"))
 ```
 
-`TrainingJob` and `EvalJob` on Colab may omit `max_hours` when they set
-`max_usd`. Grouped evaluations keep hours unset if any member omits them.
-`etude check` labels these jobs `no max_hours: Colab only` and shows how
-to quote them. They can use the remaining window on a live VM. If the window
-expires or Colab reclaims the VM, the run retries from its checkpoint while
-`max_attempts` remain.
+```text
+$ uv run etude check exp.py
+exp.py: ok, as a first launch sees it (no stored runs)
+training  1 run, $5.00
+  exp/base@0  no max_hours: rentals only  max_usd 5.00
+next: etude run exp.py
+GPU quote: etude run exp.py --gpu NAME --quote
+$ uv run etude run exp.py --gpu L4 --quote
+gpu L4
+  runpod  NVIDIA L4  $0.43/hour  rentable now
+  ...
+exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00
+planned first-wave rental cost: $5.00; nothing rented
+job rental budget: $5.00
+Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+```
 
-At a positive CU price, the observed rate bounds each attempt by its dollar
-cap. With an unknown rate, status reports `CU rate unobserved: max_usd not enforced`.
-At $0/CU the CU balance limits renting. See
+`TrainingJob`, `EvalJob` and `Job` may omit `max_hours` whenever `max_usd` is
+set and the target is any rental provider (`--gpu` or `--rent` across RunPod,
+Vast, Lium, EC2, Lambda and Colab). Owned pools (`--pool`, including combined
+`--pool P --rent R`) continue to require `max_hours` because owned machines
+have no rental deadline. Grouped evaluations keep hours unset if any member
+omits them. `etude check` labels hourless jobs `no max_hours: rentals only` and
+prints the normal `GPU quote: etude run FILE --gpu NAME --quote` line.
+
+Each rental window and attempt limit come from `max_usd`, the quoted hourly
+rate, any whole-hour reservation (such as Lium) and the storage grant window
+(36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays for boot too,
+while a timed job's `max_hours` start after boot. Budgets below the rental
+minimum are refused with `max_usd`, the rate and any whole-hour minimum (for
+example, `max_usd 1.00 does not cover one hour at $1.52/hour (Lium rents whole
+hours)`). Live rented VMs accept queued hourless runs for their remaining
+window, and automatic rentals retire once the queue drains.
+
+When an hourless attempt reaches its limit, remaining dollars decide the
+outcome: if what is left cannot fund another billing unit at the rental's rate,
+the run ends `over_budget`; otherwise it ends at the rental deadline (`lost`)
+and resumes from its checkpoint on a fresh rental with its remaining `max_usd`
+while `max_attempts` remain. Every rental window end spends one of
+`max_attempts` (default 3). On Colab at a positive CU price, the observed rate
+bounds each attempt by its dollar cap; with an unknown rate, status reports
+`CU rate unobserved: max_usd not enforced`; at `$0/CU` the CU balance limits
+renting. See [Dollar-only jobs](../docs/launcher.md#dollar-only-jobs) and
 [Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers

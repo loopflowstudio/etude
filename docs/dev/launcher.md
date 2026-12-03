@@ -1281,12 +1281,15 @@ the worker's start receipt. Changing a pool or on-demand affects future
 sessions. Arbitrary setup inside `Job.command` is part of job execution, outside
 this startup allowance.
 
-On a pool, `None` (the default) means no startup cutoff. On an on-demand,
-`startup_seconds` is also the paid reserve added to the job window of a
-launch-rented machine; with `None` (the default) the quote reserves the
+On a pool, `None` (the default) means no startup cutoff. On an on-demand, for
+timed jobs (`max_hours` set), `startup_seconds` is also the paid reserve added
+on top of the job's hours; with `None` (the default) the quote reserves the
 provider's usual boot time (30 minutes on Lium, 15 minutes elsewhere) and
 nothing ends an unstarted machine before its rental deadline (that reserve plus
-the job's hours). Rental time and dollar limits always apply.
+the job's hours). For hourless jobs (`max_hours=None`), `max_usd` pays for boot
+too, so the startup reserve is not added on top of the dollar-funded window (a
+configured `startup_seconds` still enforces the unstarted-machine cutoff).
+Rental time and dollar limits always apply.
 
 ```sh
 etude ondemand add gpu --provider runpod --gpu "NVIDIA L4" --startup-seconds 900

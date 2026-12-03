@@ -118,16 +118,15 @@ file's own training flags.
 
 An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
-Later passes see new checkpoints and submit their eval matches. Supply a
-positive, finite `max_hours` on every job for owned pools and hourly-priced
-rentals, and `max_usd` on every job that can rent. Jobs targeting
-[Google Colab](dev/providers.md#google-colab) may omit `max_hours` when
-`max_usd` is set: each run gets the time its dollars buy up to the rental's
-storage-grant window, and a live Colab VM keeps taking queued hour-less runs
-until the queue drains. Each rental window or Colab lifetime that ends under
-such a run spends one of its `max_attempts`. `check`, `launch`, `queue`, `smoke` and launched `run`
-refuse a job that omits both `max_hours` and `max_usd`. Training seeds make
-independent runs. Eval seeds are indices in the match generator's panel.
+Later passes see new checkpoints and submit their eval matches. Supply a positive, finite `max_hours` on every job that can run on an owned
+pool (including combined `--pool` and `--rent`), and `max_usd` on every job
+that can rent. Owned machines have no automatic rental deadline, so they need
+`max_hours`. Any rental target (`--gpu` or `--rent`, across RunPod, Vast,
+Lium, EC2, Lambda and Colab) accepts jobs that omit `max_hours` when `max_usd`
+is set; see [Dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`,
+`smoke` and launched `run` refuse a job that omits both `max_hours` and
+`max_usd`. Training seeds make independent runs. Eval seeds are indices in the
+match generator's panel.
 
 Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
@@ -199,14 +198,13 @@ file for `etude report FILE`.
   runs that are missing from the source. Evaluation counts remaining matches
   for the available checkpoints and entrants, taking delivered results into
   account. If the plan has work, `check` shows how to run it locally and
-  quote a rental. When a job omits `max_hours`, the quote uses
-  `etude run FILE --rent NAME --quote`, where `NAME` is a Colab on-demand.
+  quote a rental (`GPU quote: etude run FILE --gpu NAME --quote`).
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
   renting refuses them). Jobs without `max_hours` (with `max_usd` set) are
-  noted as `no max_hours: Colab only` and omitted from the machine-hours
-  total; local runs and [Google Colab](dev/providers.md#google-colab) rentals
-  accept them, while owned pools and hourly-priced providers refuse them with
+  noted as `no max_hours: rentals only` and omitted from the machine-hours
+  total; local runs and rental targets (`--gpu` or `--rent`) accept them,
+  while owned pools (`--pool`, including `--pool P --rent R`) refuse them with
   `needs max_hours`.
 - **JSON and exit codes.** `--format json` prints one JSON object on stdout
   with `file`, `experiment`, `ok`, `issues`, `training`, `evals`, `source`,
@@ -398,7 +396,8 @@ $ uv run etude availability pod-spot
 pod-spot  none available: Etude rents no spot machines from RunPod  0 of 1 in use  not rentable now  asked 2026-11-17 19:03:40 UTC
 ```
 
-Each job sets its own `max_hours` (optional on Colab) and `max_usd` cap; use `etude limit set` to
+Each job sets its own `max_usd` cap and optional `max_hours` (required on owned
+pools); use `etude limit set` to
 bound an experiment's total across launches ([Spending limits](#spending-limits)).
 Quotes rent nothing. A rental has an independent deadline guardian, but a
 provider outage can delay deletion and billing can exceed admission estimates.
@@ -429,6 +428,88 @@ admitted or the run is cancelled. A reply that does not settle whether a machine
 was made (a timeout, a dropped connection, a provider error) is not a refusal:
 Etude looks that machine up before asking for another.
 
+### Dollar-only jobs
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> etude.TrainingJob[Config]:
+    return etude.TrainingJob(
+        name="base",
+        train=train,
+        config=Config(),
+        seeds=(0, 1),
+        max_usd=Decimal("5.00"),
+    )
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        name="ladder",
+        play=play,
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair"),
+        games=8,
+        max_usd=Decimal("2.00"),
+    )
+```
+
+```text
+$ uv run etude check exp.py
+exp.py: ok, as a first launch sees it (no stored runs)
+training  2 runs, $10.00
+  exp/base@0  no max_hours: rentals only  max_usd 5.00
+  exp/base@1  no max_hours: rentals only  max_usd 5.00
+eval
+  ladder  benchmark  0 checkpoints  0 matches  (none stored yet)  no max_hours: rentals only  max_usd 2.00
+next: etude run exp.py
+GPU quote: etude run exp.py --gpu NAME --quote
+$ uv run etude run exp.py --gpu L4 --quote
+gpu L4
+  runpod  NVIDIA L4  $0.43/hour  rentable now
+  ...
+exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00
+planned first-wave rental cost: $10.00; nothing rented
+job rental budget: $10.00
+Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+```
+
+`TrainingJob`, `EvalJob` and `Job` can omit `max_hours` whenever `max_usd` is
+set and the target is a rental (`--gpu` or `--rent` across RunPod, Vast, Lium,
+EC2, Lambda and Colab). Owned pools (`--pool`, including combined `--pool P
+--rent R`) still refuse them with `needs max_hours` because an owned machine
+has no rental deadline. Manual holds (`etude rent NAME --hours H`) still
+require `--hours`.
+
+Etude derives the rental window and attempt time limit from `max_usd`, the
+quoted hourly rate, any whole-hour reservation (such as Lium), and the storage
+grant window (36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays
+for boot too, while a timed job's `max_hours` start after boot. If `max_usd`
+cannot afford a billing unit at the quoted rate, launch and `--quote` refuse
+with a message naming `max_usd`, the rate and any whole-hour minimum (for
+example, `max_usd 1.00 does not cover one hour at $1.52/hour (Lium rents whole
+hours)`), and `queue` marks the run blocked without staging source.
+
+When an hourless run reaches its attempt limit, Etude checks its remaining
+dollars:
+
+- If what is left cannot fund another billing unit at the rental's rate (a run
+  alone on a machine whose cap ran out, or a Lium run with under an hour's
+  dollars left), the run ends `over_budget`.
+- If dollars remain (for example after hitting a storage-grant limit, a live
+  VM's deadline, or a shared machine where the bill was split), the attempt
+  ends at the rental deadline (`lost`) and resumes from its latest delivered
+  save on a fresh rental with its remaining `max_usd`.
+
+Every rental window end spends one of `max_attempts` (default 3); raise
+`max_attempts` for a long dollar-capped run that will span multiple rental
+windows. Live rented machines (automatic or hand-rented with `etude rent`)
+accept queued hourless runs for their remaining window (or the run's smaller
+dollar-funded limit), and automatic rentals retire once the queue drains.
+
 ### Sharing a machine
 
 ```text
@@ -458,7 +539,7 @@ the example above, three 1-hour seeds with `max_usd=Decimal("0.30")` each share
 one $0.72/hour machine (1.25 hours with RunPod's 15-minute startup reserve,
 $0.90 total) and all three launch for their full hour. One seed alone on the
 same 3-slot on-demand would need all $0.90 and is refused by `launch` and
-`--quote` (`job dollars do not cover the hours`). When a full group fits and
+`--quote` for not covering the rental at `$0.72/hour`. When a full group fits and
 another underfunded run waits behind it, the funded group launches for its full
 window and the remaining run stays queued. Each quote line gives the placed
 run’s share. The first-wave total also includes any extra rental time funded by
@@ -475,9 +556,11 @@ as an eval beside training). When the last active attempt finishes, all places
 end. A later batch starts paying from its own placement.
 
 Queued runs placed later by `wait` or a scheduling pass still size each
-attempt's time limit at the machine's full hourly rate (getting a shorter
-`over_budget` attempt when remaining dollars would not cover the machine
-alone), while actual spend is split among the places held on the machine. Use
+attempt's time limit at the machine's full hourly rate (a timed run gets a
+shorter `over_budget` attempt when remaining dollars would not cover the
+machine alone; an hourless run continues on a fresh rental if its remaining
+dollars can still fund another billing unit), while actual spend is split among
+the places held on the machine. Use
 `etude launch` when each seed's `max_usd` covers only its shared slot. See
 [Several runs on one machine](dev/providers.md#several-runs-on-one-machine) for
 window sizing, provider rounding and retries.

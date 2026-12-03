@@ -67,8 +67,9 @@ uv run etude run experiment.py --open
   and opens `with etude.track(config=config) as run:`. Call `run.resume(...)`
   and `run.save()` to survive retries and spot preemption, and
   `run.checkpoint(...)` to publish immutable models for evaluation. Give every
-  launched job a finite `max_hours` (optional on Colab when `max_usd` is set),
-  `max_usd` for rentals, and a `smoke=` config for `etude smoke`.
+  owned-pool job a finite `max_hours` (optional on rentals when `max_usd` is
+  set; an hourless job's `max_usd` pays for boot too), `max_usd` for rentals,
+  and a `smoke=` config for `etude smoke`.
 - **Evaluation.** Write a plain synchronous `def play(match: etude.Match[Rules]) -> etude.Tables`
   (or `def play_batch(matches: Sequence[etude.Match[Rules]], emit: etude.Emit[Rules]) -> None`
   for vectorized engines), never `async def play`. Use

@@ -153,7 +153,11 @@ otherwise (`etude ondemand startup NAME --seconds SECONDS`). Rental budgets
 reserve whole hours for the initial `termination_hours` timer. With
 the 30-minute startup reserve, a job up to 30 minutes (`max_hours=0.5`) reserves
 1 hour, while a 40-minute job crosses into 2 hours of `max_usd` headroom (for
-example, $0.92 at a quoted $0.46/hour). Lium bills by the second. The scheduler
+example, $0.92 at a quoted $0.46/hour). When `max_hours` is omitted, `max_usd`
+pays for boot too and rounds down to whole hours at the quoted rate (capped by
+the storage grant window); a budget below one hour is refused before staging
+(`max_usd 1.00 does not cover one hour at $1.52/hour (Lium rents whole hours)`).
+Lium bills by the second. The scheduler
 rechecks stock, allocation and price before sending one create.
 
 Etude supplies its public pinned image through a Dockerfile, then bootstraps over
@@ -467,8 +471,9 @@ fund. Status and machine listings show estimated CU and converted dollars.
 Concurrent assignments or a lagged read can leave CU/hour unknown. On a priced
 account, status then reports `CU rate unobserved: max_usd not enforced`.
 
-Jobs targeting Colab (`TrainingJob` and `EvalJob`) may omit `max_hours` as long
-as `max_usd` is set:
+As on other rental providers ([Dollar-only jobs](../launcher.md#dollar-only-jobs)),
+Colab jobs (`TrainingJob` and `EvalJob`) may omit `max_hours` when `max_usd` is
+set:
 
 ```python
 from decimal import Decimal
@@ -499,22 +504,17 @@ $ uv run etude status exp/base@0
 exp/base@0  base  running, steps 400, ~1.20 CU (~$0.12), machine colab-l4-41840a01c3b1 (L4), 1 of 3 attempts used
 ```
 
-A run without `max_hours` can use the time left on a live VM. A new rental
-can last up to the storage grant window (7 days on R2, 36 hours on S3).
-At a positive dollar rate, `max_usd` shortens that window to what the jobs
-can afford. Exhausting a run's funded time records `over_budget`. On a
-$0/CU account the dollar cap is required and the CU balance limits renting.
-
-If the rental window or Colab's lifetime ends a run without hours, it uses
-one of its `max_attempts` (default 3). It resumes from its checkpoint on a
-new rental if attempts remain. Otherwise it finishes `done: lost`. For a job with
-`max_hours`, a deadline stop records the attempt's binding limit
-(`out_of_time` or `over_budget`), including time consumed by provisioning.
-
-Automatic rentals retire when the queue drains. A hand-rented VM
-(`etude rent colab-l4 --hours 24 --max-usd 2`) stays until its deadline or
-`etude terminate`. Jobs without hours can use either. Owned pools and
-hourly-priced providers (RunPod, Vast, EC2, Lambda, Lium) require `max_hours`.
+On a `$0/CU` account, `max_usd` is still required and the CU balance limits
+renting; a new rental lasts up to the storage grant window (7 days on R2, 36
+hours on S3). At a positive `--usd-per-unit`, `max_usd` shortens the attempt
+once the CU rate is observed. If the rental window or Colab's runtime lifetime
+ends an hourless run with dollars remaining, it spends one of `max_attempts`
+(default 3) and resumes from its checkpoint on a new rental while attempts
+remain. For a timed job (`max_hours` set), a deadline stop records the
+attempt's binding limit (`out_of_time` or `over_budget`), including time
+consumed by provisioning. Automatic rentals retire when the queue drains, while
+a hand-rented VM (`etude rent colab-l4 --hours 24 --max-usd 2`) stays until its
+deadline or `etude terminate`. Owned pools still require `max_hours`.
 
 A stable notebook hash lets Etude recover a lost assignment reply by session
 ID. A Jupyter cell starts the worker and watchdog in a child process group and
@@ -710,15 +710,18 @@ share its CPUs and GPUs. Each has its own attempt folder, outputs, log and
 delivery. Etude fills free slots before renting another machine. `--max`
 counts machines.
 
-**Admission.** A new rental covers the startup reserve plus the longest placed
-attempt. The reserve uses the on-demand's `startup_seconds` when set and the
-provider default otherwise (30 minutes on Lium, 15 minutes on other providers).
-Providers such as Lium reserve whole hours.
+**Admission.** For timed runs (`max_hours` set), a new rental covers the
+startup reserve plus the longest placed attempt. For hourless runs
+(`max_hours=None`), `max_usd` pays for boot too, so the occupied window is what
+the run's dollars afford up to the storage grant window. The reserve uses the
+on-demand's `startup_seconds` when set and the provider default otherwise (30
+minutes on Lium, 15 minutes on other providers). Providers such as Lium reserve
+whole hours.
 Etude spreads that reservation over the base window and splits each interval
 among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
 the run with the largest shortfall with the next waiting run and prices the
-group again. If no group fits, launch reports `job dollars do not cover the
-hours` and rents nothing. After placement, waiting runs can fund extra time
+group again. If no group fits, launch refuses with the job's `max_usd`, the
+quoted rate and any whole-hour minimum, and rents nothing. After placement, waiting runs can fund extra time
 on the rental. The quote includes that extension in its first-wave total.
 
 **Accounting.** A place starts at placement or machine claim, whichever is
@@ -733,7 +736,9 @@ Its peers can use their admitted hours if setup stays within the allowance and
 the provider bills at the quoted rate. Run and experiment budgets use these
 shares. The `shared by K runs` status counts peak concurrent active runs.
 Queued attempts placed by `tick` still size their time limits at the machine's
-full hourly rate and can end `over_budget`. See the [three-seed quote
+full hourly rate; timed runs can end `over_budget` there, while hourless runs
+continue on a fresh rental whenever their remaining dollars can still fund
+another billing unit. See the [three-seed quote
 example](../launcher.md#sharing-a-machine).
 
 A group of compatible eval jobs is one run and takes one slot. With
