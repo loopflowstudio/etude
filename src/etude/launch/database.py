@@ -1187,17 +1187,6 @@ class Database:
         )
         return changed.rowcount == 1
 
-    def experiment_pushed(self, declaration: ExperimentCapture) -> bool:
-        row = self._db.execute(
-            "SELECT declared_at, pushed_at FROM experiment_declarations WHERE experiment=?",
-            (declaration.experiment,),
-        ).fetchone()
-        if row is None or datetime.fromisoformat(row["declared_at"]) != declaration.declared_at:
-            raise LauncherError(
-                f"the controller's declaration for {declaration.experiment} changed while waiting"
-            )
-        return row["pushed_at"] is not None
-
     def pending_experiment(self, *, after: str) -> ExperimentCapture | None:
         row = self._db.execute(
             """SELECT experiment, declared_at, body FROM experiment_declarations

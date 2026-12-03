@@ -548,7 +548,8 @@ def push_experiment(
     # Entry points load only the command being run.
     from etude.reconciler.declarations import push_experiment as send
 
-    send(file, name=name, source=source, timeout=timeout)
+    experiment = send(file, name=name, source=source, timeout=timeout)
+    print(f"{experiment}  pushed")
 
 
 @push_app.command("run")
@@ -563,9 +564,9 @@ def push_run(
     """Recover one run's retained evidence from this controller or storage."""
     # Entry points load only the command being run.
     from etude.push import configured_origin, print_server
-    from etude.recovery import publish
+    from etude.recovery import push_run as send
 
-    uid = publish(root, run=run, timeout=timeout)
+    uid = send(run, root=root, timeout=timeout)
     print_server(uid, origin=configured_origin())
 
 

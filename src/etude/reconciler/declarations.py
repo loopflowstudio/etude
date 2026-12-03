@@ -42,6 +42,8 @@ from etude.reconciler.source import open_source
 from etude.spec import Job, RunRequest, declared_address, expand_runs
 from etude.storage import default_root
 
+__all__ = ("push_experiment",)
+
 
 def read_training_jobs(
     path: Path,
@@ -377,9 +379,16 @@ def publish_local_experiment(
 
 
 def push_experiment(
-    path: Path, *, name: str | None, source: str | None, timeout: float | None
-) -> None:
-    """Capture from this checkout and wait for delivery by its issuer."""
+    file: Path | str,
+    *,
+    name: str | None = None,
+    source: Path | str | None = None,
+    timeout: float | None = None,
+) -> str:
+    """Capture the experiment here and return its name after the server acknowledges it.
+
+    With no local issuer key, a selected SSH controller signs and sends the capture.
+    """
     controller = selected()
     signer = (
         ServerSigner.configured()
@@ -389,18 +398,16 @@ def push_experiment(
     if signer is None and controller is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to push an experiment")
     with limit_time(timeout):
-        definition = read_experiment(path.resolve(), experiment=name)
+        definition = read_experiment(Path(file).resolve(), experiment=name)
         state = (
             observe(open_source(source), definition.name, retained=()) if definition.eval else None
         )
         body = capture_experiment(definition, state, experiment=definition.name)
         if signer is not None:
             post_experiment(signer, body, seconds=None)
-            experiment = body.experiment
-        else:
-            assert controller is not None
-            experiment = PythonClient(controller).push_experiment(body)
-        print(f"{experiment}  pushed")
+            return body.experiment
+        assert controller is not None
+        return PythonClient(controller).push_experiment(body)
 
 
 def _declaration_failed(
@@ -412,7 +419,7 @@ def _declaration_failed(
         args += ["--name", label]
     retry = shlex.join(args)
     print(
-        f"Etude Server: could not publish experiment declaration: {explain(error).splitlines()[0]}. "
+        f"Etude Server: could not push experiment declaration: {explain(error).splitlines()[0]}. "
         f"Retry with {retry}",
         file=sys.stderr,
         flush=True,

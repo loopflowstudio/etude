@@ -15,8 +15,10 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Code Composition Emit Environment Estimate EvalJob Experiment ExperimentState "
         "Match MatchScore Record Report Result RetryRequested RoundRobin "
         "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
-        "Until checkpoint_player compare compose continue_from environment restore statsdb track".split()
+        "Until checkpoint_player compare compose continue_from environment push_experiment "
+        "push_run restore statsdb track".split()
     ),
+    "etude.reconciler.declarations": ("push_experiment",),
     "etude.reconciler.inline": ("Experiment", "Arena", "MatchScore"),
     "etude.jobs": tuple(
         "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
@@ -59,7 +61,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.launch.database": tuple("Database inspect upgrade Schema Upgrade".split()),
     "etude.launch.provisioner.images": ("resolve_image",),
     "etude.launch.usage": tuple("Usage Transfer".split()),
-    "etude.recovery": ("publish",),
+    "etude.recovery": ("push_run",),
 }
 
 

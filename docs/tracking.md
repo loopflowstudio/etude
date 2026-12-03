@@ -330,7 +330,7 @@ a clock or smoothing preserves the choice in the URL across refreshes.
 the experiment report. The first visit and visits after new evidence arrives
 build from a Postgres snapshot, including baselines named by
 `Report(include=...)`. Evaluation tables are fetched from Postgres as needed
-for DuckDB. Publish an edited report for a finished experiment from its Python file.
+for DuckDB. Push an edited report for a finished experiment from its Python file.
 
 ```bash
 etude push experiment prototype.py
@@ -339,10 +339,16 @@ etude push experiment prototype.py
 Use `--name` if the experiment was run under a different name, and `--source`
 if `eval_jobs(state)` needs runs from an explicit directory or bucket. The
 command captures the current checkout and waits for the server to acknowledge
-the declaration. If the issuer key lives on an SSH controller, keep
-`etude controller run` running there to deliver it. Use `--timeout SECONDS`
-to bound the wait. The controller can still deliver a recorded declaration
-after the wait expires.
+the declaration. If the issuer key lives on an SSH controller, the controller
+records and sends the declaration in that request, even when its loop is stopped.
+Use `--timeout SECONDS` to bound the wait. A capture stays pending for the
+controller loop to retry until the controller records the acknowledgment.
+
+```python
+from etude import push_experiment
+
+experiment = push_experiment("prototype.py", timeout=30)
+```
 
 Local `etude run`, `etude train` and `etude eval` try once from the parent before
 starting work and continue if delivery fails. `etude launch` and `etude queue`
@@ -408,7 +414,7 @@ For launched runs, the run address selects the latest allocation in this
 controller's `launcher.sqlite`. Bucket-backed allocations use the configured
 bucket root, and local pool allocations use the controller's `track` folder.
 If you also supply `--root`, it must match the recorded location.
-Publication checks the UID in any retained `run.json` before sending evidence.
+The push checks the UID in any retained `run.json` before sending evidence.
 The controller's ledger supplies the exit after the attempt settles. Retained
 worker receipts can add a console tail and start time. A newer hosted attempt
 fences the repair. You can repeat the command as more files arrive.
@@ -416,8 +422,13 @@ If the job exited before writing `run.json`, `etude push run` can still send
 the controller's retained exit. Use `etude push experiment FILE` to restore
 the experiment declaration from your current checkout.
 
-Standalone publication uses the attempt identity saved by the local CLI, or
-imports a previously unpublished run with a UID. Its tracking files describe
-the job's results, including evaluation tables, which are sent inline. Publication
-lists just the selected root and leaves weights and outputs in canonical
-storage. Use `--timeout SECONDS` to bound the wait.
+A standalone push uses the attempt identity saved by the local CLI, or
+imports a run with a UID for the first time. It sends tracking files inline,
+including evaluation tables. It lists just the selected root and leaves weights
+and outputs in canonical storage. Use `--timeout SECONDS` to bound the wait.
+
+```python
+from etude import push_run
+
+uid = push_run("prototype/prototype@0", timeout=30)
+```

@@ -127,9 +127,9 @@ A worker receipt can supply a console tail and start time.
 When the run never wrote `run.json`, the command can still send the ledger
 exit. `etude push experiment FILE` sends a fresh capture from the current
 checkout and waits for delivery. An SSH controller holding the issuer key
-records the capture and waits for its standing loop to set `pushed_at` on that
-capture. A timeout bounds the caller's wait. The recorded capture stays eligible
-for delivery.
+retains the capture, signs and sends it in the same request, and sets `pushed_at`
+after acknowledgment. The HTTP request runs outside the ledger transaction.
+A failed or unconfirmed push leaves the capture pending for the standing loop.
 The exit endpoint preserves the worker sequence and console cursors.
 Ownership and attempt fencing apply to run evidence. Only the explicit
 `etude push run` command lists storage for replay.

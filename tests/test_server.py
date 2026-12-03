@@ -43,7 +43,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from etude import publisher
+from etude import publisher, push_experiment, push_run
 from etude.block_file import parse, tail_key
 from etude.cache import Cache
 from etude.checkpoints import CheckpointRecord
@@ -3743,7 +3743,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                     if command == "eval":
                         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
                         db.commit()
-                        assert main(["push", "run", "--root", str(source / address)]) == 0
+                        assert push_run(root=source / address) == uid
                         _wait_projection(postgres, uid)
                         assert db.execute(
                             """SELECT state,number,producer_seq FROM runs
@@ -3798,7 +3798,7 @@ def report() -> Report:
             assert _training(_get(url)).report.ml == (Series(title=title, keys=("loss",)),)
         mark = (tmp_path / "sql.log").stat().st_size
         recipe.write_text(declaration % (command, "Edited after completion"))
-        assert main(["push", "experiment", str(recipe), "--timeout", "10"]) == 0
+        assert push_experiment(file=recipe, timeout=10) == "queued"
         assert _training(_get(url)).report.ml == (
             Series(title="Edited after completion", keys=("loss",)),
         )
@@ -3807,7 +3807,7 @@ def report() -> Report:
                 2,
             )
             assert db.execute("SELECT count(*) FROM attempts").fetchone() == (2,)
-        assert main(["push", "run", "queued/base@1"]) == 0
+        assert push_run("queued/base@1") == scheduler.record("queued/base@1").uid
         assert _training(_get(url)).report.ml == (
             Series(title="Edited after completion", keys=("loss",)),
         )
@@ -3908,9 +3908,7 @@ def report() -> Report:
     output = capsys.readouterr()
     assert json.loads(output.out)["outcome"] == "finished"
     (warning,) = [
-        line
-        for line in output.err.splitlines()
-        if "could not publish experiment declaration" in line
+        line for line in output.err.splitlines() if "could not push experiment declaration" in line
     ]
     assert f"etude push experiment {recipe}" in warning
     assert (source / "offline_train" / "outcome.json").is_file()

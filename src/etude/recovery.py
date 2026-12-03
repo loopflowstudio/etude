@@ -1,4 +1,4 @@
-"""Explicitly publish one canonical run after a receiver outage.
+"""Push one canonical run after a receiver outage.
 
 Read the controller's allocation before reaching storage or the server. Use a
 fresh repair grant for the original attempt and the normal evidence routes
@@ -13,6 +13,7 @@ import time
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from itertools import pairwise
+from pathlib import Path
 
 from etude.block_file import parse, select
 from etude.carriage import EVAL_BLOCK_INDEX, open_regular_file
@@ -40,7 +41,7 @@ from etude.push import (
 from etude.records import RunOutcome, RunRecord, RunWriter
 from etude.storage import DirectoryStorage, ObjectVersion, Storage, storage_from_uri
 
-__all__ = ("publish",)
+__all__ = ("push_run",)
 
 
 @dataclass(frozen=True)
@@ -52,16 +53,16 @@ class _Allocation:
     region: str | None
 
 
-def publish(
-    root: str | None = None, *, run: str | None = None, timeout: float | None = None
+def push_run(
+    run: str | None = None, *, root: Path | str | None = None, timeout: float | None = None
 ) -> str:
-    """Publish one run's retained records and return its hosted UID."""
+    """Push one run's retained records and return its hosted UID."""
     signer = ServerSigner.configured()
     if signer is None:
-        raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to publish a run")
+        raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to push a run")
     try:
         with limit_time(timeout):
-            return _publish(signer, root, run)
+            return _push_run(signer, run, str(root) if root is not None else None)
     except SupersededAttempt:
         raise LauncherError("the server already has a newer attempt for this run") from None
     except (ValueError, OSError) as error:
@@ -101,7 +102,7 @@ def _normalize_root(root: str) -> str:
     return directory.root.resolve().as_uri()
 
 
-def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
+def _push_run(signer: ServerSigner, run: str | None, root: str | None) -> str:
     allocation = _load_allocation(run) if run is not None else None
     region = None
     if allocation is not None:
@@ -180,7 +181,7 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
     if exited is not None:
         post_exit(target, exited, seconds=None)
     if record is not None:
-        _publish_files(target, source, record, versions, attempt.id if attempt else None)
+        _push_files(target, source, record, versions, attempt.id if attempt else None)
     return uid
 
 
@@ -252,7 +253,7 @@ def _version(versions: dict[str, str], key: str) -> ObjectVersion:
     raise LauncherError(f"{key} is missing from the run's storage listing")
 
 
-def _publish_files(
+def _push_files(
     target: ServerGrantTarget,
     source: Storage,
     record: RunRecord,
@@ -282,7 +283,7 @@ def _publish_files(
             outcomes.append(key)
         else:
             files.append(key)
-    # Publish declarations and Parquet tables before the indexes that need them.
+    # Send declarations and Parquet tables before the indexes that need them.
     files.sort(key=lambda key: key.rpartition("/")[2] != "run.json")
     writers: set[str] = set()
     skipped: set[str] = set()
@@ -309,7 +310,7 @@ def _publish_files(
             continue
         body = _read(source, key, 0, version.size + 1)
         if len(body) != version.size:
-            raise LauncherError(f"{key} changed during publication")
+            raise LauncherError(f"{key} changed during the push")
         if attempt is not None:
             if name.startswith("metrics/") and name.endswith(".json"):
                 if RunWriter.model_validate_json(body).attempt == attempt:
