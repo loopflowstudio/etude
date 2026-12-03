@@ -191,9 +191,11 @@ $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude 
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 $ uv run --extra server etude server upgrade
 
-# Wherever you train or launch: make a signing key and enroll its public half
+# Wherever you train or launch: make a signing key
 $ uv run etude server key generate > etude-server-key   # keep it in your secret store
 public key: etudepub_q3Vd...
+
+# Wherever the Postgres URL is (the server's operator): enroll the public half
 $ uv run --extra server etude server key add etudepub_q3Vd... --owner alice --root '*'
 enrolled 4a057bd2f577a659 for alice: *
 $ uv run --extra server etude server run --experiments examples/prototype.py

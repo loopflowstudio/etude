@@ -100,6 +100,7 @@ paths make zero bucket listing requests.
 
 | Postgres table | Contents |
 | --- | --- |
+| `signing_keys` | Each enrolled public key with its owner, readable storage roots and revocation |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
 | `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files and sealed training metrics |
