@@ -316,14 +316,17 @@ def _now_ms() -> int:
 def _checked(
     scheduled: Match, table: str, rows: Sequence[Row], rollups: Sequence[Rollup]
 ) -> list[Row]:
-    """The rows, refused unless each names exactly one seat or group of this match."""
+    """Assign an implicit solo seat and check that each row names one seat or group."""
     if (
         not IDENTIFIER.match(table)
         or table in ETUDE_TABLES
         or table in (rollup.name for rollup in rollups)
     ):
         raise EtudeError("table_name_refused", 422) from ValueError(table)
+    checked: list[Row] = []
     for row in rows:
+        if len(scheduled.players) == 1 and "seat" not in row and "group" not in row:
+            row = {**row, "seat": 0}
         seat, group = row.get("seat"), row.get("group")
         where = ValueError(f"table {table!r}: {dict(row)!r}")
         if (seat is None) == (group is None):
@@ -335,7 +338,8 @@ def _checked(
         for column in row:
             if column in ADDED or column == OLD_SEAT or not IDENTIFIER.match(column):
                 raise EtudeError("column_name_refused", 422) from where
-    return list(rows)
+        checked.append(row)
+    return checked
 
 
 def _types(

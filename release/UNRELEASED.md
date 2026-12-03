@@ -2,6 +2,13 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Single-policy evaluation suites
+
+`etude.EvalJob(play=..., checkpoints=..., enter=...)` without `vs=` runs one
+match per policy. Use `etude.Suite` to set its environment and version. Rows
+that omit both `seat` and `group` in a one-player match belong to seat 0.
+[Single-policy suites](../docs/evaluation.md#single-policy-suites)
+
 ## Direct Lium launches, boot progress and one startup allowance
 
 ```text

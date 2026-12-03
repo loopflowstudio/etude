@@ -106,7 +106,6 @@ from etude.eval.records import (
     IDENTIFIER,
     ROLLUP_ROWS,
     TOURNAMENT_FILE,
-    Benchmark,
     ColumnType,
     Environment,
     Player,
@@ -1689,9 +1688,8 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
             conflict, schedule = refused.code, []
         db.execute(
             "insert into tournaments values (?, ?, ?, ?)",
-            [name, "benchmark" if isinstance(first, Benchmark) else "round_robin",
-             first.environment.identity, conflict],
-        )  # fmt: skip
+            [name, first.kind, first.environment.identity, conflict],
+        )
         _put(
             db,
             "schedule",

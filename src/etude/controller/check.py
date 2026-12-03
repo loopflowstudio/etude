@@ -37,7 +37,7 @@ from etude.errors import (
     LauncherError,
     SourceLocation,
 )
-from etude.eval.records import Match, RoundRobin
+from etude.eval.records import Benchmark, Match, RoundRobin, TournamentKind
 from etude.eval.tournament import StoredRuns, played
 from etude.eval.worker import _released_import_fix
 from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
@@ -56,7 +56,7 @@ class PlannedRun(Record):
 
 class PlannedTournament(Record):
     name: str
-    kind: Literal["round_robin", "benchmark"]
+    kind: TournamentKind
     entrants: int | None = None
     checkpoints: int | None = None
     matches: int
@@ -221,12 +221,15 @@ def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:
     held = spec.tournament
     # Several seatings can describe the same match.
     matches = {match.key: match for match in spec.matches}
-    robin = isinstance(held.tournament, RoundRobin)
     return PlannedTournament(
         name=held.tournament.name,
-        kind="round_robin" if robin else "benchmark",
-        entrants=len({player.key for player in held.entrants}) if robin else None,
-        checkpoints=None if robin else len({ref.key for ref in held.checkpoints}),
+        kind=held.tournament.kind,
+        entrants=None
+        if isinstance(held.tournament, Benchmark)
+        else len({p.key for p in held.entrants}),
+        checkpoints=None
+        if isinstance(held.tournament, RoundRobin)
+        else len({ref.key for ref in held.checkpoints}),
         matches=len(matches),
         games=sum(match.games for match in matches.values()),
         max_hours=job.require_hours(),
@@ -298,15 +301,19 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
     if checked.evals:
         print("eval")
         for tournament in checked.evals:
-            selected = (
-                f"round robin  {_count(tournament.entrants, 'entrant')}"
-                if tournament.entrants is not None
-                else f"benchmark  {_count(tournament.checkpoints or 0, 'checkpoint')}"
-            )
+            counts = [
+                _count(count, label)
+                for count, label in (
+                    (tournament.checkpoints, "checkpoint"),
+                    (tournament.entrants, "entrant"),
+                )
+                if count is not None
+            ]
+            selected = f"{tournament.kind.replace('_', ' ')}  {', '.join(counts)}"
             schedule = _count(tournament.matches, "match", plural="matches")
             if tournament.matches:
                 schedule += f"  {_count(tournament.games, 'game')}"
-            elif tournament.checkpoints == 0:
+            elif tournament.checkpoints == 0 and not tournament.entrants:
                 schedule += "  (none stored yet)"
             print(
                 f"  {tournament.name}  {selected}  {schedule}"

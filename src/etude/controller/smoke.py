@@ -32,7 +32,7 @@ from etude.controller.declarations import asked, read_training_jobs, require_tra
 from etude.controller.diagnostics import causes, declaration
 from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
-from etude.eval.records import Benchmark, RoundRobin
+from etude.eval.records import Benchmark, RoundRobin, Suite, TournamentDefinition
 from etude.eval.tournament import played
 from etude.experiment import observe, read_tournament_lines
 from etude.jobs import (
@@ -215,12 +215,14 @@ def _evaluate(
     return steps
 
 
-def _tiny_tournament(tournament: Benchmark | RoundRobin) -> Benchmark | RoundRobin:
+def _tiny_tournament(tournament: TournamentDefinition) -> TournamentDefinition:
     """The tournament with each of its seatings, or itself, at one game per match.
 
     Every condition is kept: a game that breaks under one deal or seating is
     the failure a rented evaluation would otherwise find after training paid.
     """
+    if isinstance(tournament, Suite):
+        return tournament
     if isinstance(tournament, RoundRobin):
         return tournament.model_copy(update={"games": 1})
     seatings = tuple(each.model_copy(update={"games": 1}) for each in tournament.seatings)

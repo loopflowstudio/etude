@@ -145,9 +145,9 @@ tactics.py: ok, from local runs in ./runs
 eval
   tactics-v3  suite  2 checkpoints, 2 entrants  4 matches  4 games  max_hours 0.5  no max_usd: owned pools only
 $ uv run etude eval tactics.py --source ./runs
-etude: tactics-v3: 4/4 matches played, 3s elapsed
+eval tactics-v3: 4 new, 0 running, 0 failed, 4 played
 $ uv run etude eval tactics.py --source ./runs
-nothing to play
+eval tactics-v3: nothing to play
 ```
 
 - **One match per policy.** Every checkpoint in `checkpoints=` fills
