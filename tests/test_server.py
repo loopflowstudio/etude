@@ -2136,6 +2136,18 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
                 assert response.code == code and str(fault) in response.read().decode()
 
 
+def test_server_commands_refuse_a_preview_schema_revision(
+    postgres: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An earlier preview's revision is a prefix of the packaged one, which
+    # Alembic would otherwise resolve as current and leave unchanged.
+    with psycopg.connect(postgres) as db:
+        db.execute("UPDATE alembic_version SET version_num='initial_server'")
+    for command in (["run"], ["upgrade"], ["key", "create", "--owner", "alice"], ["key", "list"]):
+        assert main(["server", *command]) == 1
+        assert "create a fresh database" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", "require", "verify-ca", None])
 def test_server_commands_refuse_unverified_remote_postgres(
     sslmode: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

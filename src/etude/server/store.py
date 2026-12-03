@@ -79,7 +79,7 @@ from etude.server.reports import (
     render_report,
     stale_report,
 )
-from etude.server.schema import head
+from etude.server.schema import check
 from etude.storage import (
     DirectoryStorage,
     ObjectVersion,
@@ -620,14 +620,7 @@ class ServerStore:
         self._reading_keys = Lock()
         try:
             with self.pool.connection() as db:
-                revision = db.execute("SELECT to_regclass('alembic_version')").fetchone()
-                current = (
-                    revision
-                    and revision[0]
-                    and db.execute("SELECT version_num FROM alembic_version").fetchone()
-                )
-                if current != (head(),):
-                    raise ValueError("Etude Server schema needs etude server upgrade")
+                check(db)
             self.path = path.absolute() if path else None
             self.files: dict[str, Path] = {}
             self.refresh_files()

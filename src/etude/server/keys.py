@@ -18,6 +18,7 @@ from psycopg.rows import class_row
 from etude.errors import LauncherError
 from etude.push import IssuerKey, decode_base64url, encode_base64url, validate_storage_root
 from etude.server.postgres import connection_string
+from etude.server.schema import check
 from etude.spec import Record
 
 _ENCRYPTION_KEY_PREFIX = "etudeenc_"
@@ -82,6 +83,7 @@ def create_key(url: str, key: IssuerKey, *, owner: str, roots: tuple[str, ...]) 
     nonce = os.urandom(_NONCE_BYTES)
     wrapped = nonce + encryption_key.encrypt(nonce, key.secret, _key_context(key.kid, owner))
     with psycopg.connect(connection_string(url)) as db:
+        check(db)
         db.execute(
             """INSERT INTO issuer_keys(key_id,owner,wrapped_key,allowed_roots)
                VALUES (%s,%s,%s,%s)""",
@@ -92,6 +94,7 @@ def create_key(url: str, key: IssuerKey, *, owner: str, roots: tuple[str, ...]) 
 def revoke_key(url: str, kid: str) -> str:
     """Revoke the key and return its owner."""
     with psycopg.connect(connection_string(url)) as db:
+        check(db)
         row: tuple[str] | None = db.execute(
             """UPDATE issuer_keys SET revoked_at=coalesce(revoked_at,now()) WHERE key_id=%s
                RETURNING owner""",
@@ -103,8 +106,13 @@ def revoke_key(url: str, kid: str) -> str:
 
 
 def list_keys(url: str) -> list[IssuerKeyInfo]:
-    with psycopg.connect(connection_string(url), row_factory=class_row(IssuerKeyInfo)) as db:
-        return db.execute(
-            """SELECT key_id AS kid,owner,allowed_roots,created_at,revoked_at FROM issuer_keys
+    with psycopg.connect(connection_string(url)) as db:
+        check(db)
+        return (
+            db.cursor(row_factory=class_row(IssuerKeyInfo))
+            .execute(
+                """SELECT key_id AS kid,owner,allowed_roots,created_at,revoked_at FROM issuer_keys
                ORDER BY owner,created_at"""
-        ).fetchall()
+            )
+            .fetchall()
+        )
