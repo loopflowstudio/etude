@@ -664,12 +664,11 @@ def machine_add(
 @machine_app.command("join")
 @kind(Kind.wait)
 def machine_join(
-    name: Annotated[
-        str | None,
-        typer.Option(help="Defaults to the hostname. Use the name from etude machine add."),
-    ] = None,
+    name: Annotated[str, typer.Argument(help="Use the name from etude machine add.")],
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
-    heartbeat_seconds: float = 30,
+    heartbeat_seconds: Annotated[
+        float, typer.Option(help="Seconds between heartbeats. Use under 120 to stay online.")
+    ] = 30,
 ) -> None:
     """Announce a machine you own to the Etude Server and keep its heartbeat current."""
     from etude.join import join_machine

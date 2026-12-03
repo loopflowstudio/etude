@@ -110,8 +110,8 @@ read: `busy` (an active run whose `runs.machine` equals the name, whatever the
 heartbeat says) → `offline` (`ended_at` set) → `stale` (`seen_at` ≥ 120s old)
 → `online`. Active runs
 use the same 10-minute silent window as open experiments. Active runs whose
-host matches no joined name appear in the same table as `busy`, with Last seen
-reading `seen through its runs`.
+host matches no joined name appear in the same table as `busy`, with
+`seen through its runs` under **Heartbeat**.
 `/machines`, `/machines/status` and `/machines?observe=1` each read the snapshot
 clock, open experiment names, machine announcements and active run summaries
 in four `SELECT`s.

@@ -640,7 +640,7 @@ and print `server:` links.
   server or were missed during an outage. Controller rental management and
   spending totals stay in `etude machines` and `etude limits`.
 - **Server machine inventory.** Run `etude server upgrade` to add the machine
-  registry, then run `etude machine join --name NAME` with an enrolled signing
+  registry, then run `etude machine join mini` with an enrolled signing
   key on a host you own to announce it over HTTPS. The server's **Machines**
   page shows detected hardware, heartbeat age and links to active runs. Hosts
   that push runs without joining, such as

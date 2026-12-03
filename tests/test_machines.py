@@ -24,6 +24,8 @@ from sqlalchemy.engine import make_url
 
 from etude import hardware
 from etude.cli import main
+from etude.home import CONTROLLER_FILE, home
+from etude.launch import remote_controller
 from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
@@ -167,6 +169,7 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             )
             assert '<a href="/machines" aria-current="location">Machines</a>' in html
             assert '<div id="experiment-status" data-refresh="5000">' in html
+            assert "<th>Heartbeat</th>" in html
             if path:
                 assert html.startswith('<div id="experiment-status"')
                 assert '</div><nav id="experiment-rail"' in html
@@ -191,7 +194,8 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             db.execute(
                 "UPDATE machines SET seen_at=now()-interval '120 seconds' WHERE name=%s", (name,)
             )
-        assert ">busy</span>" in _machine_row(_get(page + "/status"), name)
+        busy = _machine_row(_get(page + "/status"), name)
+        assert ">busy</span>" in busy and "2 min ago</time>" in busy
         announce(announcement.model_copy(update={"ended": True}))
         assert ">busy</span>" in _machine_row(_get(page + "?observe=1"), name)
 
@@ -357,7 +361,6 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
                     Path(sys.executable).with_name("etude"),
                     "machine",
                     "join",
-                    "--name",
                     name,
                     "--label",
                     "one",
@@ -401,7 +404,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
 
         server.close()
         _wait_for(lambda: bool(errors.read_text()))
-        db.execute("DELETE FROM machines")
+        db.execute("DELETE FROM machines WHERE name = %s", (name,))
         port = urlsplit(url).port
         assert port is not None
         with _live_server(postgres, None, port=port) as restarted:
@@ -422,12 +425,20 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
         assert db.execute("SELECT count(*) FROM machine_changes WHERE ended").fetchone() == (1,)
 
 
-def test_machine_join_requires_server_configuration(
+def test_machine_join_requires_name(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["machine", "join"]) == 1
+    assert "Missing argument 'name'" in capsys.readouterr().err
+
+
+def test_machine_join_uses_local_server_configuration_with_a_remote_controller(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    (home() / CONTROLLER_FILE).write_text("user@controller")
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
+    monkeypatch.setattr(remote_controller, "forward", lambda address, argv: 0)
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
     monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
-    assert main(["machine", "join"]) == 1
+    assert main(["machine", "join", "mini"]) == 1
     assert "set ETUDE_SERVER_URL and ETUDE_SERVER_KEY" in capsys.readouterr().err
 
 

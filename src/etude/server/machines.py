@@ -95,10 +95,10 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
 def render_machines(rows: list[MachineRow], now: datetime) -> str:
     if not rows:
         return (
-            "<p>No machines yet. Hosts appear here while they push a run; "
-            "run <code>etude machine join</code> on a machine you own to list it when idle.</p>"
+            "<p>No machines yet. Hosts appear here while they push a run. "
+            "Run <code>etude machine join NAME</code> on a machine you own to list it when idle.</p>"
         )
-    columns = ("Machine", "State", "Hardware", "Labels", "Last seen", "Active runs")
+    columns = ("Machine", "State", "Hardware", "Labels", "Heartbeat", "Active runs")
     return f'<div class="machine-inventory">{table(columns, [_render_row(row, now) for row in rows])}</div>'
 
 
@@ -107,14 +107,16 @@ def _render_row(row: MachineRow, now: datetime) -> str:
     badge = f'<span class="pill"><i class="state-dot" data-state="{state}" aria-hidden="true"></i>{state}</span>'
     active = "".join(f"<li>{_run_links(run)}</li>" for run in row.runs)
     runs = f"<ul>{active}</ul>" if active else "—"
-    hardware, labels, seen = "—", "—", "seen through its runs"
+    hardware, labels, heartbeat = "—", "—", "seen through its runs"
     if machine := row.joined:
         hardware = _hardware(machine.hardware)
         labels = escape(", ".join(machine.labels)) or "—"
-        seen = f'<time datetime="{machine.seen_at.isoformat()}">{age(machine.seen_at, now)}</time>'
+        heartbeat = (
+            f'<time datetime="{machine.seen_at.isoformat()}">{age(machine.seen_at, now)}</time>'
+        )
     return (
         f'<tr><th scope="row">{escape(row.name)}</th><td>{badge}</td><td>{hardware}</td>'
-        f"<td>{labels}</td><td>{seen}</td><td>{runs}</td></tr>"
+        f"<td>{labels}</td><td>{heartbeat}</td><td>{runs}</td></tr>"
     )
 
 

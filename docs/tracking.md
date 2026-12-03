@@ -340,16 +340,17 @@ installed with it (`--experiments PATH`), not your local copy: an edit to
 tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
 
-**Machines.** Run `etude machine join` on a machine you own, including one
-behind NAT, to announce it outbound to the server with no inbound ports or SSH
-keys on the server. Use the name the controller knows the machine by, so runs
-launched there attach to the same row:
+**Machines.** Run `etude machine join NAME` on a machine you own to announce it
+outbound to the server. The joining host needs only outbound access, so it can
+sit behind NAT. The command runs locally even when you have an SSH controller
+selected. Use the machine's name on the controller so launched runs attach to
+the same row:
 
 ```text
 $ uv run etude machine add mini me@mini.local --pool lab   # on the controller
 $ export ETUDE_SERVER_URL=https://etude.example.com          # on mini
 $ export ETUDE_SERVER_KEY=...                                # on mini, from your secret store
-$ uv run etude machine join --name mini --label apple-silicon
+$ uv run etude machine join mini --label apple-silicon
 server: https://etude.example.com/machines
 ```
 
@@ -360,29 +361,25 @@ needs no storage roots. Revoking the key stops its announcements. Rented
 machines receive only attempt grants and appear through the runs they push.
 
 `etude machine join` probes local hardware (CPUs, host memory, CUDA GPUs or
-Apple Silicon Metal), announces it outbound over HTTPS (or loopback HTTP) with
-per-request grants and heartbeats every 30
-seconds (`--heartbeat-seconds SECONDS`). Pass `--name NAME` (defaults to the
-host name, which shows as a second row when it differs from the controller's
-name) and repeatable `--label TAG`. On `SIGINT` or `SIGTERM`, the process has
-5 seconds to send its final announcement, which marks the machine `offline`
-and records the end time. If the server is unreachable, the last
-heartbeat ages into `stale`. During an outage, `join` logs one sanitized error
-per failure streak and retries with exponential backoff up to 30 seconds. The
-next successful heartbeat registers the machine again if its row is gone.
+Apple Silicon Metal) and announces it outbound over HTTPS (or loopback HTTP)
+with per-request grants. It heartbeats every 30 seconds by default
+(`--heartbeat-seconds SECONDS`) and accepts repeatable `--label TAG` options.
+On `SIGINT` or `SIGTERM`, the process has 5 seconds to send its final
+announcement and record the end time. During an outage, `join` logs one
+sanitized error per failure streak and retries with exponential backoff up to
+30 seconds. The next successful heartbeat registers the machine again if its
+row is gone.
 Any enrolled issuer can announce a name, and hosts using the same name share
-one row.
+one row. To remove a joined machine, stop `join` and run
+`DELETE FROM machines WHERE name = 'mini'` in the server's Postgres database.
 
-Open `/machines` (or **Machines** in the left rail) to inspect every joined
-machine: liveness (`busy` while a run pushes from its name, even if `join` has
-stopped; otherwise `online`, `stale` after 120 seconds without a heartbeat, or
-`offline`), detected hardware (for
-example `1× Apple M4 Max (Metal) · 16 CPUs · 128 GB`), labels, heartbeat age,
-and clickable links to active runs (`/runs/UID`) and their experiments
-(`/experiments/NAME`). Hosts that push runs without joining, such as rented
-machines, appear in the same table as `busy`, with `—` for hardware and labels
-and **seen through its runs** in Last seen. Joining reports machine inventory
-and liveness.
+Open `/machines` (or **Machines** in the left rail) to see state, detected
+hardware, labels, heartbeat age and links to active runs and their experiments.
+A machine is `busy` while a run pushes from its name, even if `join` has stopped.
+Otherwise a joined machine is `online`, `stale` after 120 seconds without a
+heartbeat, or `offline` after a clean stop. Hosts that push runs without
+joining, such as rented machines, show `busy`, `—` for hardware and labels, and
+**seen through its runs** under **Heartbeat**.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. A run page reloads when its details or chart inputs

@@ -875,7 +875,12 @@ _HERE = (
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if argv and argv[0] not in _HERE and not {"--help", "-h"} & set(argv):
+        if (
+            argv
+            and argv[0] not in _HERE
+            and argv[:2] != ["machine", "join"]
+            and not {"--help", "-h"} & set(argv)
+        ):
             # Entry points import only the command being run (AGENTS.md).
             from etude.launch import remote_controller
 

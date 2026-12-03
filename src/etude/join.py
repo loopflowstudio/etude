@@ -94,18 +94,17 @@ def _announce(signer: ServerSigner, grant: MachineGrant, route: str, body: bytes
             raise LauncherError(f"HTTP {response.status} while announcing this machine")
 
 
-def join_machine(*, name: str | None, labels: tuple[str, ...], heartbeat_seconds: float) -> None:
+def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float) -> None:
     """Heartbeat on the main thread and give a clean stop one bounded final announcement."""
     if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
         raise LauncherError("--heartbeat-seconds must be positive and finite")
     signer = ServerSigner.configured()
     if signer is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to join a machine")
-    name = socket.gethostname() if name is None else name
     try:
         grant = MachineGrant(kid=signer.key.kid, origin=signer.origin, name=name, exp=0)
     except ValueError:
-        raise LauncherError("--name must be 1-255 characters without '/' or controls") from None
+        raise LauncherError("NAME must be 1-255 characters without '/' or controls") from None
     route = "/api/machines/" + quote(name, safe="")
     announcement = MachineAnnouncement(labels=labels, hardware=_probe_hardware())
     online = announcement.model_dump_json().encode()

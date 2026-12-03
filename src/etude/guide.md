@@ -39,8 +39,8 @@ uv run etude run experiment.py --open
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
   reports and `/machines`. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`
   where you train or launch so runs publish to it. On a machine you own, use
-  an enrolled signing key and run `etude machine join --name NAME` with the
-  name from `etude machine add` to show it on `/machines` while idle. Rented
+  an enrolled signing key and run `etude machine join mini` to show it on
+  `/machines` while idle. Use the name from `etude machine add`. Rented
   machines appear through their runs and receive only attempt grants.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).
