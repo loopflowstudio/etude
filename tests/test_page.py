@@ -440,6 +440,7 @@ def test_seated_headline_uses_the_latest_evaluated_checkpoint_of_the_job(tmp_pat
                 run.checkpoint(weights, updates=step)
     seating = Matches(seating="prediction")
     score = Score(table="scores", value="won")
+    pinned = Score(table="scores", value="margin")
     points = tuple(
         Point(
             selection=0,
@@ -454,10 +455,12 @@ def test_seated_headline_uses_the_latest_evaluated_checkpoint_of_the_job(tmp_pat
     )
     page = build(runs, None, experiment="coin").model_copy(
         update={
-            "report": Report(score=score, evals=(Curve(matches=seating),)),
+            "report": Report(
+                score=score, evals=(Curve(matches=seating, score=pinned), Curve(matches=seating))
+            ),
             "selections": (seating,),
-            "scores": (score,),
-            "panel_selections": (PanelSelection(selection=0),),
+            "scores": (score, pinned),
+            "panel_selections": (PanelSelection(selection=0),) * 2,
             "drawn": (Drawn(seated=True, tournaments=("coin",)),),
             "points": points,
         }

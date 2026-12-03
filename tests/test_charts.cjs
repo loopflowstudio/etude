@@ -313,7 +313,7 @@ test("union curves keep jobs separate", () => {
   assert.equal(m.JOBS[0].label, "Large model");
   assert.equal(m.usesSelection, false);
   data.scores = [{unit: "games"}];
-  const [large] = context.headline(data, m);
+  const [large] = context.headline(data, m, [{score: 0, selection: 2}]);
   assert.equal(large.job.name, "large");
   assert.equal(large.latest.y, 0.625);
   assert.equal(large.against, "all opponents");
@@ -328,11 +328,11 @@ test("the index headline uses the primary curve and its first named anchor", () 
     [[0, 1, 0.25], [0, 2, 0.75], [0, null, 0.5]]);
   data.scores = [{table: "scores", value: "won"}];
   data.report.evals = [{kind: "curve"}];
-  const [head] = context.headline(data, context.model(data));
+  const [head] = context.headline(data, context.model(data), [{score: 0, selection: 0}]);
   assert.equal(head.against, "alpha");
   assert.equal(head.latest.y, 0.75);
   data.report.evals = [{kind: "anchors"}];
-  assert.equal(context.headline(data, context.model(data))[0].latest, null);
+  assert.equal(context.headline(data, context.model(data), [])[0].latest, null);
 });
 
 function suitePage() {
@@ -411,6 +411,21 @@ test("Scorecard ranks entrants, groups checkpoint runs and transposes the same c
   assert.doesNotMatch(switched.text, /updates 50other/);
 });
 
+test("transposing one Scorecard preserves the layout of the other", () => {
+  const data = suitePage();
+  data.report.evals.push(data.report.evals[1]);
+  data.panel_selections.push(data.panel_selections[1]);
+  data.scorecards.push({...data.scorecards[0], panel: 2});
+  const view = renderPage(data);
+  const controls = buttons(view.element("evals-body"));
+  const [first, second] = controls.filter(b => b.text === "Categories × Policies");
+  first.onclick();
+  second.onclick();
+  assert.equal(view.location.hash, "#transpose=1%2C2");
+  controls.find(b => b.text === "Policies × Categories").onclick();
+  assert.equal(view.location.hash, "#transpose=2");
+});
+
 test("Scorecard cells expose a modal item drawer with sparse details and a Missed filter", () => {
   const view = renderPage(suitePage());
   const grid = view.element("evals-body"), drawer = view.element("scorecard-items");
@@ -476,18 +491,19 @@ test("the index uses compact comparison cells for a Scorecard headline", () => {
   d.report.evals = [d.report.evals[1]];
   d.panel_selections.pop();
   d.scorecards = [];
-  const [small, large] = context.headline(d, context.model(d), [0, 3]);
+  const headlines = [{selection: 0, score: 0, subjects: [0, 3]}];
+  const [small, large] = context.headline(d, context.model(d), headlines);
   assert.equal(small.latest.y, 0.5);
   assert.equal(small.against, null);
   assert.equal(small.info.table, "tactics");
   assert.equal(large.latest, null);
-  assert.ok(context.headline(d, context.model(d), []).every(h => h.latest == null));
+  assert.ok(context.headline(d, context.model(d), [{...headlines[0], subjects: []}]).every(h => h.latest == null));
 
   d.notes = []; d.environments = []; d.latest_result_ms = 1000;
   d.training.runs.forEach(r => { r.started = 0; r.writers = []; r.state = "finished"; });
   const {browser, document} = chartBrowser();
   document.getElementById("data").textContent = JSON.stringify({
-    entries: [{experiment: "tactics", file: "tactics.py", page: d, scorecard_subjects: [0, 3]}],
+    entries: [{experiment: "tactics", file: "tactics.py", page: d, headlines}],
     generated_ms: 1000, source: "runs",
   });
   const script = fs.readFileSync("src/etude/index.html", "utf8").split("<script>\n")[1].split("</script>")[0];

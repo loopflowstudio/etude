@@ -209,33 +209,26 @@ def report() -> etude.Report:
     )
 ```
 
-- **Scorecard layout.** Renders a policy × category heat table for `by=` beside
-  an `Overall` column (which matches the suite `Curve`'s point for the same
-  checkpoint). Category headers show item counts, and cells display rate and
-  fraction with sequential heat colouring in light and dark themes. Use the
-  `Policies × Categories` / `Categories × Policies` toggle to transpose the
-  grid.
-- **Row grouping and order.** Entrant rows (`enter=` code or unplaced players)
-  group together ordered by overall score. Checkpoint rows group by training run
-  (respecting job visibility and `Report.labels`) ordered by the selected Evals
-  clock; external eval-only checkpoints appear on their own lines.
-- **Item drill-down.** Pass `item=` to make cells (including `Overall`) clickable
-  and keyboard-accessible, opening a drawer of the cell's items with `solved`,
-  `partial`, `missed` and `unscored` status pills. When results include both
-  misses and other outcomes, use `Missed` to show only items that scored zero or
-  less. The drawer shows the `details=` columns with a value in the visible
-  items. `details=` requires `item=`. Omit `item=` for a summary grid.
-- **Unscored items, failures and environments.** Rows whose score value is
-  `None` count as unscored rather than misses; cells mark them with an unscored
-  indicator. A policy whose whole match failed appears as a failed row with its
-  error. Each policy shows its newest environment with a score. If every
-  result is unscored, it shows the newest result's items. Other environments
-  appear in the "also played in" note.
-  Missing tables or required columns appear as an absent-panel notice without
-  failing the build.
-- **Suite `Curve`.** Draws each training run's checkpoints across the clock as
-  usual, draws suite entrants as dashed horizontal reference lines, and omits
-  `"vs all opponents"`.
+The scorecard shows the rate and fraction for each policy, overall and by
+category. Each theme uses a sequential colour scale. Category headers count
+items. Use **Categories × Policies** to transpose the table.
+
+- **Policies.** Entrants appear first, ordered by overall score. Checkpoints
+  follow in training-run groups ordered by the selected Evals clock. Job
+  visibility and `Report.labels` apply. External checkpoints appear on their
+  own lines.
+- **Items.** With `item=`, click a cell or focus it and press Enter to see its
+  solved, partial, missed and unscored items. **Missed** filters to scores of
+  zero or less. `details=` requires `item=` and shows columns with a value in
+  the visible items. Omit `item=` for a summary table.
+- **Missing results.** Cells count unscored items separately. A failed match
+  shows the policy and its error. Missing tables or required columns appear on
+  the panel. Each policy shows its newest environment with a score, or its
+  newest items if all are unscored. The report lists other environments in the
+  “also played in” note.
+- **Curve.** A checkpoint's point matches its scorecard Overall. Entrants
+  appear as dashed horizontal reference lines. Suite curves omit the opponent
+  caption.
 
 ## Live view
 

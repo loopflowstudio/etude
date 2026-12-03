@@ -652,9 +652,8 @@ class EvalJob(Job):
     enter: Sequence[Player] = Field(default=(), exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
-    _uses_short_form: bool = PrivateAttr(default=False)
-    # Short jobs without name= take the experiment name when recorded.
-    _unnamed: Benchmark | Suite | None = PrivateAttr(default=None)
+    # A short job keeps its definition until the experiment supplies any missing name.
+    _short_tournament: Benchmark | Suite | None = PrivateAttr(default=None)
 
     if TYPE_CHECKING:
 
@@ -712,7 +711,9 @@ class EvalJob(Job):
                     "tournament= already sets the name and seatings",
                     fix="put the name and seating options on the tournament",
                 )
-            return validate(value)._validate_evaluation()
+            job = validate(value)._validate_evaluation()
+            _match_type(job._game(), batch=job.play_batch is not None)
+            return job
         opponents = value.get("vs")
         games = value.get("games")
         if opponents is None and games is not None:
@@ -752,9 +753,7 @@ class EvalJob(Job):
         if name is not None:
             options["tournament"] = tournament
         job = validate(options)
-        job._uses_short_form = True
-        if name is None:
-            job._unnamed = tournament
+        job._short_tournament = tournament
         return job._validate_evaluation()
 
     @field_validator("tournament", mode="before")
@@ -776,7 +775,7 @@ class EvalJob(Job):
         if self.tournament is not None:
             object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
-        if isinstance(self.tournament or self._unnamed, Benchmark) and self.enter:
+        if isinstance(self.tournament or self._short_tournament, Benchmark) and self.enter:
             raise LauncherError(
                 "a benchmark takes checkpoints",
                 fix="replace enter= with checkpoints=",
@@ -793,7 +792,6 @@ class EvalJob(Job):
                 f"{self.tournament.name} is a round robin: give it entrants, no checkpoint",
                 fix="enter=(player_a, player_b)",
             )
-        _match_type(self._game(), batch=self.play_batch is not None)
         return self
 
     def _game(self) -> Play | PlayBatch:
@@ -808,11 +806,11 @@ class EvalJob(Job):
             refs = (_input_checkpoint(self.checkpoint),)
         tournament = self.tournament
         if tournament is None:
-            assert self._unnamed is not None
-            tournament = self._unnamed
+            assert self._short_tournament is not None
+            tournament = self._short_tournament
             if experiment:
                 tournament = type(tournament).model_validate(
-                    {**tournament.model_dump(), "name": experiment}
+                    {**dict(tournament), "name": experiment}
                 )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 

@@ -218,7 +218,7 @@ function renderScorecard(host, panel, number, groups, categories, score) {
     if (!summary?.items.length) { td.textContent = "—"; return td; }
     const button = !!panel.item;
     const value = node(button ? "button" : "div", "score-value");
-    const rate = summary.rate == null ? "—" : scoreFormat(summary.rate);
+    const rate = scoreFormat(summary.rate);
     const count = summary.rate == null ? "" : fraction(summary.value, summary.opportunities);
     const unscored = summary.unscored ? `${summary.unscored} unscored` : "";
     if (summary.rate != null) {
@@ -262,9 +262,10 @@ function renderScorecard(host, panel, number, groups, categories, score) {
     }
     wrap.replaceChildren(table);
   }
-  const transposed = new Set(S.transpose.split(",").filter(Boolean)), id = String(number);
-  const layout = transposed.has(id) ? "categories" : "policies";
+  const id = String(number);
+  const layout = S.transpose.split(",").includes(id) ? "categories" : "policies";
   host.append(segments("Scorecard layout", [["policies", "Policies × Categories"], ["categories", "Categories × Policies"]], layout, value => {
+    const transposed = new Set(S.transpose.split(",").filter(Boolean));
     if (value === "categories") transposed.add(id); else transposed.delete(id);
     S.transpose = [...transposed].join(","); writeHash(); draw(value);
   }), wrap);

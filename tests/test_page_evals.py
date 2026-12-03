@@ -18,7 +18,6 @@ import etude.page as reports
 from etude.block_file import parse
 from etude.carriage import EVAL_BLOCK_PACK, checkpoint_file
 from etude.checkpoints import CheckpointRef
-from etude.cli import main
 from etude.controller.advance import advance
 from etude.controller.experiment import read_experiment
 from etude.errors import EtudeError
@@ -1385,14 +1384,8 @@ def report():
         return traced
 
     monkeypatch.setattr(reports, "_score_evals", trace(reports._score_evals))
-    out = tmp_path / "reports"
-    assert main(["report", str(file), "--source", str(runs), "--out", str(out)]) == 0
-    html = (out / f"{file.stem}.html").read_text()
-    payload = html.split('id="data">', 1)[1].split("</script>", 1)[0]
-    assert "<fork>" not in payload
-    page = Page.model_validate(
-        {k: v for k, v in json.loads(payload).items() if k in Page.model_fields}
-    )
+    page = build(runs, file)
+    assert "<fork>" not in reports.render(page)
     assert sum("r join selected using (run, match)" in q for q in query_log) == 1
     assert Absent(table="tactics", column="missing") in page.absent
     assert Absent(table="tactics", column="nulls") not in page.absent
@@ -1469,6 +1462,7 @@ def report():
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     external = outside("u400", {"updates": 400}, "external")
     for version, value, commit, wall_ms in (
+        ("superseded", 0, "a" * 40, 500),
         ("first", 1, "a" * 40, 1000),
         ("latest", 3, "b" * 40, 2000),
         ("unscored", None, "c" * 40, 3000),
@@ -1484,10 +1478,16 @@ def report():
             (match,) = active.matches
             active.store(
                 match,
-                {"tactics": [{"category": "attack", "item": "fork", "solved": value, "trials": 4}]},
+                {
+                    "tactics": [
+                        {"category": "attack", "item": version, "solved": value, "trials": 4}
+                    ]
+                },
             )
     page = build(runs, file)
     (card,) = page.scorecards
+    assert len(card.matches) == 3
+    assert {item.name for item in card.items} == {"first", "latest", "unscored"}
     assert {
         view.commit: [
             (page.environments[card.matches[i].environment].name, card.matches[i].values)
@@ -1505,7 +1505,8 @@ def report():
     (entry,) = reports.index(runs, {file: page}).entries
     assert entry.page is not None and entry.page.scorecards == ()
     (cell,) = entry.page.cells
-    assert entry.scorecard_subjects == (cell.subject,)
+    (headline,) = entry.headlines
+    assert headline.subjects == frozenset({cell.subject}) and headline.score == cell.score
     assert cell.value == 0.75
 
 

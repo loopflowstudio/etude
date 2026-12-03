@@ -347,7 +347,8 @@ function model(D) {
   const unplacedPlayers = indices.filter(i => !placed(i));
   const isAnchorCell = c => c.subject !== c.opponent && (c.fixed || (!placed(c.subject) && c.opponent != null && !placed(c.opponent)));
   const coverage = new Map(D.coverage.map(c => [`${c.run}|${c.ordinal}|${c.tournament}`, c]));
-  const jobOfRun = run => JOBS.find(j => j.runs.includes(run));
+  const memberJobs = new Map(JOBS.flatMap(job => job.members.map(member => [member.key, job])));
+  const jobOfRun = run => memberJobs.get(runMember(run).key);
   // The players a curve draws: its runs' checkpoints, or its line's.
   const curvePlayers = j => j.line != null ? positioned.filter(i => lineOf(i) === j.line) : indices.filter(i => j.runs.includes(D.players[i].run));
   // The lines a curve's checkpoints belong to: a job's seeds, or a line curve's own.
@@ -495,7 +496,7 @@ function model(D) {
     };
   };
   const evaluated = pts => pts.filter(p => !p.missing && !p.skip);
-  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, suite, references, coverage, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
+  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, suite, references, coverage, memberJobs, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
 }
 
 function panelScore(D, panel, selected) {
@@ -507,24 +508,31 @@ function panelScore(D, panel, selected) {
 // A Scorecard pools opportunities within a policy, the same ratio that compare
 // calculates for a Curve. Its category cells and drawer share these rows.
 const itemStatus = ({value, per}) => value == null ? "unscored" : value <= 0 ? "missed" : per > 0 && value >= per ? "solved" : "partial";
-function summarizeItems(items) {
-  let value = 0, opportunities = 0, unscored = 0;
-  for (const item of items) {
-    if (item.value == null) unscored++;
-    else { value += item.value; opportunities += item.per ?? 0; }
+class ScorecardCell {
+  items = [];
+  value = 0;
+  opportunities = 0;
+  unscored = 0;
+
+  add(item) {
+    this.items.push(item);
+    if (item.value == null) this.unscored++;
+    else {
+      this.value += item.value;
+      this.opportunities += item.per ?? 0;
+    }
   }
-  return {items, value, opportunities, unscored, rate: opportunities ? value / opportunities : null};
+
+  get rate() { return this.opportunities ? this.value / this.opportunities : null; }
 }
 
 function scorecardRows(D, M, panel, card, view, clock, visible) {
   const grouped = new Map(), policies = new Map(), categories = new Map();
-  const byRun = new Map(M.JOBS.flatMap(job => job.runs.map(run => [run, job])));
-  const byLine = new Map(M.JOBS.filter(job => job.line != null).map(job => [job.line, job]));
   for (const i of view.matches) {
     const match = card.matches[i], player = D.players[match.subject];
-    const job = player.run != null ? byRun.get(player.run) : player.placed ? byLine.get(player.line ?? "") : null;
-    if (job && !visible.has(job.key)) continue;
     const key = player.run != null ? runMember(player.run).key : player.placed ? lineMember(player.line ?? "").key : "entrants";
+    const job = M.memberJobs.get(key);
+    if (job && !visible.has(job.key)) continue;
     if (!grouped.has(key)) {
       const label = player.run != null
         ? job && job.runs.length > 1 ? `${job.label} · ${player.run}` : job?.label ?? player.run
@@ -538,7 +546,7 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
       const fallback = player.at[M.alignClock] ?? mark?.at[M.alignClock];
       const name = M.playerLabel(match.subject);
       const position = requested != null ? `${clock} ${num(requested)}` : fallback != null ? `${M.alignClock} ${num(fallback)}` : "";
-      const row = {name, position, at: requested, fallback, ordinal: player.ordinal, items: [], by: new Map(), failure: null};
+      const row = {name, position, at: requested, fallback, ordinal: player.ordinal, overall: new ScorecardCell(), cells: new Map(), failure: null};
       policies.set(match.subject, row);
       grouped.get(key).rows.push(row);
     }
@@ -547,41 +555,32 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
     match.items.forEach((id, i) => {
       const {category, name} = card.items[id];
       const item = {name, category, value: match.values[i], per: match.opportunities == null ? 1 : match.opportunities[i], details: match.details, index: i};
-      row.items.push(item);
-      if (!row.by.has(category)) row.by.set(category, []);
-      row.by.get(category).push(item);
-      if (!categories.has(category)) categories.set(category, new Set());
-      categories.get(category).add(name);
+      row.overall.add(item);
+      if (!row.cells.has(category)) row.cells.set(category, new ScorecardCell());
+      const cell = row.cells.get(category);
+      cell.add(item);
+      if (!categories.has(category)) categories.set(category, {category, label: categoryName(category), names: new Set(), count: 0});
+      const column = categories.get(category);
+      if (panel.item) column.names.add(name);
+      column.count = panel.item ? column.names.size : Math.max(column.count, cell.items.length);
     });
   }
   const groups = [...grouped.values()].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
-  for (const row of policies.values()) {
-    row.overall = summarizeItems(row.items);
-    row.cells = new Map([...row.by].map(([category, items]) => [category, summarizeItems(items)]));
-  }
   for (const group of groups) group.rows.sort((a, b) => (group.rank === -1
     ? (b.overall.rate ?? -Infinity) - (a.overall.rate ?? -Infinity)
     : (a.at ?? Infinity) - (b.at ?? Infinity) || (a.fallback ?? Infinity) - (b.fallback ?? Infinity) || a.ordinal - b.ordinal)
     || a.name.localeCompare(b.name));
-  const columns = [...categories].map(([category, names]) => ({
-    category, label: categoryName(category),
-    count: panel.item ? names.size : Math.max(...[...policies.values()].map(row => row.cells.get(category)?.items.length ?? 0)),
-  })).sort((a, b) => a.label.localeCompare(b.label));
+  const columns = [...categories.values()].sort((a, b) => a.label.localeCompare(b.label));
   return {groups, columns};
 }
 
-function headline(D, M, scorecardSubjects) {
-  const panels = D.report.evals || [];
-  for (const kind of ["curve", "scorecard"]) {
-    const inherited = panels.findIndex(p => p.kind === kind && !p.score);
-    const panel = inherited >= 0 ? inherited : panels.findIndex(p => p.kind === kind);
-    const score = panelScore(D, panels[panel], 0), info = D.scores[score];
-    const sel = M.panelSelection(panel, M.choices.length ? +M.choices[0][0] : null);
-    if (panel < 0 || sel == null || !info) continue;
-    const solo = kind === "scorecard" || M.suite(sel), seated = M.seated(sel);
+function headline(D, M, panels) {
+  for (const {score, selection: sel, subjects} of panels) {
+    if (sel == null || subjects?.length === 0) continue;
+    const info = D.scores[score], solo = subjects != null || M.suite(sel), seated = M.seated(sel);
     const opp = solo || seated ? "" : (M.opponents(score, sel)[0] || [""])[0];
     const clock = M.alignClock || "hours_since_start";
-    const allowed = kind === "scorecard" ? new Set(scorecardSubjects) : null;
+    const allowed = subjects == null ? null : new Set(subjects);
     const value = M.evalValue(score, sel, {}, opp, allowed);
     const heads = M.JOBS.map(j => {
       const pts = M.jobPoints(j, clock, value);

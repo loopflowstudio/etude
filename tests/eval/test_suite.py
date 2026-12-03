@@ -205,8 +205,8 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
     out = tmp_path / "reports"
     assert main(["report", *args, "--out", str(out)]) == 0
     html = (out / f"{file.stem}.html").read_text()
-    payload = json.loads(html.split('id="data">', 1)[1].split("</script>", 1)[0])
-    page = Page.model_validate({k: v for k, v in payload.items() if k in Page.model_fields})
+    payload = html.split('id="data">', 1)[1].split("</script>", 1)[0]
+    page = Page.model_validate_json(payload, extra="ignore")
     assert tuple(p.kind for p in page.report.evals) == ("curve", "curve", "scorecard")
     assert 'id="scorecard-items"' in html
     (scorecard,) = page.scorecards

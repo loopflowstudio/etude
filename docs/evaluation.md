@@ -125,9 +125,10 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-Here `load_suite()` is your loader. It supplies the items and a stable content
-identity. When the content changes, `score_tactics` uses the new items, the
-environment gets the full new identity, and the tournament name follows it.
+Your `load_suite()` supplies both the items and their stable content identity.
+When the content changes, the environment separates the new results and the
+tournament name follows the new identity. Reusing a name with a different
+environment raises `tournament_conflict` in both `check` and `eval`.
 
 ```text
 $ uv run etude check tactics.py --source ./runs
@@ -140,35 +141,24 @@ $ uv run etude eval tactics.py --source ./runs
 eval tactics-21ba8c1e: nothing to play
 ```
 
-- **One match per policy.** Every checkpoint in `checkpoints=` fills
-  `Suite.seat` (default `etude.CheckpointSlot()`, or a frozen author wrapper
-  around `CheckpointSlot()` with no relative seats) and every player in `enter=`
-  plays directly as given. Each gets one 1-seat match (`index=0`,
-  `len(match.players) == 1`) keyed by `(player.key, config, base_seed, 0)` in
-  the suite's environment. `play_batch` works the same way. `etude check`
-  counts suite matches and uses `null` for `games` in JSON output.
-- **Suite versions.** Derive the tournament name and environment from the same
-  suite that `play` scores. The environment keeps each version's results
-  separate. If an existing tournament name has a different environment,
-  `check` and `eval` name the conflict and ask for a new name.
-- **Short form.** Omitting `vs=` and `tournament=` builds a `Suite` named for
-  the experiment (`name=` overrides) using `etude.environment(play)`,
-  `config=` from `Match[Rules]` (or `{}`), and `base_seed=0`. Passing `games=`
-  without `vs=` is refused because a suite always plays one match per policy.
-  To reuse short-form results when expanding to an explicit `Suite`, keep the
-  same `name`, `environment=etude.environment(play)`, `config` and `base_seed`.
-- **Rows and unscored items.** Return one row per item in an author-named table;
-  on a 1-seat match, omitting both `seat` and `group` defaults `seat` to `0`.
-  Set the score value column (`solved` above) to `None` for an unscored item so
-  it is excluded from rates rather than counted as a miss, and put any
-  explanation in a detail column (`reason`).
-- **Coexistence and reuse.** `Suite` jobs and paired `Benchmark` jobs coexist in
-  one `eval_jobs(state)`, share worker pools and rented machines automatically
-  when compatible, and write their tables side by side in `statsdb`. Re-running
-  `etude eval` skips delivered policies; adding new checkpoints or `enter=`
-  players plays only the new matches. Select the suite with
-  `Matches(tournament=TACTICS.name)` on your report's `Scorecard` and `Curve`.
-  See [Single-policy suites and scorecards](tracking.md#single-policy-suites-and-scorecards).
+- **Policies.** Each checkpoint fills `Suite.seat`, which defaults to
+  `CheckpointSlot()` and can be a frozen wrapper containing a slot and no
+  relative seats. Entrants play as given. Each distinct policy gets one match
+  at index 0 in the suite's environment, with the suite's config and base seed.
+  `play_batch` uses the same matches. In `check --format json`, `games` is null.
+- **Short form.** Omit `vs=`, `games=` and `tournament=` for a suite named after
+  the experiment (`name=` overrides). Its defaults are `etude.environment(play)`,
+  the config from `Match[Rules]` (or `{}`), and `base_seed=0`. Only paired
+  benchmarks accept `games=` in the short form. To reuse matches in an explicit
+  suite, keep the same name, environment, config and base seed.
+- **Items.** Return one row per item in your table. On a single-seat match,
+  omitting both `seat` and `group` assigns seat 0. Set the score to `None` to
+  exclude an unscored item from the rate. A detail column can explain why.
+- **Reuse.** Re-running `etude eval` plays only missing matches. Suites and
+  paired benchmarks can share an `eval_jobs(state)` declaration, worker pools,
+  compatible machines and a `statsdb`. Use `Matches(tournament=TACTICS.name)`
+  to select the suite for both report panels.
+  [Single-policy suites and scorecards](tracking.md#single-policy-suites-and-scorecards)
 
 ## Grouping and shared matches
 

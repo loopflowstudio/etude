@@ -98,7 +98,7 @@ function render() {
     if (P.notes.length) fact("Note", P.notes.join(" "));
     row.appendChild(facts);
     // Each job's latest evaluated checkpoint from the report's headline panel.
-    const score = node("div", "score"), heads = headline(P, M, r.e.scorecard_subjects);
+    const score = node("div", "score"), heads = headline(P, M, r.e.headlines);
     const info = heads[0]?.info;
     if (!info) score.appendChild(node("span", "na", P.selections.length ? "No score yet" : "No evaluations yet"));
     else {
