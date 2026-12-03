@@ -1,18 +1,17 @@
-"""Create the Etude Server schema for signing keys, evidence and projections."""
+"""Create the Etude Server schema for issuer keys, evidence and projections."""
 
 from alembic import op
 
-revision = "initial_server_keys"
+revision = "initial_server_issuer_keys"
 down_revision = None
 
 
 def upgrade() -> None:
     op.execute("""
-        CREATE TABLE signing_keys (
+        CREATE TABLE issuer_keys (
             key_id text PRIMARY KEY,
             -- Who the runs belong to. An owner can have more than one key.
             owner text NOT NULL,
-            algorithm text NOT NULL DEFAULT 'hmac-sha384',
             wrapped_key bytea NOT NULL,
             -- Storage-root prefixes the server may read for the key's evaluation objects;
             -- '*' allows any root.

@@ -39,7 +39,7 @@ from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.page import build as build_page
-from etude.push import ServerSigner, SigningKey
+from etude.push import IssuerKey, ServerSigner
 from etude.reconciler.advance import Pass, advance
 from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
@@ -163,7 +163,7 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
 
     monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
     monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_KEY", SigningKey.generate().text())
+    monkeypatch.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
     with pytest.raises(OSError, match="tournament storage unavailable"):
         advance(
             _shared_experiment(("first", "shared")),

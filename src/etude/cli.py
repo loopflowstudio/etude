@@ -552,20 +552,20 @@ def server_publish(
     print_server(uid, origin=configured_origin())
 
 
-kek_app = launch_cli._app(help="Generate a key-encryption key for the server.")
-server_app.add_typer(kek_app, name="kek")
+encryption_key_app = launch_cli._app(help="Generate the server's encryption key.")
+server_app.add_typer(encryption_key_app, name="encryption-key")
 
 
-@kek_app.command("generate")
+@encryption_key_app.command("generate")
 @kind(Kind.read)
-def kek_generate() -> None:
-    """Print a fresh 256-bit key for ETUDE_SERVER_KEK."""
-    from etude.server.keys import generate_kek
+def encryption_key_generate() -> None:
+    """Print a fresh 256-bit key for ETUDE_SERVER_ENCRYPTION_KEY."""
+    from etude.server.keys import generate_encryption_key
 
-    print(generate_kek())
+    print(generate_encryption_key())
 
 
-key_app = launch_cli._app(help="Create, revoke or list issuer signing keys.")
+key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
 server_app.add_typer(key_app, name="key")
 
 
@@ -580,10 +580,10 @@ def key_create(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
     """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
-    from etude.push import SigningKey
+    from etude.push import IssuerKey
     from etude.server.keys import create_key
 
-    key = SigningKey.generate()
+    key = IssuerKey.generate()
     create_key(_server_database_url(database_url), key, owner=owner, roots=tuple(root or ()))
     print(key.text())
 
@@ -606,7 +606,7 @@ def key_revoke(
 def key_list(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Show enrolled keys, their owners and the evaluation storage the server may read."""
+    """Show issuer keys, their owners and the evaluation storage the server may read."""
     from etude.server.keys import list_keys
 
     for key in list_keys(_server_database_url(database_url)):

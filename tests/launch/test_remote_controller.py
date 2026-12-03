@@ -38,7 +38,7 @@ from etude.launch.logs import snapshot_stream
 from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
 from etude.launch.remote_controller import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
-from etude.push import SigningKey
+from etude.push import IssuerKey
 from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage
 from tests.launch.counting import Counting, job_text
@@ -563,7 +563,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
             "import json, os, subprocess, sys",
             "import json, os, subprocess, sys\n"
             "os.environ.update(ETUDE_SERVER_URL='https://server.example', "
-            f"ETUDE_SERVER_KEY={SigningKey.generate().text()!r})",
+            f"ETUDE_SERVER_KEY={IssuerKey.generate().text()!r})",
         )
     )
     queued = command("queue", str(path), "--pool", "waiting")

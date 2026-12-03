@@ -37,8 +37,8 @@ uv run etude run experiment.py --open
   local or rented compute with the base install.
 - `etude server upgrade` and `etude server run [--experiments PATH]` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
-  and reports. Set `ETUDE_SERVER_KEK` on the server and run
-  `etude server key create` to issue a signing key. Set `ETUDE_SERVER_URL`
+  and reports. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
+  `etude server key create` there to create an issuer key. Set `ETUDE_SERVER_URL`
   and that `ETUDE_SERVER_KEY` where you train or launch.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).

@@ -638,10 +638,10 @@ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p
 
 # On the server host, install etude-sdk[server] (plus your project for custom reports)
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
-export ETUDE_SERVER_KEK="$(uv run --extra server etude server kek generate)"
+export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
-# Keep the KEK and issuer_key in your secret store for their respective roles.
+# Save the encryption key and issuer_key in your secret store.
 uv run --extra server etude server run --experiments examples/prototype.py
 
 # Submitting terminal or SSH `etude controller` environment
@@ -656,7 +656,7 @@ curves, attempt state, console tails, checkpoint descriptors and evaluation
 block registrations over HTTP with attempt-scoped HMAC-SHA384 grants.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
 `ETUDE_SERVER_KEY`. Postgres stores it with AES-256-GCM encryption under
-`ETUDE_SERVER_KEK`. A run belongs to the key's owner. A key's `--root`
+`ETUDE_SERVER_ENCRYPTION_KEY`. A run belongs to the key's owner. A key's `--root`
 prefixes govern server reads of evaluation objects. To change scope, issue a
 key for the same owner with the new prefixes and revoke the previous key.
 The run page names an out-of-scope block refusal while inline evidence continues.
@@ -752,7 +752,7 @@ and print `server:` links.
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
 | `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run [--experiments PATH]`, `etude server upgrade` (or `etude report` for offline/stored runs) |
-| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (one HMAC key per issuer), `ETUDE_SERVER_KEK` (server only), `ETUDE_SERVER_URL` |
+| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (one HMAC key per issuer), `ETUDE_SERVER_ENCRYPTION_KEY` (server only), `ETUDE_SERVER_URL` |
 
 Existing launchers need `etude controller upgrade` for run identities, machine
 inventory indexes and experiment spending limits. See the

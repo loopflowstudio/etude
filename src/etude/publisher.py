@@ -438,7 +438,7 @@ def publish_local(
     config: str | None = None,
     stops: tuple[type[Exception], ...],
 ) -> Iterator[Path]:
-    """Publish a CLI attempt from disk while its parent owns the signing key."""
+    """Publish a CLI attempt from disk while its parent owns the issuer key."""
     attempt = secrets.token_hex(16)
     started_at = datetime.now(UTC)
     storage_root = root.as_uri() if loopback(signer.origin) else storage_root

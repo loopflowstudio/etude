@@ -536,7 +536,7 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
 def _block_error(chart: RunDetail, state: str) -> str:
     if chart.block_error == BLOCK_STORAGE_ROOT_REFUSED:
         return (
-            '<p role="status">The signing key does not allow reads from this evaluation\'s '
+            '<p role="status">The issuer key does not allow reads from this evaluation\'s '
             f"storage root. {BLOCK_STORAGE_ROOT_REFUSED}</p>"
         )
     if chart.block_error:

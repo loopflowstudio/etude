@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -48,21 +48,20 @@ from etude.page import (
     run_chart_data,
 )
 from etude.push import (
-    HMAC_SHA384,
     MAX_FILE_BYTES,
     AttemptExit,
     AttemptObservation,
     AttemptStatus,
+    IssuerKey,
     SealedBlock,
     ServerGrant,
-    SigningKey,
     member_folder,
     split_run_key,
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
-from etude.server.keys import configured_kek, unwrap_key
+from etude.server.keys import configured_encryption_key, unwrap_key
 from etude.server.postgres import connection_string
 from etude.server.projection import (
     AttemptProgress,
@@ -95,7 +94,7 @@ from etude.train.read import read_located
 from etude.train.records import RowTable
 
 _storage_lock = Lock()
-# Unknown key ids reread enrollments at most this often.
+# Unknown key ids trigger a refresh at most this often.
 _KEY_REFRESH_SECONDS = 5.0
 BLOCK_STORAGE_ROOT_REFUSED = "server_storage_root_refused"
 
@@ -598,14 +597,13 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
 
 @dataclass(frozen=True)
 class _Issuer:
-    key: SigningKey
+    key: IssuerKey
     owner: str
-    wrapped: bytes = field(repr=False)
 
 
 class ServerStore:
     def __init__(self, url: str, path: Path | None) -> None:
-        self._kek = configured_kek()
+        self._encryption_key = configured_encryption_key()
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             connection_string(url), min_size=0, max_size=8, open=True
         )
@@ -660,8 +658,8 @@ class ServerStore:
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
-    def signing_key(self, kid: str) -> SigningKey | None:
-        """An unwrapped issuer key, rereading enrollments at most once per interval.
+    def issuer_key(self, kid: str) -> IssuerKey | None:
+        """An unwrapped issuer key, refreshing the cache at most once per interval.
 
         Unknown key ids cannot make unauthenticated traffic hold pool connections;
         a failed refresh makes cache misses unavailable for that interval.
@@ -674,19 +672,17 @@ class ServerStore:
                 try:
                     with self.pool.connection() as db:
                         rows = db.execute(
-                            """SELECT key_id,owner,algorithm,wrapped_key
-                               FROM signing_keys WHERE revoked_at IS NULL"""
+                            """SELECT key_id,owner,wrapped_key
+                               FROM issuer_keys WHERE revoked_at IS NULL"""
                         ).fetchall()
                     self._keys = {
-                        key: _Issuer(
-                            unwrap_key(self._kek, key, owner, alg, wrapped), owner, wrapped
-                        )
-                        for key, owner, alg, wrapped in rows
+                        kid: _Issuer(unwrap_key(self._encryption_key, kid, owner, wrapped), owner)
+                        for kid, owner, wrapped in rows
                     }
                 except Exception as error:
                     self._keys_unavailable = True
                     print(
-                        f"Etude Server: signing keys: {explain(error)}",
+                        f"Etude Server: issuer keys: {explain(error)}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -698,15 +694,13 @@ class ServerStore:
             return issuer.key if issuer else None
 
     def _authorize(self, db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
-        # Check that the accepting transaction still sees the enrollment that
-        # was authenticated, even when this process has cached its unwrapped key.
+        # A key row's only update is revocation. Check it in the accepting transaction.
         issuer = self._keys.get(grant.kid)
         if issuer is not None:
             row: tuple[list[str]] | None = db.execute(
-                """SELECT allowed_roots FROM signing_keys
-                   WHERE key_id=%s AND revoked_at IS NULL
-                   AND owner=%s AND algorithm=%s AND wrapped_key=%s""",
-                (grant.kid, issuer.owner, HMAC_SHA384, issuer.wrapped),
+                """SELECT allowed_roots FROM issuer_keys
+                   WHERE key_id=%s AND revoked_at IS NULL""",
+                (grant.kid,),
             ).fetchone()
             if row is not None:
                 return issuer.owner, row[0]

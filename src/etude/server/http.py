@@ -292,7 +292,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            grant = ServerGrant.verify(token, self.server.store.signing_key, self.server.origin)
+            grant = ServerGrant.verify(token, self.server.store.issuer_key, self.server.origin)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes

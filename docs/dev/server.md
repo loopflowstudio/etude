@@ -1,15 +1,16 @@
 # Etude Server
 
 ```bash
-export ETUDE_SERVER_KEK="$(uv run --extra server etude server kek generate)"
+export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
 uv run --extra server etude server run --experiments examples/prototype.py
 ```
 
-Set `ETUDE_SERVER_DATABASE_URL` before running these commands. Save the
-KEK for the server and pass the issuer key to the controller as
-`ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server)
+Run these commands on the server host with `ETUDE_SERVER_DATABASE_URL` set.
+The `key create` command uses the database URL and `ETUDE_SERVER_ENCRYPTION_KEY`.
+Save the server's `etudeenc_` encryption key and pass the issuer key to the
+controller as `ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server)
 covers the full local setup and the live pages.
 
 ## Deployment
@@ -49,11 +50,11 @@ An issuer signs `ServerGrant` with its 384-bit HMAC-SHA384 key in
 `ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
 in the parent process. A grant names one origin, run UID and attempt, its
 issue time and expiration, and optionally a storage root. The server uses its
-256-bit `ETUDE_SERVER_KEK` to unwrap each key with AES-256-GCM. The wrapping
-authenticates the key ID, owner and algorithm. The server caches unwrapped
-keys in memory and rereads `signing_keys` for an unknown `kid` at most every
-five seconds. The accepting transaction checks that the enrollment is still
-current and enforces the run's owner and the issuer's storage scope.
+256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key with AES-256-GCM.
+The wrapping authenticates the key ID and owner. The server caches unwrapped
+keys in memory and rereads `issuer_keys` for an unknown `kid` at most every
+five seconds. The accepting transaction checks revocation and enforces the
+run's owner and the issuer key's storage scope.
 
 Controller grants carry the allocation's attempt number. Postgres assigns
 local attempts a number on their first accepted push. The run row lock
@@ -69,7 +70,8 @@ publisher and server. Each route requires a bearer grant. Local file roots
 require a loopback grant origin; a server bound beyond loopback must pin its
 HTTPS origin with `ETUDE_SERVER_URL`.
 
-Grants require explicit `v`, `alg` and `iat` claims and reject unknown claims.
+Grants require explicit `v` and `iat` claims and reject unknown claims.
+Version 1 uses HMAC-SHA384.
 Once released, security-sensitive changes to claims require a new protocol version.
 The `repair` claim authorizes a numbered controller exit and prevents an
 unnumbered repair from starting a new attempt on an existing run.
@@ -124,7 +126,7 @@ paths make zero bucket listing requests.
 
 | Postgres table | Contents |
 | --- | --- |
-| `signing_keys` | Each wrapped issuer key with its algorithm, owner, storage roots and revocation |
+| `issuer_keys` | Each wrapped issuer key with its owner, storage roots and revocation |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
 | `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files and sealed training metrics |

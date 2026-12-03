@@ -20,7 +20,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated, Final, Literal, Self, TextIO
+from typing import Annotated, Literal, Self, TextIO
 from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_validator
@@ -135,7 +135,6 @@ StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 MAX_GRANT_SECONDS = 30 * 24 * 3600
 # Issuer and server clocks may disagree by this much about when a grant was issued.
 _CLOCK_SKEW_SECONDS = 300
-HMAC_SHA384: Final = "hmac-sha384"
 _KEY_PREFIX = "etudekey_"
 
 
@@ -153,7 +152,7 @@ def decode_key(text: str) -> bytes:
 
 
 @dataclass(frozen=True)
-class SigningKey:
+class IssuerKey:
     """An issuer's 384-bit HMAC key, identified by a random public id."""
 
     kid: str
@@ -164,11 +163,11 @@ class SigningKey:
             raise ValueError("expected the issuer key from etude server key create")
 
     @classmethod
-    def generate(cls) -> SigningKey:
+    def generate(cls) -> IssuerKey:
         return cls(_KEY_PREFIX + os.urandom(16).hex(), os.urandom(48))
 
     @classmethod
-    def parse(cls, text: str) -> SigningKey:
+    def parse(cls, text: str) -> IssuerKey:
         kid, _, secret = text.partition(":")
         try:
             return cls(kid, decode_key(secret))
@@ -189,7 +188,6 @@ class ServerGrant(Record):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     v: Literal[1] = 1
-    alg: Literal["hmac-sha384"] = HMAC_SHA384
     kid: str
     origin: ServerOrigin
     iat: int = Field(default_factory=lambda: int(time.time()))
@@ -210,27 +208,27 @@ class ServerGrant(Record):
         """Experiment inferred from the address before its run record arrives."""
         return self.run.partition("/")[0].partition("@")[0]
 
-    def sign(self, key: SigningKey) -> str:
+    def sign(self, key: IssuerKey) -> str:
         if key.kid != self.kid:
-            raise ValueError("the grant names a different signing key")
+            raise ValueError("the grant names a different issuer key")
         payload = encode_key(self.model_dump_json().encode())
         return payload + "." + encode_key(key.sign(payload.encode()))
 
     @classmethod
     def verify(
-        cls, token: str, signing_key: Callable[[str], SigningKey | None], audience: str | None
+        cls, token: str, find_key: Callable[[str], IssuerKey | None], audience: str | None
     ) -> ServerGrant:
         """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
 
-        `signing_key` returns an issuer key or None; its own failures propagate.
+        `find_key` returns an issuer key or None; its own failures propagate.
         Ingest checks revocation and ownership. Object reads also check storage scope.
         """
         try:
             payload, signature = token.split(".")
             grant = cls.model_validate_json(decode_key(payload))
-            if not {"v", "alg", "iat"} <= grant.model_fields_set:
+            if not {"v", "iat"} <= grant.model_fields_set:
                 raise ValueError
-            key = signing_key(grant.kid)
+            key = find_key(grant.kid)
             if key is None or not hmac.compare_digest(
                 key.sign(payload.encode()), decode_key(signature)
             ):
@@ -276,7 +274,7 @@ def print_server(uid: str | None, *, origin: str | None, file: TextIO | None = N
 @dataclass(frozen=True)
 class ServerSigner:
     origin: str
-    key: SigningKey
+    key: IssuerKey
 
     @classmethod
     def configured(cls) -> Self | None:
@@ -284,7 +282,7 @@ class ServerSigner:
         text = os.environ.get("ETUDE_SERVER_KEY")
         if origin and text:
             try:
-                return cls(origin, SigningKey.parse(text))
+                return cls(origin, IssuerKey.parse(text))
             except ValueError as error:
                 raise LauncherError(f"ETUDE_SERVER_KEY: {error}") from None
         if origin or text:

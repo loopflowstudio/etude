@@ -189,7 +189,7 @@ $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude 
 
 # On the server host, install etude-sdk[server] (plus your project for custom report() panels)
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
-$ export ETUDE_SERVER_KEK="$(uv run --extra server etude server kek generate)"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
 $ issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
 # Save both keys in your secret store. Give the issuer only issuer_key.
@@ -226,11 +226,11 @@ environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
 launch experiments. Each issuer, such as a person or controller, signs its
-grants with its own 384-bit HMAC-SHA384 key. The operator runs
-`etude server key create` with the Postgres URL and `ETUDE_SERVER_KEK`.
+grants with its own 384-bit HMAC-SHA384 key. Run `etude server key create` on
+the server host with `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY` set.
 It prints the issuer key once and stores it in Postgres encrypted with
-AES-256-GCM. Inject the same 256-bit KEK into every server replica and keep
-it in your secret store alongside your database backup procedures.
+AES-256-GCM. Inject the same 256-bit encryption key into every server replica
+and keep it in your secret store alongside your database backup procedures.
 
 A run belongs to the owner whose key created it. To change an issuer's
 storage scope or rotate a key, create a key with the same owner and the
@@ -409,7 +409,7 @@ etude server publish /path/to/run --run prototype/prototype@0
 etude server publish ~/.etude/track/prototype
 ```
 
-Use the original owner's signing key or a newly enrolled key for that owner.
+Use an issuer key for the original owner.
 Its roots must cover the bucket prefix for the server to read evaluation tables.
 For launched runs, `--run` uses the latest allocation in this controller's
 `launcher.sqlite`. Bucket-backed allocations use the configured bucket root,

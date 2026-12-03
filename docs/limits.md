@@ -56,7 +56,7 @@ failure recovery requires.
   remote probes. Reads show freshness. Only explicit waits collect remote facts;
   expiry of a wait does not prove remote work was cancelled.
 - The Etude Server (`etude server run`) requires Postgres
-  (`ETUDE_SERVER_DATABASE_URL`) and a wrapping key (`ETUDE_SERVER_KEK`).
+  (`ETUDE_SERVER_DATABASE_URL`) and an encryption key (`ETUDE_SERVER_ENCRYPTION_KEY`).
   The UI has no login. Its default bind address is `127.0.0.1`. Put
   authentication or a private network in front of it when exposing it further. `uv add etude-sdk` alone gives
   terminal progress and static `etude report` HTML, not live browser curves.

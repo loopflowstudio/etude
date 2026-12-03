@@ -78,11 +78,11 @@ from etude.push import (
     AttemptObservation,
     BlockObject,
     ConsoleObservation,
+    IssuerKey,
     SealedBlock,
     ServerGrant,
     ServerGrantTarget,
     ServerSigner,
-    SigningKey,
     decode_key,
     encode_key,
     run_file,
@@ -102,7 +102,7 @@ from etude.run import RunListing
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
 from etude.server.http import EtudeServer, _ServerHandler, serve
-from etude.server.keys import create_key, generate_kek
+from etude.server.keys import create_key, generate_encryption_key
 from etude.server.pages import Pages
 from etude.server.postgres import connection_string
 from etude.server.store import ServerStore, _open_bucket, _report_evidence, _storage_location
@@ -124,7 +124,7 @@ from tests.run.storage import CountedClient
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
-KEY = SigningKey.generate()
+KEY = IssuerKey.generate()
 
 
 @pytest.fixture
@@ -169,7 +169,7 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             url = "postgresql://etude@/postgres?" + urlencode({"host": socket})
             monkeypatch.setenv("ETUDE_SERVER_DATABASE_URL", url)
             monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-            monkeypatch.setenv("ETUDE_SERVER_KEK", generate_kek())
+            monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
             assert main(["server", "upgrade"]) == 0
             create_key(url, KEY, owner="fixture", roots=("*",))
             yield url
@@ -351,7 +351,7 @@ def _live_server(
     request_timeout: float = 10,
     request_limit: int = 8,
 ) -> Iterator[str]:
-    """A loopback server accepting grants from enrolled keys, such as `KEY`."""
+    """A loopback server accepting grants from issuer keys, such as `KEY`."""
     store = ServerStore(postgres, file)
     try:
         with EtudeServer(
@@ -1671,7 +1671,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
 def test_refused_optional_files_leave_the_result_complete(
     postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secret = _enroll("alice", "s3://runs/alice")
+    secret = _create_issuer_key("alice", "s3://runs/alice")
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/s"
     journal = session / "attempts/a"
@@ -2204,7 +2204,7 @@ def test_server_commands_refuse_unverified_remote_postgres(
     sslmode: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-    monkeypatch.setenv("ETUDE_SERVER_KEK", generate_kek())
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
     url = "postgresql://db.example.invalid/etude"
     if sslmode is not None:
         url += "?sslmode=" + sslmode
@@ -2279,8 +2279,8 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
         assert _post(origin, granted.sign(KEY), "run.json", run) == 200
 
 
-def _enroll(owner: str, *roots: str) -> SigningKey:
-    key = SigningKey.generate()
+def _create_issuer_key(owner: str, *roots: str) -> IssuerKey:
+    key = IssuerKey.generate()
     create_key(os.environ["ETUDE_SERVER_DATABASE_URL"], key, owner=owner, roots=roots)
     return key
 
@@ -2288,19 +2288,20 @@ def _enroll(owner: str, *roots: str) -> SigningKey:
 def test_server_key_creation_prints_the_issuer_key_once(
     postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert main(["server", "kek", "generate"]) == 0
-    kek = capsys.readouterr().out.strip()
-    assert len(decode_key(kek)) == 32
-    # The fixture's key is wrapped under the original KEK.
-    monkeypatch.setenv("ETUDE_SERVER_KEK", kek)
-    assert kek not in sanitize(kek)
+    assert main(["server", "encryption-key", "generate"]) == 0
+    encryption_key = capsys.readouterr().out.strip()
+    assert encryption_key.startswith("etudeenc_")
+    assert len(decode_key(encryption_key.removeprefix("etudeenc_"))) == 32
+    # The fixture's issuer key is wrapped under the original encryption key.
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", encryption_key)
+    assert encryption_key not in sanitize(encryption_key)
     with psycopg.connect(postgres) as db:
-        db.execute("DELETE FROM signing_keys WHERE key_id=%s", (KEY.kid,))
+        db.execute("DELETE FROM issuer_keys WHERE key_id=%s", (KEY.kid,))
 
     prefix = "s3://runs/alice"
     assert main(["server", "key", "create", "--owner", "alice", "--root", prefix]) == 0
     created = capsys.readouterr()
-    key = SigningKey.parse(created.out.strip())
+    key = IssuerKey.parse(created.out.strip())
     assert not created.err
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
@@ -2308,11 +2309,11 @@ def test_server_key_creation_prints_the_issuer_key_once(
 
     binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
     dump = subprocess.run(
-        [binaries / "pg_dump", "--data-only", "--table=signing_keys", postgres],
+        [binaries / "pg_dump", "--data-only", "--table=issuer_keys", postgres],
         check=True,
         capture_output=True,
     ).stdout
-    assert key.kid.encode() in dump and b"hmac-sha384" in dump
+    assert key.kid.encode() in dump
     assert all(
         value not in dump
         for value in (key.secret, key.secret.hex().encode(), encode_key(key.secret).encode())
@@ -2324,26 +2325,32 @@ def test_server_key_creation_prints_the_issuer_key_once(
         assert signer is not None and signer.key == key
         token = _claims(signer.key, origin).sign(signer.key)
         payload, signature = token.split(".")
+        claims = json.loads(decode_key(payload))
+        assert claims["v"] == 1 and "alg" not in claims
         assert decode_key(signature) == hmac.digest(key.secret, payload.encode(), "sha384")
         assert _post(origin, token, "run.json", _DECLARATION.encode()) == 200
 
 
-@pytest.mark.parametrize("value", [None, "invalid-key"])
-def test_server_requires_a_valid_kek(
+@pytest.mark.parametrize(
+    "value",
+    [None, encode_key(bytes(32)), "etudeenc_" + encode_key(bytes(31)), "etudeenc_!"],
+    ids=["missing", "unprefixed", "wrong-length", "invalid-encoding"],
+)
+def test_server_requires_a_valid_encryption_key(
     value: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-    monkeypatch.delenv("ETUDE_SERVER_KEK", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY", raising=False)
     if value is not None:
-        monkeypatch.setenv("ETUDE_SERVER_KEK", value)
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", value)
     for command in (["run"], ["key", "create", "--owner", "alice"]):
         assert main(["server", *command, "--database-url", "postgresql://127.0.0.1/db"]) == 1
         rejected = capsys.readouterr()
-        assert "set ETUDE_SERVER_KEK" in rejected.err
+        assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err
         assert not rejected.out
 
 
-def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
+def _claims(key: IssuerKey, origin: str, **update: object) -> ServerGrant:
     now = int(time.time())
     grant = ServerGrant(
         kid=key.kid,
@@ -2358,26 +2365,24 @@ def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
     return grant.model_copy(update=update)
 
 
-@pytest.mark.parametrize("change", ["kek", "owner", "key_id", "algorithm"])
+@pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id"])
 def test_server_rejects_keys_with_invalid_wrapping(
     change: str, postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record = _DECLARATION.encode()
-    with _live_server(postgres, None) as warm:
-        assert _post(warm, _claims(KEY, warm).sign(KEY), "run.json", record) == 200
-        if change == "kek":
-            monkeypatch.setenv("ETUDE_SERVER_KEK", generate_kek())
-        else:
-            updates = {
-                "owner": "UPDATE signing_keys SET owner='other' WHERE key_id=%s",
-                "key_id": "UPDATE signing_keys SET key_id='other' WHERE key_id=%s",
-                "algorithm": "UPDATE signing_keys SET algorithm='other' WHERE key_id=%s",
-            }
-            with psycopg.connect(postgres) as db:
-                db.execute(updates[change], (KEY.kid,))
-            assert _post(warm, _claims(KEY, warm).sign(KEY), "run.json", record) == 401
-        with _live_server(postgres, None) as fresh:
-            assert _post(fresh, _claims(KEY, fresh).sign(KEY), "run.json", record) == 503
+    if change == "encryption_key":
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    else:
+        with psycopg.connect(postgres) as db:
+            if change == "owner":
+                db.execute("UPDATE issuer_keys SET owner='other' WHERE key_id=%s", (KEY.kid,))
+            else:
+                db.execute(
+                    "UPDATE issuer_keys SET key_id=%s WHERE key_id=%s",
+                    (IssuerKey.generate().kid, KEY.kid),
+                )
+    with _live_server(postgres, None) as origin:
+        assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", record) == 503
 
 
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
@@ -2395,8 +2400,7 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
             {name: value for name, value in claims.items() if name != "v"},
             {name: value for name, value in claims.items() if name != "iat"},
             dict(claims, v=2),
-            {name: value for name, value in claims.items() if name != "alg"},
-            dict(claims, alg="hmac-sha256"),
+            dict(claims, alg="hmac-sha384"),
         ):
             payload = encode_key(json.dumps(invalid).encode())
             signed = payload + "." + encode_key(KEY.sign(payload.encode()))
@@ -2414,7 +2418,7 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
 
 
 def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> None:
-    rotated, other = _enroll("fixture", "*"), _enroll("other", "*")
+    rotated, other = _create_issuer_key("fixture", "*"), _create_issuer_key("other", "*")
     with _live_server(postgres, None) as origin:
         declaration = _DECLARATION.encode()
         assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", declaration) == 200
@@ -2440,8 +2444,8 @@ def test_server_checks_storage_scope_before_probing_evaluation_objects(
 ) -> None:
     allowed = tmp_path.resolve() / "lab"
     sibling = allowed.with_name("labs")
-    key = _enroll("lab", allowed.as_uri())
-    rootless = _enroll("lab")
+    key = _create_issuer_key("lab", allowed.as_uri())
+    rootless = _create_issuer_key("lab")
     root = allowed / "coin"
     block = _block(root, 1)
     probes: list[str] = []
@@ -2503,7 +2507,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path
         forged = _claims(KEY, origin, run_uid="forged").sign(KEY).split(".")[0]
         valid = _claims(KEY, origin).sign(KEY)
         assert _post(origin, forged + "." + valid.split(".")[1], "run.json", declaration) == 401
-        unknown = SigningKey.generate()
+        unknown = IssuerKey.generate()
         assert _post(origin, _claims(unknown, origin).sign(unknown), "run.json", declaration) == 401
         assert _post(origin, valid, "run.json", declaration) == 200
     with closing(ServerStore(postgres, None)) as store:
@@ -2513,7 +2517,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path
 
 
 def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Path) -> None:
-    key = _enroll("lab", "*")
+    key = _create_issuer_key("lab", "*")
     declaration = _DECLARATION.encode()
     with _live_server(postgres, None) as first, _live_server(postgres, None) as second:
         token = _claims(key, first).sign(key)
@@ -2524,16 +2528,16 @@ def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Pat
         assert _post(second, _claims(key, second).sign(key), "run.json", declaration) == 401
 
 
-def test_unknown_keys_reread_enrollment_once_per_interval(postgres: str, tmp_path: Path) -> None:
+def test_unknown_keys_refresh_issuer_keys_once_per_interval(postgres: str, tmp_path: Path) -> None:
     log = tmp_path / "sql.log"
     with closing(ServerStore(postgres, None)) as store:
         mark = log.stat().st_size
-        assert store.signing_key(KEY.kid) == KEY
-        assert all(store.signing_key(SigningKey.generate().kid) is None for _ in range(20))
-        late = _enroll("late")
-        # Enrollment is seen after the interval, not by flooding the database.
-        assert store.signing_key(late.kid) is None
-        reads = log.read_bytes()[mark:].decode().count("FROM signing_keys WHERE revoked_at")
+        assert store.issuer_key(KEY.kid) == KEY
+        assert all(store.issuer_key(IssuerKey.generate().kid) is None for _ in range(20))
+        late = _create_issuer_key("late")
+        # The new key becomes visible after the cache refresh interval.
+        assert store.issuer_key(late.kid) is None
+        reads = log.read_bytes()[mark:].decode().count("FROM issuer_keys WHERE revoked_at")
         assert reads == 1
 
 
@@ -4217,7 +4221,7 @@ def test_local_cli_publishes_to_postgres(
     source.mkdir()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ETUDE_TRACK_DIR", str(source))
-    secret = _enroll("alice", "s3://runs/alice") if bucket_only else KEY
+    secret = _create_issuer_key("alice", "s3://runs/alice") if bucket_only else KEY
     recipe = tmp_path / f"{experiment}.py"
     recipe.write_text(
         """
