@@ -187,14 +187,16 @@ def shared_limits(
     dollars: Mapping[str, Decimal],
     price: Decimal,
     now: datetime,
+    peers: Collection[Place],
     *,
     window: float,
     reservation_hours: int,
 ) -> dict[str, int]:
-    """Size a new cohort's dollar-only attempts using their overlapping places."""
+    """Size dollar-only attempts by what they can afford alongside other places."""
     timed_end = max(timed.values(), default=0)
-    # After the timed places expire, only the dollar-only caps can fund more time.
-    bound = timed_end + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
+    peer_end = max(((p.held_until - now).total_seconds() for p in peers), default=0)
+    # Beyond other places, only the new dollar-only caps can fund more time.
+    bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
 
     def fit(end: float, rounding: int = 0) -> dict[str, int]:
         seconds = dict(timed)
@@ -203,24 +205,27 @@ def shared_limits(
         horizon = int(end)
         previous = 0
         for cap, runs in groupby(sorted(dollars, key=dollars.__getitem__), dollars.__getitem__):
-            peers = tuple(runs)
+            same_cap = tuple(runs)
 
             def exceeds_cap(candidate: int) -> bool:
                 # Larger caps stay beside this run through the candidate limit.
                 occupied = seconds | dict.fromkeys(pending, candidate)
                 shares = group_shares(
-                    occupied, price, now, (), reservation_hours=rounding, reservation_window=end
+                    occupied, price, now, peers, reservation_hours=rounding, reservation_window=end
                 )
-                return shares[peers[0]] > cap
+                return any(shares[run] > cap for run in same_cap)
 
             candidates = range(previous + 1, horizon + 1)
             previous += bisect_left(candidates, True, key=exceeds_cap)
-            limits.update(dict.fromkeys(peers, previous))
-            seconds.update(dict.fromkeys(peers, previous))
-            pending.difference_update(peers)
+            limits.update(dict.fromkeys(same_cap, previous))
+            seconds.update(dict.fromkeys(same_cap, previous))
+            pending.difference_update(same_cap)
         return limits
 
-    limits = fit(min(window, bound))
+    horizon = min(window, bound)
+    if isinf(horizon):
+        return dict.fromkeys(dollars, 0)
+    limits = fit(horizon)
     if reservation_hours:
         end = max(timed_end, max(limits.values()))
         increment = reservation_hours * 3600

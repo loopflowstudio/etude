@@ -31,7 +31,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from itertools import chain, islice
+from itertools import chain
 from pathlib import Path
 from typing import get_args
 from uuid import uuid4
@@ -1242,7 +1242,7 @@ class Scheduler:
             planned = funded_group(
                 chain([first], eligible),
                 free,
-                available,
+                lambda run: available[run.id],
                 rate.usd_per_hour or Decimal(0),
                 now,
                 peers,
@@ -1956,18 +1956,41 @@ class Scheduler:
             rental = self._store.rental_for(held)
             left = (rental.deadline - now).total_seconds() if rental else math.inf
             price = Decimal(0) if rental is None else rental.usd_per_hour
-            # Placement removes runs from the queue while the iterator advances.
-            candidates = self._funded_runs(tuple(waiting), price, now, window=left, joining=held.id)
-            for planned in islice(candidates, free):
-                placed = len(self._store.attempts(session=held.id))
-                attempt = self._make_attempt(planned, held, placed, now, added=True)
-                try:
-                    self._store.place(held, (attempt,))
-                except Stale:
-                    return  # another process placed this run
+            places = (
+                self._places(held, rental, now, project=True)
+                if rental is not None and any(r.launch.spec.max_hours is None for r in waiting)
+                else None
+            )
+            batch = funded_group(
+                waiting,
+                free,
+                lambda run: self._remaining(run, now),
+                price,
+                now,
+                places.values() if places is not None else (),
+                startup_reserve=0,
+                reservation_hours=0,
+                window=left,
+                full_rate_for_timed=True,
+            )
+            if not batch:
+                continue
+            placed = (
+                len(places) if places is not None else len(self._store.attempts(session=held.id))
+            )
+            attempts = tuple(
+                self._make_attempt(planned, held, position, now, added=True)
+                for position, planned in enumerate(batch, start=placed)
+            )
+            try:
+                # Reserve every place used to price the group before sending work.
+                self._store.place(held, attempts)
+            except Stale:
+                return  # another process placed a run in this batch
+            held = self._store.session(held.id)
+            for planned, attempt in zip(batch, attempts, strict=True):
                 self._store.check_lock(supply.name)
                 waiting.remove(planned.run)
-                held = self._store.session(held.id)
                 try:
                     self._hand(held, attempt)
                 except (OSError, LauncherError, StorageUnavailable, Refused) as error:
@@ -1986,7 +2009,18 @@ class Scheduler:
             owned = self._free_owned(supply, now)
             if owned is None:
                 return
-            batch = list(islice(self._funded_runs(waiting, Decimal(0), now), supply.slots))
+            batch = funded_group(
+                waiting,
+                supply.slots,
+                lambda run: self._remaining(run, now),
+                Decimal(0),
+                now,
+                (),
+                startup_reserve=0,
+                reservation_hours=0,
+                window=math.inf,
+                full_rate_for_timed=True,
+            )
             if not batch:
                 return
             session = _new_session(_id(), supply, owned, now)
@@ -2032,7 +2066,7 @@ class Scheduler:
             in_use=lambda: self._in_use(supply),
             longest=self._longest_rental(supply),
             reservation_hours=reservation_hours,
-            full_rate=True,
+            full_rate_for_timed=True,
         )
         if wave.wait is not None:
             self._trouble[supply.name] = wave.wait
@@ -2284,33 +2318,6 @@ class Scheduler:
             if held < supply.slots:
                 opened.append((session, supply.slots - held))
         return opened
-
-    def _funded_runs(
-        self,
-        waiting: Sequence[RunRecord],
-        price: Decimal,
-        now: datetime,
-        *,
-        window: float = math.inf,
-        joining: str | None = None,
-    ) -> Iterator[PlannedRun]:
-        """Queued runs in order, each funding its attempt at the full machine rate."""
-        for run in waiting:
-            attempts = self._store.attempts(run=run.id)
-            if (
-                joining is not None
-                and run.launch.spec.max_hours is None
-                and any(
-                    attempt.session == joining and attempt.cause == "machine_lost"
-                    for attempt in attempts
-                )
-            ):
-                continue  # A dollar-only run whose window ended needs a fresh rental.
-            budget = self._remaining(run, now, attempts=attempts)
-            limit = budget.funded_limit(price, window=window)
-            if limit is not None:
-                seconds, kind = limit
-                yield PlannedRun(run=run, usd=price * seconds / 3600, seconds=seconds, limit=kind)
 
     def _price_attempt(
         self, attempt: RunAttempt, cap: Decimal, price: Decimal, now: datetime
@@ -3180,9 +3187,8 @@ class Scheduler:
         *,
         committed: bool = False,
         joining: str | None = None,
-        attempts: Sequence[RunAttempt] | None = None,
     ) -> Budget:
-        paid = _paid(self._store.attempts(run=run.id) if attempts is None else attempts)
+        paid = _paid(self._store.attempts(run=run.id))
         dollars = self._run_spend(run.id, paid, now, committed=committed, joining=joining).usd
         return _remaining_budget(run.launch.spec, paid, dollars, now)
 

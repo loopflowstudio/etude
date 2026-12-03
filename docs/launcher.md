@@ -491,12 +491,15 @@ require `--hours`.
 
 Etude derives the rental window and attempt time limit from `max_usd`, the
 quoted hourly rate, any whole-hour reservation (such as Lium), and the storage
-grant window (36 hours on S3, 7 days on R2). The quote shows the funded rental
-window alongside the cost. An hourless job's `max_usd` pays for boot too. A
-timed job's `max_hours` start after boot. Etude checks that
-`max_usd` covers at least a second at the quoted rate, or a full reservation
-increment where required. An insufficient cap blocks `queue` before source
-staging. Launch and `--quote` show the same reason, for example
+grant window (36 hours on S3, 7 days on R2). The quote shows each run's funded
+attempt limit alongside its cost. An hourless job's `max_usd` pays for boot too.
+A timed job's `max_hours` start after boot. Seeds sharing a new rental pool
+their dollars, so two seeds with `max_usd=Decimal("10")` each can fund one
+ten-hour rental at $2/hour.
+
+A new rental needs funding for at least one second at the quoted rate or a
+full reservation increment where required. Insufficient funding blocks `queue`
+before source staging. Launch and `--quote` show the same reason, for example
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
 
 When an hourless run reaches its attempt limit, Etude checks its remaining
@@ -504,15 +507,16 @@ dollars after the rental time reserved for delivery:
 
 - If the remaining dollars cannot fund a second at the rental's rate or its
   required reservation increment, the run ends `over_budget`.
-- If the remaining dollars can fund another window, the attempt ends as
-  `lost` and the run can resume from its latest delivered save on a fresh
-  rental while attempts remain. This can happen at a storage-grant limit.
+- If the remaining dollars can fund another attempt, the attempt ends as
+  `lost` and the run can resume from its latest delivered save while attempts
+  remain. It needs a fresh rental when the previous window ends, such as at a
+  storage-grant limit.
 
 Every rental window end spends one of `max_attempts` (default 3); raise
 `max_attempts` for a long dollar-capped run that will span multiple rental
-windows. Live rented machines (automatic or hand-rented with `etude rent`)
-accept queued hourless runs for their remaining window, capped by what the run
-can fund at the full hourly rate. Automatic rentals retire once the queue drains.
+windows. On a live rental, a run without hours can take a free slot for as much
+of the remaining window as its dollars cover, splitting the cost with other runs
+that hold places there. Automatic rentals retire once the queue drains.
 
 ### Sharing a machine
 
@@ -559,10 +563,7 @@ up to its planned share — including a short run with a loose `max_hours` (such
 as an eval beside training). When the last active attempt finishes, all places
 end. A later batch starts paying from its own placement.
 
-Dollar-only runs placed together on a new rental size their attempts by their
-shares. Two seeds with `max_usd=Decimal("10")` each can fund one ten-hour
-rental at $2/hour. Use `etude launch` for timed seeds whose `max_usd` covers
-only their share. See
+Use `etude launch` for timed seeds whose `max_usd` covers only their share. See
 [Several runs on one machine](dev/providers.md#several-runs-on-one-machine) for
 window sizing, provider rounding and retries.
 

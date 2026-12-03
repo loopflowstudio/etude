@@ -713,19 +713,20 @@ prints the normal `GPU quote: etude run FILE --gpu NAME --quote` line.
 
 Each rental window and attempt limit come from `max_usd`, the quoted hourly
 rate, any whole-hour reservation (such as Lium) and the storage grant window
-(36 hours on S3, 7 days on R2). Quotes show the funded rental window. Dollar-only
-runs placed together on a new rental fund it by their shares. An hourless job's
-`max_usd` pays for boot too.
-A timed job's `max_hours` start after boot. A cap that cannot cover one second
-or the required reservation increment is refused. For example,
+(36 hours on S3, 7 days on R2). Quotes show each run's funded attempt limit.
+Dollar-only runs placed together on a new rental fund it by their shares. An
+hourless job's `max_usd` pays for boot too. A timed job's `max_hours` start
+after boot. A new rental needs funding for at least one second or the required
+reservation increment. For example,
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
-Live rented VMs accept queued hourless runs for their remaining window, and
-automatic rentals retire once the queue drains.
+Queued hourless runs can join live rentals for as much of the remaining window
+as their share covers. Automatic rentals retire once the queue drains.
 
 When an hourless attempt reaches its limit, the run ends `over_budget` if its
 remaining dollars cannot fund one second or the required reservation increment.
-A run that can fund another window ends the attempt as `lost` and resumes from
-its checkpoint on a fresh rental while attempts remain. Every rental window
+A run that can fund another attempt ends the attempt as `lost` and resumes
+from its checkpoint while attempts remain, using a fresh rental if its window
+ended. Every rental window
 end spends one of `max_attempts` (default 3). On Colab at a positive CU price,
 the observed rate bounds each attempt by its dollar cap. With an unknown rate,
 status reports `CU rate unobserved: max_usd not enforced`. At `$0/CU` the CU

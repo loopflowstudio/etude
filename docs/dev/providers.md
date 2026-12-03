@@ -731,13 +731,16 @@ all places end. Each occupied interval contributes its cost once, split among
 the distinct runs holding places. A retry on the same machine counts once.
 A resume on another machine must still fund its projected share on the first.
 
-A run that finishes early keeps paying for its place while peers continue.
+A run that finishes early keeps paying for its place while peers continue,
+including when their dollar caps fund the rental together.
 Its peers can use their admitted hours if setup stays within the allowance and
 the provider bills at the quoted rate. Run and experiment budgets use these
 shares. The `shared by K runs` status counts peak concurrent active runs.
-`tick` sizes queued timed attempts and any attempts it adds to a live
-machine at the full hourly rate. See the [three-seed quote
-example](../launcher.md#sharing-a-machine).
+For queued timed runs, `tick` sizes attempts at the full hourly rate. For
+queued dollar-only runs joining a live machine, it sizes each attempt by the
+share it can afford alongside the places held there and the other runs joining
+in that tick, up to the remaining rental window. See the
+[three-seed quote example](../launcher.md#sharing-a-machine).
 
 A group of compatible eval jobs is one run and takes one slot. With
 `--slots 2`, the group can start beside training on its rental. Each group

@@ -13,10 +13,12 @@ from etude.errors import LauncherError
 from etude.launch.database import launcher_file
 from etude.launch.executor import ProviderService
 from etude.launch.executor import local as local_service
+from etude.launch.listing import show_quote
 from etude.launch.provisioner.machines import Safeguards
 from etude.launch.records import Machine, OnDemand, Pool
 from etude.launch.scheduler.loop import Scheduler
 from etude.spec import Job, RunRequest
+from tests.launch.counting import Counting, Counts
 from tests.launch.fake import L4, bench, open_database, output_bytes
 
 JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
@@ -46,20 +48,26 @@ def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
-def test_shared_dollar_only_runs_fund_one_rental_together(tmp_path: Path, queued: bool) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="2")
+@pytest.mark.parametrize("kept", [False, True], ids=["new", "live"])
+def test_shared_dollar_only_runs_fund_one_rental_together(
+    tmp_path: Path, queued: bool, kept: bool
+) -> None:
+    b = bench(tmp_path, max_machines=2, slots=2, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     b.service.seconds = 11 * 3600
+    machine = b.scheduler.rent("l4", hours=24) if kept else None
     request = Job(command="train", max_usd=Decimal(10))
     requests = request.runs(1, 2)
     quote = b.scheduler.quote(requests, rent="l4")
     assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(36000, Decimal(10))] * 2
+    assert [q.machine for q in quote.machines] == [machine] * 2
     submit = b.scheduler.queue if queued else b.scheduler.launch
     runs = submit(requests, rent="l4")
     b.scheduler.tick()
     (rental,) = b.store.rentals()
-    assert rental.deadline == b.clock() + timedelta(hours=10)
-    assert rental.cap_usd == quote.max_usd == Decimal(20)
+    assert rental.deadline == b.clock() + timedelta(hours=24 if kept else 10)
+    assert quote.max_usd == Decimal(20)
+    assert rental.cap_usd == (Decimal(48) if kept else Decimal(20))
 
     b.run(10 * 3600)
     for run in runs:
@@ -73,12 +81,19 @@ def test_shared_dollar_only_runs_fund_one_rental_together(tmp_path: Path, queued
     assert b.service.creates == 1
 
 
-def test_shared_dollar_only_runs_fund_different_durations(tmp_path: Path) -> None:
+def test_shared_dollar_only_runs_fund_different_durations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     b = bench(tmp_path, slots=2, usd_per_hour="2")
     b.service.seconds = 8 * 3600
     short = Job(command="train", max_usd=Decimal(4))
     long = Job(command="train", max_usd=Decimal(10))
     requests = [*short.runs(1), *long.runs(2)]
+    quote = b.scheduler.quote(requests, rent="l4")
+    show_quote(quote)
+    output = capsys.readouterr().out
+    assert "planned rental cost $4.00, up to 4 hours" in output
+    assert "planned rental cost $10.00, up to 7 hours" in output
     first, second = b.scheduler.launch(requests, rent="l4")
     (rental,) = b.store.rentals()
     assert rental.deadline == b.clock() + timedelta(hours=7)
@@ -127,27 +142,32 @@ def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path
     assert attempt.limit_seconds == 3600
 
 
-def test_dollar_only_retry_uses_a_fresh_machine_when_its_peer_is_still_running(
-    tmp_path: Path,
-) -> None:
-    b = bench(tmp_path, max_machines=2, slots=2, usd_per_hour="2")
-    b.scheduler.set_startup("l4", 900)
-    b.service.seconds = 2 * 3600
-    short = Job(command="train", max_usd=Decimal(2))
-    timed = Job(command="train", max_hours=1.25, max_usd=Decimal(3))
-    (peer,) = b.scheduler.launch(timed.runs(2), rent="l4")
+def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Path) -> None:
+    b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="2")
+    b.service.seconds = 25 * 3600
+    job = Job(command="train", max_usd=Decimal(10))
+    first, peer, waiting = b.scheduler.launch(job.runs(1, 2, 3), rent="l4")
     (rental,) = b.store.rentals()
-    assert rental.deadline == b.clock() + timedelta(hours=1.5)
-    assert rental.cap_usd == Decimal(3)
+    assert rental.deadline == b.clock() + timedelta(hours=15)
+    assert b.scheduler.read(waiting).phase == "queued"
 
-    b.run(1)
-    (first,) = b.scheduler.queue(short.runs(1), rent="l4")
+    b.run(2 * 3600)
+    b.scheduler.cancel(first)
     b.scheduler.tick()
-    b.run(3600)
-    ended, retry = b.scheduler.attempts(first)
-    assert ended.outcome == "lost" and ended.machine == rental.machine
-    assert retry.machine != rental.machine
+    with Counting(b.store, b.service).record() as counting:
+        b.scheduler.tick()
+    assert counting.snapshot() == Counts(provider=1, bucket=2, database=61)
+    (joined,) = b.scheduler.attempts(waiting)
+    assert joined.machine == rental.machine and joined.limit_seconds == (10 * 3600 + 1200)
     assert b.scheduler.read(peer).phase == "running"
+    assert b.scheduler.read(first).outcome == "cancelled"
+    b.run(5 * 3600)
+    assert b.scheduler.read(waiting).phase == "running"
+    b.run(3 * 3600)
+    ended, retry = b.scheduler.attempts(peer)
+    assert ended.outcome == "lost" and retry.machine == rental.machine
+    assert retry.limit_seconds == 9000
+    assert b.service.creates == 1
 
 
 def test_waiting_timed_run_extends_a_dollar_only_rental_by_its_hours(tmp_path: Path) -> None:
@@ -462,9 +482,10 @@ def test_resume_reserves_its_unfinished_share_only_on_other_machines(tmp_path: P
         job=job.model_copy(update={"max_hours": 2, "max_usd": Decimal("1.20")}),
         resume=True,
     )
-    with pytest.raises(LauncherError, match=UNFUNDED):
+    refusal = r"\$0\.90+ left of max_usd does not cover the requested rental"
+    with pytest.raises(LauncherError, match=refusal):
         b.scheduler.quote([longer], rent="l4")
-    with pytest.raises(LauncherError, match=UNFUNDED):
+    with pytest.raises(LauncherError, match=refusal):
         b.scheduler.launch(longer, rent="l4")
     # The original place can be continued on the same machine. Allow the
     # one-second gap between stopping and rejoining by shortening the target.
