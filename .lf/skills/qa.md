@@ -106,6 +106,12 @@ Headless route: `uv run --with playwright python SCRIPT.py file://…/experiment
 `p.chromium.launch(channel="chrome", headless=True)` and `color_scheme="dark"` for the dark theme.
 When a report includes a scorecard, open a cell with `.score-grid button.score-value` (its `aria-label`
 names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
+Its **Missed** segment appears only when some but not all of a cell's items scored zero.
+For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a small
+`tactics_game.py` beside it (`load_scenarios()` hashing its positions, one null-score
+position, an env var that adds a position for a version change and one that raises for a
+named baseline). With two training seeds, `games=1` on the checkpoint seating leaves the
+Curve empty ("1 of 2 seeds evaluated"); `games=2` draws it with baseline anchors.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
 print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`
