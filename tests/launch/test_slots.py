@@ -45,30 +45,86 @@ def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
     assert [b.scheduler.read(run).outcome for run in runs] == ["succeeded"] * 3
 
 
-def test_shared_dollar_only_runs_continue_with_their_unspent_shares(tmp_path: Path) -> None:
+@pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
+def test_shared_dollar_only_runs_fund_one_rental_together(tmp_path: Path, queued: bool) -> None:
     b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
-    b.service.seconds = 6 * 3600
+    b.service.seconds = 11 * 3600
     request = Job(command="train", max_usd=Decimal(10))
-    runs = b.scheduler.queue(request.runs(1, 2), rent="l4")
+    requests = request.runs(1, 2)
+    quote = b.scheduler.quote(requests, rent="l4")
+    assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(36000, Decimal(10))] * 2
+    submit = b.scheduler.queue if queued else b.scheduler.launch
+    runs = submit(requests, rent="l4")
     b.scheduler.tick()
-    (first,) = b.store.rentals()
-    assert first.deadline == b.clock() + timedelta(hours=5) and first.cap_usd == 10
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=10)
+    assert rental.cap_usd == quote.max_usd == Decimal(20)
 
-    b.run(5 * 3600)
-    retry = b.store.rental_for(b.store.session(b.scheduler.attempts(runs[0])[-1].session))
-    assert retry is not None and retry.cap_usd == 5
-    assert retry.deadline == b.clock() + timedelta(hours=2.5)
+    b.run(10 * 3600)
     for run in runs:
-        ended, next_attempt = b.scheduler.attempts(run)
-        assert (ended.outcome, ended.cause, ended.machine) == (
-            "lost",
-            "machine_lost",
-            first.machine,
+        (attempt,) = b.scheduler.attempts(run)
+        assert (attempt.outcome, attempt.machine, attempt.limit_seconds) == (
+            "over_budget",
+            rental.machine,
+            36000,
         )
-        assert next_attempt.machine == retry.machine and next_attempt.limit_seconds == 9000
-        assert b.scheduler.read(run).usd == 5
-    assert b.service.creates == 2
+        assert b.scheduler.read(run).usd == 10
+    assert b.service.creates == 1
+
+
+def test_shared_dollar_only_runs_fund_different_durations(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    b.service.seconds = 8 * 3600
+    short = Job(command="train", max_usd=Decimal(4))
+    long = Job(command="train", max_usd=Decimal(10))
+    requests = [*short.runs(1), *long.runs(2)]
+    first, second = b.scheduler.launch(requests, rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=7)
+    assert rental.cap_usd == Decimal(14)
+    b.run(4 * 3600)
+    assert b.scheduler.read(first).outcome == "over_budget"
+    assert b.scheduler.read(second).phase == "running"
+    b.run(3 * 3600)
+    for run, hours, budget in [(first, 4, 4), (second, 7, 10)]:
+        (attempt,) = b.scheduler.attempts(run)
+        assert attempt.limit_seconds == hours * 3600 and attempt.outcome == "over_budget"
+        assert b.scheduler.read(run).usd == budget
+
+
+def test_shared_dollar_only_runs_fund_a_whole_reservation(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    provider = ProviderService(
+        lambda _: b.service, Safeguards(reservation_hours=1), startup_seconds=1800
+    )
+    scheduler = Scheduler(b.store, {"runpod": provider}, b.clock)
+    job = Job(command="train", max_usd=Decimal("1.50"))
+    quote = scheduler.quote(job.runs(1, 2), rent="l4")
+    assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(3600, Decimal(1))] * 2
+    scheduler.launch(job.runs(1, 2), rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.deadline == b.clock() + timedelta(hours=1)
+    assert rental.cap_usd == quote.max_usd == Decimal(2)
+
+
+def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    provider = ProviderService(
+        lambda _: b.service, Safeguards(reservation_hours=1), startup_seconds=900
+    )
+    scheduler = Scheduler(b.store, {"runpod": provider}, b.clock)
+    timed = Job(command="train", max_hours=1, max_usd=Decimal(3))
+    dollar_only = Job(command="train", max_usd=Decimal("1.60"))
+    requests = [*timed.runs(1), *dollar_only.runs(2)]
+    quote = scheduler.quote(requests, rent="l4")
+    assert [q.max_usd for q in quote.machines] == [Decimal("2.40"), Decimal("1.60")]
+    _, second = scheduler.launch(requests, rent="l4")
+    (rental,) = b.store.rentals()
+    assert rental.cap_usd == quote.max_usd == Decimal(4)
+    assert rental.deadline == b.clock() + timedelta(hours=1.25)
+    (attempt,) = scheduler.attempts(second)
+    assert attempt.limit_seconds == 3600
 
 
 def test_dollar_only_retry_uses_a_fresh_machine_when_its_peer_is_still_running(
@@ -79,14 +135,18 @@ def test_dollar_only_retry_uses_a_fresh_machine_when_its_peer_is_still_running(
     b.service.seconds = 2 * 3600
     short = Job(command="train", max_usd=Decimal(2))
     timed = Job(command="train", max_hours=1.25, max_usd=Decimal(3))
-    first, peer = b.scheduler.launch([*short.runs(1), *timed.runs(2)], rent="l4")
+    (peer,) = b.scheduler.launch(timed.runs(2), rent="l4")
     (rental,) = b.store.rentals()
     assert rental.deadline == b.clock() + timedelta(hours=1.5)
     assert rental.cap_usd == Decimal(3)
 
+    b.run(1)
+    (first,) = b.scheduler.queue(short.runs(1), rent="l4")
+    b.scheduler.tick()
     b.run(3600)
     ended, retry = b.scheduler.attempts(first)
-    assert ended.outcome == "lost" and retry.machine != rental.machine
+    assert ended.outcome == "lost" and ended.machine == rental.machine
+    assert retry.machine != rental.machine
     assert b.scheduler.read(peer).phase == "running"
 
 
@@ -121,6 +181,25 @@ def test_dollar_only_stop_is_terminal_below_a_full_reservation(tmp_path: Path) -
     assert attempt.outcome == "over_budget" and attempt.limit_seconds == 3600
     status = scheduler.read(run)
     assert status.usd == Decimal("1.52") and status.rental_ended
+    assert b.service.creates == 1
+
+
+def test_dollar_only_retry_refusal_names_the_remaining_budget(tmp_path: Path) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    b.service.seconds = 3600
+    provider = ProviderService(
+        lambda _: b.service, Safeguards(reservation_hours=1), startup_seconds=1800
+    )
+    scheduler = Scheduler(b.store, {"runpod": provider}, b.clock)
+    (run,) = scheduler.launch(Job(command="train", max_usd=Decimal("2.50")), rent="l4")
+    (attempt,) = scheduler.attempts(run)
+    b.clock.advance(1800)
+    b.service.kill(attempt.session)
+    scheduler.tick()
+    status = scheduler.read(run)
+    assert status.blocked
+    assert status.reason is not None
+    assert "$1.50 left of max_usd does not cover one hour at $2/hour" in status.reason
     assert b.service.creates == 1
 
 

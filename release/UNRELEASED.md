@@ -697,7 +697,7 @@ gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
   ...
 exp/base@0  new, would launch
-exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00
+exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00, up to 11.6 hours
 planned first-wave rental cost: $5.00; nothing rented
 job rental budget: $5.00
 Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
@@ -713,7 +713,9 @@ prints the normal `GPU quote: etude run FILE --gpu NAME --quote` line.
 
 Each rental window and attempt limit come from `max_usd`, the quoted hourly
 rate, any whole-hour reservation (such as Lium) and the storage grant window
-(36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays for boot too.
+(36 hours on S3, 7 days on R2). Quotes show the funded rental window. Dollar-only
+runs placed together on a new rental fund it by their shares. An hourless job's
+`max_usd` pays for boot too.
 A timed job's `max_hours` start after boot. A cap that cannot cover one second
 or the required reservation increment is refused. For example,
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.

@@ -27,6 +27,7 @@ from etude.launch.scheduler.costs import (
     Place,
     group_shares,
     rental_cost,
+    shared_limits,
 )
 from etude.records import RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest
@@ -80,23 +81,28 @@ def funded_group(
     budgets: Mapping[str, Budget],
     price: Decimal,
     now: datetime,
-    peers: Collection[Place],
+    peers: Collection[Place] | None,
     *,
     startup_reserve: float,
     reservation_hours: int,
     window: float,
     full_rate: bool = False,
 ) -> tuple[PlannedRun, ...]:
-    """Keep queue order, replacing the least funded place until every member fits."""
+    """Keep queue order, replacing the least funded place until every member fits.
+
+    Peers are None for a new rental, which can size its window for the cohort.
+    """
+    share_dollars = peers is None and free > 1 and price > 0
 
     def eligible() -> Iterator[PlannedRun]:
         for run in candidates:
             budget = budgets[run.id]
             reserve = 0 if isinf(budget.seconds) else startup_reserve
-            # Launch can commit a cohort's shares. Queued runs and jobs without
-            # hours use the full rate to keep each attempt within its own cap.
             limit: tuple[int, Limit] | None = None
-            if full_rate or isinf(budget.seconds):
+            if share_dollars and isinf(budget.seconds) and budget.usd > 0:
+                # The duration depends on who else is placed on the new rental.
+                limit = 1, "out_of_time"
+            elif full_rate or isinf(budget.seconds):
                 limit = budget.funded_limit(
                     price,
                     window=window,
@@ -111,16 +117,37 @@ def funded_group(
     waiting = eligible()
     group = list(islice(waiting, free))
     while group:
-        shares = group_shares(
-            {p.run.id: p.occupied_seconds(startup_reserve) for p in group},
-            price,
-            now,
-            peers,
-            reservation_hours=reservation_hours,
-        )
-        worst = max(group, key=lambda p: shares[p.run.id] - budgets[p.run.id].usd)
-        if shares[worst.run.id] <= budgets[worst.run.id].usd:
-            return tuple(p.model_copy(update={"usd": shares[p.run.id]}) for p in group)
+        occupied = {p.run.id: p.occupied_seconds(startup_reserve) for p in group}
+        limits: dict[str, int] = {}
+        if share_dollars:
+            dollars = {
+                p.run.id: budgets[p.run.id].usd for p in group if isinf(budgets[p.run.id].seconds)
+            }
+            if dollars:
+                limits = shared_limits(
+                    {run: seconds for run, seconds in occupied.items() if run not in dollars},
+                    dollars,
+                    price,
+                    now,
+                    window=window,
+                    reservation_hours=reservation_hours,
+                )
+                occupied.update(limits)
+        unfunded = [p for p in group if limits.get(p.run.id) == 0]
+        if unfunded:
+            worst = min(unfunded, key=lambda p: budgets[p.run.id].usd)
+        else:
+            shares = group_shares(
+                occupied, price, now, peers or (), reservation_hours=reservation_hours
+            )
+            worst = max(group, key=lambda p: shares[p.run.id] - budgets[p.run.id].usd)
+            if shares[worst.run.id] <= budgets[worst.run.id].usd:
+                return tuple(
+                    p.model_copy(
+                        update={"usd": shares[p.run.id], "seconds": limits.get(p.run.id, p.seconds)}
+                    )
+                    for p in group
+                )
         group.remove(worst)
         group.extend(islice(waiting, 1))
     return ()
@@ -164,14 +191,16 @@ def rental_wave(
             budgets,
             price,
             now,
-            (),
+            None,
             startup_reserve=startup_reserve,
             reservation_hours=reservation_hours,
             window=longest,
             full_rate=full_rate,
         )
         if not planned:
-            reason = funding_refusal(budgets[first.id], price, reservation_hours)
+            reason = funding_refusal(
+                budgets[first.id], price, reservation_hours, max_usd=first.launch.spec.max_usd
+            )
             wait = PlacementWait(reason, blocked=True)
             break
         placed.append(
@@ -218,6 +247,12 @@ def quote_placements(
                     units_per_hour=placement.rate.units_per_hour,
                     usd_per_unit=placement.rate.usd_per_unit,
                     max_usd=None if placement.rate.usd_per_hour is None else planned.usd,
+                    funded_seconds=(
+                        placement.seconds
+                        if planned.run.launch.spec.max_hours is None
+                        and placement.rate.usd_per_hour is not None
+                        else None
+                    ),
                     slots=supply.slots,
                     spot=isinstance(supply, OnDemand) and supply.template.spot,
                     alongside=tuple(
@@ -276,15 +311,22 @@ def validate_rental_job(
         )
 
 
-def funding_refusal(budget: Budget, price: Decimal, reservation_hours: int) -> str:
+def funding_refusal(
+    budget: Budget, price: Decimal, reservation_hours: int, *, max_usd: Decimal | None
+) -> str:
     rate = f"${price}/hour"
+    dollars = (
+        f"${budget.usd:f} left of max_usd"
+        if max_usd is not None and budget.usd < max_usd
+        else f"max_usd {budget.usd:f}"
+    )
     minimum = ""
     if reservation_hours:
         hours = "one hour" if reservation_hours == 1 else f"{reservation_hours} hours"
         if isinf(budget.seconds) and budget.usd < price * reservation_hours:
-            return f"max_usd {budget.usd:f} does not cover {hours} at {rate} (rental reserves whole hours)"
+            return f"{dollars} does not cover {hours} at {rate} (rental reserves whole hours)"
         minimum = f" (reservation increment: {hours})"
-    return f"max_usd {budget.usd:f} does not cover the requested rental at {rate}{minimum}"
+    return f"{dollars} does not cover the requested rental at {rate}{minimum}"
 
 
 def quote_new_rental(

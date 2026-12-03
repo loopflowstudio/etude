@@ -1252,7 +1252,10 @@ class Scheduler:
             )
             if not planned:
                 funding_reason = funding_refusal(
-                    available[first.id], rate.usd_per_hour or Decimal(0), 0
+                    available[first.id],
+                    rate.usd_per_hour or Decimal(0),
+                    0,
+                    max_usd=first.launch.spec.max_usd,
                 )
                 return
             placements.append(

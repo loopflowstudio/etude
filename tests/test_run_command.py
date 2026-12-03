@@ -1378,7 +1378,7 @@ def test_gpu_quote_funds_dollar_only_jobs_including_startup(
     output = capsys.readouterr().out
     assert any(
         line.startswith(address_prefix)
-        and line.endswith("  rent L4 at $0.39/hour  planned rental cost $0.08")
+        and line.endswith("  rent L4 at $0.39/hour  planned rental cost $0.08, up to 0.205 hours")
         for line in output.splitlines()
     )
     assert "planned first-wave rental cost: $0.08; nothing rented" in output

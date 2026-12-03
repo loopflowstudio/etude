@@ -696,6 +696,7 @@ class QuotedMachine(HourlyRate):
     hardware: Hardware | None  # for a rental, what the provider would be asked for
     # This run's share over its planned time on the machine; None when rate is observed on assign.
     max_usd: Decimal | None
+    funded_seconds: float | None = None  # the paid window for a new dollar-only rental
     slots: int = 1  # runs the machine takes at once
     alongside: tuple[str, ...] = ()  # the other first-wave runs placed on the same machine
 

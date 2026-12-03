@@ -712,11 +712,11 @@ counts machines.
 
 **Admission.** For timed runs (`max_hours` set), a new rental covers the
 startup reserve plus the longest placed attempt. For hourless runs
-(`max_hours=None`), `max_usd` pays for boot too, so the occupied window is what
-the run's dollars afford up to the storage grant window. The reserve uses the
-on-demand's `startup_seconds` when set and the provider default otherwise (30
-minutes on Lium, 15 minutes on other providers). Providers such as Lium reserve
-whole hours.
+(`max_hours=None`), `max_usd` pays for boot too. Etude sizes each attempt on a
+new rental by the share it can fund, up to the storage grant window. The
+reserve uses the on-demand's `startup_seconds` when set and the provider
+default otherwise (30 minutes on Lium, 15 minutes on other providers).
+Providers such as Lium reserve whole hours.
 Etude spreads that reservation over the base window and splits each interval
 among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
 the run with the largest shortfall with the next waiting run and prices the
@@ -735,10 +735,8 @@ A run that finishes early keeps paying for its place while peers continue.
 Its peers can use their admitted hours if setup stays within the allowance and
 the provider bills at the quoted rate. Run and experiment budgets use these
 shares. The `shared by K runs` status counts peak concurrent active runs.
-Queued attempts placed by `tick` still size their time limits at the machine's
-full hourly rate; timed runs can end `over_budget` there, while hourless runs
-continue on a fresh rental whenever their remaining dollars can still fund
-another billing unit. See the [three-seed quote
+`tick` sizes queued timed attempts and any attempts it adds to a live
+machine at the full hourly rate. See the [three-seed quote
 example](../launcher.md#sharing-a-machine).
 
 A group of compatible eval jobs is one run and takes one slot. With

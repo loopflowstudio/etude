@@ -209,6 +209,8 @@ def show_quote(quote: Quote) -> None:
             if each.max_usd is None
             else f"planned rental cost ${each.max_usd:.2f}"
         )
+        if each.funded_seconds is not None:
+            planned += f", up to {each.funded_seconds / 3600:.3g} hours"
         print(each.run, where, planned, sep="  ")
     total = "unknown until assign" if quote.max_usd is None else f"${quote.max_usd:.2f}"
     print(f"planned first-wave rental cost: {total}; nothing rented")

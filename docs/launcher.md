@@ -475,7 +475,7 @@ gpu L4
   ...
 exp/base@0  new, would launch
 exp/base@1  new, would queue
-exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00
+exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00, up to 11.6 hours
 planned first-wave rental cost: $10.00; nothing rented
 job rental budget: $10.00
 Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
@@ -491,8 +491,9 @@ require `--hours`.
 
 Etude derives the rental window and attempt time limit from `max_usd`, the
 quoted hourly rate, any whole-hour reservation (such as Lium), and the storage
-grant window (36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays
-for boot too. A timed job's `max_hours` start after boot. Etude checks that
+grant window (36 hours on S3, 7 days on R2). The quote shows the funded rental
+window alongside the cost. An hourless job's `max_usd` pays for boot too. A
+timed job's `max_hours` start after boot. Etude checks that
 `max_usd` covers at least a second at the quoted rate, or a full reservation
 increment where required. An insufficient cap blocks `queue` before source
 staging. Launch and `--quote` show the same reason, for example
@@ -505,14 +506,13 @@ dollars after the rental time reserved for delivery:
   required reservation increment, the run ends `over_budget`.
 - If the remaining dollars can fund another window, the attempt ends as
   `lost` and the run can resume from its latest delivered save on a fresh
-  rental while attempts remain. This can happen at a storage-grant limit or
-  when several runs share the rental bill.
+  rental while attempts remain. This can happen at a storage-grant limit.
 
 Every rental window end spends one of `max_attempts` (default 3); raise
 `max_attempts` for a long dollar-capped run that will span multiple rental
 windows. Live rented machines (automatic or hand-rented with `etude rent`)
-accept queued hourless runs for their remaining window (or the run's smaller
-dollar-funded limit), and automatic rentals retire once the queue drains.
+accept queued hourless runs for their remaining window, capped by what the run
+can fund at the full hourly rate. Automatic rentals retire once the queue drains.
 
 ### Sharing a machine
 
@@ -559,13 +559,10 @@ up to its planned share — including a short run with a loose `max_hours` (such
 as an eval beside training). When the last active attempt finishes, all places
 end. A later batch starts paying from its own placement.
 
-Queued runs placed later by `wait` or a scheduling pass still size each
-attempt's time limit at the machine's full hourly rate (a timed run gets a
-shorter `over_budget` attempt when remaining dollars would not cover the
-machine alone; an hourless run continues on a fresh rental if its remaining
-dollars can still fund another billing unit), while actual spend is split among
-the places held on the machine. Use
-`etude launch` when each seed's `max_usd` covers only its shared slot. See
+Dollar-only runs placed together on a new rental size their attempts by their
+shares. Two seeds with `max_usd=Decimal("10")` each can fund one ten-hour
+rental at $2/hour. Use `etude launch` for timed seeds whose `max_usd` covers
+only their share. See
 [Several runs on one machine](dev/providers.md#several-runs-on-one-machine) for
 window sizing, provider rounding and retries.
 
