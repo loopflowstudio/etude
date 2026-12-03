@@ -82,6 +82,8 @@ from etude.train.records import RowTable
 # Unknown key ids trigger a refresh at most this often.
 _KEY_REFRESH_SECONDS = 5.0
 
+type _ProjectionScope = Literal["run", "experiment", "report"]
+
 
 @dataclass(frozen=True)
 class _FileBody:
@@ -515,9 +517,11 @@ class ServerStore:
         self._projector = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="etude-server-panels"
         )
+        self._reporter = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="etude-server-reports"
+        )
         self._projection_lock = Lock()
-        self._pending_projections: dict[tuple[Literal["run", "experiment"], str], None] = {}
-        self._projecting = False
+        self._pending_projections: set[tuple[_ProjectionScope, str]] = set()
         self._closed = False
         self._keys_unavailable = False
         self._reading_keys = Lock()
@@ -537,6 +541,7 @@ class ServerStore:
             self._closed = True
             self._pending_projections.clear()
         self._projector.shutdown(cancel_futures=True)
+        self._reporter.shutdown(cancel_futures=True)
         self.pool.close()
 
     def issuer_key(self, kid: str) -> IssuerKey | None:
@@ -763,41 +768,46 @@ class ServerStore:
                 or key.startswith("metrics/")
                 or (kind != "evaluation" and key.startswith("checkpoints/"))
             )
-            db.execute(
+            updated = db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
                        projection_rev=projection_rev+%s,last_push_at=now()
-                   WHERE uid=%s""",
+                   WHERE uid=%s RETURNING experiment""",
                 (int(projects), uid),
-            )
+            ).fetchone()
+            assert updated is not None
         if projects:
             self._queue_projection(uid)
+        if file.evaluation and key.endswith("/block.json"):
+            self._queue_projection(updated[0], scope="report")
 
-    def _queue_projection(self, name: str, *, scope: Literal["run", "experiment"] = "run") -> None:
+    def _queue_projection(self, name: str, *, scope: _ProjectionScope = "run") -> None:
+        with self._projection_lock:
+            task = (scope, name)
+            if self._closed or task in self._pending_projections:
+                return
+            self._pending_projections.add(task)
+            worker = self._reporter if scope == "report" else self._projector
+            worker.submit(self._project_pending, scope, name)
+
+    def _project_pending(self, scope: _ProjectionScope, name: str) -> None:
         with self._projection_lock:
             if self._closed:
                 return
-            self._pending_projections[scope, name] = None
-            if not self._projecting:
-                self._projecting = True
-                self._projector.submit(self._project_pending)
-
-    def _project_pending(self) -> None:
-        while True:
-            with self._projection_lock:
-                if not self._pending_projections:
-                    self._projecting = False
-                    return
-                scope, name = next(iter(self._pending_projections))
-                del self._pending_projections[scope, name]
-            try:
-                if scope == "run":
-                    self._project(name)
-                else:
-                    self._refresh_projections(name)
-            except (Exception, SystemExit) as error:
-                print(
-                    f"Etude Server: project {name}: {explain(error)}", file=sys.stderr, flush=True
-                )
+            # Evidence committed during this projection can queue one follow-up.
+            self._pending_projections.remove((scope, name))
+        try:
+            if scope == "report":
+                self._refresh_report(name)
+            elif scope == "experiment":
+                self._refresh_projections(name)
+            else:
+                self._project(name)
+        except (Exception, SystemExit) as error:
+            print(
+                f"Etude Server: project {scope} {name}: {explain(error)}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def accept_experiment(self, grant: ExperimentGrant, body: bytes) -> None:
         digest = sha256(body).hexdigest()
@@ -831,6 +841,7 @@ class ServerStore:
             redraw = bool(changed.rowcount)
         if redraw:
             self._queue_projection(declaration.experiment, scope="experiment")
+            self._queue_projection(declaration.experiment, scope="report")
 
     @staticmethod
     def _panels(db: Connection, experiment: str) -> Report:
@@ -984,6 +995,14 @@ class ServerStore:
         with self.pool.connection() as db:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             yield Snapshot(db)
+
+    def _refresh_report(self, experiment: str) -> None:
+        with self.snapshot() as view:
+            ready = view.report_ready(experiment)
+        if ready:
+            # A page build already in progress may have missed the push that queued us.
+            self._reports.wait_for_build(experiment)
+            self.report(experiment, refresh=False)
 
     def report(self, experiment: str, *, refresh: bool) -> str:
         saved = None

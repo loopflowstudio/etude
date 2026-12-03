@@ -297,9 +297,10 @@ Machine inventory and spending live on the controller (`etude machines` and
 `etude limits`); the server shows each attempt's assigned machine and reported
 hardware without reading `launcher.sqlite`.
 
-**Experiments.** Each card at `/` shows the primary evaluation curve once its
-report builds. Until then it shows the first drawable ML series in report order,
-or each run's first drawable ungrouped metric when no authored series has data.
+**Experiments.** Each card at `/` updates its primary evaluation curve as
+results arrive. Until the curve is available it shows the first drawable ML
+series in report order, or each run's first drawable ungrouped metric when no
+authored series has data.
 Cards include hover readouts and run-state dots showing push and progress ages.
 Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
 **Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
@@ -326,23 +327,21 @@ publication retains up to 1 MiB of text. Stored-run replay reads the last
 JSON row tables and evaluation Parquet tables, refreshing as evidence commits. Changing
 a clock or smoothing preserves the choice in the URL across refreshes.
 
-**Reports.** Open **Report** on an experiment (or browse `/reports`) to view
-the experiment report. The first visit and visits after new evidence arrives
-build from a Postgres snapshot, including baselines named by
-`Report(include=...)`. Evaluation tables are fetched from Postgres as needed
-for DuckDB. Push an edited report for a finished experiment from its Python file.
+**Reports.** Open **Report** on an experiment or browse `/reports`. The server
+updates the report and home card in the background when evaluation blocks or
+report edits arrive. Reports include baselines named by `Report(include=...)`.
+To update a finished experiment after editing its Python file, run:
 
 ```bash
 etude push experiment prototype.py
 ```
 
 Use `--name` if the experiment was run under a different name, and `--source`
-if `eval_jobs(state)` needs runs from an explicit directory or bucket. The
-command captures the current checkout and waits for the server to acknowledge
-the declaration. If the issuer key lives on an SSH controller, the controller
-records and sends the declaration in that request, even when its loop is stopped.
-Use `--timeout SECONDS` to bound the wait. A capture stays pending for the
-controller loop to retry until the controller records the acknowledgment.
+if `eval_jobs(state)` needs runs from an explicit directory or bucket.
+The command sends the report settings from your current checkout and waits for
+the server to acknowledge them. Use `--timeout SECONDS` to bound the wait.
+An SSH controller that holds the server key sends the update even when its
+loop is stopped. If delivery fails, the controller retries when its loop runs.
 
 ```python
 from etude import push_experiment
@@ -352,16 +351,19 @@ experiment = push_experiment("prototype.py", timeout=30)
 
 Local `etude run`, `etude train` and `etude eval` try once from the parent before
 starting work and continue if delivery fails. `etude launch` and `etude queue`
-save the declaration with the submission. The controller loop retries pending
-declarations independently of attempts. A continuation uses its experiment's
-current declaration. The newest signed capture wins across issuers, including
-after a retry. The next report visit uses the new declaration, and the server
-redraws changed training charts across the experiment in the
-background. Experiment names are shared across issuers. Run rows and run pages
-show each run's owner. **Report from** on `/reports` shows the newest
-declaration's capture time and owner. **Refresh report** rebuilds from accepted
-evidence. Experiments without a custom declaration use the default report. The
-last successful build survives report errors and server restarts.
+save the report settings with the submission. The controller retries failed
+pushes even after jobs finish. A continuation uses the experiment's current
+settings.
+
+Everyone pushing to the same experiment name shares a report. The settings
+prepared most recently win, whoever sent them. Retrying an older push preserves
+newer settings.
+The server also redraws affected training charts. The run list and run pages
+show each run's owner. **Report from** on `/reports` shows who sent the current
+settings and when they prepared them. Opening a report brings it up to date
+with new data. **Refresh report** forces a rebuild. The server uses the
+default report when you supply no settings and keeps the last successful
+report through build errors and restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. Charts update in the background after the server accepts
@@ -409,26 +411,28 @@ etude push run prototype/prototype@0 --root /path/to/run
 etude push run --root ~/.etude/track/prototype
 ```
 
-Use an issuer key for the original owner.
-For launched runs, the run address selects the latest allocation in this
-controller's `launcher.sqlite`. Bucket-backed allocations use the configured
-bucket root, and local pool allocations use the controller's `track` folder.
-If you also supply `--root`, it must match the recorded location.
-The push checks the UID in any retained `run.json` before sending evidence.
-The controller's ledger supplies the exit after the attempt settles. Retained
-worker receipts can add a console tail and start time. A newer hosted attempt
-fences the repair. You can repeat the command as more files arrive.
-If the job exited before writing `run.json`, `etude push run` can still send
-the controller's retained exit. Use `etude push experiment FILE` to restore
-the experiment declaration from your current checkout.
+Use a server key for the original run owner. For a launched run,
+the controller looks up the last attempt for that address and finds its
+files in the configured bucket or local pool folder. If you supply
+`--root`, use the location recorded for that attempt. The command checks
+that any retained `run.json` belongs to the selected run.
 
-A standalone push uses the attempt identity saved by the local CLI, or
-imports a run with a UID for the first time. It sends tracking files inline,
-including evaluation tables. It lists just the selected root and leaves weights
-and outputs in canonical storage. Use `--timeout SECONDS` to bound the wait.
+The controller can send the recorded exit even if the run ended before
+writing `run.json`. When available, the push also sends the start time and
+console tail. The server refuses a replay of an older attempt once it has
+accepted a newer one. You can repeat the command as more files arrive. To restore
+the report settings from your current checkout, run `etude push experiment FILE`.
+
+For a standalone run, pass the directory containing `run.json`. The command
+uses the attempt saved by the local CLI or imports the run identified by
+its UID. It sends tracking files and evaluation tables. Weights and outputs
+stay in the bucket or run directory. Use `--timeout SECONDS` to bound the wait.
 
 ```python
 from etude import push_run
 
 uid = push_run("prototype/prototype@0", timeout=30)
 ```
+
+See the [server architecture reference](dev/server.md#push-protocol) for how
+the controller retries pushes and the server orders attempts.

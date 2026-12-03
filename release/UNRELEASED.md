@@ -721,7 +721,8 @@ and print `server:` links.
   tables and block indexes directly to Postgres, up to 32 MiB per file.
   Oversized files produce a diagnostic and their block stays in the portable
   record. Replay packs (`blobs.zip`) stay in canonical storage. The server
-  builds reports from Postgres with no bucket credentials.
+  updates the report and its evaluation curve on the home page as blocks
+  arrive. Hosted reports use the data in Postgres.
 - **Evaluation SQL.** The `run` columns join by UID, or by the full address
   for historical records. Use `runs.name` for display. When one run seals a
   match twice, success comes first and the latest portable block name breaks

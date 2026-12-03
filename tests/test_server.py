@@ -1241,8 +1241,6 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                 attempt="a",
             ).sign(KEY)
 
-        declared = _experiment_token(origin, "lab", declaration)
-        assert _post(origin, declared, None, declaration, route="/api/experiments") == 200
         for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
             address = f"{experiment}/{job}@0"
             with open_run(
@@ -1271,9 +1269,11 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                     assert _post(origin, grant, key, path.read_bytes()) == 200
             _wait_projection(postgres, _run_uid(folder))
 
-        report_url = origin + "/experiments/lab/report"
-        _get(report_url)
         home = origin + "/"
+        declared = _experiment_token(origin, "lab", declaration)
+        assert _post(origin, declared, None, declaration, route="/api/experiments") == 200
+        _wait_for(lambda: "<td>loss 1</td>" in _get(origin + "/reports"))
+        _wait_for(lambda: "Total loss" in _get(home))
         initial = _card_charts(_get(home))
         assert [p["title"] for p in initial["lab"]] == ["Total loss"] * 2
         assert [p["title"] for p in initial["training"]] == ["loss"]
@@ -1284,11 +1284,22 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                               matches=[match for match, _ in matches], assigned=False) as evaluation:  # fmt: skip
             for match, won in matches:
                 evaluation.store(match, Result(tables={"plays": [{"seat": 0, "won": won}]}))
+                evaluation._seal()
         folder = root / address
         grant = token(address, _run_uid(folder))
         for key in ("run.json", "environment.json"):
             assert _post(origin, grant, key, (folder / key).read_bytes()) == 200
-        for index in folder.glob("blocks/*/block.json"):
+        indexes = sorted(folder.glob("blocks/*/block.json"))
+        assert len(indexes) == len(matches) == 4
+        entered, release = threading.Event(), threading.Event()
+
+        def render_after_pushes(page: Page, *, built: datetime) -> server_reports.ServedReport:
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(10), "report build was not released"
+            return server_reports.render_report(page, built=built)
+
+        def push_block(index: Path) -> None:
             block = Block.model_validate_json(index.read_bytes())
             objects = {
                 file_key(block.name, name): index.with_name(name).read_bytes()
@@ -1302,31 +1313,40 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
             )
 
         poll = home + "?observe=1"
-        before = _observation_version(_get(poll))
-        assert _card_charts(_get(home)) == initial
-        _get(report_url)
-        # The primary score is still pending, so the reports index keeps its training headline.
-        assert "<td>loss 1</td>" in _get(origin + "/reports")
+        log = tmp_path / "sql.log"
+        build_offset = log.stat().st_size
+        monkeypatch.setattr(postgres_store, "render_report", render_after_pushes)
+        try:
+            push_block(indexes[0])
+            assert entered.wait(5)
+            for index in indexes[1:]:
+                push_block(index)
+            push_block(indexes[-1])  # Replaying committed evidence is harmless.
 
-        def unexpected_read(*args: object, **kwargs: object) -> None:
-            raise AssertionError("Experiment cards must read only their Postgres projection")
+            # A run chart can publish a new revision while the report is still rendering.
+            address = "training/only@0"
+            uid = _run_uid(root / address)
+            writer = "0123456789ab"
+            rows = Builder(("steps",))
+            rows.add(time.time_ns() // 1_000_000, {"steps": 3}, {"loss": 0.25})
+            assert (
+                _post(
+                    origin,
+                    token(address, uid),
+                    tail_key(0, writer),
+                    encode(rows.columns(writer, 0)),
+                )
+                == 200
+            )
+            _wait_projection(postgres, uid)
+            chart = _training(_get(f"{origin}/runs/{uid}?tab=charts"))
+            assert chart.training.series["steps"]["loss"][0].mean[-1] == 0.25
+            training = _card_charts(_get(home))["training"]
+            before = _observation_version(_get(poll))
+        finally:
+            release.set()
 
-        with monkeypatch.context() as reading:
-            reading.setattr(duckdb, "connect", unexpected_read)
-            reading.setattr(postgres_store._FileBody, "read", unexpected_read)
-            html = _get(home)
-            updated = _card_charts(html)
-            log = tmp_path / "sql.log"
-            offset = log.stat().st_size
-            observation = _get(poll)
-            sql = log.read_bytes()[offset:].decode()
-        assert _observation_version(observation) == _observation_version(html) != before
-        assert "Last push" in observation and "application/json" not in observation
-        assert sql.count(": SELECT") == 4 and "SELECT experiment,built_at,NULL FROM reports" in sql
-        assert all(blob not in sql for blob in ("card_chart", "html", "run_charts", "run_files"))
-        assert "NULL AS headline" in sql
-        assert updated["training"] == initial["training"]
-        assert sorted(updated["lab"], key=lambda panel: str(panel["curves"])) == [
+        expected = [
             {
                 "title": "Score vs heuristic",
                 "clock": "steps",
@@ -1338,6 +1358,34 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
             }
             for label, values in (("Large model · 1 run", [1, 1]), ("Small model · 1 run", [0, 1]))
         ]
+
+        def curves_arrived() -> bool:
+            charts = _card_charts(_get(home))
+            return sorted(charts["lab"], key=lambda panel: str(panel["curves"])) == expected
+
+        _wait_for(curves_arrived)
+        assert log.read_bytes()[build_offset:].count(b"INSERT INTO reports") == 2
+        # The primary score is still pending, so the reports index keeps its training headline.
+        assert "<td>loss 1</td>" in _get(origin + "/reports")
+
+        def unexpected_read(*args: object, **kwargs: object) -> None:
+            raise AssertionError("Experiment cards must read only their Postgres projection")
+
+        with monkeypatch.context() as reading:
+            reading.setattr(duckdb, "connect", unexpected_read)
+            reading.setattr(postgres_store._FileBody, "read", unexpected_read)
+            html = _get(home)
+            updated = _card_charts(html)
+            offset = log.stat().st_size
+            observation = _get(poll)
+            sql = log.read_bytes()[offset:].decode()
+        assert _observation_version(observation) == _observation_version(html) != before
+        assert "Last push" in observation and "application/json" not in observation
+        assert sql.count(": SELECT") == 4 and "SELECT experiment,built_at,NULL FROM reports" in sql
+        assert all(blob not in sql for blob in ("card_chart", "html", "run_charts", "run_files"))
+        assert "NULL AS headline" in sql
+        assert updated["training"] == training
+        assert sorted(updated["lab"], key=lambda panel: str(panel["curves"])) == expected
 
 
 def test_server_serves_health_while_startup_reconciles(
@@ -1608,7 +1656,7 @@ def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> Non
         run_grant = _claims(origin).sign(KEY)
         assert _post(origin, run_grant, "run.json", _DECLARATION.encode()) == 200
         index = _get(origin + "/reports")
-        assert "<th>Report from</th>" in index and "Never" in index
+        assert "<th>Report from</th>" in index
         assert (
             f'<time datetime="{captured.isoformat()}">{captured:%Y-%m-%d %H:%M:%S UTC}</time>'
             " · report &lt;owner&gt;"

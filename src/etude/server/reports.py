@@ -1,8 +1,8 @@
-"""On-demand report presentation and single-build coordination."""
+"""Report presentation and single-build coordination."""
 
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -41,6 +41,13 @@ class ReportBuilds:
         self._sharing = threading.Lock()
         self._pending: dict[str, Future[str]] = {}
 
+    def wait_for_build(self, experiment: str) -> None:
+        """Let an existing build finish before checking for newer evidence."""
+        with self._sharing:
+            shared = self._pending.get(experiment)
+        if shared is not None:
+            wait((shared,))
+
     def build(self, experiment: str, generate: Callable[[], str]) -> str:
         with self._sharing:
             shared = self._pending.get(experiment)
@@ -49,7 +56,7 @@ class ReportBuilds:
         if shared is not None:
             return shared.result()
 
-        # The request's thread owns the build so closing the listener never waits for it.
+        # The first caller builds on its own thread. Other callers share the result.
         try:
             with self._building:
                 html = generate()

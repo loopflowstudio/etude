@@ -161,11 +161,16 @@ a fresh database, run `etude server upgrade` and create issuer keys for each
 owner. Replay retained run evidence with `etude push run` and capture the current
 experiment declaration with `etude push experiment FILE`.
 The server derives progress time on its own clock. A successful
-push acknowledges committed evidence. A single background projector coalesces
-pending chart rebuilds by run UID and experiment. A new declaration triggers
-a check for changed panel definitions across the experiment's training runs.
+push acknowledges committed evidence. The chart worker coalesces pending
+rebuilds by run UID and experiment. A new declaration triggers a check for
+changed panel definitions across the experiment's training runs.
 The projector reads inputs from a committed snapshot and publishes only if
 the run revision is still current. Startup reconciles unfinished projections.
+An accepted evaluation block index or newer declaration queues its experiment
+on a separate report worker. Pushes arriving during a build can queue one
+follow-up for that experiment. Background refreshes wait for any in-flight
+page build before checking freshness. A report visit can also rebuild an
+outdated report.
 Reports load their declaration and run evidence from
 the same Postgres snapshot. Pushed eval blocks contribute rows, and only the
 issuer-authorized declaration's rollups run as SQL.
