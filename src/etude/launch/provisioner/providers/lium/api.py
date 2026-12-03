@@ -13,8 +13,17 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
+from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.providers.lium.http import LiumHTTP
 from etude.launch.records import GPU, MachineTemplate
@@ -61,8 +70,20 @@ class Resources(Record):
     ram_gb: Decimal = Field(gt=0, allow_inf_nan=False)
     local_volume_gb: int | None = Field(gt=0)
     storage_gb: int | None = Field(gt=0)
-    # Old rental intents contain capped allocations without a share.
-    share: Decimal = Field(default=Decimal(1), gt=0, le=1, allow_inf_nan=False)
+    share: Decimal | None = Field(
+        default=None, gt=0, le=1, allow_inf_nan=False, validate_default=True
+    )
+
+    @field_validator("share")
+    @classmethod
+    def _require_uncapped_share(cls, share: Decimal | None, info: ValidationInfo) -> Decimal | None:
+        # Both caps must have validated before their absence can require a share.
+        if share is None and all(
+            name in info.data and info.data[name] is None
+            for name in ("local_volume_gb", "storage_gb")
+        ):
+            raise ValueError("an uncapped allocation needs a share")
+        return share
 
     @property
     def disk_gb(self) -> int | None:
@@ -133,6 +154,15 @@ class Pod(Record):
     gpu_count: int = Field(gt=0)
     ssh_connect_cmd: str
     removal_scheduled_at: _Timestamp | None
+    phase: str | None = None
+    estimated_ready_seconds: int | None = Field(default=None, ge=0)
+
+    @field_validator("phase")
+    @classmethod
+    def _sanitize_phase(cls, phase: str | None) -> str | None:
+        if phase is None:
+            return None
+        return "".join(c for c in sanitize(phase) if c.isprintable())[:80] or None
 
     @model_validator(mode="after")
     def _validate_address(self) -> Pod:
@@ -245,12 +275,9 @@ class LiumAPI(LiumHTTP):
                     "Lium quote does not establish a complete compute-only price"
                 )
             allocation = quote.allocation
-            if "share" not in allocation.model_fields_set:
-                raise ProviderUnavailable(
-                    "Lium reply is missing valid required fields: allocation.share"
-                )
             disk_gb = allocation.disk_gb
             if disk_gb is None:
+                assert allocation.share is not None  # validated for uncapped disk
                 disk_gb = int((node.disk_free_gb or 0) * allocation.share)
             if (
                 allocation.cpu_count < (template.vcpus or 4)

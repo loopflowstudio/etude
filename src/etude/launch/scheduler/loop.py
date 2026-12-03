@@ -2531,6 +2531,8 @@ class Scheduler:
         if session.started_at is None and service.started(session.id):
             self._store.record_started(session, now)
             session = self._store.session(session.id)
+        if session.started_at is None and allocation is not None and allocation.readiness:
+            self._diagnose("machine readiness", allocation.readiness, session=session.id)
         return session
 
     def _relay(self, attempt: RunAttempt, work: Work) -> bool:

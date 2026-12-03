@@ -186,6 +186,9 @@ def public_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_quote_counts_gpus_and_only_allocated_resources() -> None:
     market = Marketplace()
+    allocation = market.quote["allocation"]
+    assert isinstance(allocation, dict)
+    del allocation["share"]
     offer = machines(market, Storage()).offer()
     assert offer.available and offer.usd_per_hour == Decimal("1.52")
     assert isinstance(offer.hardware, GPU)
@@ -601,6 +604,35 @@ def _scheduler(store: Database, market: Marketplace, storage: Storage) -> Schedu
     return scheduler
 
 
+def test_pending_phase_in_readiness_reuses_pod_detail(tmp_path: Path) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        name = scheduler.rent("5090", hours=0.1, max_usd=Decimal(2))
+        session = store.rented_session(name)
+        key = f"test/sessions/{session.id}/receipt.json"
+        retained = json.loads(storage.objects[key])
+        del retained["pod"]["phase"]
+        del retained["pod"]["estimated_ready_seconds"]
+        storage.objects[key] = json.dumps(retained).encode()
+
+        assert market.pod is not None
+        market.pod.update(phase="pulling image", estimated_ready_seconds=240)
+        market.counts.clear()
+        scheduler.tick()
+        assert market.counts == {f"GET pods/{POD}": 2}  # detail and existing health check
+        assert any(
+            diagnostic.operation == "machine readiness"
+            and diagnostic.session == session.id
+            and diagnostic.message
+            == "Lium pod PENDING: pulling image (about 240 s by Lium's estimate)"
+            for diagnostic in scheduler.diagnostics(machine=name)
+        )
+    finally:
+        store.close()
+
+
 def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
     market, storage = Marketplace(), Storage()
     store = open_database(launcher_file(tmp_path))
@@ -629,7 +661,7 @@ def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
         (0, 6, 1800, 1, False),
         (0, 30, 1800, 1, False),
         (0, 40, 1800, 2, False),
-        (600, 6, 1800, 1, False),
+        (600, 6, 600, 1, False),
         (2400, 6, 2400, 1, False),
         (2400, 6, 2400, 1, True),
     ],

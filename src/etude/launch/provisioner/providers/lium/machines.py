@@ -214,6 +214,15 @@ class LiumMachines:
 
     @staticmethod
     def _allocation(intent: Intent, pod: Pod) -> Allocation:
+        readiness = None
+        if pod.status in {"PENDING", "REBOOT_PENDING"}:
+            readiness = f"Lium pod {pod.status}"
+            if pod.phase is not None:
+                readiness += f": {pod.phase}"
+            if pod.estimated_ready_seconds == 0:
+                readiness += " (Lium's readiness estimate has elapsed)"
+            elif pod.estimated_ready_seconds is not None:
+                readiness += f" (about {pod.estimated_ready_seconds} s by Lium's estimate)"
         # Retain the admitted tolerance until billing supplies actual charges.
         # Lowering the rate here would also lower downstream budget reservations.
         return Allocation(
@@ -222,6 +231,7 @@ class LiumMachines:
             usd_per_hour=intent.offer.price,
             created_at=pod.created_at,
             hardware=intent.offer.hardware,
+            readiness=readiness,
         )
 
     def _receipt(self, session_id: str) -> Receipt | None:

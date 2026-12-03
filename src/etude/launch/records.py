@@ -338,7 +338,7 @@ class OnDemand(Record):
     storage: str | None = None
 
     def startup_reserve(self, provider_seconds: int) -> float:
-        return max(provider_seconds, self.startup_seconds or 0)
+        return self.startup_seconds or provider_seconds
 
 
 # Where machines come from: owned ones in a pool, or rented ones from an on-demand.
