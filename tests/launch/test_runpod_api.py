@@ -407,6 +407,11 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         identity = machines.find("7f3a")
         assert identity == POD["id"]
         assert counting.snapshot() == Counts(provider=1, bucket=2)
+    expired = request.model_copy(update={"session": "expired", "deadline": datetime.now(UTC)})
+    with counting.record():
+        with pytest.raises(Refused, match="storage access deadline"):
+            machines.create(expired)
+        assert counting.snapshot() == Counts(provider=1, bucket=0)
     payloads = [payload for method, path, payload in provider.asked if method == "POST"]
     assert len([key for key in storage.objects if "/programs/" in key]) == 1
     for payload in payloads:
