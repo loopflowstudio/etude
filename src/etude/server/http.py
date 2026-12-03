@@ -23,6 +23,7 @@ from etude.push import (
     MAX_FILE_BYTES,
     MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
+    AttemptExit,
     AttemptObservation,
     MachineAnnouncement,
     MachineGrant,
@@ -44,11 +45,12 @@ from etude.storage_timeout import StorageUnavailable
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
 
-type _Push = Literal["file", "block", "attempt", "machine"]
+type _Push = Literal["file", "block", "attempt", "exit", "machine"]
 _PUSH_LIMITS: dict[_Push, int] = {
     "file": MAX_FILE_BYTES,
     "block": MAX_BLOCK_REQUEST_BYTES,
     "attempt": MAX_OBSERVATION_BYTES,
+    "exit": MAX_OBSERVATION_BYTES,
     "machine": MAX_MACHINE_REQUEST_BYTES,
 }
 
@@ -63,8 +65,7 @@ class EtudeServer(ThreadingHTTPServer):
         self.store = store
         self.origin = origin
         super().__init__(address, _ServerHandler)
-        self.allows_file_roots = ip_address(str(self.server_address[0])).is_loopback
-        if origin is None and not self.allows_file_roots:
+        if origin is None and not ip_address(str(self.server_address[0])).is_loopback:
             self.server_close()
             raise ValueError("set ETUDE_SERVER_URL to the server's public origin to bind publicly")
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
@@ -186,6 +187,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 self._write("block")
             case "/api/attempts":
                 self._write("attempt")
+            case "/api/attempts/exit":
+                self._write("exit")
             case _:
                 self._reply(404)
 
@@ -235,12 +238,6 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 )
                 return self._reply(200)
             grant = ServerGrant.verify(token, self.server.store.public_key, self.server.origin)
-            if (
-                grant.storage_root
-                and grant.storage_root.startswith("file://")
-                and not self.server.allows_file_roots
-            ):
-                raise EtudeError("server_file_root_refused", 403)
             if kind == "block":
                 self.server.store.accept_block(
                     grant, SealedBlock.model_validate_json(self._json_body(kind))
@@ -250,6 +247,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 self.server.store.accept_observation(
                     grant, AttemptObservation.model_validate_json(self._json_body(kind))
                 )
+                return self._reply(200)
+            if kind == "exit":
+                data = self._json_body(kind)
+                if grant.repair != sha256(data).hexdigest():
+                    raise EtudeError("server_repair_grant_required", 403)
+                self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
                 return self._reply(200)
             size = self._body_size(kind)
             if self.headers.get_content_type() != "application/octet-stream":

@@ -11,7 +11,7 @@ from typing import Self
 
 from pydantic import Json
 
-from etude.push import AttemptObservation
+from etude.push import AttemptExit, AttemptObservation, AttemptStatus
 from etude.records import Continuation, Tally
 from etude.report import Report
 from etude.server.markup import table
@@ -41,7 +41,7 @@ class AttemptProgress(Record):
     until: Until | None
 
     @classmethod
-    def of(cls, attempt: AttemptObservation) -> Self:
+    def of(cls, attempt: AttemptStatus) -> Self:
         return cls(clocks=attempt.clocks, tally=attempt.tally, until=attempt.context.until)
 
 
@@ -99,7 +99,7 @@ class RunDetail(_RunStatus):
     pace: RunPace | None
     continuation: Continuation | None
     parent: RunLink | None
-    attempt: Json[AttemptObservation] | None
+    attempt: Json[AttemptObservation | AttemptExit] | None
     checkpoints: str | None
     kind: str | None
     files: tuple[str, ...]

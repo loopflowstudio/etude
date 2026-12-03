@@ -31,7 +31,7 @@ from etude.carriage import within
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
-from etude.records import Cause, Outcome, RunUid, Tally
+from etude.records import Cause, Digest, Outcome, RunUid, Tally
 from etude.spec import Record, Until
 
 if TYPE_CHECKING:
@@ -296,6 +296,10 @@ class ServerGrant(_PushGrant):
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
     storage_root: StorageRoot | None = None
+    # Repair either publishes files alone or binds the exact controller exit body.
+    repair: Literal["files"] | Digest | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @property
     def experiment(self) -> str:
@@ -409,6 +413,7 @@ class ServerSigner:
         expires: int,
         context: AttemptContext,
         storage_root: StorageRoot | None,
+        repair: Literal["files"] | Digest | None = None,
     ) -> ServerGrantTarget:
         now = int(time.time())
         grant = ServerGrant(
@@ -421,6 +426,7 @@ class ServerSigner:
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
             storage_root=storage_root,
+            repair=repair,
         )
         return ServerGrantTarget(
             origin=self.origin,
@@ -465,8 +471,7 @@ class SealedBlock(Record):
     requires_tournament: bool = False
 
 
-class AttemptObservation(Record):
-    producer_seq: int = Field(ge=1, le=2**63 - 1)
+class AttemptStatus(Record):
     phase: Literal["setting_up", "running", "done"]
     started_at: AwareDatetime | None
     finished_at: AwareDatetime | None
@@ -477,6 +482,19 @@ class AttemptObservation(Record):
     tally: Tally | None
     context: AttemptContext
     console: ConsoleObservation | None
+
+
+class AttemptExit(AttemptStatus):
+    """Execution known to the controller, with optional canonical delivery evidence."""
+
+    phase: Literal["done"] = "done"
+    finished_at: AwareDatetime
+    outcome: Outcome
+    delivered: bool | None
+
+
+class AttemptObservation(AttemptStatus):
+    producer_seq: int = Field(ge=1, le=2**63 - 1)
     progress_idle_seconds: float | None = Field(default=None, ge=0, le=2**31 - 1)
 
     @model_validator(mode="after")

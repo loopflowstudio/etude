@@ -412,10 +412,39 @@ same attempt can refine the process exit.
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for
   up to 5 seconds within its remaining delivery allowance. If a machine exits
-  before a push succeeds, the bucket remains the portable scientific record and
-  can be read with `etude report`. Projection errors keep the last complete
+  before a push succeeds, use `etude server publish` to catch up from the
+  retained run. Read that record offline with `etude report`. Projection errors keep the last complete
   chart visible beside the error. Use **Refresh report** to redraw the
   experiment's charts after editing or repairing `report()`.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
+
+### Recover a run after a server outage
+
+```bash
+# On the controller, including an SSH controller, use the run's canonical bucket folder.
+etude server publish s3://runs/alice/prototype/prototype@0 --run prototype/prototype@0
+
+# For a standalone local run, use the directory containing its run.json.
+etude server publish ~/.etude/track/prototype
+```
+
+Use the original owner's signing key or a newly enrolled key for that owner.
+Enroll the storage prefix under which that key can publish.
+For launched runs, `--run` uses the latest allocation in this controller's
+`launcher.sqlite`. Supply its configured bucket folder or, for a machine
+that writes to disk, a retained copy of its run directory. Publication checks
+the UID in any retained `run.json` before sending evidence. The controller's exit
+and the bucket's delivery receipt are separate facts, so the server can show
+that a job ended even if delivery stopped early. A newer hosted attempt
+fences the repair. You can repeat the command as more files arrive.
+If the job exited before writing `run.json`, publication can record the
+controller's retained exit alone.
+
+Standalone publication uses the attempt identity saved by the local CLI, or
+imports a previously unpublished run with a UID. Its tracking files describe
+the job's results. For evaluation, use a bucket the server can read or a
+directory accessible at the same path on a loopback server. Publication
+lists just the selected root and leaves weights and outputs in canonical
+storage. Use `--timeout SECONDS` to bound the wait.

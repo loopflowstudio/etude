@@ -1552,6 +1552,13 @@ class Database:
             raise LauncherError(f"attempt {attempt.id} already started")
         self.finish(attempt, at, "lost", cause=cause)
 
+    def session_storage(self, session: Session) -> str | None:
+        """The bucket binding for this session, if its records leave the host."""
+        machine = self.machine(session.machine)
+        if machine.kind == "rented":
+            return self.ondemand(session.supply).storage
+        return machine.storage
+
     def attempts(
         self, *, run: str | None = None, session: str | None = None
     ) -> tuple[RunAttempt, ...]:

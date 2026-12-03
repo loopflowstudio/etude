@@ -49,7 +49,9 @@ from etude.page import (
 )
 from etude.push import (
     MAX_FILE_BYTES,
+    AttemptExit,
     AttemptObservation,
+    AttemptStatus,
     MachineAnnouncement,
     MachineGrant,
     SealedBlock,
@@ -125,14 +127,18 @@ class _RunObject:
     content: Content
 
     def location(self) -> tuple[Storage, str]:
-        if self.root.startswith(("s3://", "r2://")):
-            scheme, _, path = self.root.partition("://")
-            bucket, _, prefix = path.partition("/")
-            # Bucket URIs carry literal object keys, including URL punctuation.
-            with _storage_lock:
-                storage = _open_bucket(f"{scheme}://{bucket}")
-            return storage, f"{prefix.rstrip('/')}/{self.key}" if prefix else self.key
-        return _LocalRunFiles(unquote(urlsplit(self.root).path)), self.key
+        return _storage_location(self.root, self.key)
+
+
+def _storage_location(root: str, key: str) -> tuple[Storage, str]:
+    if root.startswith(("s3://", "r2://")):
+        scheme, _, path = root.partition("://")
+        bucket, _, prefix = path.partition("/")
+        # Bucket URIs carry literal object keys, including URL punctuation.
+        with _storage_lock:
+            storage = _open_bucket(f"{scheme}://{bucket}")
+        return storage, f"{prefix.rstrip('/')}/{key}" if prefix else key
+    return _LocalRunFiles(unquote(urlsplit(root).path)), key
 
 
 @dataclass(frozen=True)
@@ -400,6 +406,8 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool
         if number < latest:
             raise EtudeError("superseded_attempt", 409)
         return number, kind, True
+    if grant.repair and signed is None and latest:
+        raise EtudeError("superseded_attempt", 409)
     return latest + 1 if signed is None else signed, kind, False
 
 
@@ -435,6 +443,23 @@ def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | No
         (uid, number, grant.storage_root, uid),
     )
     return number, kind
+
+
+def _attempt_summary(number: int, status: AttemptStatus) -> str:
+    context = status.context
+    label = (
+        f"Attempt {number} of {context.max_attempts}"
+        if context.max_attempts is not None
+        else f"Attempt {number}"
+    )
+    return " · ".join(
+        part for part in (label, context.machine, context.hardware, status.cause) if part
+    )
+
+
+def _check_stored_uid(uid: str, body: bytes) -> None:
+    if len(body) > MAX_FILE_BYTES or RunRecord.model_validate_json(body).uid != uid:
+        raise EtudeError("server_run_uid_mismatch", 422)
 
 
 @dataclass(frozen=True)
@@ -506,7 +531,11 @@ class _RunFile:
                 or (member and (record.members is not None or record.kind != "evaluation"))
             ):
                 raise EtudeError("run_address_mismatch", 422)
-            if not member and record.uid is not None and record.uid != grant.run_uid:
+            if (
+                not member
+                and (grant.repair or record.uid is not None)
+                and record.uid != grant.run_uid
+            ):
                 raise EtudeError("server_run_uid_mismatch", 422)
         elif name.startswith("checkpoints/"):
             CheckpointRecord.model_validate_json(body)
@@ -643,34 +672,26 @@ class ServerStore:
             announce_machine(db, grant.name, announcement)
 
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
+        if grant.repair:
+            raise EtudeError("server_live_grant_required", 403)
         position = observation.console.position if observation.console else -1
         finished = observation.phase == "done"
         body = observation.model_dump_json()
-        context = observation.context
         with self.pool.connection() as db:
             number, _ = _register_attempt(db, grant)
             # Render headers on every tab without reading a retained console or job config.
-            label = (
-                f"Attempt {number} of {context.max_attempts}"
-                if context.max_attempts is not None
-                else f"Attempt {number}"
-            )
-            summary = " · ".join(
-                part
-                for part in (label, context.machine, context.hardware, observation.cause)
-                if part
-            )
             accepted = db.execute(
                 """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
-                   summary=%s,observation=%s
+                   summary=CASE WHEN repaired_exit IS NULL THEN %s ELSE summary END,observation=%s
                    WHERE run_uid=%s AND number=%s
-                   AND producer_seq < %s AND console_position <= %s AND (NOT finished OR %s)
-                   RETURNING 1""",
+                   AND producer_seq < %s AND console_position <= %s
+                   AND ((NOT finished AND repaired_exit IS NULL) OR %s)
+                   RETURNING repaired_exit IS NOT NULL""",
                 (
                     observation.producer_seq,
                     position,
                     finished,
-                    summary,
+                    _attempt_summary(number, observation),
                     body,
                     grant.run_uid,
                     number,
@@ -689,6 +710,8 @@ class ServerStore:
                 if replay:
                     return
                 raise EtudeError("server_attempt_conflict", 409)
+            if accepted[0]:
+                return
             state = (
                 "finished" if observation.outcome == "succeeded" else observation.outcome
             ) or observation.phase
@@ -705,6 +728,55 @@ class ServerStore:
                     grant.run_uid,
                 ),
             )
+
+    def accept_exit(self, grant: ServerGrant, exited: AttemptExit) -> None:
+        """Retain controller facts under the existing fence and leave producer cursors alone."""
+        if grant.repair in (None, "files") or grant.attempt_number is None:
+            raise EtudeError("server_repair_grant_required", 403)
+        uid = grant.run_uid
+        with self.pool.connection() as db:
+            if grant.storage_root is None:
+                # A controller can record a ledger exit before a job starts tracking.
+                number, _ = _register_attempt(db, grant)
+            else:
+                number, _, registered = _lock_run(db, grant)
+                declaration = db.execute(
+                    "SELECT body FROM run_files WHERE run_uid=%s AND key='run.json'", (uid,)
+                ).fetchone()
+                if not registered or declaration is None:
+                    raise EtudeError("server_block_prerequisites_pending", 409)
+                _check_stored_uid(uid, declaration[0])
+            body = Jsonb(exited.model_dump(mode="json"))
+            accepted = db.execute(
+                """UPDATE attempts SET repaired_exit=%s,summary=%s
+                   WHERE run_uid=%s AND number=%s AND repaired_exit IS DISTINCT FROM %s
+                   AND CASE repaired_exit->>'delivered'
+                       WHEN 'true' THEN %s::boolean IS TRUE
+                       WHEN 'false' THEN %s::boolean IS NOT NULL
+                       ELSE true END
+                   RETURNING 1""",
+                (
+                    body,
+                    _attempt_summary(number, exited),
+                    uid,
+                    number,
+                    body,
+                    exited.delivered,
+                    exited.delivered,
+                ),
+            ).fetchone()
+            if accepted:
+                db.execute(
+                    """UPDATE runs SET attempt_state=%s,machine=%s,attempt_progress=%s,
+                       accepted_rev=accepted_rev+1
+                       WHERE uid=%s""",
+                    (
+                        "finished" if exited.outcome == "succeeded" else exited.outcome,
+                        exited.context.machine,
+                        AttemptProgress.of(exited).model_dump_json(),
+                        uid,
+                    ),
+                )
 
     def accept_file(
         self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
@@ -742,6 +814,13 @@ class ServerStore:
                 "SELECT 1 FROM run_files WHERE run_uid=%s AND key=%s", (grant.run_uid, key)
             ).fetchone()
         if prior is None:
+            if grant.repair and root is not None:
+                storage, declaration_key = _storage_location(root, "run.json")
+                try:
+                    declaration_body = storage.get_range(declaration_key, 0, MAX_FILE_BYTES + 1)
+                except FileNotFoundError:
+                    raise EtudeError("server_run_uid_mismatch", 422) from None
+                _check_stored_uid(grant.run_uid, declaration_body)
             for obj in objects.values():
                 assert root is not None
                 try:
@@ -798,10 +877,17 @@ class ServerStore:
             bodies = {key} if record is not None else set()
             if file.member:
                 bodies.add("run.json")
+            if grant.repair and key != "run.json":
+                required.add("run.json")
+                bodies.add("run.json")
             receipts = _FileReceipt.read(db, uid, required | {key}, bodies=bodies)
             file.check_member(receipts)
             if required - receipts.keys():
                 raise EtudeError("server_block_prerequisites_pending", 409)
+            if grant.repair and key != "run.json":
+                declaration_body = receipts["run.json"].body
+                assert declaration_body is not None
+                _check_stored_uid(uid, declaration_body)
             if seal is not None and not evaluation:
                 raise EtudeError("server_block_requires_evaluation", 422)
             old = receipts.get(key)
@@ -1219,9 +1305,15 @@ class Snapshot:
         attempt = "NULL"
         if not observe and tab != "files":
             attempt = (
-                "observation"
+                """CASE WHEN repaired_exit IS NULL THEN observation
+                     ELSE (repaired_exit || jsonb_build_object('console',CASE
+                         WHEN observation::jsonb->'console'->>'complete' = 'true'
+                              OR console_position >
+                                  coalesce((repaired_exit->'console'->>'position')::bigint,-1)
+                         THEN observation::jsonb->'console'
+                         ELSE repaired_exit->'console' END))::text END"""
                 if tab in ("console", "overview", "config")
-                else "CASE WHEN kind='evaluation' THEN observation END"
+                else "CASE WHEN kind='evaluation' THEN coalesce(repaired_exit::text,observation) END"
             )
         files = (
             """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid

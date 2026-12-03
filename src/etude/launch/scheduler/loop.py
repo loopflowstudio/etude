@@ -1728,7 +1728,7 @@ class Scheduler:
         rental = None if session is None else self._store.rental_for(session)
         delivery_age: float | None = None
         if last is not None and last.outcome is None and session is not None:
-            if self._storage(session) is not None:
+            if self._store.session_storage(session) is not None:
                 delivered = self._store.last_delivery(last.id)
                 since = delivered or last.planned_at or session.planned_at
                 delivery_age = max(0.0, (now - since).total_seconds())
@@ -2578,17 +2578,10 @@ class Scheduler:
         holder = self._holder(run, before)
         if holder is None or holder.machine == session.machine:
             return
-        storage = self._storage(session)
-        if storage is not None and storage == self._storage(holder):
+        storage = self._store.session_storage(session)
+        if storage is not None and storage == self._store.session_storage(holder):
             return  # the session's machine reads the run from the holder's storage
         self._service(session).hold(run, self._service(holder).held(run, key))
-
-    def _storage(self, session: Session) -> str | None:
-        """The storage the session's machine keeps records in; None where only its disk does."""
-        machine = self._store.machine(session.machine)
-        if machine.kind == "rented":
-            return self._store.ondemand(session.supply).storage
-        return machine.storage
 
     def _holder(self, run: str, before: int | None = None) -> Session | None:
         """The session of the run's latest started attempt (numbered below `before`)."""
@@ -2608,7 +2601,7 @@ class Scheduler:
         reaches that machine, and raises while the machine cannot be reached.
         """
         holder = self._holder(run)
-        if holder is None or self._storage(holder) is not None:
+        if holder is None or self._store.session_storage(holder) is not None:
             return None
         return self._service(holder).held(run)
 
@@ -2677,7 +2670,7 @@ class Scheduler:
             + timedelta(seconds=max(13 * 3600, attempt.limit_seconds + (delivery or 3600)))
         )
         root = None
-        if storage := self._storage(session):
+        if storage := self._store.session_storage(session):
             place = self._store.storage(storage)
             try:
                 root = validate_storage_root(f"{place.uri}/{attempt.run}")

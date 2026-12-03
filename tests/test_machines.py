@@ -207,7 +207,7 @@ def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) ->
         with engine.begin() as connection:
             cfg = _migrations()
             cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "signing_keys")
+            command.upgrade(cfg, "attempt_exit")
     finally:
         engine.dispose()
 

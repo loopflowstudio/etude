@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "machine_registry"
-down_revision = "signing_keys"
+down_revision = "attempt_exit"
 
 
 def upgrade() -> None:
