@@ -155,7 +155,7 @@ class LambdaMachines(Machines):
             intent, launch = self._prepare(request)
         except (OSError, ProviderUnavailable, StorageUnavailable) as error:
             raise Refused(f"Lambda preparation failed: {sanitize(str(error))}") from None
-        cutoff = min(intent.deadline, request.startup_deadline or intent.deadline)
+        cutoff = request.rental_startup_deadline
         if datetime.now(UTC) >= cutoff:
             raise Refused("Lambda create window expired")
         check_creation()

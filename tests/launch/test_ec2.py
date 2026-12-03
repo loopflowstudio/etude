@@ -25,7 +25,7 @@ from etude.launch.provisioner.providers.host import fetch_boot, user_data
 from etude.launch.records import BootstrapLinks, MachineTemplate
 from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
-from tests.launch.test_runpod_machines import Storage
+from tests.launch.test_runpod_machines import Storage, signed_url_expiry
 
 
 def _product(rate: str, flavor: str | None = None) -> str:
@@ -244,19 +244,17 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     assert region.calls["RunInstances"] == 2 and len(region.launches) == 1
     assert len(region.boot.encode()) < 16384
     curl = next(line for line in region.boot.splitlines() if line.startswith("curl "))
-    url = urlsplit(shlex.split(curl)[-1])
-    query = parse_qs(url.query)
-    signed = datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-    expires = signed + timedelta(seconds=int(query["X-Amz-Expires"][0]))
+    url = shlex.split(curl)[-1]
     assert request.startup_deadline is not None
-    assert expires == request.startup_deadline.replace(microsecond=0)
-    boot = storage.objects[url.path.lstrip("/")]
+    assert signed_url_expiry(url) == request.startup_deadline.replace(microsecond=0)
+    boot = storage.objects[urlsplit(url).path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
     package = next(
         line for line in boot.decode().splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
     )
-    package_url = urlsplit(shlex.split(package)[-1].partition("=")[2])
-    assert 0 < int(parse_qs(package_url.query)["X-Amz-Expires"][0]) <= 3600
+    package_url = shlex.split(package)[-1].partition("=")[2]
+    assert request.deadline is not None
+    assert signed_url_expiry(package_url) == request.deadline.replace(microsecond=0)
     # A process crash between EC2 accepting the launch and receipt publication
     # leaves only the intent and the tagged instance.
     del storage.objects["test/sessions/one/receipt.json"]
@@ -376,16 +374,19 @@ def test_startup_window_ending_during_preparation_leaves_no_boot_object(
     )
     start = datetime.now(UTC)
     cutoff = start + timedelta(seconds=60)
+    now = start
 
     class Clock:
         @staticmethod
         def now(tz: tzinfo | None = None) -> datetime:
-            return (
-                cutoff
-                if any(key.startswith("test/programs/") for key in storage.objects)
-                else start
-            )
+            return now
 
+    def prepare() -> bytes:
+        nonlocal now
+        now = cutoff
+        return b"fixture client archive"
+
+    monkeypatch.setattr("etude.launch.provisioner.providers.program.program_archive", prepare)
     monkeypatch.setattr("etude.launch.provisioner.providers.ec2.machines.datetime", Clock)
     request = MachineRequest(
         session="one",

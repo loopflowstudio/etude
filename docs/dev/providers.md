@@ -567,8 +567,7 @@ framework dependencies via `uv` or pin a framework image with `--image` or
 `etude ondemand image`. The digest is pinned in
 [`STOCK_IMAGE`](../../src/etude/launch/records.py).
 
-Custom images need
-Python 3.12 on `PATH`; when `uv` is absent, boot fetches `uv` 0.8.22 for Linux
+Custom images need Python 3.12 on `PATH`. When `uv` is absent, boot fetches `uv` 0.8.22 for Linux
 `x86_64` and verifies its SHA-256
 `741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf`
 before installing it. The guardian starts before either download.
@@ -581,11 +580,14 @@ and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
 [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
 
-Every link and storage grant a rented machine is handed stops working at the
-rental deadline. S3 grants enforce it with a session-policy cutoff; R2 grants
-receive the remaining time as their credential lifetime. EC2's host boot link
-ends at the earlier of the startup and rental deadlines. To expire old startup files through bucket
-lifecycle rules, use a dedicated bucket or a literal prefix whose entire
+The launcher signs storage links and issues grants against the rental deadline
+in the journal. S3 session policies enforce the cutoff even when STS issues
+longer-lived credentials. For R2, Etude requests the remaining lifetime in seconds,
+with a minimum of one second. EC2's host boot link expires at the earlier of the startup
+and rental deadlines. If Colab shortens a rental on assignment, the worker
+stops at the new deadline. Previously issued links and grants keep their expiry.
+
+To expire old startup files, use a dedicated bucket or a literal prefix whose entire
 contents can expire after your retention window, including any run outputs and
 session logs under it. On versioned S3 buckets, expire noncurrent versions as well.
 [S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),

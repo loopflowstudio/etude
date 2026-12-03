@@ -155,7 +155,7 @@ class LiumMachines:
         offer = self._api.offer(self._template)  # revalidate current stock, resources and price
         if offer is None:
             raise Refused("no compatible Lium allocation")
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         now = datetime.now(UTC)
         hours = math.ceil((request.deadline - now).total_seconds() / 3600)
         if now >= cutoff or not 1 <= hours <= 720:
@@ -192,7 +192,7 @@ class LiumMachines:
         if pod.executor_id != intent.offer.node.id or pod.gpu_count != intent.offer.quote.gpu_count:
             self._api.delete(pod.id)
             raise ProviderUnavailable("Lium allocated a different node or GPU count")
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if datetime.now(UTC) < cutoff:
             if pod.removal_scheduled_at is None or pod.removal_scheduled_at > request.deadline:
                 pod = self._api.schedule(pod.id, request.deadline)

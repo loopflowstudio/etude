@@ -17,8 +17,7 @@ class TLSFailure(OSError):
     """A TLS connection could not be established."""
 
     def __init__(self, error: ssl.SSLError) -> None:
-        self.reason = error.reason
-        detail = f": {self.reason}" if self.reason else ""
+        detail = f": {error.reason}" if error.reason else ""
         super().__init__(
             f"TLS connection failed (TLS 1.3 and a trusted certificate required){detail}"
         )

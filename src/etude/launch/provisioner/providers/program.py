@@ -10,7 +10,11 @@ import base64
 import hashlib
 
 from etude.launch.provisioner.machines import MachineRequest
-from etude.launch.provisioner.providers.package import GuardianModule, program_archive
+from etude.launch.provisioner.providers.package import (
+    GuardianModule,
+    guardian_archive,
+    program_archive,
+)
 from etude.launch.records import Image
 from etude.launch.storage.s3 import Bucket
 from etude.storage_timeout import storage_environment
@@ -51,7 +55,7 @@ class Program:
                 f"{self._prefix}/programs/{self._digest}.zip", request.deadline
             ),
             "ETUDE_PACKAGE_SHA256": self._digest,
-            "ETUDE_PROGRAM": base64.b64encode(program_archive(guardian=self._guardian)).decode(),
+            "ETUDE_PROGRAM": base64.b64encode(guardian_archive(self._guardian)).decode(),
         }
         if image is not None:
             env["ETUDE_IMAGE"] = image.model_dump_json()

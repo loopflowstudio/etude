@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import zipfile
-from collections.abc import Iterable
 from itertools import chain
 from pathlib import Path
 from typing import Literal
@@ -13,7 +12,7 @@ from etude.launch.provenance import frontier
 
 type GuardianModule = Literal["watchdog", "runpod.pod", "vast.instance"]
 
-_FILES = {
+_GUARDIAN_FILES = {
     "__init__.py",
     "errors.py",
     "launch/__init__.py",
@@ -37,34 +36,42 @@ _ENTRIES: dict[GuardianModule, tuple[str, ...]] = {
 }
 
 
-def program_archive(*, guardian: GuardianModule | None = None) -> bytes:
+def guardian_archive(module: GuardianModule) -> bytes:
+    """Vast limits its startup environment, so ship only the selected guardian."""
+    root = Path(__file__).resolve().parents[3]
+    entries = {f"launch/provisioner/providers/{name}" for name in _ENTRIES[module]}
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name in sorted(_GUARDIAN_FILES | entries):
+            _write(archive, "etude/" + name, (root / name).read_bytes())
+    return out.getvalue()
+
+
+def program_archive() -> bytes:
     """Stable ZIP bytes, including when an installed client forwards itself."""
     out = io.BytesIO()
     root = Path(__file__).resolve().parents[3]
     migrations = root / "launch" / "migrations"
-    paths: Iterable[Path]
-    if guardian is None:
-        paths = chain(root.rglob("*.py"), migrations.glob("*.sql"), (migrations / "released.json",))
-    else:
-        entries = {f"launch/provisioner/providers/{name}" for name in _ENTRIES[guardian]}
-        paths = (root / name for name in _FILES | entries)
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+    paths = chain(root.rglob("*.py"), migrations.glob("*.sql"), (migrations / "released.json",))
+    with zipfile.ZipFile(out, "w") as archive:
         for path in sorted(paths):
             _write(archive, "etude/" + path.relative_to(root).as_posix(), path.read_bytes())
-        if guardian is None:
-            _write(archive, "etude/launch/migrations/merged.json", frontier(root))
+        _write(archive, "etude/launch/migrations/merged.json", frontier(root))
         package = root / "_package"
         if not package.exists():
             package = root.parents[1]
-        for name in ("pyproject.toml", "uv.lock") if guardian is None else ():
-            body = (package / name).read_text()
-            if name == "pyproject.toml":
-                body = body.split("[tool.hatch.build.targets.wheel.force-include]")[0].rstrip()
-                body = body.replace('packages = ["src/etude"]', 'packages = ["etude"]')
-                # The archive carries code, not the project page the README makes.
-                body = body.replace('readme = "README.md"\n', "")
-                body += '\n[tool.hatch.build.targets.wheel.force-include]\n"pyproject.toml" = "etude/_package/pyproject.toml"\n"uv.lock" = "etude/_package/uv.lock"\n'
-            _write(archive, name, body)
+        project = (package / "pyproject.toml").read_text()
+        project = project.split("[tool.hatch.build.targets.wheel.force-include]")[0].rstrip()
+        project = project.replace('packages = ["src/etude"]', 'packages = ["etude"]')
+        # The archive carries code, not the project page the README makes.
+        project = project.replace('readme = "README.md"\n', "")
+        project += """
+[tool.hatch.build.targets.wheel.force-include]
+"pyproject.toml" = "etude/_package/pyproject.toml"
+"uv.lock" = "etude/_package/uv.lock"
+"""
+        _write(archive, "pyproject.toml", project)
+        _write(archive, "uv.lock", (package / "uv.lock").read_text())
     return out.getvalue()
 
 

@@ -137,7 +137,7 @@ class VastMachines(Machines):
             "os.environ.update(json.loads(lzma.decompress(base64.b64decode("
             "os.environ.pop('ETUDE_BOOT')))))\n" + self._program.boot_source()
         )
-        creation_deadline = min(request.deadline, request.startup_deadline or request.deadline)
+        creation_deadline = request.rental_startup_deadline
         now = datetime.now(UTC)
         if now >= creation_deadline:
             raise Refused("startup or rental deadline expired; no Vast instance created")

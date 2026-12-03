@@ -80,7 +80,7 @@ class EC2Machines(Machines):
         assert quote.usd_per_hour is not None
         now = datetime.now(UTC)
         seconds = (request.deadline - now).total_seconds()
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if (
             now >= cutoff
             or quote.usd_per_hour * Decimal(str(max(60, seconds))) / 3600 > request.cap_usd

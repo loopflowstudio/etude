@@ -177,17 +177,15 @@ def test_delayed_preparation_cannot_create_after_authority_or_startup_expires(
         def now(cls, tz: tzinfo | None = None) -> Self:
             return cls.fromtimestamp(origin.timestamp() + elapsed, tz=UTC)
 
-    archive = program_archive
-
-    def prepare(*, guardian: bool = False) -> bytes:
+    def prepare() -> bytes:
         nonlocal elapsed
-        code = archive(guardian=guardian)
         elapsed = elapsed_seconds
-        return code
+        return b"fixture client archive"
 
     monkeypatch.setattr(program, "program_archive", prepare)
     monkeypatch.setattr(machines, "datetime", Clock)
     monkeypatch.setattr(b.scheduler, "_clock", Clock.now)
     with pytest.raises(LaunchError):
         b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    assert elapsed == elapsed_seconds
     assert b.provider.creates == 0

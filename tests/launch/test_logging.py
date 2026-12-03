@@ -15,10 +15,9 @@ import time
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from typing import IO
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 import pytest
@@ -63,6 +62,7 @@ from etude.spec import RunRequest
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock, FakeService, bench, open_database
 from tests.launch.test_runpod_machines import Storage as MemoryStorage
+from tests.launch.test_runpod_machines import signed_url_expiry
 from tests.launch.test_scheduler import job
 from tests.launch.test_source import repository  # noqa: F401
 
@@ -933,22 +933,16 @@ def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
         deadline=until,
         # A short rental may have less time than the configured delivery buffer.
         delivery_seconds=150,
-        cap_usd=Decimal(1),
         work=(),
-        kept=False,
-        autorun=True,
     )
     links = journal.prepare(packet)
     key = "p/sessions/s/packet.json"
     assert Packet.model_validate_json(storage.objects[key]) == packet
     for url in (links.log_url, links.worker_log_url):
-        assert parse_qs(url.split("?", 1)[1])["X-Amz-Expires"] == ["120"]
+        assert signed_url_expiry(url) == until
     # The session folder's grant, packet, inbox and bootstrap; signing makes no requests.
     assert len(storage.asked) == 4
     bootstrap = Bootstrap.model_validate_json(storage.objects["p/sessions/s/bootstrap.json"])
-    assert bootstrap.out.form is not None
-    policy = json.loads(base64.b64decode(bootstrap.out.form.fields["policy"]))
-    assert datetime.fromisoformat(policy["expiration"]) == until
     work = Work(
         attempt="a",
         run="r",
@@ -964,9 +958,10 @@ def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
     BucketJournal(place, bucket).add("s", work)
     inbox = Inbox.model_validate_json(storage.objects["p/sessions/s/inbox.json"])
     (added,) = inbox.work
-    assert added.access.form is not None
-    policy = json.loads(base64.b64decode(added.access.form.fields["policy"]))
-    assert datetime.fromisoformat(policy["expiration"]) == until
+    for grant in (bootstrap.out, added.access):
+        assert grant.form is not None
+        policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
+        assert datetime.fromisoformat(policy["expiration"]) == until
 
 
 @pytest.mark.parametrize("failure", ["pid", "loop", "console", "none"])

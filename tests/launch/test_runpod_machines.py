@@ -102,6 +102,12 @@ def isolate_download_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
 
 
+def signed_url_expiry(url: str) -> datetime:
+    query = parse_qs(urlsplit(url).query)
+    stamp = datetime.fromisoformat(query["X-Amz-Date"][0])
+    return stamp + timedelta(seconds=int(query["X-Amz-Expires"][0]))
+
+
 class Storage:
     """A bucket in memory, speaking enough of S3's HTTP for the client and the pod.
 
@@ -907,6 +913,7 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, second
             return super().__call__(method, url, body, headers)
 
     storage = Federation()
+    clock = TestClock()
     repo = repository(tmp_path)
     commit = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
@@ -915,7 +922,13 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, second
     storage.objects["test/one/out/weights.pt"] = weights
     journal = BucketJournal(
         Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
-        Bucket("journal", "us-west-2", Keys(access_key="access", secret_key="secret"), storage),
+        Bucket(
+            "journal",
+            "us-west-2",
+            Keys(access_key="access", secret_key="secret"),
+            storage,
+            clock=clock,
+        ),
     )
     work = Work(
         attempt="a",
@@ -938,13 +951,10 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, second
             ),
         ),
     )
-    deadline = datetime.now(UTC) + timedelta(seconds=seconds)
+    deadline = clock() + timedelta(seconds=seconds)
     links = journal.prepare(Packet(session="long", deadline=deadline, work=(work,)))
     # The session's own folder and its run's, subject to the STS minimum.
-    assert len(storage.durations) == 2
-    assert all(
-        max(900, seconds - 60) <= duration <= max(900, seconds) for duration in storage.durations
-    )
+    assert storage.durations == [max(900, seconds)] * 2
     bootstrap = Bootstrap.model_validate_json(storage.objects["test/sessions/long/bootstrap.json"])
     for url in (
         links.url,
@@ -955,7 +965,7 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, second
         bootstrap.fetch.inputs[0].url,
         bootstrap.restore["one/out/weights.pt"],
     ):
-        assert seconds - 60 <= int(parse_qs(urlsplit(url).query)["X-Amz-Expires"][0]) <= seconds
+        assert signed_url_expiry(url) == deadline
 
 
 def test_lost_start_receipt_reply_cannot_leave_unreported_running_code(tmp_path: Path) -> None:

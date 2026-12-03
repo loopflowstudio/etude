@@ -12,7 +12,6 @@ from decimal import Decimal
 from email.message import Message
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -31,7 +30,7 @@ from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
 from tests.launch.fake import bench, claimed_session, open_database
-from tests.launch.test_runpod_machines import RunPod, Storage
+from tests.launch.test_runpod_machines import RunPod, Storage, signed_url_expiry
 
 POD = {
     "id": "abc123",
@@ -423,11 +422,10 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         assert "from etude.launch.provisioner.providers.runpod.pod import main" in boot
         assert len(boot.encode()) < 512  # below the previously accepted small bootstrap
         assert len(base64.b64decode(payload["env"]["ETUDE_PROGRAM"])) < 32_000
-        query = parse_qs(urlsplit(payload["env"]["ETUDE_PACKAGE_URL"]).query)
-        signed = datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-        expires = signed + timedelta(seconds=int(query["X-Amz-Expires"][0]))
         assert request.deadline is not None
-        assert expires == request.deadline.replace(microsecond=0)
+        assert signed_url_expiry(payload["env"]["ETUDE_PACKAGE_URL"]) == request.deadline.replace(
+            microsecond=0
+        )
 
 
 @pytest.mark.parametrize("recover_facts", [False, True])

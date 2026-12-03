@@ -19,7 +19,11 @@ from etude.launch.database import upgrade
 from etude.launch.environment import install
 from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap, package
-from etude.launch.provisioner.providers.package import GuardianModule, program_archive
+from etude.launch.provisioner.providers.package import (
+    GuardianModule,
+    guardian_archive,
+    program_archive,
+)
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.provisioner.providers.vast import instance
 from etude.launch.schemas import Packet
@@ -79,7 +83,7 @@ def test_job_uses_its_own_python_path(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_guardian_payload_runs_without_site_packages(
     tmp_path: Path, module: GuardianModule
 ) -> None:
-    code = program_archive(guardian=module)
+    code = guardian_archive(module)
     assert len(code) < 32_000  # startup environment must stay below Linux per-value limits
     with zipfile.ZipFile(io.BytesIO(code)) as archive:
         archive.extractall(tmp_path)

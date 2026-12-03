@@ -197,7 +197,7 @@ class ColabMachines(Machines):
             return self._restore(request.session, receipt, None)
         spec, before = self._availability()
         now = datetime.now(UTC)
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if now >= cutoff:
             raise Refused("Colab rental or startup deadline already passed")
         intent = Intent(request=request, spec=spec, requested_at=now)
@@ -228,7 +228,7 @@ class ColabMachines(Machines):
         assert request.deadline is not None
         effective_deadline = receipt.deadline or request.deadline
         bounded_request = request.model_copy(update={"deadline": effective_deadline})
-        cutoff = min(effective_deadline, request.startup_deadline or effective_deadline)
+        cutoff = bounded_request.rental_startup_deadline
         if (
             datetime.now(UTC) < cutoff
             and self._bucket.get(self._key(request.session, "booted")) is None

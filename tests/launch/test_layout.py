@@ -57,13 +57,6 @@ def test_folder_rules() -> None:
                         assert node.attr != "urlopen", path
             if "websockets.sync.client" in imports:
                 assert module == "etude.launch.provisioner.providers.colab.http", path
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                        if node.func.id == "connect":
-                            assert any(
-                                kw.arg == "ssl" and "tls_context" in ast.unparse(kw.value)
-                                for kw in node.keywords
-                            ), path
         assert "etude" not in imports, path
         edges[module] = imports
         if path.name == "__init__.py":

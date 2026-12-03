@@ -79,8 +79,8 @@ failure recovery requires.
   advancing; otherwise a rented machine runs to its deadline guardian.
 - The launcher, its workers and guardians require TLS 1.3. Tracking and report
   reads through boto3 keep its defaults. The TLS handshake selects the key
-  exchange group from those supported by both peers. Links and storage grants
-  given to a rented machine end at its deadline. See
+  exchange group from those supported by both peers. The launcher uses the
+  journaled rental deadline when issuing storage access. See
   [rental startup](dev/providers.md#rental-startup) for expiry and bucket retention.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
   `etude server run`), at most once an hour per process. An estimated (`~`)

@@ -97,7 +97,7 @@ class RunPodMachines:
             raise LauncherError("a rented machine needs a storage bootstrap link")
         image = template.image or DEFAULT_IMAGE
         env = self._program.prepare(request, image)
-        creation_deadline = min(request.deadline, request.startup_deadline or request.deadline)
+        creation_deadline = request.rental_startup_deadline
         if datetime.now(UTC) >= creation_deadline:
             raise Refused(
                 "startup or rental deadline expired during preparation; no machine created"
@@ -111,11 +111,7 @@ class RunPodMachines:
                 image=image.resolved,
                 registry=self._provider.registry if image.resolved != STOCK_IMAGE else "",
                 env=env,
-                entrypoint=(
-                    "python3.12",
-                    "-c",
-                    self._program.boot_source(),
-                ),
+                entrypoint=("python3.12", "-c", self._program.boot_source()),
                 disk_gb=template.disk_gb or _disk_gb(hardware),
                 data_center=template.data_center,
             )

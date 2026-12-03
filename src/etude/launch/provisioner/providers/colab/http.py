@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from pydantic import AliasChoices, Field
 from websockets.exceptions import WebSocketException
-from websockets.sync.client import connect
+from websockets.sync.client import ClientConnection, connect
 
 from etude.deadline import call, remaining
 from etude.errors import LauncherError
@@ -281,6 +281,29 @@ def _kernel_channel_url(base_url: str, proxy_token: str, kernel_id: str, ws_sess
     )
 
 
+def _connect_kernel(
+    url: str,
+    token: str,
+    *,
+    open_timeout: float | None,
+    close_timeout: float,
+    ping_interval: float | None,
+) -> ClientConnection:
+    return connect(
+        url,
+        ssl=tls_context() if url.startswith("wss://") else None,
+        additional_headers=_proxy_headers(token),
+        open_timeout=open_timeout,
+        close_timeout=close_timeout,
+        ping_interval=ping_interval,
+        ping_timeout=20,
+        max_size=MAX_REPLY_BYTES,
+        compression=None,
+        proxy=None,
+        logger=_WS_LOG,
+    )
+
+
 class KernelChannel:
     """Background WebSocket attached to a Colab Jupyter kernel channel.
 
@@ -318,18 +341,12 @@ class KernelChannel:
             ws_session = uuid4().hex
             try:
                 url = _kernel_channel_url(base_url, token, kernel_id, ws_session)
-                with connect(
+                with _connect_kernel(
                     url,
-                    ssl=tls_context() if url.startswith("wss://") else None,
-                    additional_headers=_proxy_headers(token),
+                    token,
                     open_timeout=20,
                     close_timeout=2,
-                    max_size=MAX_REPLY_BYTES,
-                    compression=None,
-                    proxy=None,
                     ping_interval=_CHANNEL_PING_SECONDS,
-                    ping_timeout=20,
-                    logger=_WS_LOG,
                 ) as channel:
                     reconnect_at = time.monotonic() + _CHANNEL_RECONNECT_SECONDS
                     while not self._stop.is_set() and time.monotonic() < reconnect_at:
@@ -370,17 +387,8 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
         },
     }
     try:
-        with connect(
-            url,
-            ssl=tls_context() if url.startswith("wss://") else None,
-            additional_headers=_proxy_headers(proxy_token),
-            open_timeout=remaining(),
-            close_timeout=0,
-            max_size=MAX_REPLY_BYTES,
-            compression=None,
-            proxy=None,
-            ping_interval=None,
-            logger=_WS_LOG,
+        with _connect_kernel(
+            url, proxy_token, open_timeout=remaining(), close_timeout=0, ping_interval=None
         ) as channel:
             call(lambda: channel.send(json.dumps(request)))
             for _ in range(_MAX_WS_MESSAGES):

@@ -50,13 +50,14 @@ from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.storage_timeout import StorageUnavailable
 
-# How long a link lasts where no rental bounds it: a session on a machine you
-# own, and links the launcher reads itself. A rented session's grants last
-# until its deadline instead.
-_GRANT = timedelta(hours=13)
 # Sessions whose last-read versions stay in memory. Logs are the bulk; one
 # beyond this is read again, once, when it is next asked about.
 _SESSIONS_KEPT = 64
+
+
+def _grant_expiry(deadline: datetime | None = None) -> datetime:
+    """Owned sessions and the launcher's own reads get 13 hours without a rental deadline."""
+    return deadline or datetime.now(UTC) + timedelta(hours=13)
 
 
 def _attribute_session[**P, R](
@@ -117,7 +118,7 @@ class BucketJournal:
         """Write the packet and grants. A session without a deadline gets 13 hours of access."""
         with attribute(session=packet.session, purpose="control"):
             root = self._session_prefix(packet.session)
-            until = packet.deadline or datetime.now(UTC) + _GRANT
+            until = _grant_expiry(packet.deadline)
             # Grants first: where none can be issued, nothing is written and nothing rented.
             out = self._bucket.grant(root + "out/", until, packet.session)
             runs = {work.run: self._run_grant(work.run, until) for work in packet.work}
@@ -311,9 +312,7 @@ class BucketJournal:
                 with attribute(purpose="checkpoint"):
                     download(
                         Download(
-                            url=self._bucket.get_url(
-                                folder + wanted.key, datetime.now(UTC) + _GRANT
-                            ),
+                            url=self._bucket.get_url(folder + wanted.key, _grant_expiry()),
                             sha256=wanted.sha256,
                             size_bytes=wanted.size_bytes,
                         ),
@@ -482,9 +481,7 @@ class BucketJournal:
         updates: dict[str, object] = {}
         if all(entry.work.attempt != work.attempt for entry in inbox.work):
             raw = self._once(self._session_prefix(session_id) + "packet.json")
-            packet = Packet.model_validate_json(raw) if raw else None
-            deadline = None if packet is None else packet.deadline
-            until = deadline or datetime.now(UTC) + _GRANT
+            until = _grant_expiry(Packet.model_validate_json(raw).deadline if raw else None)
             entry = Delivery(
                 work=work,
                 access=self._run_grant(work.run, until),
@@ -551,7 +548,7 @@ class BucketJournal:
         with attribute(run=run, attempt=attempt, purpose="result"):
             return download(
                 Download(
-                    url=self._bucket.get_url(key, datetime.now(UTC) + _GRANT),
+                    url=self._bucket.get_url(key, _grant_expiry()),
                     sha256=expected.sha256,
                     size_bytes=expected.size_bytes,
                 ),

@@ -10,15 +10,7 @@ def container_boot(image: str, env: dict[str, str], code: str) -> str:
     command = ["docker", "run", "--rm", "--init", "--gpus", "all"]
     for key in env:
         command.extend(["--env", key])
-    command.extend(
-        [
-            "--entrypoint",
-            "python3.12",
-            image,
-            "-c",
-            code,
-        ]
-    )
+    command.extend(["--entrypoint", "python3.12", image, "-c", code])
     return f"set -eu\n{exports}\nexec {shlex.join(command)}\n"
 
 
