@@ -38,16 +38,16 @@ before boot. Etude confirmed deletion in both cases.
   reserve, a 40-minute Lium job needs two hours of `max_usd` headroom. Lium
   bills by the second. Python callers can replace `setup_seconds` with
   `startup_seconds` to set the reserve and cutoff together. Run
-  `etude database upgrade` on existing launcher databases to export the previous
-  on-demand records and remove their retired `setup_seconds` fields.
+  `etude controller upgrade` on existing launcher databases to export the
+  previous on-demand records and remove their retired `setup_seconds` fields.
 - **Lium boot progress.** `etude logs --run RUN` shows Lium's startup phase
   when available, one line per phase.
 - **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
   connects with `StrictHostKeyChecking=accept-new` against a private
   per-session `known_hosts` file under the launcher's session directory.
   Bootstrap opens a fresh SSH connection with agent forwarding disabled and
-  retains sanitized `ssh` stderr on failure. Owned SSH hosts and `etude server`
-  keep their normal host-key checking.
+  retains sanitized `ssh` stderr on failure. Owned SSH hosts and
+  `etude controller` keep their normal host-key checking.
 
 See [Lium](../docs/dev/providers.md#lium) and
 [Startup allowance](../docs/dev/launcher.md#startup-allowance).
