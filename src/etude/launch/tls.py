@@ -10,8 +10,6 @@ from functools import cache
 from http.client import HTTPResponse
 from typing import cast
 
-__all__ = ("TLSFailure", "open_http", "tls_context")
-
 
 class TLSFailure(OSError):
     """A TLS connection could not be established."""
