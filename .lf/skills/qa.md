@@ -583,15 +583,19 @@ Launch from the clone (`examples/prototype.py`), never from a `/tmp` lab whose
 `Distribution not found`. Raise the training job's `max_usd` to 0.60 in the
 clone: Lium reserves a whole hour ($0.36–0.41 on a 4090).
 
-Lium nodes took about fourteen minutes to reach RUNNING, and a launch-rented
-machine lives only job hours + `setup_seconds` (900, not settable from the CLI);
-`ondemand startup --seconds` cannot extend that. For a GPU job that must
-finish, `etude rent ONDEMAND --hours 1 --max-usd 0.60` first, then launch.
-Host keys are unknown before boot: put a QA-only `ssh` shim first on `PATH`
-that adds `-o StrictHostKeyChecking=accept-new`. Executor `4b606116-…` (DE)
-stayed `PENDING / connecting to node` on two rentals; `--data-center GR` is
-the node that booted, when it is in stock. Read the pod inventory with
-`LiumAPI(key).ask("GET", "pods")` inside `limit_time(30)`. A run that loses
+Launch directly with `etude launch examples/prototype.py --rent ONDEMAND`
+and drive it with `etude wait`; no pre-rent and no `ssh` shim. Boot time
+varies by node (7 minutes on 2026-12-03, a 30-minute miss on 2026-12-02):
+`etude logs --run RUN` and the `diagnostics` table show Lium's phase
+(`connecting to node`, `starting container`, `configuring ssh`). Executor
+`4b606116-…` (DE) stayed `PENDING / connecting to node` on two rentals, and an
+unpinned `lium-4090` picks the cheapest node, `71e783bd-…` (SI), which sat in
+`connecting to node` for the whole 30-minute reserve on both 2026-12-02 and
+2026-12-03 (about $0.22 each); pin `--data-center US` or `GR` on the on-demand
+unless the unpinned path is what is under test. `etude status` shows only
+`setting_up` while booting; the phase is in `etude logs`. Read the pod inventory
+with `json.loads(LiumAPI(key).ask("GET", "pods"))` (it returns bytes) inside
+`limit_time(30)`; `executor_id` names the node. A run that loses
 its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 `etude cancel` before finishing, then confirm `GET pods` is `[]`.
 

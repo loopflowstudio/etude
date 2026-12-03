@@ -63,6 +63,7 @@ END"""
 
 class LambdaMachines(Machines):
     safeguards = Safeguards(machine_timer=True)
+    startup_seconds = 900
     owned = False
 
     def __init__(

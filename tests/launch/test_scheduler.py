@@ -16,6 +16,7 @@ from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.database import launcher_file
 from etude.launch.errors import Refused
+from etude.launch.executor import ProviderService
 from etude.launch.listing import show_machines, show_ondemands, show_runs
 from etude.launch.records import (
     GPU,
@@ -323,7 +324,6 @@ def test_a_lost_machine_retries_the_same_run_with_remaining_hours(
             name="market",
             template=L4.model_copy(update={"spot": spot}),
             max_machines=1,
-            setup_seconds=0,
         )
     )
     (one,) = b.scheduler.queue(job(max_attempts=1 if spot else 2), rent="market")
@@ -449,9 +449,7 @@ def test_a_write_from_an_old_read_is_refused(tmp_path: Path) -> None:
 def test_supplies_are_stored_and_a_run_names_where_it_may_go(tmp_path: Path) -> None:
     b = bench(tmp_path)
     assert [o.name for o in b.scheduler.ondemands()] == ["l4"]
-    b.scheduler.add_ondemand(
-        OnDemand(name="l4", template=L4, max_machines=4, setup_seconds=0)
-    )  # same: no change
+    b.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=4))  # same: no change
     with pytest.raises(LauncherError, match="other settings"):
         b.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=9))
     with pytest.raises(LauncherError, match="no provider"):
@@ -709,7 +707,7 @@ def test_queue_returns_its_id_even_when_the_provider_cannot_quote_a_price(tmp_pa
 
 def test_an_ondemand_rents_nothing_above_its_price_ceiling(tmp_path: Path) -> None:
     b = bench(tmp_path)
-    capped = OnDemand(name="capped", template=L4, max_usd_per_hour=Decimal("0.50"), setup_seconds=0)
+    capped = OnDemand(name="capped", template=L4, max_usd_per_hour=Decimal("0.50"))
     b.scheduler.add_ondemand(capped)
     assert b.store.ondemand("capped") == capped.model_copy(update={"storage": "test"})
     (one,) = b.scheduler.queue(job(), rent="capped")  # the fake provider asks $0.59
@@ -1237,7 +1235,10 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         owned = {"m1": first, "m2": second}
         scheduler = Scheduler(
             store,
-            {"ssh": lambda held: owned[held.name], "runpod": lambda held: rent},
+            {
+                "ssh": lambda held: owned[held.name],
+                "runpod": ProviderService(lambda held: rent, startup_seconds=0),
+            },
             clock=clock,
         )
         scheduler.add_storage(
@@ -1246,7 +1247,7 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         scheduler.set_provider(
             Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
         )
-        scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2, setup_seconds=0))
+        scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2))
         scheduler.add_pool(Pool(name="lab"))
         scheduler.add_machine("m1", "m1.local", pool="lab")
         scheduler.add_machine("m2", "m2.local", pool="lab")
@@ -1350,7 +1351,10 @@ def test_explicit_launch_and_quote_order_refused_owned_behind_ondemand(
     owned = {"m1": m1, "m2": m2}
     scheduler = Scheduler(
         store,
-        {"ssh": lambda held: owned[held.name], "runpod": lambda held: rent},
+        {
+            "ssh": lambda held: owned[held.name],
+            "runpod": ProviderService(lambda held: rent, startup_seconds=0),
+        },
         clock=clock,
     )
     scheduler.add_storage(
@@ -1359,7 +1363,7 @@ def test_explicit_launch_and_quote_order_refused_owned_behind_ondemand(
     scheduler.set_provider(
         Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
     )
-    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1, setup_seconds=0))
+    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
     scheduler.add_pool(Pool(name="lab"))
     scheduler.add_machine("m1", "m1.local", pool="lab")
 
@@ -1458,7 +1462,10 @@ def test_explicit_launch_on_owned_ssh_pool_confirms_pre_commit_and_replans_on_re
     owned = {"mini-1": mini1, "mini-2": mini2, "mini-3": mini3}
     scheduler = Scheduler(
         store,
-        {"ssh": lambda held: owned[held.name], "runpod": lambda held: rent},
+        {
+            "ssh": lambda held: owned[held.name],
+            "runpod": ProviderService(lambda held: rent, startup_seconds=0),
+        },
         clock=clock,
     )
     scheduler.add_storage(
@@ -1467,7 +1474,7 @@ def test_explicit_launch_on_owned_ssh_pool_confirms_pre_commit_and_replans_on_re
     scheduler.set_provider(
         Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
     )
-    scheduler.add_ondemand(OnDemand(name="gpu", template=L4, max_machines=2, setup_seconds=0))
+    scheduler.add_ondemand(OnDemand(name="gpu", template=L4, max_machines=2))
     scheduler.add_pool(Pool(name="lab"))
     scheduler.add_machine("mini-1", "mini-1.local", pool="lab")
 

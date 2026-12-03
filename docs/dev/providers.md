@@ -82,24 +82,33 @@ Vast's instance **Connect** tab.
 
 ### Lium
 
-```sh
+```text
 # Inject LIUM_API_KEY into the launcher's environment through your secret store.
-export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
-etude provider set lium --kind lium --storage west
-etude ondemand add rtx5090 --provider lium --gpu "RTX 5090" --gpu-count 1 \
-    --vcpus 4 --memory-gb 16 --disk-gb 40 --max 1 --max-usd-per-hour 0.80
-etude availability rtx5090 --timeout 30
-etude launch job.py --rent rtx5090 --quote
-etude launch job.py --rent rtx5090
-etude wait
-etude fetch RUN checkpoint.pt out
+$ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
+$ etude provider set lium --kind lium --storage west
+$ etude ondemand add lium-4090 --provider lium --gpu "RTX 4090" --gpu-count 1 \
+    --vcpus 6 --memory-gb 48 --disk-gb 60 --max 1 --max-usd-per-hour 0.80 \
+    --data-center US
+$ etude availability lium-4090 --timeout 30
+lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
+$ etude launch job.py --rent lium-4090 --quote
+$ etude launch job.py --rent lium-4090
+$ etude wait
+$ etude fetch RUN checkpoint.pt out
 ```
 
 Use a funded Lium account with `read` and `rent` permissions. Keep the private SSH
-key in the launcher's OpenSSH agent/configuration, and configure host trust
-there. Etude keeps normal host-key checking enabled. Configuration and retained
-status reads work without keys or network; availability and rental operations
-need the launcher's credentials.
+key in the launcher's OpenSSH agent or configuration. Because Lium exposes no SSH
+host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-use
+(`StrictHostKeyChecking=accept-new`) with a private per-session `known_hosts` file
+under the launcher's session directory. Bootstrap opens a fresh SSH connection
+with agent forwarding disabled. The first connection trusts the pod's key, so
+signed bootstrap links go to whoever answers at the address Lium returned.
+Owned SSH hosts and `etude server` keep their normal host-key checking. If SSH bootstrap
+fails, Etude retries until the startup or rental deadline and retains a sanitized
+stderr excerpt from `ssh` in the diagnostic (`Lium SSH bootstrap failed: ...`).
+Configuration and retained status reads work without keys or network; availability
+and rental operations need the launcher's credentials.
 
 <!-- implementation-reference -->
 ```python
@@ -122,18 +131,30 @@ launcher.add_ondemand(
 
 Lium selects **secure** nodes (**spot** nodes for a [`--spot`](#spot)
 on-demand, never a mix), respects the node's minimum rental count,
-and quotes CPU, RAM and disk allocated to that GPU count. Public feed resources
-describe the whole node; Etude uses the [allocation quote](https://lium.io/api/openapi.json)
-instead. `--data-center US` selects a country code. Missing allocation facts are
-an unavailable observation, not a report of empty stock. Backups are explicitly
-disabled and no separate volume is created, so there is no ongoing Lium storage
-or volume-egress charge in this path. Journal bucket charges remain separate.
+and quotes matching nodes cheapest-first, stopping at the first node that fits.
+Public feed resources describe the whole node; Etude uses the
+[allocation quote](https://lium.io/api/openapi.json) for CPU, RAM and disk
+allocated to that GPU count. When a node caps disk per pod, Etude checks the
+smaller of `local_volume_gb` and `storage_gb` against `--disk-gb`. When a node
+cannot cap disk per pod (both fields `null`), Etude admits it if the node's
+reported `disk_free_gb` scaled by its allocation `share` meets `--disk-gb`, and
+leaves `disk_gb` unset on the offered hardware record. `--data-center US` selects
+a country code. Missing or malformed required fields raise an unavailable error
+naming the offending field paths (such as
+`Lium reply is missing valid required fields: allocation.local_volume_gb`)
+without echoing raw provider values; they never read as empty stock. Backups are
+explicitly disabled and no separate volume is created, so there is no ongoing
+Lium storage or volume-egress charge in this path. Journal bucket charges remain
+separate.
 
-Hourly admission includes Lium's one-cent-per-GPU price-change tolerance. Rental
-budgets reserve whole hours for the initial `termination_hours` timer, even for
-a shorter job. This is a reserve, not Lium's billing minimum: billing is per
-second. A five-minute rental at a quoted $0.76/hour requires a $0.76 reservation.
-The scheduler rechecks stock, allocation and price before sending one create.
+Hourly admission includes Lium's one-cent-per-GPU price-change tolerance. The
+startup reserve is the on-demand's `startup_seconds` when set and 30 minutes
+otherwise (`etude ondemand startup NAME --seconds SECONDS`). Rental budgets
+reserve whole hours for the initial `termination_hours` timer. With
+the 30-minute startup reserve, a job up to 30 minutes (`max_hours=0.5`) reserves
+1 hour, while a 40-minute job crosses into 2 hours of `max_usd` headroom (for
+example, $0.92 at a quoted $0.46/hour). Lium bills by the second. The scheduler
+rechecks stock, allocation and price before sending one create.
 
 Etude supplies its public pinned image through a Dockerfile, then bootstraps over
 SSH after RUNNING and acknowledged exact scheduled removal. Custom public images
@@ -162,11 +183,21 @@ A live check on 2026-11-17 completed start → GPU job → explicit terminate �
 confirmed absent on an RTX 4090. The job's retained `etude logs` output showed
 `nvidia-smi`, driver 595.84, CUDA 13.2 and 24,564 MiB GPU memory. The machine
 listed as `deleted` at about $0.10 (part billed, part estimated), and the final
-account inventory was empty. This node needed about fourteen minutes to reach
-RUNNING; the check used a twenty-minute startup allowance and configured SSH
-host trust before bootstrap. An earlier node stayed `PENDING` without an SSH
-address for ten minutes and was deleted at its startup deadline, at about
-$0.07 estimated cost.
+account inventory was empty. That pod needed about fourteen minutes to reach
+`RUNNING`.
+
+Boot time depends on the node. In live QA, two unpinned launches selected the
+same node and reached their rental deadlines before boot. Etude confirmed
+deletion in both cases. On 2026-12-03, with `--data-center US` as configured
+above, `etude launch --rent lium-4090` reached `RUNNING` in about seven minutes,
+trained, delivered its output and deleted the pod for about $0.06. During
+startup, `etude logs --run RUN` shows Lium's phase:
+
+```text
+2026-12-03T01:35:53+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: connecting to node
+2026-12-03T01:42:18+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: starting container
+2026-12-03T01:42:32+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: configuring ssh
+```
 
 #### A pod Etude made is always deletable
 
@@ -181,10 +212,11 @@ $ etude machines --all
 rtx4090-7b0c01e641d4  rtx4090  deleted, rented, ended 2026-11-17 16:04 UTC, ~$0.01
 ```
 
-Left alone, the same machine is deleted by the scheduler's loop at its startup
-deadline: it cannot bootstrap without an address, and its runs end `lost` and
-retry elsewhere. Until then each pass retains a `machine readiness` diagnostic
-naming the session, `Lium reply is missing valid required fields`.
+Without an SSH address, the scheduler requests deletion at the earlier of the
+rental deadline and any explicit startup cutoff. Runs that never start end
+`lost`; a retry can select the same node. Before cleanup, look in
+`etude logs --run RUN` for the readiness diagnostic and any invalid field
+paths.
 
 Etude keeps two things about a pod, and only the first is needed to own it:
 
@@ -625,10 +657,12 @@ share its CPUs and GPUs. Each has its own attempt folder, outputs, log and
 delivery. Etude fills free slots before renting another machine. `--max`
 counts machines.
 
-**Admission.** A new rental covers `setup_seconds` plus the longest placed
-attempt. Providers such as Lium round the bill to whole hours. Etude spreads
-that bill over the base window and splits each interval among the runs holding
-a place. Each run must afford its share. If one falls short, Etude replaces
+**Admission.** A new rental covers the startup reserve plus the longest placed
+attempt. The reserve uses the on-demand's `startup_seconds` when set and the
+provider default otherwise (30 minutes on Lium, 15 minutes on other providers).
+Providers such as Lium reserve whole hours.
+Etude spreads that reservation over the base window and splits each interval
+among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
 the run with the largest shortfall with the next waiting run and prices the
 group again. If no group fits, launch reports `job dollars do not cover the
 hours` and rents nothing. After placement, waiting runs can fund extra time

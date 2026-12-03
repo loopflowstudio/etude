@@ -7,7 +7,7 @@ The launcher depends on its public execution protocol, never on SSH or a provide
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -275,6 +275,7 @@ class ProviderService:
     safeguards: Safeguards = Safeguards()
     stock_image: bool = True
     validate: Callable[[MachineTemplate], str | None] | None = None
+    startup_seconds: int = field(kw_only=True)
 
     def __call__(self, held: Machine | OnDemand) -> Execution:
         return self.connect(held)

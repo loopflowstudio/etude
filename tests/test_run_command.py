@@ -14,8 +14,8 @@ import pytest
 
 from etude.cli import main
 from etude.jobs import evaluation_group, hold_group
-from etude.launch import client, server
-from etude.launch.database import Database, launcher_file
+from etude.launch import client, database, server
+from etude.launch.database import Database, launcher_file, migrations
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
@@ -30,6 +30,13 @@ from tests.launch.fake import L4, Bench, Clock, FakeService, bench
 from tests.train.tracking import open_run
 
 PROTOTYPE = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
+
+
+@pytest.fixture(autouse=True)
+def _merged_migrations(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Commands here initialize fresh homes; a branch's own migration counts as merged.
+    # Provenance refusal is covered in tests/launch/test_migrations.py.
+    monkeypatch.setattr(database, "_merged", lambda: {m.name: m.sha256 for m in migrations()})
 
 
 def _coin_recipe(*, declared: bool = True) -> str:
@@ -820,9 +827,7 @@ def test_run_waits_through_a_spot_capacity_backoff(
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
     Path(args[0]).write_text(TRAINING)
-    b.scheduler.add_ondemand(
-        OnDemand(name="spot", template=L4.model_copy(update={"spot": True}), setup_seconds=0)
-    )
+    b.scheduler.add_ondemand(OnDemand(name="spot", template=L4.model_copy(update={"spot": True})))
     args[2] = "spot"
     assert main(["queue", *args]) == 0
     b.service.refuse = 1

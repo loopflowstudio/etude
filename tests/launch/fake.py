@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 
 from etude.launch.database import Database, launcher_file, upgrade
 from etude.launch.errors import Refused
+from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.machines import Allocation, Bill
 from etude.launch.records import (
@@ -332,7 +333,10 @@ def bench(
     free = FakeService(clock, "0")
     scheduler = Scheduler(
         store,
-        {"runpod": lambda held: service, "ssh": lambda held: free},
+        {
+            "runpod": ProviderService(lambda held: service, startup_seconds=0),
+            "ssh": lambda held: free,
+        },
         clock=clock,
         sleep=clock.advance,
     )
@@ -340,9 +344,7 @@ def bench(
         Storage(name="test", bucket="bucket", prefix="prefix", provider="s3", region="us-west-2")
     )
     scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="test"))
-    scheduler.add_ondemand(
-        OnDemand(name="l4", template=L4, max_machines=max_machines, setup_seconds=0, slots=slots)
-    )
+    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=max_machines, slots=slots))
     return Bench(clock, service, scheduler, store)
 
 

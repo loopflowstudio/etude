@@ -51,6 +51,7 @@ class Allocation(Record):
     unit: str = "usd"
     units_per_hour: Decimal | None = None
     deadline: datetime | None = None
+    readiness: str | None = None  # provider progress before the worker starts
 
 
 class Bill(Record):
@@ -71,6 +72,7 @@ class MachineRequest(Record):
 
 class Machines(Protocol):
     safeguards: Safeguards
+    startup_seconds: int
     owned: bool
 
     def offer(self) -> Offer: ...
@@ -94,6 +96,7 @@ class OwnedMachine(Machines):
     """An address already supplied by its owner. Ending work never deletes it."""
 
     safeguards = Safeguards()
+    startup_seconds = 0
     owned = True
 
     def __init__(self, address: str | None = None) -> None:

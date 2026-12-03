@@ -2,6 +2,56 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Direct Lium launches, boot progress and one startup allowance
+
+```text
+$ uv run etude availability lium-4090 --timeout 30
+lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
+$ uv run etude launch examples/prototype.py --rent lium-4090 --quote
+prototype/prototype@0  rent RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour  planned rental cost $0.46
+planned first-wave rental cost: $0.46; nothing rented
+job rental budget: $0.60
+Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+$ uv run etude launch examples/prototype.py --rent lium-4090
+$ uv run etude wait
+prototype/prototype@0  prototype@0  done: succeeded, updates 20, ~$0.05, machine lium-4090-49ec83af8749 (RTX 4090 with at least 23 vCPUs, 111 GB), 1 of 1 attempts used
+```
+
+The live run above used an on-demand configured with `--data-center US` and
+a QA copy of the prototype with one attempt and a $0.60 job budget.
+Two unpinned runs selected the same node and reached their rental deadlines
+before boot. Etude confirmed deletion in both cases.
+
+- **Lium quotes handle uncapped-disk nodes and name bad fields.** Nodes whose
+  allocation quote returns `null` for `local_volume_gb` and `storage_gb` are
+  now admitted when the node's free disk scaled by its allocation share meets
+  `--disk-gb`, instead of aborting availability. Lium quotes matching nodes
+  cheapest-first and stops at the first fit. Truly malformed replies raise
+  `ProviderUnavailable` naming the offending field paths (such as
+  `Lium reply is missing valid required fields: allocation.local_volume_gb`)
+  without echoing raw provider values.
+- **One startup allowance (`OnDemand.setup_seconds` removed).**
+  `etude ondemand startup NAME --seconds SECONDS` sets both the reserve added to
+  the job's paid window and the cutoff for an unstarted machine. With no
+  setting, the reserve defaults to 30 minutes on Lium and 15 minutes on other
+  providers. An unstarted machine then follows its rental deadline. With the
+  reserve, a 40-minute Lium job needs two hours of `max_usd` headroom. Lium
+  bills by the second. Python callers can replace `setup_seconds` with
+  `startup_seconds` to set the reserve and cutoff together. Run
+  `etude database upgrade` on existing launcher databases to export the previous
+  on-demand records and remove their retired `setup_seconds` fields.
+- **Lium boot progress.** `etude logs --run RUN` shows Lium's startup phase
+  when available, one line per phase.
+- **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
+  connects with `StrictHostKeyChecking=accept-new` against a private
+  per-session `known_hosts` file under the launcher's session directory.
+  Bootstrap opens a fresh SSH connection with agent forwarding disabled and
+  retains sanitized `ssh` stderr on failure. Owned SSH hosts and `etude server`
+  keep their normal host-key checking.
+
+See [Lium](../docs/dev/providers.md#lium) and
+[Startup allowance](../docs/dev/launcher.md#startup-allowance).
+
 ## Settled RunPod bills and quieter provider polling
 
 ```text

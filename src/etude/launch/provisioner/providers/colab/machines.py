@@ -108,6 +108,7 @@ while True:
 
 class ColabMachines(Machines):
     safeguards = Safeguards()
+    startup_seconds = 900
     owned = False
 
     def __init__(

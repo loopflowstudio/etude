@@ -32,7 +32,7 @@ from etude.errors import LauncherError
 from etude.jobs import continue_from
 from etude.launch.aws import Keys
 from etude.launch.database import Database, launcher_file
-from etude.launch.executor import Execution, Executor, local
+from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.listing import show_machines, show_runs
 from etude.launch.logging import CLOSED, log_to, write_log
 from etude.launch.provisioner.providers.bootstrap import guard
@@ -374,8 +374,8 @@ def cloud(
         None,
         BucketJournal(place, bucket),
     )
-    services: dict[str, Callable[[Machine | OnDemand], Execution]] = {
-        "runpod": lambda held: service
+    services: dict[str, Callable[[Machine | OnDemand], Execution] | ProviderService] = {
+        "runpod": ProviderService(lambda held: service, startup_seconds=60)
     }
     if owned is not None:
         services["ssh"] = lambda held: owned
@@ -387,7 +387,6 @@ def cloud(
             name="l4",
             template=template,
             max_machines=1,
-            setup_seconds=60,
             delivery_seconds=delivery_seconds,
         )
     )

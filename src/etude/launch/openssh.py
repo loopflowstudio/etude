@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 from etude.deadline import remaining
@@ -77,9 +78,11 @@ def _liveness_options(address: str) -> tuple[str, ...]:
     return resolved
 
 
-def ssh_command(address: str, remote: str, *, batch: bool = False) -> list[str]:
+def ssh_command(
+    address: str, remote: str, *, batch: bool = False, options: Sequence[str] = ()
+) -> list[str]:
     """Build an `ssh` argv for `address` running `remote`, preserving user liveness overrides."""
-    argv = ["ssh"]
+    argv = ["ssh", *options]
     if batch:
         argv.extend(["-o", "BatchMode=yes"])
     argv.extend(_liveness_options(address))

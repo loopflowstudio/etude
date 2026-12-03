@@ -25,7 +25,7 @@ from etude.launch.aws import Keys
 from etude.launch.client import _open
 from etude.launch.database import Database, launcher_file, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
-from etude.launch.executor import Executor
+from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_availability
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.bootstrap import guard
@@ -346,12 +346,12 @@ def _scheduler(
         name="evidence", bucket="journal", prefix="test", provider="s3", region="us-west-2"
     )
     executor = Executor(machines(market, storage), None, BucketJournal(place, bucket))
-    scheduler = Scheduler(store, {"vast": lambda held: executor}, clock=clock)
+    scheduler = Scheduler(
+        store, {"vast": ProviderService(lambda held: executor, startup_seconds=60)}, clock=clock
+    )
     scheduler.add_storage(place)
     scheduler.set_provider(Provider(name="vast", kind="vast", registry="", storage="evidence"))
-    scheduler.add_ondemand(
-        OnDemand(name="4090", template=TEMPLATE, setup_seconds=60, max_machines=1)
-    )
+    scheduler.add_ondemand(OnDemand(name="4090", template=TEMPLATE, max_machines=1))
     return scheduler
 
 
