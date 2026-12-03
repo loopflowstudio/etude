@@ -56,6 +56,7 @@ class VastMachines(Machines):
     """Vast reports daily totals, so rental costs keep their estimated coverage."""
 
     safeguards = Safeguards(machine_timer=True)
+    startup_seconds = 900
     owned = False
 
     def __init__(

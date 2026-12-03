@@ -31,6 +31,7 @@ _LEDGER_LAG = timedelta(hours=6)
 
 class RunPodMachines:
     safeguards = Safeguards(machine_timer=True)
+    startup_seconds = 900
     owned = False
 
     def __init__(

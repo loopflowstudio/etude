@@ -293,13 +293,15 @@ class AutomaticRental:
             return client.default().quote(
                 runs, rent=ondemand.name, refresh=False, offer=chosen.offer
             )
+        provider = client.RENTAL_PROVIDERS[chosen.kind]
         return quote_new_rental(
             runs,
             ondemand,
             chosen.offer,
             datetime.now(UTC),
             longest=longest_grant(self.storage),
-            reservation_hours=client.RENTAL_PROVIDERS[chosen.kind].safeguards.reservation_hours,
+            startup_reserve=ondemand.startup_reserve(provider.startup_seconds),
+            reservation_hours=provider.safeguards.reservation_hours,
         )
 
 

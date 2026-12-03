@@ -250,7 +250,12 @@ def _scheduler(
             BucketJournal(place, bucket),
         )
 
-    service = ProviderService(compose, stock_image=False, validate=validate_template)
+    service = ProviderService(
+        compose,
+        stock_image=False,
+        validate=validate_template,
+        startup_seconds=ColabMachines.startup_seconds,
+    )
     scheduler = Scheduler(store, {"colab": service}, clock=clock)
     scheduler.set_provider(
         Provider(

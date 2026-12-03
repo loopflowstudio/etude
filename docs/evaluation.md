@@ -115,8 +115,8 @@ and reports keep the original tournament and match identifiers. A member's
 results remain visible while its retry is open. The report marks the member
 complete once that retry writes its outcome. A group's
 `max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
-any job omits it); the scheduler adds the machine's setup window on top of the
-hours.
+any job omits it); the scheduler adds the machine's startup reserve on top of
+the hours.
 
 If two attempts seal the same match in one run, Etude prefers a successful
 play and breaks ties by the greatest portable block name. Across runs, Etude

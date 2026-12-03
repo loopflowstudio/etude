@@ -23,6 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cache, partial
@@ -71,6 +72,13 @@ __all__ = ("Database", "inspect", "upgrade", "Schema", "Upgrade")
 
 Fact = str | int | float | None
 _LEASE = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class RentalSupply:
+    ondemand: OnDemand
+    provider_kind: str
+
 
 # The schema is the packaged migrations, applied in order and recorded in this ledger.
 # PRAGMA user_version counts its rows: one pragma tells a process the file moved on.
@@ -976,6 +984,19 @@ class Database:
         if row is None:
             raise LauncherError(f"no on-demand named {name!r}")
         return OnDemand.model_validate_json(row[0])
+
+    def rental_supply(self, name: str) -> RentalSupply:
+        """The on-demand with its provider's kind: the one way the scheduler finds its service."""
+        row = self._db.execute(
+            """SELECT o.body, COALESCE(p.kind, json_extract(o.body, '$.template.provider'))
+               FROM ondemands AS o
+               LEFT JOIN providers AS p ON p.name = json_extract(o.body, '$.template.provider')
+               WHERE o.name = ?""",
+            (name,),
+        ).fetchone()
+        if row is None:
+            raise LauncherError(f"no on-demand named {name!r}")
+        return RentalSupply(ondemand=OnDemand.model_validate_json(row[0]), provider_kind=row[1])
 
     def ondemands(self) -> tuple[OnDemand, ...]:
         return tuple(
