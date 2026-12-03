@@ -8,6 +8,7 @@ import secrets
 import select
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -23,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection, RemoteDisconnected
+from http.server import ThreadingHTTPServer
 from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,7 +96,7 @@ from etude.report import Matches, Report
 from etude.run import RunListing
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
-from etude.server.http import EtudeServer, _ServerHandler
+from etude.server.http import EtudeServer, _ServerHandler, serve
 from etude.server.pages import Pages
 from etude.server.store import ServerStore, _open_bucket, _report_evidence, _RunObject
 from etude.spec import Job, RunRequest, Until
@@ -201,7 +203,11 @@ def _server(
             yield origin
         finally:
             process.terminate()
-            process.wait(timeout=10)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
 
 
 def _get(url: str) -> str:
@@ -2027,6 +2033,30 @@ def test_report_refresh_requires_the_configured_browser_origin(
                 urlopen(Request(url, data=b"", headers=headers), timeout=5)
             with refused.value as response:
                 assert response.code == status
+
+
+def test_server_finishes_request_handoff_on_sigterm(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handoff = ThreadingHTTPServer.process_request
+
+    def stop_during_handoff(
+        server: ThreadingHTTPServer,
+        request: socket.socket | tuple[bytes, socket.socket],
+        address: object,
+    ) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        handoff(server, request, address)
+
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request", stop_during_handoff)
+    with (
+        closing(ServerStore(postgres, None)) as store,
+        EtudeServer(("127.0.0.1", 0), store, None, request_timeout=5, request_limit=1) as server,
+        ThreadPoolExecutor(1) as client,
+    ):
+        response = client.submit(_get, server.listen_origin + "/healthz")
+        serve(server)
+        assert response.result(timeout=5) == "ok"
 
 
 def test_http_request_slots_bound_waiters_and_release_capacity(
@@ -3940,7 +3970,8 @@ with track(clocks=["steps"]) as run:
         assert _training(_get(origin + report)).report.baseline == "first"
         file.write_text(declaration.replace("first", "second"))
         assert _training(_get(origin + report)).report.baseline == "first"
-        with urlopen(Request(origin + report, data=b""), timeout=10) as response:
+        refresh = Request(origin + report, data=b"", headers={"Origin": origin})
+        with urlopen(refresh, timeout=10) as response:
             assert _training(response.read().decode()).report.baseline == "second"
         table_page = _get(table_url)
         assert table_page.count("second 4") == 2 and "first 3" not in table_page
@@ -3948,7 +3979,7 @@ with track(clocks=["steps"]) as run:
         assert len(_card_charts(cards)["grouped"]) == 2
         file.write_text("raise ValueError('invalid declaration')\n")
         with pytest.raises(HTTPError) as failed:
-            urlopen(Request(origin + report, data=b""), timeout=10)
+            urlopen(refresh, timeout=10)
         assert "invalid declaration" in failed.value.read().decode()
         failed.value.close()
     with _server(probe, file=file) as origin:

@@ -106,17 +106,24 @@ class EtudeServer(ThreadingHTTPServer):
 
 
 def serve(server: EtudeServer) -> None:
-    def stop_server(signum: int, frame: FrameType | None) -> None:
-        raise KeyboardInterrupt
+    stopping = False
 
-    previous = signal.signal(signal.SIGTERM, stop_server)
+    def stop_server(signum: int, frame: FrameType | None) -> None:
+        # Finish handing off the request before leaving the accept loop.
+        nonlocal stopping
+        stopping = True
+
+    previous = {
+        signum: signal.signal(signum, stop_server) for signum in (signal.SIGTERM, signal.SIGINT)
+    }
+    server.timeout = 0.5
     try:
         print(server.listen_origin + "/", flush=True)
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        while not stopping:
+            server.handle_request()
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 class _ServerHandler(BaseHTTPRequestHandler):
