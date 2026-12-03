@@ -386,7 +386,6 @@ etude server publish ~/.etude/track/prototype
 ```
 
 Use an issuer key for the original owner.
-Its roots must cover the bucket prefix for the server to read evaluation tables.
 For launched runs, `--run` uses the latest allocation in this controller's
 `launcher.sqlite`. Bucket-backed allocations use the configured bucket root,
 and local pool allocations use the controller's `track` folder. If you also
@@ -400,7 +399,6 @@ controller's retained exit alone.
 
 Standalone publication uses the attempt identity saved by the local CLI, or
 imports a previously unpublished run with a UID. Its tracking files describe
-the job's results. For evaluation, use a bucket the server can read or a
-directory accessible at the same path on a loopback server. Publication
+the job's results, including evaluation tables, which are sent inline. Publication
 lists just the selected root and leaves weights and outputs in canonical
 storage. Use `--timeout SECONDS` to bound the wait.
