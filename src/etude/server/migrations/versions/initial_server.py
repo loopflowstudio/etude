@@ -2,7 +2,7 @@
 
 from alembic import op
 
-revision = "initial_server_reports"
+revision = "initial_server_ordered_reports"
 down_revision = None
 
 
@@ -94,7 +94,6 @@ def upgrade() -> None:
             summary text,
             observation jsonb,
             controller_exit jsonb,
-            report_sha256 text,
             PRIMARY KEY (run_uid, number),
             UNIQUE (run_uid, attempt_id)
         )
@@ -102,6 +101,7 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE report_declarations (
             experiment text PRIMARY KEY,
+            declared_at timestamptz NOT NULL,
             sha256 text NOT NULL,
             report jsonb,
             origin text,

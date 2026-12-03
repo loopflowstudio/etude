@@ -76,8 +76,8 @@ Once released, security-sensitive changes to claims require a new protocol versi
 The `repair` claim authorizes a numbered controller exit and prevents an
 unnumbered repair from starting a new attempt on an existing run.
 The optional `report_sha256` claim authorizes one exact report declaration for
-the attempt. It covers the report panels and wanted tournaments, including
-rollup definitions.
+the attempt. It covers the capture time `declared_at`, report panels and wanted
+tournaments, including rollup definitions.
 Portable `run.json` and `outcome.json` accept additive top-level fields.
 The server retains the submitted bytes and validates the fields it understands.
 
@@ -99,8 +99,9 @@ within five seconds of the remaining delivery allowance.
 The submitting CLI reads the experiment's Python declarations. The controller
 retains the resulting report JSON with the queued job and binds its digest
 to the private attempt grant. Local commands do the same in their parent
-process. A newly accepted declaration replaces the experiment's previous one.
-Retrying the upload for the same attempt preserves that order.
+process. The declaration replaces the experiment's previous one only when its
+capture time is later. The server rejects capture times more than 300 seconds
+ahead of its clock, using the same allowance as grant issuance.
 
 The scheduler posts the ledger exit once after settling an attempt. It gives
 the request up to one second and records failures in the run's diagnostics.
@@ -143,7 +144,8 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 renders the live UI, and `schema.py` applies Alembic revisions from
 `migrations/`. For a database created before the first server release, create
 a fresh database, run `etude server upgrade` and create issuer keys for each
-owner. Replay retained evidence with `etude server publish`.
+owner. Replay retained evidence with `etude server publish`. Recapture preview
+report declarations without `declared_at` by starting a run from the checkout.
 The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. A single background projector coalesces
 pending chart rebuilds by run UID, reads chart inputs from a committed snapshot,

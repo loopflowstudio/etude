@@ -40,6 +40,7 @@ from etude.page import (
     run_chart_data,
 )
 from etude.push import (
+    CLOCK_SKEW_SECONDS,
     REPORT_FILE,
     AttemptExit,
     AttemptObservation,
@@ -799,34 +800,27 @@ class ServerStore:
         if grant.report_sha256 != digest or sha256(body).hexdigest() != digest:
             raise EtudeError("server_report_grant_mismatch", 403)
         declaration = ReportDeclaration.model_validate_json(body)
+        if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
+            raise EtudeError("server_report_declaration_in_future", 422)
         record = declaration.model_dump(mode="json")
         uid = grant.run_uid
-        with self._attempt(grant) as (db, number, kind):
+        with self._attempt(grant) as (db, _, kind):
             run = db.execute(
-                """SELECT experiment,report_sha256 FROM runs JOIN attempts ON attempts.run_uid=runs.uid
-                   WHERE runs.uid=%s AND attempts.number=%s AND job IS NOT NULL""",
-                (uid, number),
+                "SELECT experiment FROM runs WHERE uid=%s AND job IS NOT NULL",
+                (uid,),
             ).fetchone()
             if run is None:
                 raise EtudeError("server_report_run_required", 409)
-            experiment, accepted = run
-            # A lost response must not reorder this declaration after another run's push.
-            if accepted == digest:
-                return
-            if accepted is not None:
-                raise EtudeError("server_report_declaration_conflict", 409)
-            db.execute(
-                "UPDATE attempts SET report_sha256=%s WHERE run_uid=%s AND number=%s",
-                (digest, uid, number),
-            )
             changed = db.execute(
-                """INSERT INTO report_declarations(experiment,sha256,report,origin,tournaments)
-                   VALUES (%s,%s,%s,%s,%s)
-                   ON CONFLICT(experiment) DO UPDATE SET sha256=excluded.sha256,
-                   report=excluded.report,origin=excluded.origin,tournaments=excluded.tournaments
-                   WHERE report_declarations.sha256<>excluded.sha256""",
+                """INSERT INTO report_declarations(experiment,declared_at,sha256,report,origin,tournaments)
+                   VALUES (%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
+                   sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
+                   tournaments=excluded.tournaments
+                   WHERE report_declarations.declared_at<excluded.declared_at""",
                 (
-                    experiment,
+                    run[0],
+                    declaration.declared_at,
                     digest,
                     Jsonb(record["report"]) if declaration.report is not None else None,
                     declaration.origin,
@@ -1022,17 +1016,15 @@ class ServerStore:
         with self.snapshot() as view:
             with view.db.cursor(row_factory=dict_row) as cursor:
                 row = cursor.execute(
-                    """SELECT sha256,report,origin,tournaments FROM report_declarations
+                    """SELECT sha256,declared_at,report,origin,tournaments FROM report_declarations
                        WHERE experiment=%s""",
                     (experiment,),
                 ).fetchone()
             digest = row.pop("sha256") if row else None
-            loaded = ReportDeclaration.model_validate(row) if row else ReportDeclaration()
-            full = {
-                experiment,
-                *(inc.experiment for inc in (loaded.report or DEFAULT_REPORT).include),
-            }
-            lines = find_line_experiments(loaded.tournaments)
+            loaded = ReportDeclaration.model_validate(row) if row else None
+            report_definition = (loaded.report if loaded else None) or DEFAULT_REPORT
+            full = {experiment, *(inc.experiment for inc in report_definition.include)}
+            lines = find_line_experiments(loaded.tournaments) if loaded else set()
             evidence = _report_evidence(view.db, self.pool, experiment, full, lines)
             # Fence builds finishing out of order on separate web hosts.
             started = view.now

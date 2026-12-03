@@ -86,7 +86,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import AwareDatetime, Field, JsonValue, ValidationError
 
 from etude.errors import EtudeError, explain
 from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
@@ -982,7 +982,7 @@ def _save_cached_page(path: Path, key: str, page: Page) -> None:
 
 def _build_page(
     experiment: str,
-    loaded: _ReportFile | ReportDeclaration,
+    loaded: _ReportFile | ReportDeclaration | None,
     runs: _ReportRuns,
     *,
     retained: tuple[Standing, ...] | None = None,
@@ -990,7 +990,8 @@ def _build_page(
 ) -> _BuiltPage:
     source = runs.source
     storage = source.storage
-    report = loaded.report or DEFAULT_REPORT
+    report = (loaded.report if loaded else None) or DEFAULT_REPORT
+    origin = loaded.origin if loaded else None
     local = loaded if isinstance(loaded, _ReportFile) else None
     file = local.path if local else None
     notes = local.notes if local else ()
@@ -1045,7 +1046,7 @@ def _build_page(
             file=file,
             source=_source_name(storage),
             report=report,
-            origin=loaded.origin,
+            origin=origin,
             notes=notes,
             versions=versions,
             state=state,
@@ -1073,7 +1074,7 @@ def _build_page(
         file,
         storage,
         report,
-        loaded.origin,
+        origin,
         (*notes, *partial),
         trained,
         evals,
@@ -1139,8 +1140,9 @@ def _flames(report: Report) -> tuple[str, ...]:
 
 
 class ReportDeclaration(Record):
-    """The issuer's report and wanted tournaments, independent of the author checkout."""
+    """The issuer's report and wanted tournaments at the time of capture."""
 
+    declared_at: AwareDatetime
     report: Report | None = None
     origin: str | None = Field(default=None, max_length=512)
     tournaments: tuple[Tournament, ...] = ()

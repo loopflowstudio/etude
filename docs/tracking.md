@@ -331,11 +331,14 @@ the experiment report. The first visit and visits after new evidence arrives
 build from a Postgres snapshot, including baselines named by
 `Report(include=...)`. Evaluation tables are fetched from Postgres as needed
 for DuckDB. Local commands and queued or launched jobs publish the report
-and wanted tournaments from the submitting checkout. After editing `report()`,
-start or resume a run to publish the new declaration. The next report visit
-uses it. **Refresh report** rebuilds the report and its training charts from
-accepted evidence. Experiments without a custom declaration use the default
-report. The last successful build survives report errors and server restarts.
+and wanted tournaments from the submitting checkout. The server uses the
+latest declaration by capture time, so retrying an older upload preserves the
+current report. To update a finished experiment's report after editing
+`report()`, start a run from the edited checkout. The next report visit uses
+the new declaration. **Refresh report** rebuilds the report and its training
+charts from accepted evidence. Experiments without a custom declaration use the
+default report. The last successful build survives report errors and server
+restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. Charts update in the background after the server accepts

@@ -69,6 +69,7 @@ from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
 from etude.page import DEFAULT_REPORT, Page, ReportDeclaration, RunCharts, run_chart_data
 from etude.push import (
+    CLOCK_SKEW_SECONDS,
     MAX_FILE_BYTES,
     MAX_GRANT_SECONDS,
     MAX_OBSERVATION_BYTES,
@@ -538,7 +539,7 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
     early.parent.mkdir(parents=True)
     members.pop(first).rename(early)
     report = ReportDeclaration(
-        report=Report(score=Score(table="plays", value="hits"))
+        declared_at=datetime.now(UTC), report=Report(score=Score(table="plays", value="hits"))
     ).model_dump_json()
     prefix = f"runs/{address}/"
     transport = BucketTransport()
@@ -1005,7 +1006,11 @@ def test_hosted_report_includes_pushed_baseline(
                 run.log({"loss": loss}, steps=1)
             address = f"{experiment}/{name}"
             root = source / address
-            declaration = ReportDeclaration(report=report).model_dump_json().encode()
+            declaration = (
+                ReportDeclaration(declared_at=datetime.now(UTC), report=report)
+                .model_dump_json()
+                .encode()
+            )
             grant = _claims(
                 origin, run=address, run_uid=_run_uid(root), attempt=name, report=declaration
             )
@@ -1123,7 +1128,10 @@ def test_file_push_projects_its_run_and_explicit_report_refresh_projects_sibling
             address = f"lab/{name}"
             root = source / address
             body = (
-                ReportDeclaration(report=Report(ml=(Series(title=title, keys=("loss",)),)))
+                ReportDeclaration(
+                    declared_at=datetime.now(UTC),
+                    report=Report(ml=(Series(title=title, keys=("loss",)),)),
+                )
                 .model_dump_json()
                 .encode()
             )
@@ -1181,6 +1189,7 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
 ) -> None:
     declaration = (
         ReportDeclaration(
+            declared_at=datetime.now(UTC),
             report=Report(
                 score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
                 evals=(
@@ -1189,7 +1198,7 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                 ),
                 ml=(Series(title="Total loss", keys=("loss",)),),
                 labels={"small": "Small model", "large": "Large model"},
-            )
+            ),
         )
         .model_dump_json()
         .encode()
@@ -1534,8 +1543,10 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
 def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> None:
     with _live_server(postgres) as origin:
         url = origin + "/experiments/lab/report"
-        refresh = Request(url, data=b"", headers={"Origin": origin})
-        body = ReportDeclaration(report=Report(baseline="accepted")).model_dump_json().encode()
+        declaration = ReportDeclaration(
+            declared_at=datetime.now(UTC), report=Report(baseline="accepted")
+        )
+        body = declaration.model_dump_json().encode()
         grant = _claims(origin, attempt="a", report=body)
         token = grant.sign(KEY)
         assert _post(origin, token, REPORT_FILE, body) == 409
@@ -1547,16 +1558,44 @@ def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> Non
         invalid = _claims(origin, attempt="a", report=malformed).sign(KEY)
         assert _post(origin, invalid, REPORT_FILE, malformed) == 422
         assert _post(origin, token, REPORT_FILE, body) == 200
-        updated = ReportDeclaration(report=Report(baseline="updated")).model_dump_json().encode()
-        replacement = _claims(origin, run="lab/new@0", run_uid="another", report=updated)
-        newer = replacement.sign(KEY)
-        record = RunRecord(id=replacement.run, experiment="lab", kind="training")
-        assert _post(origin, newer, "run.json", record.model_dump_json().encode()) == 200
         assert _training(_get(url)).report.baseline == "accepted"
-        assert _post(origin, newer, REPORT_FILE, updated) == 200
-        assert _post(origin, token, REPORT_FILE, body) == 200
+
+
+def test_hosted_report_keeps_the_newest_capture(postgres: str) -> None:
+    captured = datetime.now(UTC)
+    with _live_server(postgres) as origin:
+        url = origin + "/experiments/lab/report"
+
+        def push(uid: str, title: str, declared_at: datetime) -> int:
+            body = (
+                ReportDeclaration(declared_at=declared_at, report=Report(baseline=title))
+                .model_dump_json()
+                .encode()
+            )
+            grant = _claims(origin, run=f"lab/{uid}@0", run_uid=uid, report=body)
+            token = grant.sign(KEY)
+            run = RunRecord(id=grant.run, experiment="lab", kind="training")
+            assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
+            return _post(origin, token, REPORT_FILE, body)
+
+        assert push("latest", "current", captured) == 200
+        assert _training(_get(url)).report.baseline == "current"
+        assert push("older", "late", captured - timedelta(days=1)) == 200
+        assert _training(_get(url)).report.baseline == "current"
+        assert push("latest", "same time", captured) == 200
+        assert (
+            push(
+                "latest",
+                "too far ahead",
+                datetime.now(UTC) + timedelta(seconds=CLOCK_SKEW_SECONDS + 60),
+            )
+            == 422
+        )
+        assert _training(_get(url)).report.baseline == "current"
+        assert push("latest", "updated", captured + timedelta(seconds=1)) == 200
         assert _training(_get(url)).report.baseline == "updated"
-        with urlopen(refresh, timeout=5) as response:
+        assert push("latest", "current", captured) == 200
+        with urlopen(Request(url, data=b"", headers={"Origin": origin}), timeout=5) as response:
             assert _training(response.read().decode()).report.baseline == "updated"
 
 
@@ -1737,13 +1776,19 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
 def test_server_commands_refuse_a_preview_schema_revision(
     postgres: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # An earlier preview's revision is a prefix of the packaged one, which
+    # The first preview's revision is a prefix of the packaged one, which
     # Alembic would otherwise resolve as current and leave unchanged.
-    with psycopg.connect(postgres) as db:
-        db.execute("UPDATE alembic_version SET version_num='initial_server'")
-    for command in (["run"], ["upgrade"], ["key", "create", "--owner", "alice"], ["key", "list"]):
-        assert main(["server", *command]) == 1
-        assert "create a fresh database" in capsys.readouterr().err
+    for revision in ("initial_server", "initial_server_reports"):
+        with psycopg.connect(postgres) as db:
+            db.execute("UPDATE alembic_version SET version_num=%s", (revision,))
+        for command in (
+            ["run"],
+            ["upgrade"],
+            ["key", "create", "--owner", "alice"],
+            ["key", "list"],
+        ):
+            assert main(["server", *command]) == 1
+            assert "create a fresh database" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", "require", "verify-ca", None])
@@ -3581,7 +3626,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
             }[command]
             with db.cursor(row_factory=dict_row) as cursor:
                 saved = cursor.execute(
-                    "SELECT report,origin,tournaments FROM report_declarations WHERE experiment=%s",
+                    "SELECT declared_at,report,origin,tournaments FROM report_declarations WHERE experiment=%s",
                     (experiment,),
                 ).fetchone()
             assert saved
@@ -3686,6 +3731,8 @@ def report() -> Report:
             db.execute("DELETE FROM report_declarations WHERE experiment='queued'")
             db.execute("DELETE FROM runs WHERE experiment='queued'")
         assert main(["server", "publish", "--run", "queued/base@1"]) == 0
+        assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
+        assert main(["server", "publish", "--run", "queued/base@0"]) == 0
         assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
 
 

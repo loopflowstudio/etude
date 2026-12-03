@@ -106,8 +106,8 @@ ServerOrigin = Annotated[str, AfterValidator(_origin)]
 
 # A grant names its attempt's deadline; longer windows are reissued, never trusted.
 MAX_GRANT_SECONDS = 30 * 24 * 3600
-# Issuer and server clocks may disagree by this much about when a grant was issued.
-_CLOCK_SKEW_SECONDS = 300
+# Issuer and server clocks may disagree by this much about signed timestamps.
+CLOCK_SKEW_SECONDS = 300
 _KEY_PREFIX = "etudekey_"
 
 
@@ -210,7 +210,7 @@ class ServerGrant(Record):
         now = time.time()
         if (
             grant.exp <= now
-            or grant.iat > now + _CLOCK_SKEW_SECONDS
+            or grant.iat > now + CLOCK_SKEW_SECONDS
             or grant.exp - grant.iat > MAX_GRANT_SECONDS
             or (grant.origin != audience if audience else not loopback(grant.origin))
         ):

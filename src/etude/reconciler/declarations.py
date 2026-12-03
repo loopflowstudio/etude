@@ -12,6 +12,7 @@ import sys
 import typing
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -321,6 +322,7 @@ def capture_report(
 ) -> str | None:
     """Capture the declaration on the author side. A broken report cannot stop a job."""
     try:
+        declared_at = datetime.now(UTC)
         report = declared_report(experiment)
         if tournaments is None:
             tournaments = (
@@ -332,6 +334,7 @@ def capture_report(
                 else ()
             )
         body = ReportDeclaration(
+            declared_at=declared_at,
             report=report,
             origin=f"{experiment.file.name}:report"
             if experiment.file and report is not None

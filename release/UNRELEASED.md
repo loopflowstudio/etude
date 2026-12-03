@@ -672,10 +672,11 @@ and print `server:` links.
   a successful push. Remote Postgres requires `sslmode=verify-full`.
   HTTPS responses carry HSTS, and all responses include browser security headers.
 - **Pushed report declarations.** Local commands and queued jobs publish
-  `report()` panels and wanted tournaments as records. Start or resume a run
-  after editing the report to update the hosted view. The server builds from
-  Postgres with the server extra and encryption key. Your checkout and bucket
-  credentials stay with the processes running, submitting or replaying jobs.
+  `report()` panels and wanted tournaments as records. Start a run from the
+  edited checkout to update the hosted view. Replaying an older declaration
+  preserves the latest capture. The server builds from Postgres with the server
+  extra and encryption key. Your checkout and bucket credentials stay with the
+  processes running, submitting or replaying jobs.
 - **Recover runs after a server outage.** The controller posts each settled
   attempt's exit. Run `etude server publish --run RUN` on the controller to replay
   the exit and retained bucket evidence after an outage. For a disk-backed or
