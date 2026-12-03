@@ -1368,6 +1368,45 @@ def report() -> Report:
         assert "Revised loss" in _get(origin)
 
 
+def test_default_experiment_card_uses_loss_when_a_counter_is_logged_first(
+    postgres: str, tmp_path: Path
+) -> None:
+    secret = secrets.token_bytes()
+    with _live_server(postgres, None, secret) as origin:
+        for name, clock in (("learner", "steps"), ("warmup", "updates")):
+            with open_run(experiment="lab", run=name, clocks=[clock], directory=tmp_path) as run:
+                run.log({"rl/nonfinite_count": 0}, **{clock: 1})
+                if name == "learner":
+                    run.log({"rl/loss": 0.25}, **{clock: 2})
+            address = f"lab/{name}"
+            folder = tmp_path / address
+            token = ServerGrant(
+                origin=origin,
+                run=address,
+                run_uid=_run_uid(folder),
+                attempt="a",
+                attempt_number=1,
+                exp=int(time.time()) + 60,
+            ).sign(secret)
+            assert _post(origin, token, "run.json", (folder / "run.json").read_bytes()) == 200
+            for block in (folder / "metrics").glob("*.blk"):
+                key = block.relative_to(folder).as_posix()
+                assert _post(origin, token, key, block.read_bytes()) == 200
+
+        chart = _card_charts(_get(origin + "/"))["lab"]
+        assert (chart.kind, chart.title, chart.metric, chart.value, chart.clock) == (
+            "training",
+            "Losses",
+            "rl/loss",
+            "0.25",
+            "steps",
+        )
+        assert [trace.owner for trace in chart.series] == ["learner"]
+        table = _get(origin + "/experiments/lab")
+        assert "rl/loss 0.25" in table
+        assert "rl/nonfinite_count 0" not in table
+
+
 def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_behind(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1449,10 +1488,13 @@ def report() -> Report:
 
         env = Environment(name="duel", files="0" * 64)
         address = "lab/eval@0"
+        matches.append((matches[-1][0].model_copy(update={"index": 1}), 0))
         with _open_evaluation(env, experiment="lab", run=address, directory=root,
                               matches=[match for match, _ in matches], assigned=False) as evaluation:  # fmt: skip
-            for match, won in matches:
+            for i, (match, won) in enumerate(matches, start=1):
                 evaluation.store(match, Result(tables={"plays": [{"seat": 0, "won": won}]}))
+                if i == len(matches) - 1:
+                    evaluation._seal()
         folder = root / address
         grant = token(address, _run_uid(folder), folder)
         for key in ("run.json", "environment.json"):
@@ -1467,7 +1509,9 @@ def report() -> Report:
         assert "Update report" not in observation and "Evaluations as of" not in observation
         assert _card_versions(observation) == versions
 
-        for index in folder.glob("blocks/*/block.json"):
+        first, second = sorted(folder.glob("blocks/*/block.json"))
+
+        def push_block(index: Path) -> None:
             block = Block.model_validate_json(index.read_bytes())
             objects = {
                 file_key(block.name, name): index.with_name(name).read_bytes()
@@ -1477,6 +1521,7 @@ def report() -> Report:
                 origin, grant, file_key(block.name, index.name), index.read_bytes(), objects
             ) == (200, "")
 
+        push_block(first)
         observation = _get(poll)
         before = _observation_version(observation)
         assert '<a href="/experiments/lab#report">Update report</a>' in observation
@@ -1523,22 +1568,53 @@ def report() -> Report:
         ]
         assert chart.baseline == (0,)
 
-        # Accepted evidence changes freshness independently of the mounted report chart.
         with open_run(experiment="lab", run="new@0", job="new", seed=0, clocks=["steps"],
-                      directory=root):  # fmt: skip
-            pass
-        folder = root / "lab/new@0"
-        grant = token("lab/new@0", _run_uid(folder))
-        assert _post(origin, grant, "run.json", (folder / "run.json").read_bytes()) == 200
-        for url in (home, poll, origin + "/status"):
+                      directory=root) as run:  # fmt: skip
+            run.log({"loss": 0.5}, steps=1)
+        trained = root / "lab/new@0"
+        training_grant = token("lab/new@0", _run_uid(trained))
+        (metric,) = (trained / "metrics").glob("*.blk")
+        routes = (home, poll, origin + "/status")
+        for path in (trained / "run.json", metric):
+            key = path.relative_to(trained).as_posix()
+            assert _post(origin, training_grant, key, path.read_bytes()) == 200
+            for url in routes:
+                current = _get(url)
+                assert "Evaluations as of" in current and "Update report" not in current
+                assert _card_versions(current) == built
+
+        # The full report includes training data and still rebuilds after a training push.
+        _get(report_url)
+        current = _get(home)
+        built_from_training = _card_versions(current)
+        assert built_from_training["lab"] != built["lab"]
+        assert _card_charts(current) == updated
+        as_of = re.search(r"Evaluations as of <time[^>]+>[^<]+</time>", current)
+        assert as_of is not None
+
+        push_block(second)
+        for url in routes:
             stale = _get(url)
-            assert "Update report" in stale and "Evaluations as of" not in stale
-            assert _card_versions(stale) == built
+            assert as_of.group() + ' · <a href="/experiments/lab#report">Update report</a>' in stale
+            assert _card_versions(stale) == built_from_training
         assert _card_charts(_get(home)) == updated
         _get(report_url)
         rebuilt = _get(poll)
         assert "Evaluations as of" in rebuilt and "Update report" not in rebuilt
-        assert _card_versions(rebuilt)["lab"] != built["lab"]
+        rebuilt_versions = _card_versions(rebuilt)
+        assert rebuilt_versions["lab"] != built_from_training["lab"]
+        assert rebuilt_versions["training"] == built_from_training["training"]
+        assert _card_charts(_get(home))["lab"].value != updated["lab"].value
+
+        address = "lab/eval@1"
+        new_evaluation = RunRecord(id=address, experiment="lab", kind="evaluation")
+        new_grant = token(address, "new-evaluation")
+        assert (
+            _post(origin, new_grant, "run.json", new_evaluation.model_dump_json().encode()) == 200
+        )
+        observation = _get(poll)
+        assert "Update report" in observation and "Evaluations as of" in observation
+        assert _card_versions(observation) == rebuilt_versions
 
 
 def test_server_serves_health_while_startup_reconciles(

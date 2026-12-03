@@ -145,7 +145,7 @@ def mean_pace(data: RunData, reached: dict[str, float]) -> RunPace | None:
 def panel_definition(report: Report) -> str:
     """Fingerprint the panel settings and the projection format."""
     data = report.model_dump_json(include=report.model_fields_set)
-    return sha256(b"\x01" + data.encode()).hexdigest()
+    return sha256(b"\x02" + data.encode()).hexdigest()
 
 
 def checkpoint_table(stored: RunData) -> str | None:

@@ -413,8 +413,7 @@ def _training_card_chart(experiment: str, runs: list[RunRow]) -> CardChart | Non
     for run in runs:
         if run.headline is not None:
             headline = Headline.model_validate_json(run.headline)
-            if headline.keys:
-                groups.setdefault((headline.title, headline.keys), []).append((run, headline))
+            groups.setdefault((headline.title, headline.keys), []).append((run, headline))
     if not groups:
         return None
     # Ungrouped metrics share a rank. Prefer coverage, then the newest run,
@@ -479,12 +478,12 @@ def _card(
     age = _age(max(r.received for r in runs), now)
     link = f"/experiments/{quote(name, safe='')}"
     footer = f"Last push {age}"
-    if any(r.kind == "evaluation" for r in runs) and not (report and report.fresh):
-        footer += f' · <a href="{link}#report">Update report</a>'
-    elif report and report.has_chart:
+    if report and report.has_chart:
         built = report.built.astimezone(UTC)
         fmt = "%H:%M UTC" if built.date() == now.astimezone(UTC).date() else "%Y-%m-%d %H:%M UTC"
         footer += f' · Evaluations as of <time datetime="{built.isoformat()}">{built:{fmt}}</time>'
+    if any(r.kind == "evaluation" for r in runs) and not (report and report.fresh):
+        footer += f' · <a href="{link}#report">Update report</a>'
     badge = f'<span class="tag">{tag}</span>' if tag else ""
     chart = ""
     if data is not None:

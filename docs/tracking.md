@@ -301,13 +301,13 @@ plots and appears in hover tooltips while the legend shows the first five plus
   `report()` order, or the ungrouped metric shared by the most runs when no
   authored series has data. Among tied metrics, the run with the most recent
   first push decides which one to show.
-- **Behind evaluations.** When an experiment has an evaluation run whose report
-  has not been built yet—or has been overtaken by newer runs, metric blocks or
-  evaluation blocks—the footer replaces the report time with **Update report**,
-  linking to `/experiments/NAME#report`, while keeping any previously built
-  chart visible. Training-only experiments never show it. Opening the report
-  builds it and clears the notice on the next poll; viewing `/` never triggers a
-  build.
+- **Behind evaluations.** The footer adds **Update report** when the experiment
+  has an evaluation run and the report is missing or has yet to include newer
+  evaluation evidence, such as a new evaluation run or block. The cached chart
+  and its **Evaluations as of** time stay visible. The link opens
+  `/experiments/NAME#report`, where a successful build clears the notice on the
+  next poll. Training pushes leave the notice unchanged. The home page reads
+  cached report data.
 
 Below each chart, run-state dots show push and progress ages. Open
 `/experiments/prototype?run=UID&tab=curves` to inspect a run's **Console**,

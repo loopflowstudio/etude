@@ -77,8 +77,8 @@ or opening DuckDB. A failed rebuild retains the last successful report.
 Experiment cards render a single `CardChart` from Postgres—either the report's
 cached evaluation chart or a merged training chart built from the experiment's
 run headlines—without reading DuckDB or object storage. `/?observe=1` runs four
-scalar queries with no blob columns, checks report freshness with the same
-evidence predicate used by report builds, and emits a per-card version token
+scalar queries with no blob columns, checks accepted revisions of evaluation
+runs in the report's dependencies, and emits a per-card version token
 shared with `/` and `/status`. When a poll changes the page version, the browser
 fetches `/status` and redraws only the cards whose version changed; timestamps
 and the **Update report** notice update in place without redrawing any chart.

@@ -98,12 +98,10 @@ from etude.records import BUILT_IN_NAMES, Record
 from etude.report import (
     Counters,
     Curve,
-    Elapsed,
     Flame,
     Include,
     Matches,
     MetricPanel,
-    Pace,
     Report,
     Score,
     Series,
@@ -1226,6 +1224,7 @@ class Headline(Record):
     log: bool = False
     job: str | None = None
     # A Series keeps the declared key order even if this run never logged some keys.
+    # Earlier projections can omit keys until startup reconciliation replaces them.
     keys: tuple[str, ...] = ()
     curves: dict[str, Trace]
 
@@ -1253,53 +1252,22 @@ def _preview_panels(report: Report, data: Training, clock: str) -> tuple[MetricP
 
 def _headline(report: Report, data: Training, clock: str, *, job: str | None) -> Headline | None:
     measured = data.series.get(clock, {})
-    logged = set(data.metrics)
-    panels = _preview_panels(report, data, clock)
-    # The order is also compared across independently indexed runs. Reserve a
-    # slot for ungrouped metrics even on runs without any.
-    ranked = [
-        (i if isinstance(panel, Series) else len(report.ml) + 1 + i, panel)
-        for i, panel in enumerate(panels)
-    ]
-    for order, panel in sorted(ranked, key=lambda item: item[0]):
-        curves: dict[str, Trace] = {}
-        unit = ""
-        if isinstance(panel, Series | Counters):
-            if logged.isdisjoint(panel.keys):
-                continue  # The report omits metric panels absent across its runs.
-            curves = {k: measured[k][0] for k in panel.keys if k in measured}
-            if isinstance(panel, Series):
-                if not any(
-                    trace.latest(log=panel.scale == "log") is not None for trace in curves.values()
-                ):
-                    continue
-                unit = panel.unit
-        elif isinstance(panel, Pace | Elapsed):
-            unit = "per second" if isinstance(panel, Pace) else ""
-            marks = data.checkpoints
-            keys = (
-                [c.name for c in data.clocks if c.kind == "step"]
-                if isinstance(panel, Pace)
-                else ["hours"]
-            )
-            for key in keys:
-                curves[key] = Trace(
-                    owner=data.runs[0].key,
-                    x=[m.at.get(clock) for m in marks],
-                    mean=[
-                        m.pace.get(key) if isinstance(panel, Pace) else m.elapsed / 3600
-                        for m in marks
-                    ],
-                )
-        # A non-curve panel still occupies its place in the experiment's declaration.
+    # Runs share declaration order, including the slot reserved for ungrouped metrics.
+    for order, panel in enumerate(_preview_panels(report, data, clock)):
+        if not isinstance(panel, Series):
+            continue
+        log = panel.scale == "log"
+        curves = {key: measured[key][0] for key in panel.keys if key in measured}
+        if not any(trace.latest(log=log) is not None for trace in curves.values()):
+            continue
         return Headline(
             order=order,
             title=panel.title,
             clock=clock,
-            unit=unit,
-            log=isinstance(panel, Series) and panel.scale == "log",
+            unit=panel.unit,
+            log=log,
             job=job,
-            keys=panel.keys if isinstance(panel, Series) else (),
+            keys=panel.keys,
             curves=curves,
         )
     return None
