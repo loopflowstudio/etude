@@ -858,6 +858,8 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
     )
     observing, release_observation = threading.Event(), threading.Event()
     accept = ServerStore.accept_observation
+    tail_projected = threading.Event()
+    accept_file = ServerStore.accept_file
 
     def receive(view: ServerStore, grant: ServerGrant, observation: AttemptObservation) -> None:
         if observation.console and "Reaped during training" in observation.console.body:
@@ -865,7 +867,21 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
             assert release_observation.wait(5)
         accept(view, grant, observation)
 
+    def receive_file(
+        view: ServerStore,
+        grant: ServerGrant,
+        key: str,
+        digest: str,
+        modified: datetime,
+        body: bytes,
+    ) -> None:
+        accept_file(view, grant, key, digest, modified, body)
+        # The Files tab sees the receipt before accept_file finishes projecting Charts.
+        if grant.run == address and key.endswith(".tail"):
+            tail_projected.set()
+
     monkeypatch.setattr(ServerStore, "accept_observation", receive)
+    monkeypatch.setattr(ServerStore, "accept_file", receive_file)
     secret = secrets.token_bytes()
     uid = secrets.token_hex(16)
     with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
@@ -951,7 +967,8 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
                 assert "Second slot is live" in _get(second_url + "?tab=console")
                 assert f"runs/{second.run}/attempts/b.json" not in transport.objects
                 run.log({"loss": 7}, steps=1)
-                _wait_for(lambda: ".tail</code>" in _get(url + "?tab=files"))
+                assert tail_projected.wait(5)
+                assert ".tail</code>" in _get(url + "?tab=files")
                 assert _training(_get(url + "?tab=charts")).training.series["steps"]["loss"][
                     0
                 ].mean == [7]
