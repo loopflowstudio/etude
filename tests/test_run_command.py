@@ -1357,6 +1357,36 @@ def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
     assert automatic.service.creates == 0
 
 
+@pytest.mark.parametrize(
+    ("declaration", "address_prefix"),
+    [(TRAINING, "automatic/base@0  "), (EVAL_ONLY, "automatic/evals-")],
+    ids=["training", "evaluation"],
+)
+def test_gpu_quote_funds_dollar_only_jobs_including_startup(
+    automatic: _Automatic,
+    capsys: pytest.CaptureFixture[str],
+    declaration: str,
+    address_prefix: str,
+) -> None:
+    file = Path(automatic.args[1])
+    # The cap buys less than the default 15-minute startup reserve at $0.39/hour.
+    file.write_text(
+        declaration.replace("max_hours=1, max_usd=Decimal(1)", 'max_usd=Decimal("0.08")')
+    )
+
+    assert main([*automatic.args, "--quote"]) == 0
+    output = capsys.readouterr().out
+    assert any(
+        line.startswith(address_prefix)
+        and line.endswith("  rent L4 at $0.39/hour  planned rental cost $0.08")
+        for line in output.splitlines()
+    )
+    assert "planned first-wave rental cost: $0.08; nothing rented" in output
+    assert "job rental budget: $0.08" in output
+    assert not launcher_file(automatic.home).exists()
+    assert automatic.service.creates == 0
+
+
 @pytest.mark.parametrize("selection", [("--job", "base"), ("--seed", "0")])
 @pytest.mark.parametrize("quote", [False, True], ids=["run", "quote"])
 def test_gpu_run_selection_requires_resume_before_probing(

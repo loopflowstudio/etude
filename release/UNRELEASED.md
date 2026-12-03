@@ -692,9 +692,11 @@ training  1 run, $5.00
 next: etude run exp.py
 GPU quote: etude run exp.py --gpu NAME --quote
 $ uv run etude run exp.py --gpu L4 --quote
+...
 gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
   ...
+exp/base@0  new, would launch
 exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00
 planned first-wave rental cost: $5.00; nothing rented
 job rental budget: $5.00
@@ -711,22 +713,21 @@ prints the normal `GPU quote: etude run FILE --gpu NAME --quote` line.
 
 Each rental window and attempt limit come from `max_usd`, the quoted hourly
 rate, any whole-hour reservation (such as Lium) and the storage grant window
-(36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays for boot too,
-while a timed job's `max_hours` start after boot. Budgets below the rental
-minimum are refused with `max_usd`, the rate and any whole-hour minimum (for
-example, `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves
-whole hours)`). Live rented VMs accept queued hourless runs for their remaining
-window, and automatic rentals retire once the queue drains.
+(36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays for boot too.
+A timed job's `max_hours` start after boot. A cap that cannot cover one second
+or the required reservation increment is refused. For example,
+`max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
+Live rented VMs accept queued hourless runs for their remaining window, and
+automatic rentals retire once the queue drains.
 
-When an hourless attempt reaches its limit, remaining dollars decide the
-outcome: if what is left cannot fund another billing unit at the rental's rate,
-the run ends `over_budget`; otherwise it ends at the rental deadline (`lost`)
-and resumes from its checkpoint on a fresh rental with its remaining `max_usd`
-while `max_attempts` remain. Every rental window end spends one of
-`max_attempts` (default 3). On Colab at a positive CU price, the observed rate
-bounds each attempt by its dollar cap; with an unknown rate, status reports
-`CU rate unobserved: max_usd not enforced`; at `$0/CU` the CU balance limits
-renting. See [Dollar-only jobs](../docs/launcher.md#dollar-only-jobs) and
+When an hourless attempt reaches its limit, the run ends `over_budget` if its
+remaining dollars cannot fund one second or the required reservation increment.
+A run that can fund another window ends the attempt as `lost` and resumes from
+its checkpoint on a fresh rental while attempts remain. Every rental window
+end spends one of `max_attempts` (default 3). On Colab at a positive CU price,
+the observed rate bounds each attempt by its dollar cap. With an unknown rate,
+status reports `CU rate unobserved: max_usd not enforced`. At `$0/CU` the CU
+balance limits renting. See [Dollar-only jobs](../docs/launcher.md#dollar-only-jobs) and
 [Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers

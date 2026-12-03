@@ -118,9 +118,10 @@ file's own training flags.
 
 An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
-Later passes see new checkpoints and submit their eval matches. Supply a positive, finite `max_hours` on every job that can run on an owned
-pool (including combined `--pool` and `--rent`), and `max_usd` on every job
-that can rent. Owned machines have no automatic rental deadline, so they need
+Later passes see new checkpoints and submit their eval matches. Supply a
+positive, finite `max_hours` on every job that can run on an owned pool
+(including combined `--pool` and `--rent`), and `max_usd` on every job that
+can rent. Owned machines have no automatic rental deadline, so they need
 `max_hours`. Any rental target (`--gpu` or `--rent`, across RunPod, Vast,
 Lium, EC2, Lambda and Colab) accepts jobs that omit `max_hours` when `max_usd`
 is set; see [Dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`,
@@ -468,13 +469,17 @@ eval
 next: etude run exp.py
 GPU quote: etude run exp.py --gpu NAME --quote
 $ uv run etude run exp.py --gpu L4 --quote
+...
 gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
   ...
+exp/base@0  new, would launch
+exp/base@1  new, would queue
 exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00
 planned first-wave rental cost: $10.00; nothing rented
 job rental budget: $10.00
 Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+eval ladder: nothing to play
 ```
 
 `TrainingJob`, `EvalJob` and `Job` can omit `max_hours` whenever `max_usd` is
@@ -487,22 +492,21 @@ require `--hours`.
 Etude derives the rental window and attempt time limit from `max_usd`, the
 quoted hourly rate, any whole-hour reservation (such as Lium), and the storage
 grant window (36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays
-for boot too, while a timed job's `max_hours` start after boot. If `max_usd`
-cannot afford a billing unit at the quoted rate, launch and `--quote` refuse
-with a message naming `max_usd`, the rate and any whole-hour minimum (for
-example, `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves
-whole hours)`), and `queue` marks the run blocked without staging source.
+for boot too. A timed job's `max_hours` start after boot. Etude checks that
+`max_usd` covers at least a second at the quoted rate, or a full reservation
+increment where required. An insufficient cap blocks `queue` before source
+staging. Launch and `--quote` show the same reason, for example
+`max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
 
 When an hourless run reaches its attempt limit, Etude checks its remaining
 dollars after the rental time reserved for delivery:
 
-- If what is left cannot fund another billing unit at the rental's rate (a run
-  alone on a machine whose cap ran out, or a Lium run with under an hour's
-  dollars left), the run ends `over_budget`.
-- If dollars remain (for example after hitting a storage-grant limit, a live
-  VM's deadline, or a shared machine where the bill was split), the attempt
-  ends at the rental deadline (`lost`) and resumes from its latest delivered
-  save on a fresh rental with its remaining `max_usd`.
+- If the remaining dollars cannot fund a second at the rental's rate or its
+  required reservation increment, the run ends `over_budget`.
+- If the remaining dollars can fund another window, the attempt ends as
+  `lost` and the run can resume from its latest delivered save on a fresh
+  rental while attempts remain. This can happen at a storage-grant limit or
+  when several runs share the rental bill.
 
 Every rental window end spends one of `max_attempts` (default 3); raise
 `max_attempts` for a long dollar-capped run that will span multiple rental
