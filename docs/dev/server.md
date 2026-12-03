@@ -1,14 +1,38 @@
 # Etude Server
 
 ```bash
+export ETUDE_SERVER_KEK="$(uv run --extra server etude server kek generate)"
 uv run --extra server etude server upgrade
+issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
 uv run --extra server etude server run --experiments examples/prototype.py
 ```
 
-Set the Postgres URL and enroll each issuer's `etudepub_` public key
-(`etude server key add`) before starting the server. The
-[tracking guide](../tracking.md#etude-server) covers deployment settings and
-the live pages.
+Set `ETUDE_SERVER_DATABASE_URL` before running these commands. Save the
+KEK for the server and pass the issuer key to the controller as
+`ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server)
+covers the full local setup and the live pages.
+
+## Deployment
+
+- Pin `ETUDE_SERVER_URL` to the public HTTPS origin. On Fly or another cloud,
+  use a Cloudflare proxy or verify that your TLS 1.3 edge negotiates
+  `X25519MLKEM768`. Verify the proxy-to-origin hop separately when it uses
+  TLS. See [Cloudflare's post-quantum settings](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-cloudflare-products/).
+- Use Debian Trixie or newer with OpenSSL 3.5+ for hosted containers. Verify
+  that the Python HTTPS client and libpq actually use a TLS stack with
+  `X25519MLKEM768` enabled for Postgres and outbound HTTPS to WorkOS,
+  S3/R2 and provider APIs. Both peers must support the group to negotiate it.
+  Use `PSYCOPG_IMPL=python` with system
+  libpq when the bundled wheel's libraries do not offer the required group.
+  See the [OpenSSL group defaults](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/)
+  and [Psycopg installation modes](https://www.psycopg.org/psycopg3/docs/basic/install.html).
+- For remote Postgres, including Neon, set `sslmode=verify-full` on the
+  database URL and configure a trusted CA. Use a libpq build that can
+  enforce TLS 1.3 and verify the negotiated group against the actual endpoint
+  if you require hybrid key agreement. See [libpq's TLS configuration](https://www.postgresql.org/docs/current/libpq-ssl.html).
+- If the authentication proxy uses WorkOS or issues its own session cookies,
+  use at least 256 bits of entropy for operator-generated secrets. Set session
+  cookies `HttpOnly`, `Secure` and `SameSite=Strict`.
 
 ## Roles
 
@@ -21,22 +45,22 @@ the live pages.
   console tails and reports. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 
-The controller signs an Ed25519 grant (`ServerGrant`) for one origin, run UID,
-attempt, issue time and expiration, with an optional storage root, using the
-`etudekey_` private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their grants in the
-parent process. The grant names its key by fingerprint (`kid`). The server
-caches enrolled public keys and rereads `signing_keys` for an unknown `kid` at
-most every five seconds, so unauthenticated requests cannot hold Postgres
-connections. The accepting transaction checks revocation and the run's `owner`
-for every push. Controller grants carry the allocation's attempt number.
-Postgres assigns local attempts a number on their first accepted push. The run row lock
+An issuer signs `ServerGrant` with its 384-bit HMAC-SHA384 key in
+`ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
+in the parent process. A grant names one origin, run UID and attempt, its
+issue time and expiration, and optionally a storage root. The server uses its
+256-bit `ETUDE_SERVER_KEK` to unwrap each key with AES-256-GCM. The wrapping
+authenticates the key ID, owner and algorithm. The server caches unwrapped
+keys in memory and rereads `signing_keys` for an unknown `kid` at most every
+five seconds. The accepting transaction checks that the enrollment is still
+current and enforces the run's owner and the issuer's storage scope.
+
+Controller grants carry the allocation's attempt number. Postgres assigns
+local attempts a number on their first accepted push. The run row lock
 fences writes to the highest accepted number. A superseded publisher stops on
 `409 superseded_attempt`. Registering a new attempt clears the preceding
 attempt's run and member outcomes. Previous sealed results stay available.
 The run UID keeps `/runs/UID` stable across attempts and storage roots.
-
-For an existing development key, prepend `etudekey_` to the saved private key.
-Its public bytes and enrolled fingerprint stay the same.
 
 ## Push protocol
 
@@ -45,8 +69,8 @@ publisher and server. Each route requires a bearer grant. Local file roots
 require a loopback grant origin; a server bound beyond loopback must pin its
 HTTPS origin with `ETUDE_SERVER_URL`.
 
-Grants require explicit `v` and `iat` claims and reject unknown claims.
-Security-sensitive changes to claims require a new protocol version.
+Grants require explicit `v`, `alg` and `iat` claims and reject unknown claims.
+Once released, security-sensitive changes to claims require a new protocol version.
 The `repair` claim authorizes a numbered controller exit and prevents an
 unnumbered repair from starting a new attempt on an existing run.
 Portable `run.json` and `outcome.json` accept additive top-level fields.
@@ -100,7 +124,7 @@ paths make zero bucket listing requests.
 
 | Postgres table | Contents |
 | --- | --- |
-| `signing_keys` | Each enrolled public key with its owner, readable storage roots and revocation |
+| `signing_keys` | Each wrapped issuer key with its algorithm, owner, storage roots and revocation |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
 | `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files and sealed training metrics |
@@ -111,7 +135,8 @@ paths make zero bucket listing requests.
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, and `schema.py` applies Alembic revisions from
 `migrations/`. For a database created before the first server release, create
-a fresh database, run `etude server upgrade` and enroll the keys for each owner.
+a fresh database, run `etude server upgrade` and create issuer keys for each
+owner. Replay retained evidence with `etude server publish`.
 The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. A single background projector coalesces
 pending chart rebuilds by run UID, reads chart inputs from a committed snapshot,
@@ -128,7 +153,8 @@ Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
 8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
 the entire evidence body read, which returns `408` on expiry. Browser pages
-use the deployment's authentication proxy or private network. Report refresh
+use the deployment's authentication proxy or private network. Responses carry
+`nosniff`, `no-referrer` and `SAMEORIGIN`, with HSTS for HTTPS. Report refresh
 POSTs also require the configured public origin or, on an unpinned local
 server, the printed listener origin. The server uses `Referer` when `Origin`
 is absent.

@@ -478,8 +478,6 @@ def _server_database_url(value: str | None) -> str:
     url = value or os.environ.get("ETUDE_SERVER_DATABASE_URL")
     if not url:
         raise ValueError("set ETUDE_SERVER_DATABASE_URL or pass --database-url")
-    if not url.startswith(("postgresql://", "postgres://")):
-        raise ValueError("the Etude Server requires a PostgreSQL URL")
     return url
 
 
@@ -554,32 +552,26 @@ def server_publish(
     print_server(uid, origin=configured_origin())
 
 
-key_app = launch_cli._app(help="Generate issuer keys and enroll, revoke or list them.")
+kek_app = launch_cli._app(help="Generate a key-encryption key for the server.")
+server_app.add_typer(kek_app, name="kek")
+
+
+@kek_app.command("generate")
+@kind(Kind.read)
+def kek_generate() -> None:
+    """Print a fresh 256-bit key for ETUDE_SERVER_KEK."""
+    from etude.server.keys import generate_kek
+
+    print(generate_kek())
+
+
+key_app = launch_cli._app(help="Create, revoke or list issuer signing keys.")
 server_app.add_typer(key_app, name="key")
 
 
-@key_app.command("generate")
-@kind(Kind.read)
-def key_generate() -> None:
-    """Print a new private key for ETUDE_SERVER_KEY; its public key goes to stderr."""
-    from etude.push import SigningKey
-
-    key = SigningKey.generate()
-    print(key.text())
-    print(
-        f"public key: {key.public_text()}\n"
-        "keep the private key in ETUDE_SERVER_KEY where you train or launch, and enroll the "
-        "public key with etude server key add",
-        file=sys.stderr,
-    )
-
-
-@key_app.command("add")
+@key_app.command("create")
 @kind(Kind.wait)
-def key_add(
-    public: Annotated[
-        str, typer.Argument(help="the etudepub_ key etude server key generate printed")
-    ],
+def key_create(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
     root: Annotated[
         list[str] | None,
@@ -587,12 +579,13 @@ def key_add(
     ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Enroll an issuer's public key or replace its storage roots for the same owner."""
-    from etude.server.keys import add_key
+    """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
+    from etude.push import SigningKey
+    from etude.server.keys import create_key
 
-    key = add_key(_server_database_url(database_url), public, owner=owner, roots=tuple(root or ()))
-    roots = " ".join(key.allowed_roots) or "(no storage)"
-    print(f"enrolled {key.kid} for {key.owner}: {roots}")
+    key = SigningKey.generate()
+    create_key(_server_database_url(database_url), key, owner=owner, roots=tuple(root or ()))
+    print(key.text())
 
 
 @key_app.command("revoke")

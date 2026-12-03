@@ -50,6 +50,17 @@ _EVIDENCE_ROUTES = {
 }
 
 
+def _security_headers(https: bool) -> tuple[tuple[str, str], ...]:
+    headers = (
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+    )
+    if https:
+        return (*headers, ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
+    return headers
+
+
 class EtudeServer(ThreadingHTTPServer):
     def __init__(
         self,
@@ -64,12 +75,15 @@ class EtudeServer(ThreadingHTTPServer):
             raise ValueError("server request limits must be positive and finite")
         self.store = store
         self.origin = origin
+        self.https = bool(origin and urlsplit(origin).scheme == "https")
         self.request_timeout = request_timeout
         self._requests = BoundedSemaphore(request_limit)
         super().__init__(address, _ServerHandler)
-        if origin is None and not ip_address(str(self.server_address[0])).is_loopback:
+        if not self.https and not ip_address(str(self.server_address[0])).is_loopback:
             self.server_close()
-            raise ValueError("set ETUDE_SERVER_URL to the server's public origin to bind publicly")
+            raise ValueError(
+                "set ETUDE_SERVER_URL to the server's public HTTPS origin to bind publicly"
+            )
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
         self.listen_origin = f"http://{host}:{self.server_port}"
 
@@ -83,7 +97,12 @@ class EtudeServer(ThreadingHTTPServer):
             with suppress(OSError):
                 request.sendall(
                     b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n"
-                    b"Content-Length: 0\r\n\r\n"
+                    b"Content-Length: 0\r\n"
+                    + b"".join(
+                        f"{name}: {value}\r\n".encode("ascii")
+                        for name, value in _security_headers(self.https)
+                    )
+                    + b"\r\n"
                 )
             self.shutdown_request(request)
             return
@@ -134,6 +153,13 @@ def serve(server: EtudeServer) -> None:
 
 class _ServerHandler(BaseHTTPRequestHandler):
     server: EtudeServer
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        headers = getattr(self, "headers", None)
+        forwarded = headers is not None and headers.get("X-Forwarded-Proto", "").lower() == "https"
+        for name, value in _security_headers(self.server.https or forwarded):
+            self.send_header(name, value)
 
     def do_GET(self) -> None:  # noqa: N802
         if urlsplit(self.path).path == "/favicon.ico":
@@ -266,7 +292,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            grant = ServerGrant.verify(token, self.server.store.public_key, self.server.origin)
+            grant = ServerGrant.verify(token, self.server.store.signing_key, self.server.origin)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes

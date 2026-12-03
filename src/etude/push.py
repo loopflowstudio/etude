@@ -1,27 +1,26 @@
 """Etude Server push protocol: attempt grants, evidence bodies and HTTP delivery.
 
-An issuer (a controller, or a CLI run) holds an Ed25519 `SigningKey` in
-`ETUDE_SERVER_KEY` and signs one `ServerGrant` per attempt. The server enrolls
-only public keys (`etude server key add`), each with an owner and the storage
-roots the server can read on its behalf.
+An issuer (a controller or a CLI run) signs one grant per attempt with its
+HMAC key from `ETUDE_SERVER_KEY`. The server verifies the grant and checks
+the issuer's owner and storage scope before accepting evidence.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import os
 import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import cached_property
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Annotated, Literal, Self, TextIO
+from typing import Annotated, Final, Literal, Self, TextIO
 from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_validator
@@ -34,9 +33,6 @@ from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Outcome, RunUid, Tally
 from etude.spec import Record, Until
-
-if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -139,8 +135,8 @@ StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 MAX_GRANT_SECONDS = 30 * 24 * 3600
 # Issuer and server clocks may disagree by this much about when a grant was issued.
 _CLOCK_SKEW_SECONDS = 300
-_PRIVATE_KEY_PREFIX = "etudekey_"
-_PUBLIC_KEY_PREFIX = "etudepub_"
+HMAC_SHA384: Final = "hmac-sha384"
+_KEY_PREFIX = "etudekey_"
 
 
 def encode_key(data: bytes) -> str:
@@ -156,87 +152,35 @@ def decode_key(text: str) -> bytes:
         raise ValueError("expected unpadded base64url") from None
 
 
-def _decode_key_half(text: str, prefix: str) -> bytes:
-    if text.startswith(prefix):
-        data = decode_key(text[len(prefix) :])
-        if len(data) == 32:
-            return data
-    raise ValueError(f"expected the {prefix} key from etude server key generate")
-
-
-def decode_public_key(text: str) -> bytes:
-    if text.startswith(_PRIVATE_KEY_PREFIX):
-        raise ValueError("received an etudekey_ private key. Enroll the etudepub_ public key.")
-    return _decode_key_half(text, _PUBLIC_KEY_PREFIX)
-
-
-def key_id(public: bytes) -> str:
-    """The key's fingerprint, so issuer and server agree on it without configuration."""
-    return sha256(public).hexdigest()[:16]
-
-
-def verify_signature(public: bytes, signature: bytes, message: bytes) -> bool:
-    # The worker imports this module for its grant target but never signs or
-    # verifies; cryptography loads only where grants are signed or checked.
-    from cryptography.exceptions import InvalidSignature  # noqa: PLC0415
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
-        Ed25519PublicKey,
-    )
-
-    try:
-        Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
-    except (InvalidSignature, ValueError):
-        return False
-    return True
-
-
 @dataclass(frozen=True)
 class SigningKey:
-    """An issuer's Ed25519 private key. Only its public half is enrolled on the server."""
+    """An issuer's 384-bit HMAC key, identified by a random public id."""
 
-    seed: bytes = field(repr=False)
+    kid: str
+    secret: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
-        if len(self.seed) != 32:
-            raise ValueError("an Ed25519 private key is 32 bytes")
+        if not re.fullmatch(_KEY_PREFIX + r"[0-9a-f]{32}", self.kid) or len(self.secret) != 48:
+            raise ValueError("expected the issuer key from etude server key create")
 
     @classmethod
     def generate(cls) -> SigningKey:
-        return cls(os.urandom(32))
+        return cls(_KEY_PREFIX + os.urandom(16).hex(), os.urandom(48))
 
     @classmethod
     def parse(cls, text: str) -> SigningKey:
-        if text.startswith(_PUBLIC_KEY_PREFIX):
-            raise ValueError("received an etudepub_ public key. Use the etudekey_ private key.")
-        return cls(_decode_key_half(text, _PRIVATE_KEY_PREFIX))
+        kid, _, secret = text.partition(":")
+        try:
+            return cls(kid, decode_key(secret))
+        except ValueError:
+            raise ValueError("expected the issuer key from etude server key create") from None
 
     def text(self) -> str:
-        """The private key as `ETUDE_SERVER_KEY` holds it."""
-        return _PRIVATE_KEY_PREFIX + encode_key(self.seed)
-
-    def public_text(self) -> str:
-        """The public key as `etude server key add` takes it."""
-        return _PUBLIC_KEY_PREFIX + encode_key(self.public)
-
-    @cached_property
-    def _private(self) -> Ed25519PrivateKey:
-        # Issuers only; see verify_signature.
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
-            Ed25519PrivateKey,
-        )
-
-        return Ed25519PrivateKey.from_private_bytes(self.seed)
-
-    @cached_property
-    def public(self) -> bytes:
-        return self._private.public_key().public_bytes_raw()
-
-    @property
-    def kid(self) -> str:
-        return key_id(self.public)
+        """The key as `ETUDE_SERVER_KEY` holds it."""
+        return self.kid + ":" + encode_key(self.secret)
 
     def sign(self, message: bytes) -> bytes:
-        return self._private.sign(message)
+        return hmac.digest(self.secret, message, "sha384")
 
 
 class ServerGrant(Record):
@@ -245,6 +189,7 @@ class ServerGrant(Record):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     v: Literal[1] = 1
+    alg: Literal["hmac-sha384"] = HMAC_SHA384
     kid: str
     origin: ServerOrigin
     iat: int = Field(default_factory=lambda: int(time.time()))
@@ -273,20 +218,22 @@ class ServerGrant(Record):
 
     @classmethod
     def verify(
-        cls, token: str, public: Callable[[str], bytes | None], audience: str | None
+        cls, token: str, signing_key: Callable[[str], SigningKey | None], audience: str | None
     ) -> ServerGrant:
         """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
 
-        `public` returns an enrolled key or None; its own failures propagate.
+        `signing_key` returns an issuer key or None; its own failures propagate.
         Ingest checks revocation and ownership. Object reads also check storage scope.
         """
         try:
             payload, signature = token.split(".")
             grant = cls.model_validate_json(decode_key(payload))
-            if not {"v", "iat"} <= grant.model_fields_set:
+            if not {"v", "alg", "iat"} <= grant.model_fields_set:
                 raise ValueError
-            key = public(grant.kid)
-            if key is None or not verify_signature(key, decode_key(signature), payload.encode()):
+            key = signing_key(grant.kid)
+            if key is None or not hmac.compare_digest(
+                key.sign(payload.encode()), decode_key(signature)
+            ):
                 raise ValueError
         except ValueError:
             raise EtudeError("invalid_server_grant", 401) from None
@@ -578,7 +525,7 @@ def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[
             if response.status == 401:
                 raise HTTPException(
                     "Etude Server rejected this attempt's grant (HTTP 401); "
-                    "check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
+                    "check that ETUDE_SERVER_KEY names an active issuer key"
                 )
             raise HTTPException(f"Etude Server returned HTTP {response.status}")
     finally:

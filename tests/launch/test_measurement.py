@@ -243,7 +243,7 @@ def test_several_run_git_and_database_counts(
                 "etude.launch.client",
                 "etude.launch.remote_controller",
                 "etude.server",
-                # Workers carry grants; only issuers and the server load Ed25519.
+                # Workers carry grants; only the server unwraps issuer keys.
                 "cryptography",
             ),
         ),

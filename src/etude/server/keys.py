@@ -1,18 +1,26 @@
-"""Enroll, revoke and list the issuers' public keys an Etude Server accepts.
+"""Store issuer keys encrypted under the server's KEK and manage their lifetime.
 
-Operators run these with the database's own credentials; the serving process
-only reads `signing_keys`. Private keys never reach the server.
+The operator creates a key with both database access and the KEK. Servers unwrap
+keys for verification. A revoked key retains its owner and storage policy.
 """
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime
 
 import psycopg
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from etude.errors import LauncherError
-from etude.push import decode_public_key, key_id, validate_storage_root
+from etude.push import HMAC_SHA384, SigningKey, decode_key, encode_key, validate_storage_root
+from etude.server.postgres import connection_string
 from etude.spec import Record
+
+_KEK_BYTES = 32
+_NONCE_BYTES = 12
 
 
 class EnrolledKey(Record):
@@ -23,12 +31,40 @@ class EnrolledKey(Record):
     revoked_at: datetime | None
 
 
-def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> EnrolledKey:
-    """Enroll a public key or replace the roots of an active key for the same owner."""
+def generate_kek() -> str:
+    return encode_key(os.urandom(_KEK_BYTES))
+
+
+def configured_kek() -> AESGCM:
     try:
-        key = decode_public_key(public)
-    except ValueError as error:
-        raise LauncherError(str(error)) from None
+        key = decode_key(os.environ.get("ETUDE_SERVER_KEK", ""))
+        if len(key) == _KEK_BYTES:
+            return AESGCM(key)
+    except ValueError:
+        pass
+    raise LauncherError("set ETUDE_SERVER_KEK to the 256-bit key from etude server kek generate")
+
+
+def _key_context(kid: str, owner: str, algorithm: str) -> bytes:
+    # The tuple keeps boundaries unambiguous even for owners containing punctuation.
+    return json.dumps((kid, owner, algorithm)).encode()
+
+
+def unwrap_key(kek: AESGCM, kid: str, owner: str, algorithm: str, wrapped: bytes) -> SigningKey:
+    if algorithm != HMAC_SHA384:
+        raise ValueError("unsupported server signing key algorithm")
+    nonce, ciphertext = wrapped[:_NONCE_BYTES], wrapped[_NONCE_BYTES:]
+    try:
+        secret = kek.decrypt(nonce, ciphertext, _key_context(kid, owner, algorithm))
+        return SigningKey(kid, secret)
+    except (InvalidTag, ValueError):
+        raise LauncherError(
+            "could not unwrap issuer key. Check ETUDE_SERVER_KEK and the enrollment."
+        ) from None
+
+
+def create_key(url: str, key: SigningKey, *, owner: str, roots: tuple[str, ...]) -> None:
+    kek = configured_kek()
     try:
         for root in roots:
             if root != "*":
@@ -37,28 +73,19 @@ def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> Enr
         raise LauncherError("pass storage roots such as s3://bucket/prefix, or *") from None
     if not owner:
         raise LauncherError("name the key's owner")
-    kid = key_id(key)
-    with psycopg.connect(url) as db:
-        row = db.execute(
-            """INSERT INTO signing_keys(key_id,owner,public_key,allowed_roots)
-               VALUES (%s,%s,%s,%s)
-               ON CONFLICT (key_id) DO UPDATE SET allowed_roots=excluded.allowed_roots
-               WHERE signing_keys.owner=excluded.owner
-                 AND signing_keys.public_key=excluded.public_key
-                 AND signing_keys.revoked_at IS NULL
-               RETURNING key_id,owner,allowed_roots,created_at,revoked_at""",
-            (kid, owner, key, list(roots)),
-        ).fetchone()
-    if row is None:
-        raise LauncherError(
-            f"key {kid} is revoked or enrolled with a different owner or public key"
+    nonce = os.urandom(_NONCE_BYTES)
+    wrapped = nonce + kek.encrypt(nonce, key.secret, _key_context(key.kid, owner, HMAC_SHA384))
+    with psycopg.connect(connection_string(url)) as db:
+        db.execute(
+            """INSERT INTO signing_keys(key_id,owner,algorithm,wrapped_key,allowed_roots)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (key.kid, owner, HMAC_SHA384, wrapped, list(roots)),
         )
-    return _enrolled(row)
 
 
 def revoke_key(url: str, kid: str) -> EnrolledKey:
     """Refuse the key's grants from the next request; its runs keep their owner."""
-    with psycopg.connect(url) as db:
+    with psycopg.connect(connection_string(url)) as db:
         row = db.execute(
             """UPDATE signing_keys SET revoked_at=coalesce(revoked_at,now()) WHERE key_id=%s
                RETURNING key_id,owner,allowed_roots,created_at,revoked_at""",
@@ -70,7 +97,7 @@ def revoke_key(url: str, kid: str) -> EnrolledKey:
 
 
 def list_keys(url: str) -> list[EnrolledKey]:
-    with psycopg.connect(url) as db:
+    with psycopg.connect(connection_string(url)) as db:
         rows = db.execute(
             """SELECT key_id,owner,allowed_roots,created_at,revoked_at FROM signing_keys
                ORDER BY owner,created_at"""

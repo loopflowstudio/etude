@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import secrets
@@ -40,6 +41,7 @@ import psycopg
 import pytest
 from moto import mock_aws
 from psycopg.abc import Params
+from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import ConnectionPool
 
 from etude import publisher
@@ -47,7 +49,7 @@ from etude.block_file import parse, tail_key
 from etude.cache import Cache, Content
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
-from etude.errors import EtudeError, LauncherError
+from etude.errors import EtudeError, LauncherError, sanitize
 from etude.eval.block import Block, file_key
 from etude.eval.query import _CHECKPOINT_PRODUCERS, _open_statsdb, read_blobs, statsdb
 from etude.eval.records import Environment, Match, Rollup, Version, checkpoint_player
@@ -81,6 +83,7 @@ from etude.push import (
     ServerGrantTarget,
     ServerSigner,
     SigningKey,
+    decode_key,
     encode_key,
     run_file,
 )
@@ -99,7 +102,9 @@ from etude.run import RunListing
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
 from etude.server.http import EtudeServer, _ServerHandler, serve
+from etude.server.keys import create_key, generate_kek
 from etude.server.pages import Pages
+from etude.server.postgres import connection_string
 from etude.server.store import ServerStore, _open_bucket, _report_evidence, _storage_location
 from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage, probe_artifact, read_artifact
@@ -164,9 +169,9 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             url = "postgresql://etude@/postgres?" + urlencode({"host": socket})
             monkeypatch.setenv("ETUDE_SERVER_DATABASE_URL", url)
             monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+            monkeypatch.setenv("ETUDE_SERVER_KEK", generate_kek())
             assert main(["server", "upgrade"]) == 0
-            public = KEY.public_text()
-            assert main(["server", "key", "add", public, "--owner", "fixture", "--root", "*"]) == 0
+            create_key(url, KEY, owner="fixture", roots=("*",))
             yield url
         finally:
             subprocess.run(
@@ -2063,6 +2068,38 @@ def test_server_finishes_request_handoff_on_sigterm(
         assert response.result(timeout=5) == "ok"
 
 
+@pytest.mark.parametrize(
+    ("audience", "forwarded", "hsts"),
+    [
+        (None, None, None),
+        (None, "https", "max-age=31536000; includeSubDomains"),
+        ("https://etude.example", None, "max-age=31536000; includeSubDomains"),
+    ],
+)
+def test_http_security_headers_on_pages_and_errors(
+    postgres: str, audience: str | None, forwarded: str | None, hsts: str | None
+) -> None:
+    with _live_server(postgres, None, audience=audience) as origin:
+        address = urlsplit(origin)
+        assert address.hostname is not None
+        headers = {"X-Forwarded-Proto": forwarded} if forwarded else {}
+        with closing(HTTPConnection(address.hostname, address.port, timeout=5)) as client:
+            for method, path, status in (
+                ("GET", "/healthz", 200),
+                ("GET", "/favicon.ico", 204),
+                ("POST", "/api/files", 401),
+                ("HEAD", "/", 501),
+            ):
+                client.request(method, path, headers=headers)
+                with client.getresponse() as response:
+                    assert response.status == status
+                    assert response.getheader("X-Content-Type-Options") == "nosniff"
+                    assert response.getheader("Referrer-Policy") == "no-referrer"
+                    assert response.getheader("X-Frame-Options") == "SAMEORIGIN"
+                    assert response.getheader("Strict-Transport-Security") == hsts
+                    response.read()
+
+
 def test_http_request_slots_bound_waiters_and_release_capacity(
     postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2075,8 +2112,12 @@ def test_http_request_slots_bound_waiters_and_release_capacity(
         return read(handler, size)
 
     monkeypatch.setattr(_ServerHandler, "_read_body", pause)
-    with _live_server(postgres, None, request_limit=1) as origin, ThreadPoolExecutor(1) as client:
-        token = _claims(KEY, origin).sign(KEY)
+    audience = "https://etude.example"
+    with (
+        _live_server(postgres, None, audience=audience, request_limit=1) as origin,
+        ThreadPoolExecutor(1) as client,
+    ):
+        token = _claims(KEY, audience).sign(KEY)
         writing = client.submit(_post, origin, token, "run.json", _DECLARATION.encode())
         try:
             assert entered.wait(5)
@@ -2084,6 +2125,13 @@ def test_http_request_slots_bound_waiters_and_release_capacity(
                 _get(origin + "/healthz")
             with overload.value as response:
                 assert response.code == 503
+                assert response.headers["X-Content-Type-Options"] == "nosniff"
+                assert response.headers["Referrer-Policy"] == "no-referrer"
+                assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+                assert (
+                    response.headers["Strict-Transport-Security"]
+                    == "max-age=31536000; includeSubDomains"
+                )
         finally:
             release.set()
         assert writing.result(5) == 200
@@ -2151,6 +2199,48 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
                 assert response.code == code and str(fault) in response.read().decode()
 
 
+@pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", "require", "verify-ca", None])
+def test_server_commands_refuse_unverified_remote_postgres(
+    sslmode: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.setenv("ETUDE_SERVER_KEK", generate_kek())
+    url = "postgresql://db.example.invalid/etude"
+    if sslmode is not None:
+        url += "?sslmode=" + sslmode
+    for command in (["run"], ["upgrade"], ["key", "create", "--owner", "alice"], ["key", "list"]):
+        assert main(["server", *command, "--database-url", url]) == 1
+        assert "requires sslmode=verify-full" in capsys.readouterr().err
+
+
+def test_postgres_tls_policy_checks_libpq_routing_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("PGHOST", "PGHOSTADDR", "PGSERVICE"):
+        monkeypatch.delenv(name, raising=False)
+    for host in ("localhost", "127.0.0.1", "[::1]", ""):
+        url = f"postgresql://{host}/etude"
+        assert connection_string(url) == url
+    socket_url = "postgresql:///etude?host=%2Fvar%2Frun%2Fpostgresql"
+    assert connection_string(socket_url) == socket_url
+    for url in (
+        "postgresql://localhost,db.example/etude",
+        "postgresql://localhost/etude?hostaddr=192.0.2.1",
+        "postgresql:///etude?service=etude",
+    ):
+        with pytest.raises(ValueError, match="sslmode=verify-full"):
+            connection_string(url)
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    with pytest.raises(ValueError, match="sslmode=verify-full"):
+        connection_string("postgresql://localhost/etude")
+    remote = connection_string(
+        "postgresql://db.example/etude?sslmode=verify-full&ssl_min_protocol_version=TLSv1.2"
+        "&gssencmode=require"
+    )
+    options = conninfo_to_dict(remote)
+    assert options["sslmode"] == "verify-full"
+    assert options["ssl_min_protocol_version"] == "TLSv1.3"
+    assert options["gssencmode"] == "disable"
+
+
 def test_server_rejects_an_invalid_origin_before_connecting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2191,44 +2281,66 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
 
 def _enroll(owner: str, *roots: str) -> SigningKey:
     key = SigningKey.generate()
-    added = ["server", "key", "add", key.public_text(), "--owner", owner]
-    assert main([*added, *(arg for root in roots for arg in ("--root", root))]) == 0
+    create_key(os.environ["ETUDE_SERVER_DATABASE_URL"], key, owner=owner, roots=roots)
     return key
 
 
-def test_server_key_commands_distinguish_signing_key_halves(
+def test_server_key_creation_prints_the_issuer_key_once(
     postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert main(["server", "key", "generate"]) == 0
-    generated = capsys.readouterr()
-    private = generated.out.strip()
-    public = generated.err.splitlines()[0].removeprefix("public key: ")
-    assert private.startswith("etudekey_") and public.startswith("etudepub_")
-    enroll = ["server", "key", "add"]
-    owner = ["--owner", "alice"]
-    assert main([*enroll, private, *owner]) == 1
-    error = capsys.readouterr().err
-    assert "received an etudekey_ private key" in error and "etudepub_ public key" in error
-    assert private not in error
-    assert main([*enroll, public.removeprefix("etudepub_"), *owner]) == 1
+    assert main(["server", "kek", "generate"]) == 0
+    kek = capsys.readouterr().out.strip()
+    assert len(decode_key(kek)) == 32
+    # The fixture's key is wrapped under the original KEK.
+    monkeypatch.setenv("ETUDE_SERVER_KEK", kek)
+    assert kek not in sanitize(kek)
     with psycopg.connect(postgres) as db:
-        assert db.execute("SELECT key_id FROM signing_keys WHERE owner='alice'").fetchall() == []
+        db.execute("DELETE FROM signing_keys WHERE key_id=%s", (KEY.kid,))
 
-    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_KEY", public)
-    with pytest.raises(LauncherError, match="ETUDE_SERVER_KEY.*received an etudepub_ public key"):
-        ServerSigner.configured()
-    monkeypatch.setenv("ETUDE_SERVER_KEY", private.removeprefix("etudekey_"))
-    with pytest.raises(LauncherError, match="expected the etudekey_ key"):
-        ServerSigner.configured()
-    monkeypatch.setenv("ETUDE_SERVER_KEY", private)
-    signer = ServerSigner.configured()
-    assert signer is not None and signer.key.public_text() == public
-    assert main([*enroll, public, *owner]) == 0
-    with psycopg.connect(postgres) as db:
-        assert db.execute(
-            "SELECT key_id,public_key FROM signing_keys WHERE owner='alice'"
-        ).fetchall() == [(sha256(signer.key.public).hexdigest()[:16], signer.key.public)]
+    prefix = "s3://runs/alice"
+    assert main(["server", "key", "create", "--owner", "alice", "--root", prefix]) == 0
+    created = capsys.readouterr()
+    key = SigningKey.parse(created.out.strip())
+    assert not created.err
+    assert main(["server", "key", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert f"{key.kid}  alice  active  {prefix}" in listed and key.text() not in listed
+
+    binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
+    dump = subprocess.run(
+        [binaries / "pg_dump", "--data-only", "--table=signing_keys", postgres],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert key.kid.encode() in dump and b"hmac-sha384" in dump
+    assert all(
+        value not in dump
+        for value in (key.secret, key.secret.hex().encode(), encode_key(key.secret).encode())
+    )
+    with _live_server(postgres, None) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
+        signer = ServerSigner.configured()
+        assert signer is not None and signer.key == key
+        token = _claims(signer.key, origin).sign(signer.key)
+        payload, signature = token.split(".")
+        assert decode_key(signature) == hmac.digest(key.secret, payload.encode(), "sha384")
+        assert _post(origin, token, "run.json", _DECLARATION.encode()) == 200
+
+
+@pytest.mark.parametrize("value", [None, "invalid-key"])
+def test_server_requires_a_valid_kek(
+    value: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEK", raising=False)
+    if value is not None:
+        monkeypatch.setenv("ETUDE_SERVER_KEK", value)
+    for command in (["run"], ["key", "create", "--owner", "alice"]):
+        assert main(["server", *command, "--database-url", "postgresql://127.0.0.1/db"]) == 1
+        rejected = capsys.readouterr()
+        assert "set ETUDE_SERVER_KEK" in rejected.err
+        assert not rejected.out
 
 
 def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
@@ -2246,36 +2358,26 @@ def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
     return grant.model_copy(update=update)
 
 
-def test_server_key_add_replaces_roots_only_for_the_active_owner(
-    postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("change", ["kek", "owner", "key_id", "algorithm"])
+def test_server_rejects_keys_with_invalid_wrapping(
+    change: str, postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    prefix = "s3://runs/alice"
-    key = _enroll("alice", prefix)
-    assert capsys.readouterr().out.strip() == f"enrolled {key.kid} for alice: {prefix}"
-    enroll = ["server", "key", "add", key.public_text()]
-    owner = ["--owner", "alice"]
-
-    assert main([*enroll, "--owner", "bob", "--root", "*"]) == 1
-    assert "different owner" in capsys.readouterr().err
-    assert main(["server", "key", "list"]) == 0
-    assert f"{key.kid}  alice  active  {prefix}" in capsys.readouterr().out
-
-    log = tmp_path / "sql.log"
-    mark = log.stat().st_size
-    assert main([*enroll, *owner, "--root", "*"]) == 0
-    assert capsys.readouterr().out.strip() == f"enrolled {key.kid} for alice: *"
-    assert log.read_bytes()[mark:].decode().count("LOG:  execute ") == 1
-    assert main([*enroll, *owner]) == 0
-    assert capsys.readouterr().out.strip() == f"enrolled {key.kid} for alice: (no storage)"
-
-    assert main(["server", "key", "revoke", key.kid]) == 0
-    assert main([*enroll, *owner, "--root", prefix]) == 1
-    assert "revoked" in capsys.readouterr().err
-    with psycopg.connect(postgres) as db:
-        assert db.execute(
-            "SELECT owner,allowed_roots,revoked_at IS NOT NULL FROM signing_keys WHERE key_id=%s",
-            (key.kid,),
-        ).fetchone() == ("alice", [], True)
+    record = _DECLARATION.encode()
+    with _live_server(postgres, None) as warm:
+        assert _post(warm, _claims(KEY, warm).sign(KEY), "run.json", record) == 200
+        if change == "kek":
+            monkeypatch.setenv("ETUDE_SERVER_KEK", generate_kek())
+        else:
+            updates = {
+                "owner": "UPDATE signing_keys SET owner='other' WHERE key_id=%s",
+                "key_id": "UPDATE signing_keys SET key_id='other' WHERE key_id=%s",
+                "algorithm": "UPDATE signing_keys SET algorithm='other' WHERE key_id=%s",
+            }
+            with psycopg.connect(postgres) as db:
+                db.execute(updates[change], (KEY.kid,))
+            assert _post(warm, _claims(KEY, warm).sign(KEY), "run.json", record) == 401
+        with _live_server(postgres, None) as fresh:
+            assert _post(fresh, _claims(KEY, fresh).sign(KEY), "run.json", record) == 503
 
 
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
@@ -2293,6 +2395,8 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
             {name: value for name, value in claims.items() if name != "v"},
             {name: value for name, value in claims.items() if name != "iat"},
             dict(claims, v=2),
+            {name: value for name, value in claims.items() if name != "alg"},
+            dict(claims, alg="hmac-sha256"),
         ):
             payload = encode_key(json.dumps(invalid).encode())
             signed = payload + "." + encode_key(KEY.sign(payload.encode()))
@@ -2366,22 +2470,8 @@ def test_server_checks_storage_scope_before_probing_evaluation_objects(
 
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT key FROM run_objects").fetchall() == []
-            assert (
-                main(
-                    [
-                        "server",
-                        "key",
-                        "add",
-                        rootless.public_text(),
-                        "--owner",
-                        "lab",
-                        "--root",
-                        allowed.as_uri(),
-                    ]
-                )
-                == 0
-            )
-            assert _post_block(origin, rooted, *block) == (200, "")
+            allowed_token = _claims(key, origin, storage_root=root.as_uri()).sign(key)
+            assert _post_block(origin, allowed_token, *block) == (200, "")
             assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
                 (next(iter(block[2])), root.as_uri())
             ]
@@ -2416,9 +2506,10 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path
         unknown = SigningKey.generate()
         assert _post(origin, _claims(unknown, origin).sign(unknown), "run.json", declaration) == 401
         assert _post(origin, valid, "run.json", declaration) == 200
-    with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
-        with closing(ServerStore(postgres, None)) as store:
-            EtudeServer(("0.0.0.0", 0), store, None, request_timeout=10, request_limit=8)
+    with closing(ServerStore(postgres, None)) as store:
+        for audience in (None, "http://127.0.0.1:8765"):
+            with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
+                EtudeServer(("0.0.0.0", 0), store, audience, request_timeout=10, request_limit=8)
 
 
 def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Path) -> None:
@@ -2437,11 +2528,11 @@ def test_unknown_keys_reread_enrollment_once_per_interval(postgres: str, tmp_pat
     log = tmp_path / "sql.log"
     with closing(ServerStore(postgres, None)) as store:
         mark = log.stat().st_size
-        assert store.public_key(KEY.kid) == KEY.public
-        assert all(store.public_key(SigningKey.generate().kid) is None for _ in range(20))
+        assert store.signing_key(KEY.kid) == KEY
+        assert all(store.signing_key(SigningKey.generate().kid) is None for _ in range(20))
         late = _enroll("late")
         # Enrollment is seen after the interval, not by flooding the database.
-        assert store.public_key(late.kid) is None
+        assert store.signing_key(late.kid) is None
         reads = log.read_bytes()[mark:].decode().count("FROM signing_keys WHERE revoked_at")
         assert reads == 1
 
@@ -3178,7 +3269,7 @@ while not Path({str(finish)!r}).exists():
             token = target.token
             assert stat.S_IMODE(handoff.stat().st_mode) == 0o600
             assert token not in (session / "packet.json").read_text()
-            grant = ServerGrant.verify(token, {KEY.kid: KEY.public}.get, origin)
+            grant = ServerGrant.verify(token, {KEY.kid: KEY}.get, origin)
             route = f"/runs/{grant.run_uid}?tab=charts"
             assert (grant.run, grant.attempt, grant.attempt_number) == (
                 address,
@@ -3401,7 +3492,7 @@ def test_bucket_delivery_finishes_with_view_offline(
         private = session / ".server" / f"{attempt.id}.json"
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
         grant = ServerGrantTarget.model_validate_json(private.read_bytes())
-        assert ServerGrant.verify(grant.token, {KEY.kid: KEY.public}.get, origin).run == run
+        assert ServerGrant.verify(grant.token, {KEY.kid: KEY}.get, origin).run == run
         packet = Packet.model_validate_json((session / "packet.json").read_bytes())
         assert bool(packet.work) == queued
         assert all(
@@ -3523,7 +3614,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
     old_target = ServerGrantTarget.model_validate_json(
         (worker_root / ".server" / f"{attempt.id}.json").read_bytes()
     )
-    old = ServerGrant.verify(old_target.token, {KEY.kid: KEY.public}.get, origin)
+    old = ServerGrant.verify(old_target.token, {KEY.kid: KEY}.get, origin)
     shutil.rmtree(worker_root)
     assert not worker_root.exists()
     prefix = f"etude/t/{run}/"
@@ -3860,7 +3951,7 @@ if __name__ == "__main__":
         private = host / "sessions" / attempt.session / ".server" / (attempt.id + ".json")
         target = ServerGrantTarget.model_validate_json(private.read_bytes())
         token = target.token
-        grant = ServerGrant.verify(token, {KEY.kid: KEY.public}.get, origin)
+        grant = ServerGrant.verify(token, {KEY.kid: KEY}.get, origin)
         assert address in _get(origin + "/experiments/grouped")
         for suffix in ("", "?tab=charts"):
             evaluation = _get(origin + "/runs/" + grant.run_uid + suffix)
@@ -4894,7 +4985,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
 
     def receive(handler: _ServerHandler) -> None:
         token = handler.headers["Authorization"].removeprefix("Bearer ")
-        grant = ServerGrant.verify(token, {KEY.kid: KEY.public}.get, None)
+        grant = ServerGrant.verify(token, {KEY.kid: KEY}.get, None)
         if grant.attempt_number == 1 and not replaying:
             if not delayed:
                 delayed.append(grant)

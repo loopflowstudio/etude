@@ -85,7 +85,7 @@ def sanitize(text: str) -> str:
             and len(value) >= 4
             and any(
                 part in name.upper()
-                for part in ("KEY", "TOKEN", "SECRET", "PASSWORD", "URL", "CREDENTIAL")
+                for part in ("KEY", "KEK", "TOKEN", "SECRET", "PASSWORD", "URL", "CREDENTIAL")
             )
         ):
             text = text.replace(value, "[redacted]")

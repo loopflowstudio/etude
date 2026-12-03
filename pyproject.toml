@@ -16,8 +16,6 @@ dependencies = [
     # typer 0.28+ imports pydantic to parse arguments; `etude worker` must start without it.
     "typer>=0.27,<0.28",
     "duckdb>=1.1,<2",
-    # Ed25519 grant signing; imported only where grants are signed or verified.
-    "cryptography>=44,<52",
 ]
 
 [project.urls]
@@ -25,7 +23,13 @@ Repository = "https://github.com/loopflowstudio/etude"
 
 [project.optional-dependencies]
 controller = ["boto3>=1.35,<2", "websockets>=15,<17"]
-server = ["psycopg[binary,pool]>=3.2,<4", "alembic>=1.14,<2", "sqlalchemy>=2,<3", "boto3>=1.35,<2"]
+server = [
+    "psycopg[binary,pool]>=3.2,<4",
+    "alembic>=1.14,<2",
+    "sqlalchemy>=2,<3",
+    "boto3>=1.35,<2",
+    "cryptography>=44,<52",
+]
 
 [project.scripts]
 etude = "etude.cli:main"

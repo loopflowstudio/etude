@@ -189,21 +189,16 @@ $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude 
 
 # On the server host, install etude-sdk[server] (plus your project for custom report() panels)
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+$ export ETUDE_SERVER_KEK="$(uv run --extra server etude server kek generate)"
 $ uv run --extra server etude server upgrade
-
-# Wherever you train or launch: make a signing key
-$ uv run etude server key generate > etude-server-key   # keep it in your secret store
-public key: etudepub_q3Vd...
-
-# Wherever the Postgres URL is (the server's operator): enroll the public half
-$ uv run --extra server etude server key add etudepub_q3Vd... --owner alice --root '*'
-enrolled 4a057bd2f577a659 for alice: *
+$ issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
+# Save both keys in your secret store. Give the issuer only issuer_key.
 $ uv run --extra server etude server run --experiments examples/prototype.py
 http://127.0.0.1:8765/
 
 # In another terminal, or in a remote `etude controller` environment
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=etudekey_...   # injected from your secret store
+$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
 $ uv run etude run examples/prototype.py
 ...
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
@@ -230,21 +225,28 @@ environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments, injecting the `etudekey_` private key from your secret
-store. Each issuer, such as a person or a controller, has its own Ed25519 key.
-Enroll its `etudepub_` public key on the server. A run belongs to
-the owner whose key created it, and only that owner's keys can push to it, so
-rotating a key keeps its runs. The local example uses `--root '*'` to read its
-evaluation tables. On a shared server, scope the key to a literal storage
-prefix with `--root s3://runs/alice`. Repeat `--root` to allow multiple prefixes.
-Run `etude server key add` again with the same public key and owner to replace
-all its prefixes. Omitting `--root` removes evaluation storage access for new
-pushes. The run's owner can still push training curves, console tails and
-run files.
-`etude server key revoke KID` refuses a key's grants from
-the next request on, on every server process. `etude server key list` shows
-enrolled keys. Enrollment commands use the database's own credentials; a new
-key is accepted within five seconds.
+launch experiments. Each issuer, such as a person or controller, signs its
+grants with its own 384-bit HMAC-SHA384 key. The operator runs
+`etude server key create` with the Postgres URL and `ETUDE_SERVER_KEK`.
+It prints the issuer key once and stores it in Postgres encrypted with
+AES-256-GCM. Inject the same 256-bit KEK into every server replica and keep
+it in your secret store alongside your database backup procedures.
+
+A run belongs to the owner whose key created it. To change an issuer's
+storage scope or rotate a key, create a key with the same owner and the
+desired roots, switch the issuer to it, then revoke the old key.
+The local example uses `--root '*'` to read its evaluation tables.
+On a shared server, scope the key to a literal prefix such as
+`--root s3://runs/alice`. Repeat `--root` to allow multiple prefixes.
+Omit it to allow training curves, console tails and run files with no
+evaluation storage access. `etude server key list` shows each key's ID,
+owner, status and roots. `etude server key revoke KID` refuses its grants
+from the next request on, across replicas. Allow up to five seconds for a new key
+to be recognized.
+
+Remote Postgres URLs require `sslmode=verify-full` and a trusted CA.
+Localhost and Unix sockets work with local defaults. See the
+[deployment guide](dev/server.md#deployment) for TLS setup.
 
 Each attempt receives a private grant scoped to its run, attempt and server
 origin, for at most 30 days. A server bound beyond loopback needs

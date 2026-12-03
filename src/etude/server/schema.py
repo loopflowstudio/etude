@@ -1,12 +1,15 @@
 """The Etude Server's Alembic migration entry points."""
 
+from functools import partial
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from psycopg import connect
 from sqlalchemy import create_engine
-from sqlalchemy.engine import make_url
+
+from etude.server.postgres import connection_string
 
 
 def _migrations() -> Config:
@@ -22,7 +25,9 @@ def head() -> str:
 
 
 def upgrade(url: str) -> None:
-    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"))
+    engine = create_engine(
+        "postgresql+psycopg://", creator=partial(connect, connection_string(url))
+    )
     try:
         with engine.begin() as connection:
             cfg = _migrations()

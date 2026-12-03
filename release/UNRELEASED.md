@@ -638,24 +638,27 @@ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p
 
 # On the server host, install etude-sdk[server] (plus your project for custom reports)
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+export ETUDE_SERVER_KEK="$(uv run --extra server etude server kek generate)"
 uv run --extra server etude server upgrade
-uv run --extra server etude server key add etudepub_... --owner alice --root '*'
+issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
+# Keep the KEK and issuer_key in your secret store for their respective roles.
 uv run --extra server etude server run --experiments examples/prototype.py
 
 # Submitting terminal or SSH `etude controller` environment
 export ETUDE_SERVER_URL=http://127.0.0.1:8765
-export ETUDE_SERVER_KEY=etudekey_...  # from `etude server key generate`, kept in your secret store
+export ETUDE_SERVER_KEY=etudekey_...:...  # inject issuer_key from your secret store
 uv run etude run examples/prototype.py
 ```
 
 `etude server run [--experiments PATH]` serves one Postgres-backed Etude Server
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
-block registrations over HTTP with attempt-scoped Ed25519 grants. Each issuer
-signs with its `etudekey_` private key in `ETUDE_SERVER_KEY`. Enroll its
-`etudepub_` public key with `etude server key add`. The run belongs to the key's
-owner. A key's `--root` prefixes govern server reads of evaluation objects.
-Repeat `etude server key add` with the same public key and owner to replace its prefixes.
+block registrations over HTTP with attempt-scoped HMAC-SHA384 grants.
+`etude server key create` prints a 384-bit issuer key once for the issuer's
+`ETUDE_SERVER_KEY`. Postgres stores it with AES-256-GCM encryption under
+`ETUDE_SERVER_KEK`. A run belongs to the key's owner. A key's `--root`
+prefixes govern server reads of evaluation objects. To change scope, issue a
+key for the same owner with the new prefixes and revoke the previous key.
 The run page names an out-of-scope block refusal while inline evidence continues.
 Run `etude server upgrade` to apply its Alembic migrations
 before starting a release. A server bound beyond loopback requires
@@ -667,7 +670,8 @@ and print `server:` links.
 - **Bounded server requests.** Configure simultaneous requests and read
   timeouts with `--request-limit` and `--request-timeout`. Browser report
   refresh uses the server's origin. Charts update in the background after
-  a successful push.
+  a successful push. Remote Postgres requires `sslmode=verify-full`.
+  HTTPS responses carry HSTS, and all responses include browser security headers.
 - **Recover runs after a server outage.** The controller posts each settled
   attempt's exit. Run `etude server publish --run RUN` on the controller to replay
   the exit and retained bucket evidence after an outage. For a disk-backed or
@@ -748,7 +752,7 @@ and print `server:` links.
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
 | `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run [--experiments PATH]`, `etude server upgrade` (or `etude report` for offline/stored runs) |
-| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (an enrolled Ed25519 key; no shared secret), `ETUDE_SERVER_URL` |
+| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (one HMAC key per issuer), `ETUDE_SERVER_KEK` (server only), `ETUDE_SERVER_URL` |
 
 Existing launchers need `etude controller upgrade` for run identities, machine
 inventory indexes and experiment spending limits. See the

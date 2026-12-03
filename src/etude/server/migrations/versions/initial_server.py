@@ -2,18 +2,18 @@
 
 from alembic import op
 
-revision = "initial_server"
+revision = "initial_server_keys"
 down_revision = None
 
 
 def upgrade() -> None:
     op.execute("""
         CREATE TABLE signing_keys (
-            -- The public key's fingerprint, as `etude.push.key_id` derives it.
             key_id text PRIMARY KEY,
             -- Who the runs belong to. An owner can have more than one key.
             owner text NOT NULL,
-            public_key bytea NOT NULL UNIQUE,
+            algorithm text NOT NULL DEFAULT 'hmac-sha384',
+            wrapped_key bytea NOT NULL,
             -- Storage-root prefixes the server may read for the key's evaluation objects;
             -- '*' allows any root.
             allowed_roots text[] NOT NULL,

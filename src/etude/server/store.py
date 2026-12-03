@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -48,18 +48,22 @@ from etude.page import (
     run_chart_data,
 )
 from etude.push import (
+    HMAC_SHA384,
     MAX_FILE_BYTES,
     AttemptExit,
     AttemptObservation,
     AttemptStatus,
     SealedBlock,
     ServerGrant,
+    SigningKey,
     member_folder,
     split_run_key,
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
+from etude.server.keys import configured_kek, unwrap_key
+from etude.server.postgres import connection_string
 from etude.server.projection import (
     AttemptProgress,
     RunDetail,
@@ -353,17 +357,6 @@ def root_allowed(root: str, allowed: list[str]) -> bool:
     )
 
 
-def _authorize(db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
-    """Read the grant's owner and storage scope in the accepting transaction."""
-    row: tuple[str, list[str]] | None = db.execute(
-        "SELECT owner,allowed_roots FROM signing_keys WHERE key_id=%s AND revoked_at IS NULL",
-        (grant.kid,),
-    ).fetchone()
-    if row is None:
-        raise EtudeError("server_key_revoked", 401)
-    return row
-
-
 def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str | None, bool]:
     """Lock an existing run and resolve the grant's number, kind and registration."""
     uid, signed = grant.run_uid, grant.attempt_number
@@ -397,17 +390,17 @@ def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str 
     return latest + 1 if signed is None else signed, kind, False
 
 
-def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool]:
+def _register_attempt(
+    db: Connection, grant: ServerGrant, owner: str
+) -> tuple[int, str | None, bool]:
     """Register the attempt in the transaction accepting its first push."""
     uid = grant.run_uid
-    # Bind the run to its creator's owner. A failed authorization rolls this back.
     db.execute(
         """INSERT INTO runs(uid,address,experiment,owner)
-           SELECT %s,%s,%s,owner FROM signing_keys WHERE key_id=%s
+           VALUES (%s,%s,%s,%s)
            ON CONFLICT DO NOTHING""",
-        (uid, grant.run, grant.experiment, grant.kid),
+        (uid, grant.run, grant.experiment, owner),
     )
-    owner, _ = _authorize(db, grant)
     number, kind, registered = _lock_run(db, grant, owner)
     if registered:
         return number, kind, False
@@ -603,10 +596,18 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
         raise EtudeError("server_declaration_conflict", 409)
 
 
+@dataclass(frozen=True)
+class _Issuer:
+    key: SigningKey
+    owner: str
+    wrapped: bytes = field(repr=False)
+
+
 class ServerStore:
     def __init__(self, url: str, path: Path | None) -> None:
+        self._kek = configured_kek()
         self.pool: ConnectionPool[Connection] = ConnectionPool(
-            url, min_size=0, max_size=8, open=True
+            connection_string(url), min_size=0, max_size=8, open=True
         )
         self._projector = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="etude-server-panels"
@@ -615,9 +616,9 @@ class ServerStore:
         self._pending_projections: dict[str, None] = {}
         self._projecting = False
         self._closed = False
-        self._keys: dict[str, bytes] = {}
+        self._keys: dict[str, _Issuer] = {}
         self._keys_read_at = -_KEY_REFRESH_SECONDS
-        self._keys_error: Exception | None = None
+        self._keys_unavailable = False
         self._reading_keys = Lock()
         try:
             with self.pool.connection() as db:
@@ -659,11 +660,11 @@ class ServerStore:
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
-    def public_key(self, kid: str) -> bytes | None:
-        """An enrolled public key, rereading enrollments at most once per refresh interval.
+    def signing_key(self, kid: str) -> SigningKey | None:
+        """An unwrapped issuer key, rereading enrollments at most once per interval.
 
         Unknown key ids cannot make unauthenticated traffic hold pool connections;
-        a failed read answers every lookup in that interval as unavailable.
+        a failed refresh makes cache misses unavailable for that interval.
         """
         with self._reading_keys:
             if kid not in self._keys and (
@@ -673,26 +674,49 @@ class ServerStore:
                 try:
                     with self.pool.connection() as db:
                         rows = db.execute(
-                            "SELECT key_id,public_key FROM signing_keys WHERE revoked_at IS NULL"
+                            """SELECT key_id,owner,algorithm,wrapped_key
+                               FROM signing_keys WHERE revoked_at IS NULL"""
                         ).fetchall()
+                    self._keys = {
+                        key: _Issuer(
+                            unwrap_key(self._kek, key, owner, alg, wrapped), owner, wrapped
+                        )
+                        for key, owner, alg, wrapped in rows
+                    }
                 except Exception as error:
-                    self._keys_error = error
+                    self._keys_unavailable = True
+                    print(
+                        f"Etude Server: signing keys: {explain(error)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 else:
-                    self._keys_error = None
-                    self._keys = {key: bytes(public) for key, public in rows}
-            if kid not in self._keys and self._keys_error is not None:
-                print(
-                    f"Etude Server: signing keys: {explain(self._keys_error)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                    self._keys_unavailable = False
+            issuer = self._keys.get(kid)
+            if issuer is None and self._keys_unavailable:
                 raise EtudeError("server_keys_unavailable", 503)
-            return self._keys.get(kid)
+            return issuer.key if issuer else None
+
+    def _authorize(self, db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
+        # Check that the accepting transaction still sees the enrollment that
+        # was authenticated, even when this process has cached its unwrapped key.
+        issuer = self._keys.get(grant.kid)
+        if issuer is not None:
+            row: tuple[list[str]] | None = db.execute(
+                """SELECT allowed_roots FROM signing_keys
+                   WHERE key_id=%s AND revoked_at IS NULL
+                   AND owner=%s AND algorithm=%s AND wrapped_key=%s""",
+                (grant.kid, issuer.owner, HMAC_SHA384, issuer.wrapped),
+            ).fetchone()
+            if row is not None:
+                return issuer.owner, row[0]
+        raise EtudeError("server_key_revoked", 401)
 
     @contextmanager
     def _attempt(self, grant: ServerGrant) -> Iterator[tuple[Connection, int, str | None]]:
         with self.pool.connection() as db:
-            number, kind, pending = _register_attempt(db, grant)
+            owner, _ = self._authorize(db, grant)
+            number, kind, pending = _register_attempt(db, grant, owner)
             yield db, number, kind
         if pending:
             self._queue_projection(grant.run_uid)
@@ -814,7 +838,7 @@ class ServerStore:
         if objects and root is None:
             raise EtudeError("server_objects_need_storage", 422)
         with self.pool.connection() as db:
-            owner, allowed = _authorize(db, grant)
+            owner, allowed = self._authorize(db, grant)
             _, kind, registered = _lock_run(db, grant, owner)
             prior = file.receipt(db, grant.run_uid, kind, seal)
             refused = bool(objects) and root is not None and not root_allowed(root, allowed)
@@ -842,7 +866,7 @@ class ServerStore:
     def _block_failed(self, grant: ServerGrant, error: Exception) -> NoReturn:
         reason = " ".join(explain(error).splitlines())
         with self.pool.connection() as db:
-            owner, _ = _authorize(db, grant)
+            owner, _ = self._authorize(db, grant)
             _, _, registered = _lock_run(db, grant, owner)
             if isinstance(error, FileNotFoundError):
                 raise EtudeError("server_block_objects_undelivered", 409) from None
