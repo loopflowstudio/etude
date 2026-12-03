@@ -1270,7 +1270,7 @@ adds 9. Remote counts are unchanged.
 <!-- implementation-reference -->
 ```python
 OnDemand(name="gpu", template=template, startup_seconds=600)
-OnDemand(name="slow-image", template=template, startup_seconds=None)
+OnDemand(name="slow-image", template=template, startup_seconds=2400)
 Pool(name="lab", startup_seconds=120)
 ```
 
