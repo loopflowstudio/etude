@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import ssl
 import sys
 import threading
 from collections.abc import Iterator
@@ -17,7 +18,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 from urllib.request import Request, urlopen
-import ssl
 
 from etude.deadline import call, limit_time, remaining
 from etude.errors import sanitize

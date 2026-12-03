@@ -26,6 +26,7 @@ from etude.errors import sanitize
 from etude.launch.logging import write_log
 from etude.storage_timeout import socket_timeout
 
+
 def _tls_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
