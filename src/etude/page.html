@@ -376,8 +376,10 @@ function renderReport(hidden, vis) {
       const data = D.scorecards?.find(card => card.panel === k && card.score === number);
       const view = data?.views.find(v => v.selection === sel && inView(v));
       const absent = absentNote(E, E.info?.value, E.info?.per, panel.by, panel.item);
-      if (absent || !view?.matches.length) c.appendChild(node("div", "na", absent ?? noResults));
-      if (!view?.matches.length) continue;
+      if (!view || !(view.matches.length || view.failures.length)) {
+        c.appendChild(node("div", "na", absent ?? noResults)); continue;
+      }
+      if (absent) c.appendChild(node("div", "na", absent));
       const {groups, columns} = scorecardRows(D, M, panel, data, view, S.eclock, new Set(vis.map(j => j.key)));
       if (groups.length) renderScorecard(c, panel, k, groups, columns, E.info);
       else c.appendChild(node("div", "na", "No scores for the visible jobs"));

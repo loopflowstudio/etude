@@ -374,10 +374,10 @@ function scenarioPage() {
     matches: [
       {...outcome(0, [2, 1, 0, null], [2, 3, 1, null]), details: {band: [0, null, null, null], reason: [null, null, null, "<offline>"]}},
       outcome(1, [0], [2]), outcome(2, [1], [4]), outcome(3, [2], [2]), outcome(4, [3], [4]),
-      {subject: 5, items: [], values: [], failure: 0}, outcome(6, [1], [5]),
+      outcome(6, [1], [5]),
       outcome(0, [null], [null]),
     ],
-    views: [{selection: 0, commit: null, matches: [0, 1, 2, 3, 4, 5, 6]}, {selection: 0, commit: "earlier", matches: [7]}],
+    views: [{selection: 0, commit: null, matches: [0, 1, 2, 3, 4, 5], failures: [0]}, {selection: 0, commit: "earlier", matches: [6], failures: []}],
   }];
   return data;
 }
@@ -461,7 +461,7 @@ test("Scorecard switches commit views, labels absent columns and supports a summ
   assert.ok(!buttons(summary.element("evals-body")).some(b => b.className === "score-value"));
 
   d.absent = [{table: "tactics", column: "category"}];
-  d.scorecards[0].views[0].matches = [5];
+  d.scorecards[0].views[0].matches = [];
   const failed = renderPage(d);
   assert.match(failed.text, /category is not a column of tactics.*Failed · <bad & broken>/);
 });

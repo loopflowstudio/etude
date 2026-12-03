@@ -480,10 +480,7 @@ function model(D) {
   const evalValue = (score, sel, split, opponent, allowed = null) => {
     if (seated(sel)) return seatedValue(score, sel, split);
     const o = opponent === "" ? null : +opponent;
-    const lookup = i => {
-      const cell = cellOf(sel, score, i, o, false, split);
-      return allowed == null || allowed.has(i) ? cell : undefined;
-    };
+    const lookup = i => allowed == null || allowed.has(i) ? cellOf(sel, score, i, o, false, split) : undefined;
     return m => {
       const subject = subjectAt(m, i => !!lookup(i));
       if (subject.gap) return {missing: true, gap: "none", at: subject.at, meta: subject.gap};
@@ -527,11 +524,12 @@ class ScorecardCell {
 
 function scorecardRows(D, M, panel, card, view, clock, visible) {
   const grouped = new Map(), policies = new Map(), categories = new Map();
-  for (const i of view.matches) {
-    const match = card.matches[i], player = D.players[match.subject];
+  function policy(subject) {
+    if (policies.has(subject)) return policies.get(subject);
+    const player = D.players[subject];
     const key = player.run != null ? runMember(player.run).key : player.placed ? lineMember(player.line ?? "").key : "baselines";
     const job = M.memberJobs.get(key);
-    if (job && !visible.has(job.key)) continue;
+    if (job && !visible.has(job.key)) return null;
     if (!grouped.has(key)) {
       const label = player.run != null
         ? job && job.runs.length > 1 ? `${job.label} · ${player.run}` : job?.label ?? player.run
@@ -539,18 +537,21 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
       const rank = key === "baselines" ? -1 : job?.index ?? Infinity;
       grouped.set(key, {label, rank, rows: []});
     }
-    if (!policies.has(match.subject)) {
-      const mark = player.run != null ? M.markOf(player.run, player.ordinal) : null;
-      const requested = player.at[clock] ?? mark?.at[clock];
-      const fallback = player.at[M.alignClock] ?? mark?.at[M.alignClock];
-      const name = M.playerLabel(match.subject);
-      const position = requested != null ? `${clock} ${num(requested)}` : fallback != null ? `${M.alignClock} ${num(fallback)}` : "";
-      const row = {name, position, at: requested, fallback, ordinal: player.ordinal, overall: new ScorecardCell(), cells: new Map(), failure: null};
-      policies.set(match.subject, row);
-      grouped.get(key).rows.push(row);
-    }
-    const row = policies.get(match.subject);
-    if (match.failure != null) row.failure = D.failures[match.failure];
+    const mark = player.run != null ? M.markOf(player.run, player.ordinal) : null;
+    const at = player.at[clock] ?? mark?.at[clock], fallback = player.at[M.alignClock] ?? mark?.at[M.alignClock];
+    const position = at != null ? `${clock} ${num(at)}` : fallback != null ? `${M.alignClock} ${num(fallback)}` : "";
+    const row = {name: M.playerLabel(subject), position, at, fallback, ordinal: player.ordinal, overall: new ScorecardCell(), cells: new Map()};
+    policies.set(subject, row);
+    grouped.get(key).rows.push(row);
+    return row;
+  }
+  for (const i of view.failures) {
+    const failure = D.failures[i], row = policy(failure.players[0]);
+    if (row) row.failure = failure;
+  }
+  for (const i of view.matches) {
+    const match = card.matches[i], row = policy(match.subject);
+    if (!row) continue;
     match.items.forEach((id, i) => {
       const {category, name} = card.items[id];
       const item = {name, category, value: match.values[i], per: match.opportunities == null ? 1 : match.opportunities[i], details: match.details, index: i};

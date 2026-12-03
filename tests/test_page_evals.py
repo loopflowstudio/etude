@@ -1319,18 +1319,22 @@ def report():
         run.finish(timeout=30)
     trained = tuple(c.ref for c in observe(runs, file.stem, retained=()).checkpoints)
     expert, broken = Code(name="expert"), Code(name="broken")
+    untagged = Code(name="untagged")
     external = outside("u300", {"updates": 300}, "external")
     opponent = Code(name="scripted")
     tactics = Benchmark(
         name="tactics",
         environment=environment("probes"),
-        seatings=tuple(
-            Seating(name=name, players=(policy, opponent), games=1, tags=("scenarios",))
-            for name, policy in (
-                ("checkpoints", CheckpointSlot()),
-                ("expert", expert),
-                ("broken", broken),
-            )
+        seatings=(
+            Seating(
+                name="checkpoints",
+                players=(CheckpointSlot(), opponent),
+                games=1,
+                tags=("scenarios",),
+            ),
+            Seating(name="expert", players=(expert, opponent), games=1, tags=("scenarios",)),
+            Seating(name="broken", players=(broken, opponent), games=1, tags=("scenarios",)),
+            Seating(name="untagged", players=(untagged, opponent), games=1),
         ),
     )
     with evaluating(
@@ -1338,7 +1342,7 @@ def report():
         directory=runs,
     ) as active:  # fmt: skip
         for match in active.matches:
-            if match.players == (broken, opponent):
+            if match.players[0] in (broken, untagged):
                 with pytest.raises(EtudeError, match="match_failed"):
                     active.fail(match, ValueError("no moves returned"))
                 continue
@@ -1431,11 +1435,11 @@ def report():
         (None, 300),
     }
     assert page.report.labels == {"small": "Small net"}
-    (failure,) = [m for m in policies if m.failure is not None]
-    assert page.players[failure.subject].name == "broken"
-    assert failure.failure is not None
-    assert page.failures[failure.failure].error == "ValueError: no moves returned"
-    assert all(m.failure is not None for m in missing.matches)
+    assert {page.players[f.players[0]].name for f in page.failures} == {"broken", "untagged"}
+    (failure,) = (page.failures[i] for i in view.failures)
+    assert page.players[failure.players[0]].name == "broken"
+    assert failure.error == "ValueError: no moves returned"
+    assert not missing.matches and missing.views[0].failures == view.failures
 
     assert {(i.category, i.name) for i in card.items} == {
         ("attack", "<fork>"),
@@ -1443,8 +1447,6 @@ def report():
         ("defense", "guard"),
     }
     for policy in policies:
-        if policy.failure is not None:
-            continue
         item_rows = {card.items[i].name: j for j, i in enumerate(policy.items)}
         pin = item_rows["pin"]
         assert policy.values[pin] is None
@@ -1499,7 +1501,7 @@ def report():
             update={"version": external.version.model_copy(update={"commit": commit})}
         )
         with evaluating(
-            environment(version), experiment=file.stem, matches=[Match(players=(policy,))],
+            environment(version), experiment=file.stem, matches=[duel(policy, Code(name="scripted"))],
             directory=runs, run=version,
         ) as active:  # fmt: skip
             (match,) = active.matches

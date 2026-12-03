@@ -35,7 +35,6 @@ Count = Annotated[int, Field(ge=0)]
 # Author table and column names. A leading underscore is Etude's.
 TABLE_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
 TableIdentifier = Annotated[str, Field(pattern=TABLE_IDENTIFIER.pattern)]
-type TableValue = bool | int | float | str | None
 
 
 class Record(BaseModel):

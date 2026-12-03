@@ -71,10 +71,10 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
             random = etude.Code(name="random")
             heuristic = etude.Code(name="heuristic")
             world = etude.environment("probes", config={"version": version})
-            common = dict(play=play, workers=1, max_hours=0.1, repo=None)
+            common = dict(workers=1, max_hours=0.1, repo=None)
             if os.environ.get("ETUDE_TEST_SCENARIO_KIND") == "round_robin":
                 ladder = etude.RoundRobin(name=name, environment=world, config={}, games=1)
-                return [etude.EvalJob(tournament=ladder, enter=(random, heuristic), **common)]
+                return [etude.EvalJob(tournament=ladder, play=play, enter=(random, heuristic), **common)]
             trials = int(os.environ.get("ETUDE_TEST_SCENARIO_TRIALS", "4"))
             opponent = etude.Code(name="scripted")
             tactics = etude.Benchmark(
@@ -88,10 +88,10 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
                 ),
             )
             return [
-                etude.EvalJob(name="paired", vs=random, games=2,
+                etude.EvalJob(name="paired", play=play, vs=random, games=2,
                               checkpoints=state.checkpoints, **common),
-                etude.EvalJob(tournament=tactics, checkpoints=state.checkpoints,
-                              **(common | {"play": play_scenarios})),
+                etude.EvalJob(tournament=tactics, play=play_scenarios,
+                              checkpoints=state.checkpoints, **common),
             ]
 
         def report() -> etude.Report:
@@ -164,34 +164,19 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
     (view,) = scorecard.views
     assert len(view.matches) == 6
     assert {i.category for i in scorecard.items} == {"attack", "defense"}
-    for idx in view.matches:
-        match = scorecard.matches[idx]
-        assert match.opportunities is not None and None in match.values
-        (cell,) = [
-            c
-            for c in page.cells
-            if c.selection == view.selection
-            and c.score == scorecard.score
-            and c.subject == match.subject
-            and c.opponent is not None
-            and page.players[c.opponent].name == "scripted"
-        ]
-        assert cell.value == sum(v for v in match.values if v is not None) / sum(
-            v for v in match.opportunities if v is not None
-        )
+    (baseline,) = (m for m in scorecard.matches if page.players[m.subject].name == "heuristic")
+    assert {
+        scorecard.items[item].name: value
+        for item, value in zip(baseline.items, baseline.values, strict=True)
+    } == {"fork": 3, "pin": None, "guard": 1}
 
-    for field, variable, value in (
-        ("environment", "ETUDE_TEST_SCENARIO_VERSION", "v2"),
-        ("config", "ETUDE_TEST_SCENARIO_TRIALS", "5"),
-        ("kind", "ETUDE_TEST_SCENARIO_KIND", "round_robin"),
+    for variable, value, message in (
+        ("VERSION", "v2", "tournament_conflict: tournament 'tactics' differs in environment"),
+        ("TRIALS", "5", "seating_conflict: seating 'checkpoints' differs in config"),
+        ("KIND", "round_robin", "tournament_conflict: tournament 'tactics' differs in kind"),
     ):
         with monkeypatch.context() as patch:
-            patch.setenv(variable, value)
-            message = (
-                "seating_conflict: seating 'checkpoints' differs in config"
-                if field == "config"
-                else f"tournament_conflict: tournament 'tactics' differs in {field}"
-            )
+            patch.setenv(f"ETUDE_TEST_SCENARIO_{variable}", value)
             assert main(["check", *args]) == 1
             assert message in capsys.readouterr().out
             assert main(["eval", *args]) == 1
