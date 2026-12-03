@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
 const context = vm.createContext({});
-vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.curveScore = curveScore;", context);
+vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.panelScore = panelScore;", context);
 
 function player(name, line, updates, run = null, ordinal = null) {
   return {name, line, at: {updates}, config: "{}", run, ordinal, placed: true};
@@ -22,12 +22,15 @@ function page(players, cells, training = {jobs: [], runs: [], checkpoints: [], c
 }
 
 const points = (m, job, opponent = "") => m.jobPoints(job, "updates", m.evalValue(0, 0, {}, opponent));
+const descendants = el => [el, ...el.children.filter(c => typeof c !== "string").flatMap(descendants)];
+const buttons = el => descendants(el).filter(e => e.tagName === "button");
 
 // Run the shipped page and chart renderer; only the browser DOM and plotting
 // library are replaced. Assertions see displayed text and the plotted values.
 function chartBrowser(hash = "", overview = null) {
   class Element {
-    constructor() { this.children = []; this.style = {}; this.text = ""; }
+    constructor(tagName) { this.tagName = tagName; this.children = []; this.style = {}; this.text = ""; }
+    get childNodes() { return this.children; }
     set textContent(text) { this.text = String(text); this.children = []; }
     get textContent() { return this.text + this.children.map(c => typeof c === "string" ? c : c.textContent).join(" "); }
     append(...children) { this.children.push(...children); }
@@ -35,10 +38,12 @@ function chartBrowser(hash = "", overview = null) {
     replaceChildren(...children) { this.text = ""; this.children = children; }
     setAttribute(key, value) { (this.attributes ??= {})[key] = value; }
     addEventListener() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; }
   }
   const elements = new Map(), plots = [];
   const document = {
-    createElement: () => new Element(),
+    createElement: tag => new Element(tag),
     querySelectorAll: () => [],
     querySelector: selector => selector === ".run-overview" && overview
       ? {querySelector: () => ({dataset: {lastCheckpoint: JSON.stringify(overview)}})} : null,
@@ -74,7 +79,7 @@ function renderPage(data, hash = "", overview = null) {
     const find = el => el.onclick && el.textContent === text ? el : el.children.filter(c => typeof c !== "string").map(find).find(Boolean);
     find(document.getElementById(section + "-controls")).onclick();
   }
-  return {location, click, controls: id => document.getElementById(id + "-controls").textContent, text: document.getElementById("evals-body").textContent, plots, sectionText: id => document.getElementById(id + "-body").textContent, display: id => document.getElementById(id).style.display};
+  return {location, click, controls: id => document.getElementById(id + "-controls").textContent, text: document.getElementById("evals-body").textContent, plots, sectionText: id => document.getElementById(id + "-body").textContent, display: id => document.getElementById(id).style.display, element: id => document.getElementById(id)};
 }
 
 test("experiment card captions name the metric once and keep its clock, units and scale", () => {
@@ -328,6 +333,168 @@ test("the index headline uses the primary curve and its first named anchor", () 
   assert.equal(head.latest.y, 0.75);
   data.report.evals = [{kind: "anchors"}];
   assert.equal(context.headline(data, context.model(data))[0].latest, null);
+});
+
+function suitePage() {
+  const unplaced = name => ({name, placed: false, config: "{}", at: {}});
+  const small1 = player("first", "small", 10, "small@0", 1);
+  const small2 = player("second", "small", 20, "small@0", 2);
+  small1.at.steps = 300; small2.at.steps = 100;
+  const large = player("other", "large", 50, "large@0", 1);
+  const data = page([
+    small2, unplaced("random"), large, small1, unplaced("heuristic"),
+    unplaced("broken"), player("saved", "outside", 30),
+  ], [[0, null, 0.5], [1, null, 0], [2, null, 0.25], [3, null, 1], [4, null, 0.75], [6, null, 0.2]], {
+    jobs: [
+      {name: "small", launch: "small", label: "small", runs: ["small@0"]},
+      {name: "large", launch: "large", label: "large", runs: ["large@0"]},
+    ],
+    runs: [{name: "small@0"}, {name: "large@0"}],
+    checkpoints: [small1, small2, large].map(p => ({run: p.run, ordinal: p.ordinal, at: p.at, align: p.at.updates})),
+    clocks: [{name: "updates"}, {name: "steps"}],
+  });
+  data.cells.forEach(c => { c.fixed = !data.players[c.subject].placed; });
+  const score = {table: "tactics", value: "solved", per: "trials", range: [0, 1]};
+  const panel = {kind: "scorecard", title: "Tactics competency", by: "category", item: "item", details: ["band", "reason", "unused"]};
+  data.scores = [score];
+  data.selections = [{tournament: "tactics"}];
+  data.drawn = [{seated: false, suite: true, tournaments: ["tactics"]}];
+  data.report = {clock: "updates", labels: {small: "Small net", outside: "External policy"}, evals: [{kind: "curve", title: "Tactics curve"}, panel]};
+  data.panel_selections = [{selection: 0}, {selection: 0}];
+  data.commits = [{commit: "earlier", matches: 1}];
+  data.failures = [{tournament: "tactics", players: [5], error: "<bad & broken>"}];
+  const outcome = (subject, values, opportunities) => ({subject, items: values.map((_, i) => i), values, opportunities, details: {}});
+  data.scorecards = [{
+    panel: 1, score: 0,
+    items: [
+      {category: "<attack>", name: "<img src=x onerror=alert(1)>"},
+      {category: "defense", name: "Guard"},
+      {category: "defense", name: "Block"},
+      {category: "<attack>", name: "Pin"},
+    ],
+    matches: [
+      {...outcome(0, [2, 1, 0, null], [2, 3, 1, null]), details: {band: [0, null, null, null], reason: [null, null, null, "<offline>"]}},
+      outcome(1, [0], [2]), outcome(2, [1], [4]), outcome(3, [2], [2]), outcome(4, [3], [4]),
+      {subject: 5, items: [], values: [], failure: 0}, outcome(6, [1], [5]),
+      outcome(0, [null], [null]),
+    ],
+    views: [{selection: 0, commit: null, matches: [0, 1, 2, 3, 4, 5, 6]}, {selection: 0, commit: "earlier", matches: [7]}],
+  }];
+  return data;
+}
+
+test("Scorecard ranks entrants, groups checkpoint runs and transposes the same cells", () => {
+  const d = suitePage(), view = renderPage(d);
+  const grid = () => descendants(view.element("evals-body")).find(e => e.className === "scroll score-grid").children[0];
+  const headers = grid().children[0].children[0].children.map(th => th.textContent);
+  assert.deepEqual(headers, ["Policy", "Overall", "<attack>2 items", "defense2 items"]);
+  const groups = grid().children.slice(1).map(tbody => tbody.children.map(tr => tr.children[0].textContent));
+  assert.deepEqual(groups, [
+    ["Entrants", "heuristic", "random", "brokenFailed · <bad & broken>"],
+    ["Small net · 1 seed", "updates 10first", "updates 20second"],
+    ["large", "updates 50other"], ["External policy", "updates 30saved"],
+  ]);
+  const cell = buttons(grid()).find(b => b.attributes["aria-label"].includes("second · Overall"));
+  assert.match(cell.textContent, /0\.50.*3 \/ 6.*1 unscored/);
+  const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 seed")];
+  assert.deepEqual(Array.from(checkpoints).filter(v => v != null), [1, Number(cell.children[0].textContent)]);
+  const transpose = buttons(view.element("evals-body")).find(b => b.text === "Categories × Policies");
+  transpose.onclick();
+  assert.equal(transpose.attributes["aria-pressed"], "true");
+  assert.equal(view.location.hash, "#transpose=1");
+  assert.equal(grid().children[0].children[0].children[1].textContent, "Entrants");
+  assert.equal(grid().children[1].children[0].children[0].textContent, "Overall");
+  const transposed = buttons(grid()).find(b => b.attributes["aria-label"] === cell.attributes["aria-label"]);
+  assert.equal(transposed.textContent, cell.textContent);
+  const switched = renderPage(d, "#eclock=steps&hide=large");
+  assert.match(switched.text, /Small net.*steps 100second.*steps 300first/s);
+  assert.doesNotMatch(switched.text, /updates 50other/);
+});
+
+test("Scorecard cells expose a modal item drawer with sparse details and a Missed filter", () => {
+  const view = renderPage(suitePage());
+  const grid = view.element("evals-body"), drawer = view.element("scorecard-items");
+  const cell = name => buttons(grid).find(b => b.attributes?.["aria-label"]?.includes(`second · ${name}`));
+  assert.equal(cell("Overall").type, "button");
+  cell("Overall").onclick();
+  assert.equal(drawer.open, true);
+  assert.match(drawer.textContent, /Overall.*All Missed.*band reason/s);
+  assert.doesNotMatch(drawer.textContent, /unused/);
+  assert.deepEqual(descendants(drawer).filter(el => el.className?.startsWith("pill ")).map(el => el.text), ["solved", "partial", "missed", "unscored"]);
+  assert.match(drawer.textContent, /<img src=x onerror=alert\(1\)>.*0.*<offline>/s);
+  assert.equal(descendants(drawer).some(el => el.tagName === "img"), false);
+  const button = name => buttons(drawer).find(b => b.text === name);
+  button("Missed").onclick();
+  assert.match(drawer.textContent, /Block.*missed/);
+  assert.doesNotMatch(drawer.textContent, /Guard|Pin|band|reason/);
+  button("All").onclick();
+  assert.match(drawer.textContent, /Guard.*Pin/s);
+  button("Close").onclick();
+  assert.equal(drawer.open, false);
+  cell("<attack>").onclick();
+  assert.doesNotMatch(drawer.textContent, /Guard|Block|Missed/);
+});
+
+test("Scorecard switches commit views, labels absent columns and supports a summary grid", () => {
+  const d = suitePage();
+  const earlier = renderPage(d, "#commit=earlier");
+  assert.match(earlier.text, /updates 20second.*1 unscored/);
+  assert.doesNotMatch(earlier.text, /heuristic|<bad & broken>/);
+
+  d.report.evals[1].item = null;
+  const summary = renderPage(d);
+  assert.match(summary.text, /0\.50.*3 \/ 6/);
+  assert.ok(!buttons(summary.element("evals-body")).some(b => b.className === "score-value"));
+
+  d.absent = [{table: "tactics", column: "category"}];
+  d.scorecards[0].views[0].matches = [5];
+  const failed = renderPage(d);
+  assert.match(failed.text, /category is not a column of tactics.*Failed · <bad & broken>/);
+});
+
+test("suite Curves name entrants as dashed references and omit opponent language", () => {
+  const d = suitePage(), view = renderPage(d);
+  assert.doesNotMatch(view.text, /vs all opponents/);
+  const plot = view.plots[0];
+  for (const [name, rate] of [["heuristic", 0.75], ["random", 0]]) {
+    const at = plot.options.series.findIndex(s => s.label === name);
+    assert.deepEqual(Array.from(plot.options.series[at].dash), [6, 3]);
+    assert.ok(plot.values[at].every(y => y === rate));
+  }
+  assert.match(view.controls("evals"), /Reference lines/);
+  view.click("evals", "Off");
+  assert.ok(view.plots.at(-1).options.series.every(s => s.label !== "heuristic"));
+
+  d.training.checkpoints = d.training.checkpoints.filter(m => m.run === "small@0" && m.ordinal === 2);
+  const [single] = renderPage(d, "#hide=large%7C~line%3Aoutside").plots;
+  const reference = single.options.series.findIndex(s => s.label === "heuristic");
+  assert.deepEqual(Array.from(single.values[reference]), [0.75, 0.75]);
+});
+
+test("the index uses compact comparison cells for a Scorecard headline", () => {
+  const d = suitePage();
+  d.report.evals = [d.report.evals[1]];
+  d.panel_selections.pop();
+  d.scorecards = [];
+  const [small, large] = context.headline(d, context.model(d), [0, 3]);
+  assert.equal(small.latest.y, 0.5);
+  assert.equal(small.against, null);
+  assert.equal(small.info.table, "tactics");
+  assert.equal(large.latest, null);
+  assert.ok(context.headline(d, context.model(d), []).every(h => h.latest == null));
+
+  d.notes = []; d.environments = []; d.latest_result_ms = 1000;
+  d.training.runs.forEach(r => { r.started = 0; r.writers = []; r.state = "finished"; });
+  const {browser, document} = chartBrowser();
+  document.getElementById("data").textContent = JSON.stringify({
+    entries: [{experiment: "tactics", file: "tactics.py", page: d, scorecard_subjects: [0, 3]}],
+    generated_ms: 1000, source: "runs",
+  });
+  const script = fs.readFileSync("src/etude/index.html", "utf8").split("<script>\n")[1].split("</script>")[0];
+  vm.runInContext(script, browser);
+  const score = descendants(document.getElementById("rows")).find(e => e.className === "score");
+  assert.match(score.textContent, /^tactics\.solved\s+Small net.*0\.50/s);
+  assert.doesNotMatch(score.textContent, /vs/);
 });
 
 test("job labels retain seed counts and baseline identity", () => {
@@ -784,9 +951,9 @@ test("a curve finds its score when the score carries a range", () => {
   const scores = [{table: "plays", value: "won", per: null, range: null},
                   {table: "plays", value: "won", per: "won", range: [0, 1]}];
   const D = {scores};
-  assert.equal(context.curveScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 1]}}, 0), 1);
-  assert.equal(context.curveScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 2]}}, 0), -1);
-  assert.equal(context.curveScore(D, {}, 0), 0);
+  assert.equal(context.panelScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 1]}}, 0), 1);
+  assert.equal(context.panelScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 2]}}, 0), -1);
+  assert.equal(context.panelScore(D, {}, 0), 0);
 });
 
 test("a visible run updates dates in place and reloads only when its content changes", async () => {

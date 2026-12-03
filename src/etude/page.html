@@ -22,6 +22,7 @@ __PAGE_CSS__
   <details id="coverage-box" data-report-only><summary>Evaluated checkpoints</summary><div class="scroll"><table id="coverage"></table></div></details>
   <details id="failures-box" open data-report-only><summary>Failed matches</summary><div class="scroll"><table id="failures"></table></div></details>
 </div>
+<dialog id="scorecard-items" class="score-drawer" aria-labelledby="scorecard-item-title" data-report-only></dialog>
 <script type="application/json" id="data">__DATA__</script>
 <script>__UPLOT_JS__</script>
 <script>__CHARTS_JS__</script>
@@ -44,7 +45,7 @@ const TRAINED = T.runs.length > 0;
 const ownClock = c => !BUILT_IN.includes(c);
 const clockNames = [...new Set([...T.clocks.map(c => c.name).filter(ownClock), ...M.atClocks.filter(ownClock), ...BUILT_IN.filter(c => TRAINED || !M.atClocks.length || M.atClocks.includes(c))])];
 const firstClock = clockNames.includes(R.clock) ? R.clock : clockNames[0];
-const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", smooth: "on", fpath: "", fscale: "share", live: "1", commit: ""};
+const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", transpose: "", smooth: "on", fpath: "", fscale: "share", live: "1", commit: ""};
 const keys = D.run_charts ? ["mlclock", "pclock", "smooth", "fpath", "fscale"] : Object.keys(defaults);
 const params = new URLSearchParams(location.hash.slice(1));
 const S = {...defaults, ...Object.fromEntries(keys.filter(k => params.has(k)).map(k => [k, params.get(k)])), commit: COMMIT};
@@ -67,17 +68,9 @@ function evalState() {
 const opponents = (E, sel) => M.opponents(E.score, sel);
 const oppFor = (E, sel) => { const o = opponents(E, sel); return (o.find(([v]) => v === S.opp) || o[0] || [""])[0]; };
 // A selection of seatings is drawn as seated: each held checkpoint against its seating's second seat.
-const versusOf = (sel, opp) => M.seated(sel) ? "first seat against the second, as seated" : opp === "" ? "vs all opponents" : `vs ${D.players[+opp].name}`;
+const versusOf = (sel, opp) => M.suite(sel) ? "" : M.seated(sel) ? "first seat against the second, as seated" : opp === "" ? "vs all opponents" : `vs ${D.players[+opp].name}`;
 let F = {}; try { F = JSON.parse(S.filter) || {}; } catch { F = {}; }
 const evalValue = (E, sel, extra, opponent) => M.evalValue(E.score, sel, {...F, ...extra}, opponent);
-// Other unplaced players' scores against the curve's opponent, as reference lines.
-function anchorLines(E, sel, opp, extra = {}) {
-  if (opp === "" || sel == null || M.seated(sel)) return [];
-  const split = {...F, ...extra};
-  return unplacedPlayers.map(b => cellOf(sel, E.score, b, +opp, false, split))
-    .filter(c => c && isAnchorCell(c))
-    .map(c => ({y: c.value, label: D.players[c.subject].name}));
-}
 // The values of `column` among scores split by it, the filters and `other`, under the
 // filters on every other column. Split values are scalars, so a Set keeps each once.
 function values(E, sel, column, other = null) {
@@ -90,11 +83,11 @@ function values(E, sel, column, other = null) {
   return [...found].sort((a, b) => typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b)));
 }
 // Diverging around the score's reference, else sequential over what is shown.
-function painter(found, ref) {
-  const lo = Math.min(...found), hi = Math.max(...found);
+function painter(found, ref, range = null) {
+  const [lo, hi] = range ?? [Math.min(...found), Math.max(...found)];
   return v => ref != null
     ? mixHex(css("--div-mid"), v >= ref ? css("--div-pos") : css("--div-neg"), Math.min(1, Math.abs(v - ref) / (Math.max(hi - ref, ref - lo) || 1)) ** 0.85)
-    : mixHex(css("--div-mid"), css("--seq-hi"), hi > lo ? (v - lo) / (hi - lo) : 0.5);
+    : mixHex(css("--div-mid"), css("--seq-hi"), hi > lo ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0.5);
 }
 function paintCell(cell, p, ref, paint) {
   // Faded where the band includes the reference: not distinguishable from even.
@@ -111,11 +104,22 @@ function rampLegend(c, ref, found, tail) {
 // ---------------------------------------------------------------- page
 const caption = (...parts) => parts.filter(Boolean).join(" · ");
 function card(host, title, sub, cls = "") { const c = node("div", "card " + cls), h = node("h3", null, title); if (sub) h.appendChild(node("span", null, sub)); c.appendChild(h); host.appendChild(c); return c; }
+function segments(label, options, selected, choose) {
+  const group = node("div", "seg"); group.setAttribute("role", "group"); group.setAttribute("aria-label", label);
+  for (const [value, label] of options) {
+    const button = node("button", null, label);
+    button.setAttribute("aria-pressed", String(selected === value));
+    button.onclick = () => {
+      for (const b of group.children) b.setAttribute("aria-pressed", String(b === button));
+      choose(value);
+    };
+    group.appendChild(button);
+  }
+  return group;
+}
 function control(host, label, options, key, apply = render) {
   if (options.length < 2) return;
-  const group = node("div", "seg"); group.setAttribute("role", "group"); group.setAttribute("aria-label", label);
-  for (const [value, text] of options) { const b = node("button", null, text); b.setAttribute("aria-pressed", String(S[key] === value)); b.onclick = () => { S[key] = value; apply(); }; group.appendChild(b); }
-  host.append(node("span", "lbl", label), group);
+  host.append(node("span", "lbl", label), segments(label, options, S[key], value => { S[key] = value; apply(); }));
 }
 const CLOCKS = clockNames.map(c => [c, c]);
 // Clock and smoothing choices redraw the same ordered set of metrics.
@@ -141,6 +145,130 @@ const swatch = j => { const s = node("i", "sw" + (j.baseline ? " dot" : "")); s.
 
 function series(jobs, points) {
   return jobs.map(j => ({label: j.label, color: color(j), dotted: j.baseline, points: points(j)}));
+}
+
+const fraction = (value, opportunities) => `${fmt(value)} / ${fmt(opportunities)}`;
+const scorecardLabel = row => caption(row.position, row.name);
+const noResults = "Nothing recorded for this selection";
+
+function showScorecardItems(panel, row, group, column, items) {
+  const drawer = document.getElementById("scorecard-items");
+  const title = node("h2", null, caption(column.label, scorecardLabel(row)));
+  title.id = "scorecard-item-title";
+  const close = node("button", "jbtn", "Close"); close.autofocus = true; close.onclick = () => drawer.close();
+  const head = node("div", "score-drawer-head"); head.append(title, close);
+  drawer.replaceChildren(head, node("div", "mini-title", group));
+  const list = node("div", "scroll"), table = node("table"), thead = node("thead"), body = node("tbody");
+  table.append(thead, body); list.appendChild(table);
+  const outcomes = items.map(item => ({item, status: itemStatus(item)}));
+  const missed = outcomes.filter(outcome => outcome.status === "missed");
+  const draw = selection => {
+    const shown = selection === "missed" ? missed : outcomes;
+    const details = [...new Set(panel.details)].filter(k => shown.some(({item}) => item.details[k]?.[item.index] != null));
+    const headers = node("tr");
+    for (const label of [panel.item, ...(column.overall ? [panel.by] : []), "Result", ...details]) {
+      const th = node("th", null, label); th.scope = "col"; headers.appendChild(th);
+    }
+    thead.replaceChildren(headers); body.replaceChildren();
+    for (const {item, status} of shown) {
+      const tr = node("tr"), name = node("th", null, item.name == null ? "—" : show(item.name));
+      name.scope = "row"; tr.appendChild(name);
+      if (column.overall) tr.appendChild(node("td", null, categoryName(item.category)));
+      const result = node("td"); result.appendChild(node("span", `pill ${status}`, status));
+      if (status !== "unscored") result.append(` ${fraction(item.value, item.per)}`);
+      tr.appendChild(result);
+      for (const k of details) {
+        const value = item.details[k]?.[item.index];
+        tr.appendChild(node("td", null, value == null ? "" : show(value)));
+      }
+      body.appendChild(tr);
+    }
+  };
+  if (missed.length && missed.length < outcomes.length) drawer.appendChild(segments("Items", [["all", "All"], ["missed", "Missed"]], "all", draw));
+  drawer.appendChild(list);
+  draw("all");
+  drawer.showModal();
+}
+
+function renderScorecard(host, panel, number, groups, categories, score) {
+  const columns = [{label: "Overall", overall: true}, ...categories];
+  const rates = groups.flatMap(g => g.rows.flatMap(r => [r.overall, ...r.cells.values()]).map(c => c.rate)).filter(v => v != null);
+  // A declared score range keeps the colour of a rate stable as jobs are hidden.
+  const paint = painter(rates, null, score.range);
+  const wrap = node("div", "scroll score-grid");
+  wrap.tabIndex = 0;
+  wrap.setAttribute("role", "region");
+  wrap.setAttribute("aria-label", panel.title || `Scores by ${panel.by}`);
+  const header = (text, scope) => { const th = node("th", null, text); if (scope) th.scope = scope; return th; };
+  const categoryHeader = (col, scope) => {
+    const th = header(col.label, scope);
+    if (col.count != null) th.appendChild(node("small", null, `${col.count} item${col.count === 1 ? "" : "s"}`));
+    return th;
+  };
+  const policyHeader = (row, scope) => {
+    const th = header(row.position || row.name, scope);
+    if (row.position) th.appendChild(node("small", null, row.name));
+    if (row.failure) {
+      th.appendChild(node("small", "score-failure", caption("Failed", row.failure.error)));
+    }
+    return th;
+  };
+  function cell(row, group, col) {
+    const td = node("td", "score-td"), summary = col.overall ? row.overall : row.cells.get(col.category);
+    if (!summary?.items.length) { td.textContent = "—"; return td; }
+    const button = !!panel.item;
+    const value = node(button ? "button" : "div", "score-value");
+    const rate = summary.rate == null ? "—" : scoreFormat(summary.rate);
+    const count = summary.rate == null ? "" : fraction(summary.value, summary.opportunities);
+    const unscored = summary.unscored ? `${summary.unscored} unscored` : "";
+    if (summary.rate != null) {
+      const color = paint(summary.rate); value.style.background = color; value.style.color = inkOn(color);
+    }
+    value.append(node("b", null, rate), node("small", null, caption(count, unscored)));
+    if (button) {
+      value.type = "button";
+      value.setAttribute("aria-label", caption(group.label, scorecardLabel(row), col.label, rate, count, unscored));
+      value.onclick = () => showScorecardItems(panel, row, group.label, col, summary.items);
+    }
+    td.appendChild(value); return td;
+  }
+  function draw(layout) {
+    const table = node("table"), head = node("thead"), top = node("tr");
+    table.appendChild(head); head.appendChild(top);
+    if (layout === "categories") {
+      const policies = node("tr"), body = node("tbody");
+      const corner = header(panel.by, "col"); corner.rowSpan = 2; top.appendChild(corner);
+      for (const g of groups) {
+        const label = header(g.label); label.colSpan = g.rows.length; top.appendChild(label);
+        for (const row of g.rows) policies.appendChild(policyHeader(row, "col"));
+      }
+      head.appendChild(policies); table.appendChild(body);
+      for (const col of columns) {
+        const tr = node("tr"); tr.appendChild(categoryHeader(col, "row"));
+        for (const g of groups) for (const row of g.rows) tr.appendChild(cell(row, g, col));
+        body.appendChild(tr);
+      }
+    } else {
+      top.append(header("Policy", "col"), ...columns.map(col => categoryHeader(col, "col")));
+      for (const g of groups) {
+        const body = node("tbody"), title = node("tr", "score-group"), label = header(g.label, "rowgroup");
+        label.colSpan = columns.length + 1; title.appendChild(label); body.appendChild(title);
+        for (const row of g.rows) {
+          const tr = node("tr"); tr.append(policyHeader(row, "row"), ...columns.map(col => cell(row, g, col)));
+          body.appendChild(tr);
+        }
+        table.appendChild(body);
+      }
+    }
+    wrap.replaceChildren(table);
+  }
+  const transposed = new Set(S.transpose.split(",").filter(Boolean)), id = String(number);
+  const layout = transposed.has(id) ? "categories" : "policies";
+  host.append(segments("Scorecard layout", [["policies", "Policies × Categories"], ["categories", "Categories × Policies"]], layout, value => {
+    if (value === "categories") transposed.add(id); else transposed.delete(id);
+    S.transpose = [...transposed].join(","); writeHash(); draw(value);
+  }), wrap);
+  draw(layout);
 }
 
 function render() {
@@ -202,7 +330,7 @@ function renderReport(hidden, vis) {
   defaults.opp = opponents(section, section.sel)[0]?.[0] ?? "";
   S.opp = oppFor(section, section.sel);
   control(ec, "Opponent", opponents(section, section.sel), "opp");
-  let hasAnchorLines = false;
+  const referenceRoles = new Set();
   const body = document.getElementById("evals-body"); body.replaceChildren();
   const nameOf = info => info ? `${info.table}.${info.value}${info.per ? " per " + info.per : ""}` : "";
   document.getElementById("evals-sub").textContent = !M.usesSelection ? "" : section.sel == null ? "no eval run yet" : caption(selName(D.selections[section.sel]), nameOf(section.info));
@@ -215,18 +343,18 @@ function renderReport(hidden, vis) {
   const unselected = panel => { const m = panel.matches || {}; return node("div", "na", `No eval run holds the matches this panel names (${[m.tournament && "tournament " + m.tournament, m.seating && "seating " + m.seating, m.tag && "tag " + m.tag].filter(Boolean).join(", ")}).`); };
   if (!D.selections.length) card(body, "No evaluations", "", "full").appendChild(node("div", "na", `${D.file} defines no eval_jobs(state) yet. Define one and run etude eval on the file; its matches appear here.`));
   else for (const [k, panel] of R.evals.entries()) {
-    const number = curveScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
+    const number = panelScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
     const ref = E.info?.reference, scoreName = nameOf(E.info);
     const eOpts = {xLabel: S.eclock, yFormat: scoreFormat, ref, range: E.info?.range, sync: "evals"};
     const curveOf = (j, sel, extra = {}, opp = S.opp) => jobPoints(j, S.eclock, evalValue(E, sel, extra, opp));
     const sel = M.panelSelection(k, section.sel), opp = oppFor(E, sel), versus = versusOf(sel, opp), where = sel == null ? "" : selName(D.selections[sel]);
     const score = [scoreName, versus].filter(Boolean).join(" ");
     function drawCurve(host, extra, options) {
-      const refs = anchorLines(E, sel, opp, extra);
+      const refs = M.references(E.score, sel, opp, {...F, ...extra});
       later(() => {
         const plotted = line(host, series(vis, j => curveOf(j, sel, extra, opp)),
           {...eOpts, ...options, refs: S.lines === "on" ? refs : []});
-        if (plotted && refs.length) hasAnchorLines = true;
+        if (plotted) for (const ref of refs) referenceRoles.add(ref.role);
       });
     }
     if (panel.kind === "curve" && !panel.split) {
@@ -238,15 +366,26 @@ function renderReport(hidden, vis) {
       const c = card(body, panel.title, caption(where, `one chart per ${panel.split}`, score), "full");
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const vals = values(E, sel, panel.split);
-      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.split))); continue; }
+      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.split) ?? noResults)); continue; }
       const grid = node("div", "grid multiples"); c.appendChild(grid);
       for (const v of vals) { const m = node("div"), host = node("div"); m.append(node("div", "mini-title", `${panel.split} = ${show(v)}`), host); grid.appendChild(m); drawCurve(host, {[panel.split]: v}, {compact: true, height: 140}); }
+    } else if (panel.kind === "scorecard") {
+      const c = card(body, panel.title || `Scores by ${panel.by}`, caption(where, scoreName), "full");
+      if (sel == null) { c.appendChild(unselected(panel)); continue; }
+      const data = D.scorecards?.find(card => card.panel === k && card.score === number);
+      const view = data?.views.find(v => v.selection === sel && inView(v));
+      const absent = absentNote(E, E.info?.value, E.info?.per, panel.by, panel.item);
+      if (absent || !view?.matches.length) c.appendChild(node("div", "na", absent ?? noResults));
+      if (!view?.matches.length) continue;
+      const {groups, columns} = scorecardRows(D, M, panel, data, view, S.eclock, new Set(vis.map(j => j.key)));
+      if (groups.length) renderScorecard(c, panel, k, groups, columns, E.info);
+      else c.appendChild(node("div", "na", "No scores for the visible jobs"));
     } else if (panel.kind === "matrix") {
       const c = card(body, panel.title || `${panel.columns} × ${panel.rows}`, caption(where, `${panel.columns} across`, `${panel.rows} down`, score), "full");
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const both = (r, col) => ({[panel.rows]: r, [panel.columns]: col});
       const colsAt = values(E, sel, panel.columns, panel.rows), rowsAt = values(E, sel, panel.rows, panel.columns);
-      if (!colsAt.length || !rowsAt.length) { c.appendChild(node("div", "na", absentNote(E, panel.rows, panel.columns))); continue; }
+      if (!colsAt.length || !rowsAt.length) { c.appendChild(node("div", "na", absentNote(E, panel.rows, panel.columns) ?? noResults)); continue; }
       defaults.mjob = vis[0]?.key ?? "";
       if (!vis.some(j => j.key === S.mjob)) S.mjob = vis[0].key;
       const job = vis.find(j => j.key === S.mjob), done = evaluated(curveOf(job, sel, {}, opp)).map(p => p.key), last = finalKey(job);
@@ -288,7 +427,7 @@ function renderReport(hidden, vis) {
       const c = card(body, panel.title || `By ${panel.by}`, caption(where, commonKey != null ? `at ${keyName(commonKey)}, which every job evaluated` : "each job at its latest", versus));
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const vals = values(E, sel, panel.by);
-      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.by))); continue; }
+      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.by) ?? noResults)); continue; }
       const rows = vals.map(v => {
         const by = vis.map(j => { const pts = curveOf(j, sel, {[panel.by]: v}, opp), k = commonKey ?? latestKey(curveOf(j, sel, {}, opp)); return [j, pts.find(p => p.key === k && !p.missing && !p.skip)]; });
         const got = by.filter(([, p]) => p); return {v, by, mean: got.length ? mean(got.map(([, p]) => p.y)) : -Infinity};
@@ -376,12 +515,12 @@ function renderReport(hidden, vis) {
     } else card(body, `Unknown panel kind ${JSON.stringify(panel.kind)}`, "not drawn");
   }
   later(() => {
-    if (hasAnchorLines) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
+    if (referenceRoles.size) control(ec, referenceRoles.has("entrant") ? "Reference lines" : "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
     control(ec, "X axis", CLOCKS, "eclock");
   });
   function absentNote(E, ...cols) {
-    const gone = cols.filter(col => D.absent.some(a => a.table === E.info?.table && a.column === col));
-    return gone.length ? `${gone.join(", ")} ${gone.length > 1 ? "are not columns" : "is not a column"} of ${E.info.table}` : "Nothing recorded for this selection";
+    const gone = [...new Set(cols)].filter(col => D.absent.some(a => a.table === E.info?.table && a.column === col));
+    return gone.length ? `${gone.join(", ")} ${gone.length > 1 ? "are not columns" : "is not a column"} of ${E.info.table}` : null;
   }
 
   tables();

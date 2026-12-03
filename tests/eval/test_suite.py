@@ -1,5 +1,6 @@
 """A single-policy suite uses the same runs, scheduling and measurements as paired games."""
 
+import json
 from pathlib import Path
 from textwrap import dedent
 
@@ -14,6 +15,7 @@ from etude.eval.records import CheckpointSlot, Code, Earlier, Match, Suite, asse
 from etude.eval.result import Tables
 from etude.eval.tournament import evaluating, played, scores, stored_runs
 from etude.jobs import EvalJob
+from etude.page import Page
 from etude.storage import DirectoryStorage
 from tests.eval.trees import Ensemble
 from tests.run.storage import MeasuredStorage
@@ -94,6 +96,7 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
         dedent("""\
         import os
         import etude
+        from etude.report import Curve, Matches, Scorecard
         from pydantic import BaseModel
 
         class Config(BaseModel):
@@ -101,9 +104,10 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
 
         def train(config: Config) -> None:
             with etude.track(config=config, clocks=["updates"]) as run:
-                path = run.out / "policy.txt"
-                path.write_text(str(config.size))
-                run.checkpoint(path, updates=1)
+                for updates in (1, 2):
+                    path = run.out / f"policy-{updates}.txt"
+                    path.write_text(str(config.size * updates))
+                    run.checkpoint(path, updates=updates)
 
         def training_jobs() -> list[etude.TrainingJob]:
             return [
@@ -116,22 +120,40 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
             if len(match.players) == 2:
                 return {"games": [{"seat": 0, "won": 1}, {"seat": 1, "won": 0}]}
             (player,) = match.players
-            solved = int(player.checkpoint.path.read_text()) if isinstance(player, etude.CheckpointPlayer) else 0
+            if isinstance(player, etude.CheckpointPlayer):
+                solved = int(player.checkpoint.path.read_text())
+            else:
+                solved = 3 if player.name == "heuristic" else 0
             return {"tactics": [
-                {"item": "fork", "category": "attack", "solved": solved, "trials": 2},
-                {"item": "pin", "category": "attack", "solved": None, "trials": 1},
+                {"item": "fork", "category": "attack", "solved": solved, "trials": 4, "band": "hard"},
+                {"item": "pin", "category": "attack", "solved": None, "trials": 1, "reason": "no position"},
+                {"item": "guard", "category": "defense", "solved": solved // 2, "trials": 2, "band": "easy"},
             ]}
 
         def eval_jobs(state: etude.ExperimentState) -> list[etude.EvalJob]:
             version = os.environ.get("ETUDE_TEST_SUITE_VERSION", "v1")
             name = os.environ.get("ETUDE_TEST_SUITE_NAME", "tactics")
-            reference = etude.Code(name="reference")
+            random = etude.Code(name="random")
+            heuristic = etude.Code(name="heuristic")
             suite = etude.Suite(name=name, environment=etude.environment("probes", config={"version": version}))
             common = dict(play=play, checkpoints=state.checkpoints, workers=1, max_hours=0.1, repo=None)
             return [
-                etude.EvalJob(name="paired", vs=reference, games=2, **common),
-                etude.EvalJob(tournament=suite, enter=(reference,), **common),
+                etude.EvalJob(name="paired", vs=random, games=2, **common),
+                etude.EvalJob(tournament=suite, enter=(random, heuristic), **common),
             ]
+
+        def report() -> etude.Report:
+            tactics = etude.Score(table="tactics", value="solved", per="trials", range=(0, 1), unit="trials")
+            suite = Matches(tournament="tactics")
+            return etude.Report(
+                score=etude.Score(table="games", value="won"), clock="updates",
+                evals=(
+                    Curve(title="Games", matches=Matches(tournament="paired")),
+                    Curve(title="Solve rate", score=tactics, matches=suite),
+                    Scorecard(title="Tactics competency", by="category", item="item",
+                              details=("band", "reason"), score=tactics, matches=suite),
+                ),
+            )
         """)
     )
     source = tmp_path / "runs"
@@ -140,16 +162,16 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
     capsys.readouterr()
     assert main(["check", *args]) == 0
     checked = capsys.readouterr().out
-    assert "paired  benchmark  2 checkpoints  4 matches" in checked
-    assert "tactics  suite  2 checkpoints, 1 entrant  3 matches" in checked
+    assert "paired  benchmark  4 checkpoints  8 matches" in checked
+    assert "tactics  suite  4 checkpoints, 2 entrants  6 matches" in checked
     assert main(["smoke", *args, "--step", "eval"]) == 0
     smoked = capsys.readouterr().err
     assert "smoke eval paired: passed" in smoked
     assert "smoke eval tactics: passed" in smoked
     assert main(["eval", *args]) == 0
     evaluated = capsys.readouterr().out
-    assert "eval paired: 4 new, 0 running, 0 failed, 4 played" in evaluated
-    assert "eval tactics: 3 new, 0 running, 0 failed, 3 played" in evaluated
+    assert "eval paired: 8 new, 0 running, 0 failed, 8 played" in evaluated
+    assert "eval tactics: 6 new, 0 running, 0 failed, 6 played" in evaluated
     assert main(["eval", *args]) == 0
     assert "nothing to play" in capsys.readouterr().out
 
@@ -158,27 +180,54 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
             ("benchmark",),
             ("suite",),
         ]
-        assert db.sql("select count(*) from games").fetchone() == (8,)
+        assert db.sql("select count(*) from games").fetchone() == (16,)
         assert db.sql("select distinct seat from tactics").fetchall() == [(0,)]
         compared = compare(db, table="tactics", value="solved", per="trials")
         assert sorted((row.value, row.rows, row.matches) for row in compared) == [
-            (0.0, 1, 1),
-            (0.5, 1, 1),
-            (1.0, 1, 1),
+            (solved / 6, 2, 1) for solved in (0, 1, 3, 3, 4, 6)
         ]
         scored = scores(db, "tactics", table="tactics", value="solved", per="trials")
         assert all(line.seating is None for line in scored)
-        assert sorted(point.value for line in scored for point in line.points) == [0.5, 1.0]
+        assert sorted(point.value for line in scored for point in line.points) == [
+            solved / 6 for solved in (1, 3, 3, 6)
+        ]
+
+    out = tmp_path / "reports"
+    assert main(["report", *args, "--out", str(out)]) == 0
+    html = (out / f"{file.stem}.html").read_text()
+    payload = json.loads(html.split('id="data">', 1)[1].split("</script>", 1)[0])
+    page = Page.model_validate({k: v for k, v in payload.items() if k in Page.model_fields})
+    assert tuple(p.kind for p in page.report.evals) == ("curve", "curve", "scorecard")
+    assert 'id="scorecard-items"' in html
+    (scorecard,) = page.scorecards
+    assert (scorecard.panel, scorecard.score) == (2, 1)
+    (view,) = scorecard.views
+    assert page.drawn[view.selection].suite
+    assert len(view.matches) == 6
+    assert {i.category for i in scorecard.items} == {"attack", "defense"}
+    for idx in view.matches:
+        match = scorecard.matches[idx]
+        assert match.opportunities is not None and None in match.values
+        (cell,) = [
+            c
+            for c in page.cells
+            if c.selection == view.selection
+            and c.score == scorecard.score
+            and c.subject == match.subject
+            and c.opponent is None
+        ]
+        assert cell.value == sum(v for v in match.values if v is not None) / sum(
+            v for v in match.opportunities if v is not None
+        )
 
     monkeypatch.setenv("ETUDE_TEST_SUITE_VERSION", "v2")
     assert main(["eval", *args]) == 1
     assert "tournament_conflict" in capsys.readouterr().err
     monkeypatch.setenv("ETUDE_TEST_SUITE_NAME", "tactics-v2")
     assert main(["eval", *args]) == 0
-    assert "eval tactics-v2: 3 new, 0 running, 0 failed, 3 played" in capsys.readouterr().out
+    assert "eval tactics-v2: 6 new, 0 running, 0 failed, 6 played" in capsys.readouterr().out
     with statsdb(file.stem, source) as db:
-        assert db.sql("select count(*) from tactics group by match order by match").fetchall() == [
-            (4,),
-            (4,),
-            (4,),
-        ]
+        assert (
+            db.sql("select count(*) from tactics group by match order by match").fetchall()
+            == [(6,)] * 6
+        )

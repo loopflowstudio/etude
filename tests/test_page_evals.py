@@ -1502,6 +1502,11 @@ def report():
     }
     assert any("1 value was also played in first" in note for note in page.notes)
     assert page.headline() == "tactics.solved 0.75"
+    (entry,) = reports.index(runs, {file: page}).entries
+    assert entry.page is not None and entry.page.scorecards == ()
+    (cell,) = entry.page.cells
+    assert entry.scorecard_subjects == (cell.subject,)
+    assert cell.value == 0.75
 
 
 def test_one_unplaced_opponent_keeps_the_paired_comparisons(tmp_path: Path) -> None:

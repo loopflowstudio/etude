@@ -9,6 +9,12 @@ match per policy. Use `etude.Suite` to set its environment and version. Rows
 that omit both `seat` and `group` in a one-player match belong to seat 0.
 [Single-policy suites](../docs/evaluation.md#single-policy-suites)
 
+Add `etude.report.Scorecard(by="category", item="item", details=("reason",))`
+to compare checkpoints and suite entrants by category and overall. The report
+can transpose the table and open its cells to show each item, including
+unscored items and their details. A suite `Curve` draws entrant scores as dashed
+reference lines. [Single-policy suites and scorecards](../docs/tracking.md#single-policy-suites-and-scorecards)
+
 ## Direct Lium launches, boot progress and one startup allowance
 
 ```text

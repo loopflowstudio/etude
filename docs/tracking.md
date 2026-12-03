@@ -219,9 +219,10 @@ def report() -> etude.Report:
   clock; external eval-only checkpoints appear on their own lines.
 - **Item drill-down.** Pass `item=` to make cells (including `Overall`) clickable
   and keyboard-accessible, opening a drawer of the cell's items with `solved`,
-  `partial`, `missed` and `unscored` status pills, an `All / Missed` filter when
-  both exist, and any non-null columns listed in `details=` (`details=` requires
-  `item=`). Omit `item=` for a summary grid without a drawer.
+  `partial`, `missed` and `unscored` status pills. When results include both
+  misses and other outcomes, use `Missed` to show only items that scored zero or
+  less. The drawer shows the `details=` columns with a value in the visible
+  items. `details=` requires `item=`. Omit `item=` for a summary grid.
 - **Unscored items, failures and environments.** Rows whose score value is
   `None` count as unscored rather than misses; cells mark them with an unscored
   indicator. A policy whose whole match failed appears as a failed row with its

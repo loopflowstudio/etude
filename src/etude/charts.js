@@ -28,8 +28,15 @@ const when = ms => new Date(ms).toLocaleString([], {month: "short", day: "numeri
 const ago = (ms, now) => { const s = Math.max(0, (now - ms) / 1000); return s < 120 ? Math.round(s) + " s before" : s < 7200 ? Math.round(s / 60) + " min before" : s < 172800 ? Math.round(s / 3600) + " h before" : Math.round(s / 86400) + " d before"; };
 const splitKey = o => JSON.stringify(Object.keys(o).sort().map(k => [k, o[k]]));
 const show = v => typeof v === "boolean" ? (v ? "yes" : "no") : String(v);
+const categoryName = category => category == null ? "Uncategorized" : show(category);
 const mixHex = (a, b, t) => { const h = x => x.replace("#", "").match(/../g).map(v => parseInt(v, 16)); const pa = h(a), pb = h(b); return `rgb(${pa.map((c, i) => Math.round(c + (pb[i] - c) * t)).join(",")})`; };
-const inkOn = c => { const [r, g, b] = c.match(/\d+/g).map(Number); return 0.299 * r + 0.587 * g + 0.114 * b > 150 ? "#0b0b0b" : "#ffffff"; };
+function inkOn(color) {
+  const [r, g, b] = color.match(/\d+/g).map(v => {
+    const s = Number(v) / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? "#000000" : "#ffffff";
+}
 const alpha = (hex, a) => { const [r, g, b] = hex.replace("#", "").match(/../g).map(v => parseInt(v, 16)); return `rgba(${r},${g},${b},${a})`; };
 
 // Tick labels as `format` writes them, unless two ticks would read the same ("0.51" twice
@@ -99,7 +106,7 @@ function breakBeside(ys) {
 // never bridged. A skipped point is no point of the line (undefined, which uPlot joins over).
 // A point with a `gap` is marked along the bottom: ○ not yet played, × failed or some seeds
 // only, | not evaluated. `lo`/`hi` are a band, or whiskers on a line of five points or fewer.
-// o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label}], range: [lo, hi], log, band, sync, dots, spark}.
+// o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label, role}], range: [lo, hi], log, band, sync, dots, spark}.
 // Charts in one `sync` group share a cursor; dragging zooms, a double click zooms out.
 const charts = [];
 function destroyCharts() { for (const u of charts) u.destroy(); charts.length = 0; }
@@ -117,6 +124,8 @@ function line(host, series, o = {}) {
   }
   const positions = new Set(series.flatMap(s => s.points.filter(p => p.x != null).map(p => p.x)));
   if (o.checkpoint != null) positions.add(o.checkpoint);
+  // A reference needs a segment even when every run saved at the same position.
+  if (positions.size === 1 && o.refs?.length) positions.add(positions.has(0) ? 1 : 0);
   const xs = [...positions].sort((a, b) => a - b);
   const maps = series.map(s => new Map(s.points.filter(p => p.x != null).map(p => [p.x, p])));
   const column = (m, f) => breakBeside(xs.map(x => { const p = m.get(x); if (!p || p.skip) return undefined; return drawn(p) ? f(p) : null; }));
@@ -136,7 +145,7 @@ function line(host, series, o = {}) {
       bands.push({series: [spec.length - 2, spec.length - 1], fill: alpha(s.color, 0.13)});
     } else if (banded) whiskers.push([i, s.color]);
   });
-  // Reference lines are flat series: the score's even value, and anchors' scores.
+  // Draw the score's even value and reference policies as flat series.
   const refs = [...(o.ref != null ? [{y: o.ref, label: null}] : []), ...(o.refs || [])];
   for (const r of refs) { data.push(xs.map(() => r.y)); spec.push({label: r.label || "reference", stroke: r.label ? ink2 : muted, width: 1, dash: r.label ? [6, 3] : [2, 3], points: {show: false}}); }
   const yf = o.yFormat || fmt, xf = o.xFormat || num;
@@ -180,8 +189,7 @@ function line(host, series, o = {}) {
           else { c.strokeStyle = muted; c.lineWidth = toPx(1); c.moveTo(x, base - r); c.lineTo(x, base + r); }
           c.stroke(); c.lineWidth = toPx(1.5);
         } });
-        // Anchor labels at the right end, each on the page's colour and stacked upward from
-        // the lowest, so close anchors never cover one another or each other's lines.
+        // Stack reference labels upward so nearby values stay legible.
         if (!o.compact) {
           c.font = `${toPx(11)}px ui-sans-serif, -apple-system, sans-serif`; c.textAlign = "right"; c.textBaseline = "bottom";
           const right = u.bbox.left + u.bbox.width - toPx(2), step = toPx(15), surface = css("--surface");
@@ -205,7 +213,7 @@ function line(host, series, o = {}) {
           const meta = pointMeta(p, yf);
           return [{color: s.color, dotted: s.dotted, label: s.label + (meta ? " · " + meta : ""), value: !drawn(p) ? "—" : pointText(p, yf), y: drawn(p) ? p.y : -Infinity}];
         })
-          .concat((o.refs || []).map(r => ({value: yf(r.y), label: r.label + " (anchor)", y: r.y})))
+          .concat((o.refs || []).map(r => ({value: yf(r.y), label: `${r.label} (${r.role})`, y: r.y})))
           .sort((a, b) => b.y - a.y);
         showTip({clientX: box.left + u.cursor.left, clientY: box.top + u.cursor.top}, rows.length ? rows : [{value: "no point here", label: ""}], (o.xLabel || "x") + " " + xf(xv));
       }],
@@ -358,9 +366,13 @@ function model(D) {
     if (!variants.has(a.name)) variants.set(a.name, new Set());
     variants.get(a.name).add(a.config);
   }
+  const playerLabel = i => {
+    const a = D.players[i];
+    return variants.get(a.name).size > 1 ? `${a.name} ${a.config}` : a.name;
+  };
   const playerName = i => {
-    const a = D.players[i], name = variants.get(a.name).size > 1 ? `${a.name} ${a.config}` : a.name;
-    return a.run != null ? `${a.run} ${name}` : a.line != null ? `${a.line} ${name}` : name;
+    const a = D.players[i], prefix = a.run ?? a.line, name = playerLabel(i);
+    return prefix != null ? `${prefix} ${name}` : name;
   };
   function subjectAt(m, played) {
     const candidates = bound.get(m.key) || [];
@@ -431,6 +443,14 @@ function model(D) {
     else scored.set(`${p.selection}|${p.score}|${splitKey(p.split)}|${where(p)}`, p);
   }
   const seated = sel => sel != null && !!D.drawn[sel]?.seated;
+  const suite = sel => sel != null && !!D.drawn[sel]?.suite;
+  function references(score, sel, opp, split) {
+    if (sel == null || seated(sel) || (!suite(sel) && opp === "")) return [];
+    const solo = suite(sel);
+    return unplacedPlayers.map(i => cellOf(sel, score, i, solo ? null : +opp, solo, split))
+      .filter(c => c && (solo || isAnchorCell(c)))
+      .map(c => ({y: c.value, label: D.players[c.subject].name, role: solo ? "entrant" : "anchor"}));
+  }
   function seatedValue(score, sel, split) {
     return m => {
       const p = scored.get(`${sel}|${score}|${splitKey(split)}|${m.key}`);
@@ -457,44 +477,120 @@ function model(D) {
   // Each checkpoint's value in the requested matches: as seated, for a selection of seatings;
   // else against the opponent given, an unplaced player's index or "" for all. Scientific variants are
   // selected by their results, never averaged together behind a curve.
-  const evalValue = (score, sel, split, opponent) => {
+  const evalValue = (score, sel, split, opponent, allowed = null) => {
     if (seated(sel)) return seatedValue(score, sel, split);
+    const o = opponent === "" ? null : +opponent;
+    const lookup = i => {
+      const cell = cellOf(sel, score, i, o, false, split);
+      return allowed == null || (allowed.has(i) && cell?.opponent == null) ? cell : undefined;
+    };
     return m => {
-      const o = opponent === "" ? null : +opponent;
-      const subject = subjectAt(m, i => !!cellOf(sel, score, i, o, false, split));
+      const subject = subjectAt(m, i => !!lookup(i));
       if (subject.gap) return {missing: true, gap: "none", at: subject.at, meta: subject.gap};
       const i = subject.index;
       if (i == null || sel == null) return gapOf(sel, m);
-      const a = D.players[i], c = cellOf(sel, score, i, o, false, split);
+      const a = D.players[i], c = lookup(i);
       if (!c) return gapOf(sel, m);
       return {y: c.value, lo: c.interval?.[0], hi: c.interval?.[1], at: a.at, inference: JSON.stringify([a.config, o == null ? null : D.players[o].config]), meta: scoreCount(c, D.scores?.[score])};
     };
   };
   const evaluated = pts => pts.filter(p => !p.missing && !p.skip);
-  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, coverage, jobOfRun, linesOf, lineMembers, playerName, selName, choices, opponents, evalValue, evaluated};
+  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, suite, references, coverage, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
 }
 
-function curveScore(D, panel, selected) {
+function panelScore(D, panel, selected) {
   if (!panel?.score) return selected;
   // Fields such as range are arrays, so compare values, not identities.
   return D.scores.findIndex(s => Object.keys(panel.score).every(k => JSON.stringify(s[k]) === JSON.stringify(panel.score[k])));
 }
-function headlinePanel(D) {
-  const panels = D.report.evals || [];
-  const inherited = panels.findIndex(p => p.kind === "curve" && !p.score);
-  return inherited >= 0 ? inherited : panels.findIndex(p => p.kind === "curve");
+
+// A Scorecard pools opportunities within a policy, the same ratio that compare
+// calculates for a Curve. Its category cells and drawer share these rows.
+const itemStatus = ({value, per}) => value == null ? "unscored" : value <= 0 ? "missed" : per > 0 && value >= per ? "solved" : "partial";
+function summarizeItems(items) {
+  let value = 0, opportunities = 0, unscored = 0;
+  for (const item of items) {
+    if (item.value == null) unscored++;
+    else { value += item.value; opportunities += item.per ?? 0; }
+  }
+  return {items, value, opportunities, unscored, rate: opportunities ? value / opportunities : null};
 }
-function headline(D, M) {
-  const panel = headlinePanel(D), score = curveScore(D, D.report.evals?.[panel], 0);
-  const sel = M.panelSelection(panel, M.choices.length ? +M.choices[0][0] : null);
-  const seated = M.seated(sel);
-  const opp = seated || sel == null ? "" : (M.opponents(score, sel)[0] || [""])[0];
-  const clock = M.alignClock || "hours_since_start";
-  return M.JOBS.map(j => {
-    const pts = panel < 0 || sel == null || !D.scores.length ? [] : M.jobPoints(j, clock, M.evalValue(score, sel, {}, opp));
-    const done = M.evaluated(pts);
-    return {job: j, points: pts, latest: done.length ? done[done.length - 1] : null, against: seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
-  });
+
+function scorecardRows(D, M, panel, card, view, clock, visible) {
+  const grouped = new Map(), policies = new Map(), categories = new Map();
+  const byRun = new Map(M.JOBS.flatMap(job => job.runs.map(run => [run, job])));
+  const byLine = new Map(M.JOBS.filter(job => job.line != null).map(job => [job.line, job]));
+  for (const i of view.matches) {
+    const match = card.matches[i], player = D.players[match.subject];
+    const job = player.run != null ? byRun.get(player.run) : player.placed ? byLine.get(player.line ?? "") : null;
+    if (job && !visible.has(job.key)) continue;
+    const key = player.run != null ? runMember(player.run).key : player.placed ? lineMember(player.line ?? "").key : "entrants";
+    if (!grouped.has(key)) {
+      const label = player.run != null
+        ? job && job.runs.length > 1 ? `${job.label} · ${player.run}` : job?.label ?? player.run
+        : player.placed ? job?.label ?? "External checkpoints" : "Entrants";
+      const rank = key === "entrants" ? -1 : job?.index ?? Infinity;
+      grouped.set(key, {label, rank, rows: []});
+    }
+    if (!policies.has(match.subject)) {
+      const mark = player.run != null ? M.markOf(player.run, player.ordinal) : null;
+      const requested = player.at[clock] ?? mark?.at[clock];
+      const fallback = player.at[M.alignClock] ?? mark?.at[M.alignClock];
+      const name = M.playerLabel(match.subject);
+      const position = requested != null ? `${clock} ${num(requested)}` : fallback != null ? `${M.alignClock} ${num(fallback)}` : "";
+      const row = {name, position, at: requested, fallback, ordinal: player.ordinal, items: [], by: new Map(), failure: null};
+      policies.set(match.subject, row);
+      grouped.get(key).rows.push(row);
+    }
+    const row = policies.get(match.subject);
+    if (match.failure != null) row.failure = D.failures[match.failure];
+    match.items.forEach((id, i) => {
+      const {category, name} = card.items[id];
+      const item = {name, category, value: match.values[i], per: match.opportunities == null ? 1 : match.opportunities[i], details: match.details, index: i};
+      row.items.push(item);
+      if (!row.by.has(category)) row.by.set(category, []);
+      row.by.get(category).push(item);
+      if (!categories.has(category)) categories.set(category, new Set());
+      categories.get(category).add(name);
+    });
+  }
+  const groups = [...grouped.values()].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
+  for (const row of policies.values()) {
+    row.overall = summarizeItems(row.items);
+    row.cells = new Map([...row.by].map(([category, items]) => [category, summarizeItems(items)]));
+  }
+  for (const group of groups) group.rows.sort((a, b) => (group.rank === -1
+    ? (b.overall.rate ?? -Infinity) - (a.overall.rate ?? -Infinity)
+    : (a.at ?? Infinity) - (b.at ?? Infinity) || (a.fallback ?? Infinity) - (b.fallback ?? Infinity) || a.ordinal - b.ordinal)
+    || a.name.localeCompare(b.name));
+  const columns = [...categories].map(([category, names]) => ({
+    category, label: categoryName(category),
+    count: panel.item ? names.size : Math.max(...[...policies.values()].map(row => row.cells.get(category)?.items.length ?? 0)),
+  })).sort((a, b) => a.label.localeCompare(b.label));
+  return {groups, columns};
+}
+
+function headline(D, M, scorecardSubjects) {
+  const panels = D.report.evals || [];
+  for (const kind of ["curve", "scorecard"]) {
+    const inherited = panels.findIndex(p => p.kind === kind && !p.score);
+    const panel = inherited >= 0 ? inherited : panels.findIndex(p => p.kind === kind);
+    const score = panelScore(D, panels[panel], 0), info = D.scores[score];
+    const sel = M.panelSelection(panel, M.choices.length ? +M.choices[0][0] : null);
+    if (panel < 0 || sel == null || !info) continue;
+    const solo = kind === "scorecard" || M.suite(sel), seated = M.seated(sel);
+    const opp = solo || seated ? "" : (M.opponents(score, sel)[0] || [""])[0];
+    const clock = M.alignClock || "hours_since_start";
+    const allowed = kind === "scorecard" ? new Set(scorecardSubjects) : null;
+    const value = M.evalValue(score, sel, {}, opp, allowed);
+    const heads = M.JOBS.map(j => {
+      const pts = M.jobPoints(j, clock, value);
+      const latest = M.evaluated(pts).at(-1) ?? null;
+      return {job: j, points: pts, latest, info, against: solo ? null : seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
+    });
+    if (heads.some(h => h.latest)) return heads;
+  }
+  return M.JOBS.map(job => ({job, points: [], latest: null}));
 }
 
 // How far an experiment's evaluation has got, by checkpoint, and its failed matches. Without

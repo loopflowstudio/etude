@@ -407,29 +407,43 @@ class Page(Record):
         clocks = [c.name for c in self.training.clocks]
         return self.report.clock if self.report.clock in clocks else clocks[0]
 
+    def _headline_selection(self, number: int) -> int | None:
+        resolved = self.panel_selections[number]
+        return (
+            next(_selection_choices(self.selections), None)
+            if resolved.control
+            else resolved.selection
+        )
+
+    def _headline_scorecard_subjects(self) -> set[int]:
+        """Checkpoints in the headline panel's latest view, before the index drops its items."""
+        number = self._primary_scorecard()
+        if number is None or not self.scores:
+            return set()
+        score = self._panel_score(number)
+        selection = self._headline_selection(number)
+        return {
+            match.subject
+            for card in self.scorecards
+            if card.panel == number and card.score == score
+            for view in card.views
+            if view.selection == selection and view.commit is None
+            for match in (card.matches[i] for i in view.matches)
+            if match.failure is None and self.players[match.subject].placed
+        }
+
     def headline(self) -> str | None:
         """Latest evaluated value per job or external line, else a training metric per run."""
         for number in (self._primary_curve(), self._primary_scorecard()):
             if not self.scores or number is None:
                 continue
             score = self._panel_score(number)
-            resolved = self.panel_selections[number]
-            selection = resolved.selection
-            if resolved.control:
-                selection = next(_selection_choices(self.selections), None)
+            selection = self._headline_selection(number)
             if selection is None:
                 continue
             subjects = None
             if isinstance(self.report.evals[number], Scorecard):
-                subjects = {
-                    card.matches[i].subject
-                    for card in self.scorecards
-                    if card.panel == number and card.score == score
-                    for view in card.views
-                    if view.selection == selection and view.commit is None
-                    for i in view.matches
-                    if card.matches[i].failure is None
-                }
+                subjects = self._headline_scorecard_subjects()
                 if not subjects:
                     continue
             if values := _latest_evaluated(self, score, selection, subjects=subjects):
@@ -541,7 +555,7 @@ def _scored_marks(
         and not c.split
         and not c.fixed
         and page.players[c.subject].placed
-        and (subjects is None or c.subject in subjects)
+        and (subjects is None or (c.subject in subjects and c.opponent is None))
     ]
     opponents = {
         c.opponent for c in cells if c.opponent is not None and not page.players[c.opponent].placed
@@ -588,6 +602,8 @@ class Entry(Record):
     href: str
     page: Page | None
     error: str | None
+    # Indices into `page.players` for the Scorecard headline.
+    scorecard_subjects: tuple[int, ...] = ()
 
 
 class Index(Record):
@@ -743,6 +759,7 @@ def index(source: Storage | Path | str, pages: dict[Path, Page | str]) -> Index:
     entries = []
     for file, built in pages.items():
         page = None
+        scorecard_subjects: tuple[int, ...] = ()
         if isinstance(built, Page):
             # The index only needs unsplit comparisons for its headline panels.
             scores = {
@@ -761,6 +778,7 @@ def index(source: Storage | Path | str, pages: dict[Path, Page | str]) -> Index:
                 if p.value is None or (p.score in scores and not p.split and p.commit is None)
             )
             lean = built.training.model_copy(update={"series": {}, "bands": {}, "timers": ()})
+            scorecard_subjects = tuple(sorted(built._headline_scorecard_subjects()))
             page = built.model_copy(
                 update={"cells": kept, "points": points, "scorecards": (), "training": lean}
             )
@@ -771,6 +789,7 @@ def index(source: Storage | Path | str, pages: dict[Path, Page | str]) -> Index:
                 href=f"{file.stem}.html",
                 page=page,
                 error=None if isinstance(built, Page) else built,
+                scorecard_subjects=scorecard_subjects,
             )
         )
     return Index(source=_source_name(storage), entries=tuple(entries))
