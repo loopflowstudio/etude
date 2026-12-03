@@ -492,6 +492,8 @@ def server_run(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
+    request_timeout: Annotated[float, typer.Option(help="socket idle and body read seconds")] = 10,
+    request_limit: Annotated[int, typer.Option(min=1, help="simultaneous HTTP requests")] = 8,
 ) -> None:
     """Receive live run evidence and serve charts and reports."""
     url = _server_database_url(database_url)
@@ -508,7 +510,13 @@ def server_run(
 
     with (
         closing(ServerStore(url, experiments)) as store,
-        EtudeServer((host, port), store, origin) as server,
+        EtudeServer(
+            (host, port),
+            store,
+            origin,
+            request_timeout=request_timeout,
+            request_limit=request_limit,
+        ) as server,
     ):
         serve(server)
 

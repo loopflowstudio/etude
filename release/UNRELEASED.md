@@ -612,6 +612,10 @@ setting `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch make
 (`etude run`, `etude train`, `etude eval`) and launched workers push live runs
 and print `server:` links.
 
+- **Bounded server requests.** Configure simultaneous requests and read
+  timeouts with `--request-limit` and `--request-timeout`. Browser report
+  refresh uses the server's origin. Charts update in the background after
+  a successful push.
 - **Recover runs after a server outage.** Run `etude server publish ROOT --run RUN`
   on the controller to publish one run's retained evidence and recorded exit.
   For a standalone run, point `etude server publish` at its retained directory.

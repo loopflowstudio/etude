@@ -5,16 +5,20 @@ from __future__ import annotations
 import signal
 import socket
 import sys
+from contextlib import suppress
 from datetime import datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
+from math import isfinite
+from threading import BoundedSemaphore
 from types import FrameType
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
 
 from etude.cache import ContentMismatch
+from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
     MAX_BLOCK_REQUEST_BYTES,
@@ -46,9 +50,16 @@ class EtudeServer(ThreadingHTTPServer):
         address: tuple[str, int],
         store: ServerStore,
         origin: str | None,
+        *,
+        request_timeout: float,
+        request_limit: int,
     ) -> None:
+        if not isfinite(request_timeout) or request_timeout <= 0 or request_limit < 1:
+            raise ValueError("server request limits must be positive and finite")
         self.store = store
         self.origin = origin
+        self.request_timeout = request_timeout
+        self._requests = BoundedSemaphore(request_limit)
         super().__init__(address, _ServerHandler)
         if origin is None and not ip_address(str(self.server_address[0])).is_loopback:
             self.server_close()
@@ -56,11 +67,40 @@ class EtudeServer(ThreadingHTTPServer):
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
         self.listen_origin = f"http://{host}:{self.server_port}"
 
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        assert isinstance(request, socket.socket)
+        if not self._requests.acquire(blocking=False):
+            # Never wait on a client from the accept loop or create a thread to turn it away.
+            request.setblocking(False)
+            with suppress(OSError):
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n"
+                    b"Content-Length: 0\r\n\r\n"
+                )
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.request_timeout)
+            super().process_request(request, client_address)
+        except BaseException:
+            self._requests.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._requests.release()
+
     def handle_error(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
     ) -> None:
         # A reload, closed tab or cancelled fetch drops its connection mid-reply.
-        if isinstance(sys.exc_info()[1], _DISCONNECTED):
+        if isinstance(sys.exc_info()[1], (*_DISCONNECTED, TimeoutError)):
             return
         super().handle_error(request, client_address)
 
@@ -100,6 +140,44 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         pass
+
+    def _same_origin(self) -> bool:
+        # A proxy's public origin comes from configuration, never from forwarded headers.
+        source = self.headers.get_all("Origin")
+        if source is None:
+            source = self.headers.get_all("Referer")
+        if not source or len(source) != 1:
+            return False
+        try:
+            sent = urlsplit(source[0])
+            expected = urlsplit(self.server.origin or self.server.listen_origin)
+            default_port = 443 if expected.scheme == "https" else 80
+            return (
+                sent.scheme == expected.scheme
+                and sent.hostname == expected.hostname
+                and (sent.port if sent.port is not None else default_port)
+                == (expected.port or default_port)
+                and sent.username is None
+            )
+        except ValueError:
+            return False
+
+    def _read_body(self, size: int) -> bytes:
+        body = bytearray()
+        try:
+            with limit_time(self.server.request_timeout):
+                while len(body) < size:
+                    self.connection.settimeout(remaining())
+                    # Each read returns after at most one socket read, even with trickling input.
+                    chunk = self.rfile.read1(min(size - len(body), 64 * 1024))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+        except TimeoutError:
+            raise EtudeError("server_request_timeout", 408) from None
+        finally:
+            self.connection.settimeout(self.server.request_timeout)
+        return bytes(body)
 
     def _respond(self, *, refresh: bool) -> None:
         url = urlsplit(self.path)
@@ -164,6 +242,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
+            if not self._same_origin():
+                return self._reply(403, "server_report_origin_refused")
             return self._respond(refresh=True)
         is_file = self.path == "/api/files"
         is_block = self.path == "/api/blocks"
@@ -198,7 +278,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if not is_file:
                 if self.headers.get_content_type() != "application/json":
                     raise EtudeError("expected_json", 415)
-                data = self.rfile.read(size)
+                data = self._read_body(size)
                 if len(data) != size:
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
                 if is_block:
@@ -220,7 +300,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             split_run_key(key)
             if modified.utcoffset() is None:
                 raise EtudeError("invalid_server_file", 422)
-            body = self.rfile.read(size)
+            body = self._read_body(size)
             if len(body) != size or sha256(body).hexdigest() != digest:
                 raise EtudeError("server_file_digest_mismatch", 422)
             self.server.store.accept_file(grant, key, digest, modified, body)

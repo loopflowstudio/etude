@@ -22,7 +22,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Annotated, Literal, Self, TextIO
 from urllib.parse import quote, unquote, urlsplit
 
-from pydantic import AfterValidator, AwareDatetime, Field, model_validator
+from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_validator
 
 from etude.block_file import NAME
 from etude.cache import Content
@@ -222,6 +222,8 @@ class SigningKey:
 class ServerGrant(Record):
     """The claims an issuer signs for one attempt; `origin` is the server it is meant for."""
 
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     v: Literal[1] = 1
     kid: str
     origin: ServerOrigin
@@ -262,6 +264,8 @@ class ServerGrant(Record):
         try:
             payload, signature = token.split(".")
             grant = cls.model_validate_json(decode_key(payload))
+            if not {"v", "iat"} <= grant.model_fields_set:
+                raise ValueError
             key = public(grant.kid)
             if key is None or not verify_signature(key, decode_key(signature), payload.encode()):
                 raise ValueError

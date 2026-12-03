@@ -207,8 +207,10 @@ $ uv run etude run examples/prototype.py
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
-`etude server run [--experiments PATH] [--database-url URL] [--host HOST]
-[--port PORT]` listens on `127.0.0.1:8765` by default and prints its origin.
+`etude server run` listens on `127.0.0.1:8765` by default and prints its origin.
+Use `--host` and `--port` to change the listener. It handles up to eight HTTP
+requests at once (`--request-limit`) and allows ten seconds of socket idle
+time or total evidence body read time (`--request-timeout`).
 `--experiments PATH` is an optional Python file or folder containing
 experiment `report()` declarations; omit it to use the built-in default report.
 Both `server run` and `server upgrade` require a Postgres URL via
@@ -334,13 +336,15 @@ server verifies each table's byte length and SHA256 before caching it, with
 zero bucket `LIST` calls. The server renders the experiment declarations
 installed with it (`--experiments PATH`), not your local copy: an edit to
 `report()` reaches the server when you redeploy or update that path, after which
-**Refresh report** rebuilds at once. Unchanged
-tables stay cached, and the last successful report survives declaration errors,
-storage faults and server restarts.
+**Refresh report** rebuilds at once from the browser on the server's configured
+public origin (or its printed local origin). Unchanged tables stay cached, and
+the last successful report survives declaration errors, storage faults and
+server restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
-timestamps in place. A run page reloads when its details or chart inputs
-change; the experiment cards redraw in place.
+timestamps in place. Charts update in the background after the server accepts
+evidence. A run page reloads when its published details or charts change, and
+the experiment cards redraw in place.
 The run page waits for the first push. The latest accepted attempt owns the
 live stream, and the server rejects pushes from superseded attempts. A
 successful exit reads **finished**. A failed or stopped outcome from the

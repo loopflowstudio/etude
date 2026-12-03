@@ -42,6 +42,11 @@ publisher and server. Each route requires a bearer grant. Local file roots
 require a loopback grant origin; a server bound beyond loopback must pin its
 HTTPS origin with `ETUDE_SERVER_URL`.
 
+Grants require explicit `v` and `iat` claims and reject unknown claims.
+Security-sensitive changes to claims require a new protocol version.
+Portable `run.json` and `outcome.json` accept additive top-level fields.
+The server retains the submitted bytes and validates the fields it understands.
+
 | Route | Body |
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
@@ -73,9 +78,11 @@ storage listing happens on the publishing client for its chosen root.
 The bucket holds the portable scientific record, including checkpoints, raw
 Parquet and replay packs. The server uses the signed root and reads evaluation
 objects by exact key with its own credentials. On ingest it probes each
-object with a one-byte read outside the run lock, then commits the index and
-object locators together. A report verifies each table's SHA256 and byte length
-through the shared cache. These paths make zero bucket listing requests.
+object with a one-byte read after checking the attempt, run and member
+prerequisites. The probes release the run lock. The commit rechecks those
+prerequisites and stores the index and object locators together. A report
+verifies each table's SHA256 and byte length through the shared cache. These
+paths make zero bucket listing requests.
 
 | Postgres table | Contents |
 | --- | --- |
@@ -88,14 +95,26 @@ through the shared cache. These paths make zero bucket listing requests.
 
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, and `schema.py` applies Alembic revisions from
-`migrations/`. The server derives progress time on its own clock, projects the
-receiving run after ingest and reconciles charts at startup. A custom report
+`migrations/`. The server derives progress time on its own clock. A successful
+push acknowledges committed evidence. A single background projector coalesces
+pending chart rebuilds by run UID, reads chart inputs from a committed snapshot,
+and publishes only if its revision is still current. Startup reconciles
+unfinished projections. A custom report
 loads the trusted Python declarations under `--experiments` on the server;
 pushed eval blocks contribute rows, and only the declaration's rollups run as SQL.
 Report builds release the Postgres snapshot before fetching registered tables
 or opening DuckDB. A failed rebuild retains the last successful report.
 Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
+
+Each connection takes one request slot through response or disconnect. The
+server returns `503` when all slots are occupied (`--request-limit`, default
+8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
+the entire evidence body read, which returns `408` on expiry. Browser pages
+use the deployment's authentication proxy or private network. Report refresh
+POSTs also require the configured public origin or, on an unpinned local
+server, the printed listener origin. The server uses `Referer` when `Origin`
+is absent.
 
 ## Deferred
 

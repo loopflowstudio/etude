@@ -22,7 +22,7 @@ from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
-from http.client import RemoteDisconnected
+from http.client import HTTPConnection, RemoteDisconnected
 from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
@@ -230,6 +230,18 @@ def _wait_for(predicate: Callable[[], bool]) -> None:
     assert predicate()
 
 
+def _wait_projection(postgres: str, *uids: str) -> None:
+    with psycopg.connect(postgres, autocommit=True) as db:
+
+        def projected() -> bool:
+            rows = db.execute(
+                "SELECT published_rev=projection_rev FROM runs WHERE uid=ANY(%s)", (list(uids),)
+            ).fetchall()
+            return rows == [(True,)] * len(uids)
+
+        _wait_for(projected)
+
+
 def _training(html: str) -> Page:
     payload = html.split('<script type="application/json" id="data">')[1].split("</script>")[0]
     return Page.model_validate_json(payload, extra="ignore")
@@ -317,11 +329,24 @@ def _receipt(origin: str, token: str, seal: SealedBlock | BlockObject) -> tuple[
 
 
 @contextmanager
-def _live_server(postgres: str, file: Path | None, *, audience: str | None = None) -> Iterator[str]:
+def _live_server(
+    postgres: str,
+    file: Path | None,
+    *,
+    audience: str | None = None,
+    request_timeout: float = 10,
+    request_limit: int = 8,
+) -> Iterator[str]:
     """A loopback server accepting grants from enrolled keys, such as `KEY`."""
     store = ServerStore(postgres, file)
     try:
-        with EtudeServer(("127.0.0.1", 0), store, audience) as server:
+        with EtudeServer(
+            ("127.0.0.1", 0),
+            store,
+            audience,
+            request_timeout=request_timeout,
+            request_limit=request_limit,
+        ) as server:
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             worker.start()
             try:
@@ -445,7 +470,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
     extra_bytes: bool,
 ) -> None:
     member_posts: list[str] = []
-    file_queries: dict[str, str] = {}
+    member_received = threading.Event()
     # Each block request the view handled, with the statements it ran.
     block_requests: list[tuple[str, int, str]] = []
     sql_log = tmp_path / "sql.log"
@@ -459,7 +484,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
             member_posts.append(key)
         post(handler)
 
-    def file_sql(
+    def accept_member(
         view: ServerStore,
         grant: ServerGrant,
         key: str,
@@ -467,11 +492,9 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
         modified: datetime,
         body: bytes,
     ) -> None:
-        offset = sql_log.stat().st_size
-        try:
-            accept_file(view, grant, key, digest, modified, body)
-        finally:
-            file_queries[key] = sql_log.read_bytes()[offset:].decode()
+        accept_file(view, grant, key, digest, modified, body)
+        if key == f"{first}/run.json":
+            member_received.set()
 
     def block_sql(view: ServerStore, grant: ServerGrant, seal: SealedBlock) -> None:
         offset = sql_log.stat().st_size
@@ -482,7 +505,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
             block_requests.append((seal.key, len(seal.objects), statements))
 
     monkeypatch.setattr(_ServerHandler, "do_POST", record_member_post)
-    monkeypatch.setattr(ServerStore, "accept_file", file_sql)
+    monkeypatch.setattr(ServerStore, "accept_file", accept_member)
     monkeypatch.setattr(ServerStore, "accept_block", block_sql)
     session = tmp_path / "pod/sessions/s"
     attempt = session / "attempts/a"
@@ -624,11 +647,12 @@ def report() -> Report:
             ).place(session, "a")
             courier.start_publication("a", address)
             files_url = f"{origin}/runs/fixture?tab=files"
-            _wait_for(lambda: f"{first}/run.json" in file_queries)
+            assert member_received.wait(5)
+            _wait_projection(postgres, "fixture")
             with psycopg.connect(postgres) as db:
                 assert db.execute(
-                    "SELECT kind FROM runs WHERE address=%s", (address,)
-                ).fetchone() == ("evaluation",)
+                    "SELECT kind,projection_rev FROM runs WHERE address=%s", (address,)
+                ).fetchone() == ("evaluation", 1)
             assert not transport.objects
             assert f"<code>{first}/run.json</code>" in _get(files_url)
             assert f"<code>{first}/outcome.json</code>" not in _get(files_url)
@@ -728,6 +752,7 @@ def report() -> Report:
                 finally:
                     finish_upload.set()
                 delivery.result(timeout=10)
+            _wait_projection(postgres, "fixture")
             files = _get(files_url)
             assert all(key in files for key in blocks)
             assert notice not in files
@@ -737,7 +762,6 @@ def report() -> Report:
             assert "<code>grouped/cached/outcome.json</code>" in files
             assert "<code>grouped/blocks/outcome.json</code>" in files
             assert member_posts and len(member_posts) == len(set(member_posts))
-            assert all("SELECT projection_rev,key" not in file_queries[key] for key in member_posts)
             # Each request checks its attempt before probing and again before
             # committing the block or recording a storage diagnostic.
             assert all(statements.count("FOR UPDATE") == 2 for _, _, statements in block_requests)
@@ -756,6 +780,10 @@ def report() -> Report:
             assert not list((cache.root / "locators").glob("*"))
             # A delayed final worker message cannot reopen a delivered attempt.
             with psycopg.connect(postgres) as db:
+                # Only the root declaration, writer and outcome change its projection.
+                assert db.execute(
+                    "SELECT projection_rev,published_rev FROM runs WHERE address=%s", (address,)
+                ).fetchone() == (3, 3)
                 stored_observation = db.execute(
                     "SELECT observation FROM attempts WHERE run_uid=%s", ("fixture",)
                 ).fetchone()
@@ -778,7 +806,7 @@ def report() -> Report:
             if extra_bytes:
                 assert "Showing the last successful report" in _get(report)
                 with pytest.raises(HTTPError) as failure:
-                    urlopen(Request(report, data=b""), timeout=5)
+                    urlopen(Request(report, data=b"", headers={"Origin": origin}), timeout=5)
                 with failure.value as response:
                     error = response.read().decode()
                     assert response.code == 503 and bad_key in error and "SHA256 mismatch" in error
@@ -804,7 +832,9 @@ def report() -> Report:
             assert statements.count("INSERT INTO reports") == 1
             assert client.requests == baseline + len(objects) + len(tables)
             assert all(client.read[prefix + key] == 1 + len(body) for key, body in tables.items())
-            with urlopen(Request(report, data=b""), timeout=5) as refreshed:
+            with urlopen(
+                Request(report, data=b"", headers={"Origin": origin}), timeout=5
+            ) as refreshed:
                 assert any(cell.value == 3 for cell in _training(refreshed.read().decode()).cells)
             assert client.requests == baseline + len(objects) + len(tables)
             with (
@@ -876,7 +906,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
     )
     observing, release_observation = threading.Event(), threading.Event()
     accept = ServerStore.accept_observation
-    tail_projected = threading.Event()
+    tail_received = threading.Event()
     accept_file = ServerStore.accept_file
 
     def receive(view: ServerStore, grant: ServerGrant, observation: AttemptObservation) -> None:
@@ -894,9 +924,8 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
         body: bytes,
     ) -> None:
         accept_file(view, grant, key, digest, modified, body)
-        # The Files tab sees the receipt before accept_file finishes projecting Charts.
         if grant.run == address and key.endswith(".tail"):
-            tail_projected.set()
+            tail_received.set()
 
     monkeypatch.setattr(ServerStore, "accept_observation", receive)
     monkeypatch.setattr(ServerStore, "accept_file", receive_file)
@@ -986,8 +1015,9 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
                 assert "Second slot is live" in _get(second_url + "?tab=console")
                 assert f"runs/{second.run}/attempts/b.json" not in transport.objects
                 run.log({"loss": 7}, steps=1)
-                assert tail_projected.wait(5)
+                assert tail_received.wait(5)
                 assert ".tail</code>" in _get(url + "?tab=files")
+                _wait_projection(postgres, uid)
                 assert _training(_get(url + "?tab=charts")).training.series["steps"]["loss"][
                     0
                 ].mean == [7]
@@ -1167,6 +1197,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             )
             key = path.relative_to(root).as_posix()
             assert key in posts and key in keys and f"<code>{key}</code>" in files
+        _wait_projection(postgres, "fixture")
         page = _training(_get(url + "?tab=charts"))
         assert page.training.series["steps"]["loss"][0].mean == [7, 3]
 
@@ -1213,11 +1244,12 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
                 attempt=name,
                 exp=int(time.time()) + 60,
             )
-            for path in sorted(root.rglob("*")):
+            for path in sorted(root.rglob("*"), key=lambda path: (path != root / "run.json", path)):
                 key = path.relative_to(root).as_posix()
                 if path.is_file() and run_file(key):
                     mark = sql_log.stat().st_size
                     assert _post(origin, grant.sign(secret), key, path.read_bytes()) == 200
+                    _wait_projection(postgres, grant.run_uid)
                     mark = None
 
         baseline = declarations / "baseline.py"
@@ -1251,7 +1283,9 @@ def report() -> Report:
 
         built = built_at()
         baseline.write_text(baseline.read_text().replace("Original loss", "Revised loss"))
-        with urlopen(Request(origin + "/experiments/baseline/report", method="POST")) as refreshed:
+        with urlopen(
+            Request(origin + "/experiments/baseline/report", data=b"", headers={"Origin": origin})
+        ) as refreshed:
             assert refreshed.status == 200
         assert "Revised loss" in _get(origin)
         assert {
@@ -1269,8 +1303,13 @@ def report() -> Report:
 
         assert projections
         for statements in projections:
-            assert statements.splitlines()[-1].endswith(": COMMIT")
-            assert statements.count("SELECT projection_rev,key,sha256,modified_at,body") == 1
+            projection = "SELECT projection_rev,key,sha256,modified_at,body"
+            assert statements.count(projection) == 1
+            pid = next(line.split()[3] for line in statements.splitlines() if projection in line)
+            assert any(
+                pid in line and line.endswith(": COMMIT")
+                for line in statements.partition(projection)[2].splitlines()
+            )
             assert statements.count("SELECT key,sha256,") == 1  # the ingest replay check
 
 
@@ -1347,6 +1386,7 @@ def report() -> Report:
             )
             for key in (*keys, "outcome.json"):
                 assert _post(origin, token, key, (root / key).read_bytes()) == 200
+            _wait_projection(postgres, _run_uid(root))
 
         def siblings() -> list[tuple[int, int, str, str]]:
             with psycopg.connect(postgres) as db:
@@ -1365,7 +1405,7 @@ def report() -> Report:
         url = origin + "/experiments/lab/report"
         assert "Revised loss" in _get(url)
         assert siblings() == original
-        with urlopen(Request(url, method="POST"), timeout=5) as response:
+        with urlopen(Request(url, data=b"", headers={"Origin": origin}), timeout=5) as response:
             assert "Revised loss" in response.read().decode()
         revised = siblings()
         assert all(
@@ -1835,7 +1875,10 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
         assert all(text in _get(run) for text in (notice, "bucket offline", retry))
         first_error = _get(observe)
         problem = "another run's bucket"
-        assert _post_block(origin, token(1, secrets.token_hex(16)), *one)[0] == 503
+        assert _post_block(origin, token(1, secrets.token_hex(16)), *one) == (
+            409,
+            "server_block_prerequisites_pending",
+        )
         assert "bucket offline" in _get(run) and problem not in _get(run)
         problem = "credentials expired"
         assert _post_block(origin, first, *one)[0] == 503
@@ -1936,7 +1979,7 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
     file.write_text("raise ValueError('broken report declaration')\n")
     secret = KEY
     with _live_server(postgres, file) as origin:
-        refresh = Request(origin + "/experiments/lab/report", data=b"")
+        refresh = Request(origin + "/experiments/lab/report", data=b"", headers={"Origin": origin})
         with pytest.raises(HTTPError) as waiting:
             urlopen(refresh, timeout=5)
         with waiting.value as response:
@@ -1959,6 +2002,77 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
             urlopen(refresh, timeout=5)
         with broken.value as response:
             assert response.code == 500 and b"broken report declaration" in response.read()
+
+
+def test_report_refresh_requires_the_configured_browser_origin(
+    postgres: str, tmp_path: Path
+) -> None:
+    file = tmp_path / "lab.py"
+    file.write_text("")
+    public = "https://etude.example:443"
+    with _live_server(postgres, file, audience=public) as origin:
+        url = origin + "/experiments/lab/report"
+        for headers, status in (
+            ({}, 403),
+            ({"Origin": "null"}, 403),
+            ({"Origin": origin}, 403),
+            ({"Referer": "https://elsewhere.example/report"}, 403),
+            ({"Origin": "https://elsewhere.example", "Referer": public + "/report"}, 403),
+            ({"Origin": "https://etude.example"}, 404),
+            ({"Referer": public + "/experiments/lab/report?embed=1"}, 404),
+        ):
+            with pytest.raises(HTTPError) as refused:
+                urlopen(Request(url, data=b"", headers=headers), timeout=5)
+            with refused.value as response:
+                assert response.code == status
+
+
+def test_http_request_slots_bound_waiters_and_release_capacity(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    read = _ServerHandler._read_body
+
+    def pause(handler: _ServerHandler, size: int) -> bytes:
+        entered.set()
+        assert release.wait(5)
+        return read(handler, size)
+
+    monkeypatch.setattr(_ServerHandler, "_read_body", pause)
+    with _live_server(postgres, None, request_limit=1) as origin, ThreadPoolExecutor(1) as client:
+        token = _claims(KEY, origin).sign(KEY)
+        writing = client.submit(_post, origin, token, "run.json", _DECLARATION.encode())
+        try:
+            assert entered.wait(5)
+            with pytest.raises(HTTPError) as overload:
+                _get(origin + "/healthz")
+            with overload.value as response:
+                assert response.code == 503
+        finally:
+            release.set()
+        assert writing.result(5) == 200
+        assert _get(origin + "/healthz") == "ok"
+
+
+def test_http_body_timeout_keeps_partial_evidence_out_of_postgres(postgres: str) -> None:
+    with _live_server(postgres, None, request_timeout=0.5) as origin:
+        address = urlsplit(origin)
+        assert address.hostname is not None
+        token = _claims(KEY, origin).sign(KEY)
+        declaration = _DECLARATION.encode()
+        with closing(HTTPConnection(address.hostname, address.port, timeout=5)) as client:
+            client.putrequest("POST", "/api/files")
+            client.putheader("Authorization", "Bearer " + token)
+            client.putheader("Content-Type", "application/octet-stream")
+            client.putheader("Content-Length", str(len(declaration)))
+            client.putheader("X-Etude-Key", "run.json")
+            client.putheader("X-Etude-Sha256", sha256(declaration).hexdigest())
+            client.putheader("X-Etude-Modified-At", datetime.now(UTC).isoformat())
+            client.endheaders(declaration[:1])
+            with client.getresponse() as response:
+                assert (response.status, response.read()) == (408, b"server_request_timeout")
+        assert "No evidence received yet" in _get(origin + "/runs/fixture?observe=1")
+        assert _post(origin, token, "run.json", declaration) == 200
 
 
 def test_server_suppresses_aborted_client_tracebacks(
@@ -2065,6 +2179,33 @@ def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
 
 
+def test_portable_files_accept_additions_and_grants_require_known_claims(postgres: str) -> None:
+    with _live_server(postgres, None) as origin:
+        grant = _claims(KEY, origin)
+        record = json.dumps({**json.loads(_DECLARATION), "future_metadata": {"notes": []}}).encode()
+        outcome = b'{"state":"finished","counters":{},"future_metadata":{"notes":[]}}'
+        claims = grant.model_dump(mode="json")
+        for invalid in (
+            dict(claims, future_claim=True),
+            {name: value for name, value in claims.items() if name != "v"},
+            {name: value for name, value in claims.items() if name != "iat"},
+            dict(claims, v=2),
+        ):
+            payload = encode_key(json.dumps(invalid).encode())
+            signed = payload + "." + encode_key(KEY.sign(payload.encode()))
+            assert _post(origin, signed, "run.json", record) == 401
+        token = grant.sign(KEY)
+        assert _post(origin, token, "run.json", record) == 200
+        assert _post(origin, token, "outcome.json", outcome) == 200
+        _wait_projection(postgres, grant.run_uid)
+        assert '<span class="pill">finished</span>' in _get(origin + "/runs/fixture")
+        with psycopg.connect(postgres) as db:
+            assert dict(db.execute("SELECT key,body FROM run_files").fetchall()) == {
+                "run.json": record,
+                "outcome.json": outcome,
+            }
+
+
 def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> None:
     rotated, other = _enroll("fixture", "*"), _enroll("other", "*")
     with _live_server(postgres, None) as origin:
@@ -2138,7 +2279,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path
         assert _post(origin, valid, "run.json", declaration) == 200
     with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
         with closing(ServerStore(postgres, None)) as store:
-            EtudeServer(("0.0.0.0", 0), store, None)
+            EtudeServer(("0.0.0.0", 0), store, None, request_timeout=10, request_limit=8)
 
 
 def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Path) -> None:
@@ -2191,11 +2332,12 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         )
         ended = b'{"state":"finished","counters":{}}'
         assert _post(origin, early.sign(secret), "outcome.json", ended) == 200
-        assert '<span class="pill">finished</span>' in _get(origin + "/runs/early")
+        _wait_for(lambda: '<span class="pill">finished</span>' in _get(origin + "/runs/early"))
         record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
         assert _post(origin, token, "run.json", record) == 200
         checkpoint = b'{"ordinal":1,"artifact":{"uri":"file:///first.bin"},"at":{"steps":1}}'
         assert _post(origin, token, "checkpoints/outcome.json", checkpoint) == 200
+        _wait_projection(postgres, grant.run_uid)
         overview = _get(run)
         assert "Waiting for an attempt observation" in overview and "first.bin" in overview
         assert "Waiting for sealed metrics." in overview
@@ -2316,6 +2458,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         for state in ("failed", "stopped"):
             outcome = json.dumps({"state": state, "counters": {}}).encode()
             assert _post(origin, token, "outcome.json", outcome) == 200
+            _wait_projection(postgres, grant.run_uid)
             assert f'<span class="pill">{state}</span>' in _get(charts)
             assert f'<span class="pill">{state}</span>' in _get(table)
 
@@ -2337,6 +2480,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         cards = _get(origin + "/status")
         assert "1 running" in cards and "No open experiments" not in cards
         assert _post(origin, token, "outcome.json", b'{"state":"stopped","counters":{}}') == 200
+        _wait_projection(postgres, grant.run_uid)
         assert '<span class="pill">stopped</span> · Attempt 2' in _get(charts)
         terminal = observation.model_copy(
             update={
@@ -2368,20 +2512,37 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         assert '<span class="pill">setting up</span>' in _get(charts)
 
 
-def test_a_projection_in_flight_cannot_restore_the_previous_attempt_outcome(
+def test_push_acknowledges_during_projection_and_coalesces_the_new_attempt(
     postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started, release = threading.Event(), threading.Event()
     secret = KEY
-    record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
+    record = (
+        RunRecord(
+            id="lab/coin@0",
+            experiment="lab",
+            kind="training",
+            clocks=(Clock(name="steps", kind="step", meaning="steps"),),
+        )
+        .model_dump_json()
+        .encode()
+    )
     panels = ServerStore._panels
+    projections: list[str] = []
+    chart_files: list[str] = []
 
     def paused(store: ServerStore, experiment: str) -> Report:
-        started.set()
-        assert release.wait(5)
+        projections.append(experiment)
+        if len(projections) == 1:
+            started.set()
+            assert release.wait(5)
         return panels(store, experiment)
 
-    with _live_server(postgres, None) as origin, ThreadPoolExecutor(1) as pushes:
+    def chart(storage: Storage, data: RunData, report: Report, clock: str) -> RunCharts:
+        chart_files.extend(storage.keys(""))
+        return run_chart_data(storage, data, report, clock)
+
+    with _live_server(postgres, None) as origin:
         first = ServerGrant(
             kid=KEY.kid,
             origin=origin, run="lab/coin@0", run_uid="coin", attempt="first", attempt_number=1,
@@ -2389,17 +2550,34 @@ def test_a_projection_in_flight_cannot_restore_the_previous_attempt_outcome(
         )  # fmt: skip
         token = first.sign(secret)
         assert _post(origin, token, "run.json", record) == 200
+        _wait_projection(postgres, first.run_uid)
         monkeypatch.setattr(ServerStore, "_panels", paused)
+        monkeypatch.setattr(postgres_store, "run_chart_data", chart)
         ended = b'{"state":"finished","counters":{}}'
-        pending = pushes.submit(_post, origin, token, "outcome.json", ended)
         try:
+            assert _post(origin, token, "outcome.json", ended) == 200
             assert started.wait(5)
             retry = first.model_copy(update={"attempt": "second", "attempt_number": 2})
-            assert _post(origin, retry.sign(secret), "run.json", record) == 200
+            replacement = retry.sign(secret)
+            assert _post(origin, replacement, "run.json", record) == 200
+            table = RowTable(rows=({"answer": 42},)).model_dump_json().encode()
+            artifact = f"artifacts/{sha256(table).hexdigest()}.json"
+            assert _post(origin, replacement, artifact, table) == 200
+            keys = []
+            for step, loss, writer in ((1, 7, "0123456789ab"), (2, 3, "abcdef012345")):
+                rows = Builder(("steps",))
+                rows.add(step, {"steps": step}, {"loss": loss})
+                key = tail_key(0, writer)
+                keys.append(key)
+                assert _post(origin, replacement, key, encode(rows.columns(writer, 0))) == 200
         finally:
             release.set()
-        assert pending.result(timeout=5) == 200
+        _wait_projection(postgres, first.run_uid)
+        assert projections == ["lab", "lab"]
+        assert chart_files == sorted(["run.json", *keys])
         assert '<span class="pill">running</span> · Attempt 2' in _get(f"{origin}/runs/coin")
+        page = _training(_get(f"{origin}/runs/coin?tab=charts"))
+        assert page.training.series["steps"]["loss"][0].mean == [7, 3]
 
 
 def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_path: Path) -> None:
@@ -2464,6 +2642,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         # Without a record the view knows no position clock yet.
         assert all("steps 3200" in page for page in positions(origin))
         assert _post(origin, first, "run.json", (root / "run.json").read_bytes()) == 200
+        _wait_projection(postgres, _run_uid(root))
         assert all("updates 50" in page for page in positions(origin))
         mark = sql_log.stat().st_size
         for key in keys[1:]:
@@ -2471,6 +2650,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
         queries = sql_log.read_bytes()[mark:].decode()
         assert queries.count("SELECT number,attempt_id FROM attempts") == len(keys) - 1
         assert "SELECT observation FROM attempts" not in queries
+        _wait_projection(postgres, _run_uid(root))
         assert all("updates 100" in page for page in positions(origin))
         assert not any("steps 3200" in page for page in positions(origin))
 
@@ -2551,6 +2731,7 @@ def test_training_results_follow_writer_time(
                 if delivery == "forwarded" and n == 1 and key == "run.json":
                     continue
                 assert _post(origin, tokens[sender], key, (roots[n] / key).read_bytes()) == 200
+        _wait_projection(postgres, uid)
         run_url = f"{origin}/runs/{uid}"
         overview = _get(run_url)
         assert "steps 3" in overview
@@ -2642,6 +2823,7 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, tail_key(0, first), encode(earlier.columns(first, 0))) == 200
         assert _post(origin, token, tail_key(0, second), encode(resumed.columns(second, 0))) == 200
+        _wait_projection(postgres, uid)
         assert "<b>Mean pace</b> 0.9 updates/s" in _get(origin + f"/runs/{uid}")
 
 
@@ -2695,11 +2877,13 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
         )
         legacy_token = grant.model_copy(update={"run": legacy.id, "run_uid": "legacy"}).sign(secret)
         assert _post(origin, legacy_token, "run.json", legacy.model_dump_json().encode()) == 200
+        _wait_projection(postgres, "legacy")
         assert "Continued from lab@0 at steps 1000" in _get(origin + "/runs/legacy")
         if parent_first:
             assert _post(origin, parent_token, "run.json", parent.model_dump_json().encode()) == 200
         assert _post(origin, token, "run.json", child.model_dump_json().encode()) == 200
         assert _post(origin, token, tail_key(0, writer), encode(rows.columns(writer, 0))) == 200
+        _wait_projection(postgres, "fixture", *("parent",) if parent_first else ())
         run = origin + "/runs/fixture"
         first = _get(run)
         linked = 'Continued from <a href="/runs/parent">lab@0</a> at steps 1000'
@@ -2731,6 +2915,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
         before = _get(run + "?observe=1")
         if not parent_first:
             assert _post(origin, parent_token, "run.json", parent.model_dump_json().encode()) == 200
+            _wait_projection(postgres, "parent")
         mark = (tmp_path / "sql.log").stat().st_size
         after = _get(run + "?observe=1")
         queries = (tmp_path / "sql.log").read_bytes()[mark:].decode()
@@ -3116,6 +3301,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert c.provider.pods == {}
     (attempt,) = c.scheduler.attempts(run)
     uid = c.scheduler.record(run).uid
+    assert uid is not None
     c.store.close()
     worker_root = c.provider.root / attempt.session
     old_target = ServerGrantTarget.model_validate_json(
@@ -3176,6 +3362,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         ).fetchall() == [(1, attempt.id, 0, "false")]
         assert db.execute("SELECT uid,state FROM runs").fetchall() == [(uid, "finished")]
         assert db.execute("SELECT 1 FROM run_files WHERE key='outcome.json'").fetchone() is None
+        _wait_projection(postgres, uid)
         assert _training(_get(f"{origin}/runs/{uid}?tab=charts")).training.series["steps"]["loss"]
 
         assert attempt.finished_at is not None
@@ -3700,6 +3887,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 )
                 if kind != "evaluation":
                     assert observation.clocks["steps"] == 1
+                    _wait_projection(postgres, uid)
                     chart = _get(f"{link}?tab=charts")
                     assert _training(chart).training.series["steps"]["loss"][0].mean == [2.0]
                 else:
@@ -3778,6 +3966,7 @@ def train(config: Config) -> None:
         assert second.uid and second.uid != first.uid
         second_link = _printed_link(capsys.readouterr().out)
         assert second_link == f"{origin}/runs/{second.uid}"
+        _wait_projection(postgres, first.uid, second.uid)
         first_curve = _training(_get(link + "?tab=charts")).training.series["steps"]["loss"]
         second_curve = _training(_get(second_link + "?tab=charts")).training.series["steps"]["loss"]
         assert first_curve[0].mean == [1, 2] and second_curve[0].mean == [3]
@@ -3961,6 +4150,13 @@ def test_replayed_evaluation_block_keeps_its_first_location(
     block = _block(old_root, 1)
     unreadable = _block(new_root, 2)
     secret = KEY
+    probes: list[str] = []
+
+    def counted(storage: Storage, key: str) -> bool:
+        probes.append(key)
+        return probe_artifact(storage, key)
+
+    monkeypatch.setattr(postgres_store, "probe_artifact", counted)
     with _live_server(postgres, None) as origin:
         first = ServerGrant(
             kid=KEY.kid,
@@ -3972,10 +4168,14 @@ def test_replayed_evaluation_block_keeps_its_first_location(
         assert _post_block(origin, old, *block) == (409, "server_block_prerequisites_pending")
         assert "No evidence received yet" in _get(f"{origin}/runs/eval?observe=1")
         assert _post(origin, old, "run.json", record.model_dump_json().encode()) == 200
+        assert _post_block(origin, old, *block) == (409, "server_block_prerequisites_pending")
+        assert not probes
         env = Environment(name="lab", files="0" * 64)
         assert _post(origin, old, "environment.json", env.model_dump_json().encode()) == 200
         assert _post_block(origin, old, *block) == (200, "")
+        assert probes == list(block[2])
         assert _post(origin, old, "outcome.json", b'{"state":"finished","counters":{}}') == 200
+        _wait_projection(postgres, first.run_uid)
 
         def unavailable(storage: Storage, key: str) -> bool:
             raise OSError("storage is unavailable")
@@ -3997,14 +4197,28 @@ def test_replayed_evaluation_block_keeps_its_first_location(
         assert '<span class="pill">finished</span> · Attempt 1' in _get(f"{origin}/runs/eval")
         assert _post_block(origin, replacement, *block) == (200, "")
         assert _post_block(origin, old, *block) == (409, "superseded_attempt")
+
+        def supersede(storage: Storage, key: str) -> bool:
+            third = newer.model_copy(
+                update={"attempt": "three", "attempt_number": 3 if numbered else None}
+            )
+            assert (
+                _post(origin, third.sign(secret), "run.json", record.model_dump_json().encode())
+                == 200
+            )
+            return probe_artifact(storage, key)
+
+        monkeypatch.setattr(postgres_store, "probe_artifact", supersede)
+        assert _post_block(origin, replacement, *unreadable) == (409, "superseded_attempt")
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
                 (next(iter(block[2])), old_root.as_uri())
             ]
             db.execute("SET LOCAL enable_seqscan TO off")
             plan = db.execute(
-                "EXPLAIN SELECT 1 FROM run_files WHERE run_uid=%s AND key=%s",
-                (first.run_uid, block[0]),
+                """EXPLAIN SELECT key,sha256,CASE WHEN key=ANY(%s) THEN body END
+                   FROM run_files WHERE run_uid=%s AND key=ANY(%s)""",
+                ([], first.run_uid, [block[0], "run.json", "environment.json"]),
             ).fetchall()
             assert any("run_files_pkey" in line for (line,) in plan)
             cleared = db.execute(

@@ -31,7 +31,7 @@ from psycopg_pool import ConnectionPool
 
 from etude.block_file import BlockFile, parse
 from etude.cache import Content, ContentMismatch
-from etude.carriage import EVAL_BLOCK_PACK, immutable, open_regular_file
+from etude.carriage import EVAL_BLOCK_PACK, OUTCOME_FILES, immutable, open_regular_file
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError, explain
 from etude.eval.block import Block
@@ -406,7 +406,7 @@ def _lock_run(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool
     return latest + 1 if signed is None else signed, kind, False
 
 
-def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | None]:
+def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | None, bool]:
     """Register the attempt in the transaction accepting its first push."""
     uid = grant.run_uid
     # Bind the run to its creator's owner; _lock_run refuses a missing or revoked key.
@@ -418,13 +418,13 @@ def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | No
     )
     number, kind, registered = _lock_run(db, grant)
     if registered:
-        return number, kind
+        return number, kind, False
     db.execute(
         "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
         (uid, number, grant.attempt),
     )
     # Fence in-flight projections. A root checkpoint descriptor can share the outcome basename.
-    db.execute(
+    pending = db.execute(
         """WITH cleared AS (
                DELETE FROM run_files WHERE run_uid=%s
                AND (key='outcome.json' OR right(key,13)='/outcome.json')
@@ -433,11 +433,13 @@ def _register_attempt(db: Connection, grant: ServerGrant) -> tuple[int, str | No
            UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
                last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
                accepted_rev=accepted_rev+(accepted_rev>0)::int,
-               projection_rev=projection_rev+(projection_rev>0)::int,
-               file_state=NULL,block_error=NULL WHERE uid=%s""",
+               projection_rev=projection_rev+(projection_rev>published_rev)::int,
+               file_state=NULL,block_error=NULL WHERE uid=%s
+           RETURNING projection_rev>published_rev""",
         (uid, number, grant.storage_root, uid),
-    )
-    return number, kind
+    ).fetchone()
+    assert pending is not None
+    return number, kind, pending[0]
 
 
 def _attempt_summary(number: int, status: AttemptStatus) -> str:
@@ -561,6 +563,43 @@ class _RunFile:
         return cls(member, record, block, objects)
 
 
+def _file_receipt(
+    db: Connection,
+    grant: ServerGrant,
+    file: _RunFile,
+    key: str,
+    kind: str | None,
+    seal: SealedBlock | None,
+) -> _FileReceipt | None:
+    """Check the current declaration, membership and other evidence a write depends on."""
+    required: set[str] = set()
+    if seal is not None:
+        folder = file.member + "/" if file.member else ""
+        required = {"run.json", folder + "environment.json"}
+        if file.member:
+            required.add(folder + "run.json")
+        if seal.requires_tournament:
+            required.add(folder + "tournament.json")
+    bodies = {key} if file.record is not None else set()
+    if file.member:
+        bodies.add("run.json")
+    repair = bool(grant.repair and key != "run.json")
+    if repair:
+        required.add("run.json")
+        bodies.add("run.json")
+    receipts = _FileReceipt.read(db, grant.run_uid, required | {key}, bodies=bodies)
+    file.check_member(receipts)
+    if required - receipts.keys():
+        raise EtudeError("server_block_prerequisites_pending", 409)
+    if repair:
+        declaration_body = receipts["run.json"].body
+        assert declaration_body is not None
+        _check_stored_uid(grant.run_uid, declaration_body)
+    if seal is not None and not file.member and kind != "evaluation":
+        raise EtudeError("server_block_requires_evaluation", 422)
+    return receipts.get(key)
+
+
 def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
     """Check the scientific identity shared by the run's declarations."""
     if (
@@ -588,6 +627,9 @@ class ServerStore:
         self._projector = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="etude-server-panels"
         )
+        self._projection_lock = Lock()
+        self._pending_projections: dict[str, None] = {}
+        self._projecting = False
         self._closed = False
         self._keys: dict[str, bytes] = {}
         self._keys_read_at = -_KEY_REFRESH_SECONDS
@@ -615,7 +657,9 @@ class ServerStore:
             raise
 
     def close(self) -> None:
-        self._closed = True
+        with self._projection_lock:
+            self._closed = True
+            self._pending_projections.clear()
         self._projector.shutdown(cancel_futures=True)
         self.pool.close()
 
@@ -661,14 +705,29 @@ class ServerStore:
                 raise EtudeError("server_keys_unavailable", 503)
             return self._keys.get(kid)
 
+    @contextmanager
+    def _attempt(
+        self, grant: ServerGrant, *, register: bool = True
+    ) -> Iterator[tuple[Connection, int, str | None]]:
+        with self.pool.connection() as db:
+            if register:
+                number, kind, pending = _register_attempt(db, grant)
+            else:
+                number, kind, registered = _lock_run(db, grant)
+                if not registered:
+                    raise EtudeError("server_block_prerequisites_pending", 409)
+                pending = False
+            yield db, number, kind
+        if pending:
+            self._queue_projection(grant.run_uid)
+
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
         if grant.repair:
             raise EtudeError("server_live_grant_required", 403)
         position = observation.console.position if observation.console else -1
         finished = observation.phase == "done"
         body = observation.model_dump_json()
-        with self.pool.connection() as db:
-            number, _ = _register_attempt(db, grant)
+        with self._attempt(grant) as (db, number, _):
             # Render headers on every tab without reading a retained console or job config.
             accepted = db.execute(
                 """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
@@ -724,16 +783,13 @@ class ServerStore:
         if grant.repair in (None, "files") or grant.attempt_number is None:
             raise EtudeError("server_repair_grant_required", 403)
         uid = grant.run_uid
-        with self.pool.connection() as db:
-            if grant.storage_root is None:
-                # A controller can record a ledger exit before a job starts tracking.
-                number, _ = _register_attempt(db, grant)
-            else:
-                number, _, registered = _lock_run(db, grant)
+        # A controller can record a ledger exit before a job starts tracking.
+        with self._attempt(grant, register=grant.storage_root is None) as (db, number, _):
+            if grant.storage_root is not None:
                 declaration = db.execute(
                     "SELECT body FROM run_files WHERE run_uid=%s AND key='run.json'", (uid,)
                 ).fetchone()
-                if not registered or declaration is None:
+                if declaration is None:
                     raise EtudeError("server_block_prerequisites_pending", 409)
                 _check_stored_uid(uid, declaration[0])
             body = Jsonb(exited.model_dump(mode="json"))
@@ -798,11 +854,9 @@ class ServerStore:
         root = grant.storage_root
         if objects and root is None:
             raise EtudeError("server_objects_need_storage", 422)
-        with self.pool.connection() as db:
-            _lock_run(db, grant)
-            prior = db.execute(
-                "SELECT 1 FROM run_files WHERE run_uid=%s AND key=%s", (grant.run_uid, key)
-            ).fetchone()
+        with self.pool.connection() as db, db.transaction(force_rollback=True):
+            _, kind, _ = _lock_run(db, grant)
+            prior = _file_receipt(db, grant, file, key, kind, seal)
         if prior is None:
             if grant.repair and root is not None:
                 storage, declaration_key = _storage_location(root, "run.json")
@@ -852,35 +906,9 @@ class ServerStore:
         block = file.block
         uid = grant.run_uid
         objects = seal.objects if seal else ()
-        with self.pool.connection() as db:
-            _, kind = _register_attempt(db, grant)
+        with self._attempt(grant) as (db, _, kind):
             record = file.record
-            evaluation = bool(file.member) or kind == "evaluation"
-            folder = file.member + "/" if file.member else ""
-            required: set[str] = set()
-            if seal is not None:
-                required = {"run.json", folder + "environment.json"}
-                if file.member:
-                    required.add(folder + "run.json")
-                if seal.requires_tournament:
-                    required.add(folder + "tournament.json")
-            bodies = {key} if record is not None else set()
-            if file.member:
-                bodies.add("run.json")
-            if grant.repair and key != "run.json":
-                required.add("run.json")
-                bodies.add("run.json")
-            receipts = _FileReceipt.read(db, uid, required | {key}, bodies=bodies)
-            file.check_member(receipts)
-            if required - receipts.keys():
-                raise EtudeError("server_block_prerequisites_pending", 409)
-            if grant.repair and key != "run.json":
-                declaration_body = receipts["run.json"].body
-                assert declaration_body is not None
-                _check_stored_uid(uid, declaration_body)
-            if seal is not None and not evaluation:
-                raise EtudeError("server_block_requires_evaluation", 422)
-            old = receipts.get(key)
+            old = _file_receipt(db, grant, file, key, kind, seal)
             if old is not None:
                 if old.digest == digest:
                     return
@@ -962,9 +990,9 @@ class ServerStore:
             # Report freshness includes every file. An eval table, block index
             # or member file cannot change the run's own status projection.
             projects = not file.member and (
-                kind != "evaluation"
-                or key in ("run.json", "outcome.json")
+                key in ("run.json", *OUTCOME_FILES)
                 or key.startswith("metrics/")
+                or (kind != "evaluation" and key.startswith("checkpoints/"))
             )
             db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
@@ -974,7 +1002,29 @@ class ServerStore:
                 (int(projects), bool(objects), uid),
             )
         if projects:
-            self._project(uid)
+            self._queue_projection(uid)
+
+    def _queue_projection(self, uid: str) -> None:
+        with self._projection_lock:
+            if self._closed:
+                return
+            self._pending_projections[uid] = None
+            if not self._projecting:
+                self._projecting = True
+                self._projector.submit(self._project_pending)
+
+    def _project_pending(self) -> None:
+        while True:
+            with self._projection_lock:
+                if not self._pending_projections:
+                    self._projecting = False
+                    return
+                uid = next(iter(self._pending_projections))
+                del self._pending_projections[uid]
+            try:
+                self._project(uid)
+            except (Exception, SystemExit) as error:
+                print(f"Etude Server: project {uid}: {explain(error)}", file=sys.stderr, flush=True)
 
     def _panels(self, experiment: str) -> Report:
         file = self.files.get(experiment)
@@ -1041,15 +1091,15 @@ class ServerStore:
             rows = view.db.execute(
                 """SELECT projection_rev,key,sha256,modified_at,body
                    FROM runs LEFT JOIN run_files ON runs.uid=run_files.run_uid
-                     AND (kind IS DISTINCT FROM 'evaluation'
-                          OR key IN ('run.json','outcome.json') OR starts_with(key,'metrics/'))
-                   WHERE runs.uid=%s""",
-                (uid,),
+                     AND (key=ANY(%s) OR key ~ '^metrics/[^/]+$'
+                          OR (kind IS DISTINCT FROM 'evaluation' AND starts_with(key,'checkpoints/')))
+                   WHERE runs.uid=%s AND published_rev<projection_rev
+                     AND projection_rev=coalesce(%s,projection_rev)""",
+                (["run.json", *OUTCOME_FILES], uid, expected_revision),
             ).fetchall()
-            assert rows
-            revision = rows[0][0]
-            if expected_revision is not None and expected_revision != revision:
+            if not rows:
                 return
+            revision = rows[0][0]
             files = {key: _file(digest, at, body) for _, key, digest, at, body in rows if key}
             storage = EvidenceSnapshot(view.db, uid, files)
         file_state = None
@@ -1086,7 +1136,7 @@ class ServerStore:
             if error is not None:
                 db.execute(
                     """UPDATE runs SET projection_error=%s,file_state=%s
-                       WHERE uid=%s AND projection_rev=%s""",
+                       WHERE uid=%s AND projection_rev=%s AND published_rev<projection_rev""",
                     (error, file_state, uid, revision),
                 )
                 return
@@ -1094,7 +1144,7 @@ class ServerStore:
                 """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,file_state=%s,
                        reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s,
                        continuation=%s,pace=%s
-                   WHERE uid=%s AND projection_rev=%s""",
+                   WHERE uid=%s AND projection_rev=%s AND published_rev<projection_rev""",
                 (
                     file_state,
                     Jsonb(reached) if reached else None,
