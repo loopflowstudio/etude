@@ -56,7 +56,7 @@ cat >/run/etude-terminate <<'END'
 set -eu -o pipefail
 id=$(cloud-init query instance_id | tr -d '-')
 [[ $id =~ ^[a-fA-F0-9]{{32}}$ ]]
-curl -fsS --max-time 20 -H @/run/etude-lambda-auth -H 'Content-Type: application/json' \\
+curl --tlsv1.3 -fsS --max-time 20 -H @/run/etude-lambda-auth -H 'Content-Type: application/json' \\
     -d "{{\\"instance_ids\\":[\\"$id\\"]}}" {BASE}instance-operations/terminate >/dev/null
 END"""
 

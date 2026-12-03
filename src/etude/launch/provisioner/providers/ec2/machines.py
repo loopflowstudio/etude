@@ -94,10 +94,13 @@ class EC2Machines(Machines):
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
         self.bucket.put(key, boot)
+        startup_seconds = math.ceil((cutoff - datetime.now(UTC)).total_seconds())
+        if startup_seconds <= 0:
+            raise Refused("EC2 create window expired")
         script = user_data(
             request.deadline,
             "systemctl --no-block poweroff",
-            fetch_boot(self.bucket.get_url(key, math.ceil(seconds)), sha),
+            fetch_boot(self.bucket.get_url(key, startup_seconds), sha),
         ).encode()
         if len(script) > 16 * 1024:
             raise Refused("EC2 user data exceeds 16 KiB")

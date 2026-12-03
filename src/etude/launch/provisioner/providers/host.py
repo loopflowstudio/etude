@@ -47,7 +47,7 @@ systemd-run --unit=etude-deadline --on-active="${{seconds}}s" --timer-property=A
 
 def fetch_boot(url: str, sha256: str) -> str:
     return f"""cd "$(mktemp -d /run/etude-boot.XXXXXXXX)"
-curl --fail --silent --show-error --output boot {shlex.quote(url)}
+curl --tlsv1.3 --fail --silent --show-error --output boot {shlex.quote(url)}
 printf '%s  boot\\n' {shlex.quote(sha256)} | sha256sum -c /dev/stdin
 /bin/bash boot
 """

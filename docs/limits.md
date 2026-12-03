@@ -75,10 +75,8 @@ failure recovery requires.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
   on S3). Etude's HTTPS and WSS clients require TLS 1.3. The TLS handshake
   selects the key exchange group from those supported by both peers.
-  Deleting session startup files under
-  `<prefix>/boot/<session>/` removes them from storage but does not revoke the
-  STS or R2 grants inside them before the rental deadline. Queues and
-  detached or interrupted `etude run` invocations require a
+  The STS and R2 grants in session startup files expire at the rental
+  deadline. Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or

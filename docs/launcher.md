@@ -655,17 +655,6 @@ explains recovery and retention.
 ```sh
 # Pin a framework image when a job relies on preinstalled PyTorch:
 uv run etude ondemand image gpu pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
-
-# Optional S3 lifecycle rule to expire startup secrets after one day:
-aws s3api put-bucket-lifecycle-configuration --bucket YOUR_BUCKET \
-    --lifecycle-configuration '{
-      "Rules": [{
-        "ID": "expire-etude-boot",
-        "Status": "Enabled",
-        "Filter": {"Prefix": "etude/launch/boot/"},
-        "Expiration": {"Days": 1}
-      }]
-    }'
 ```
 
 - **Default rental image.** Rented machines default to
@@ -690,19 +679,9 @@ aws s3api put-bucket-lifecycle-configuration --bucket YOUR_BUCKET \
   key. Etude leaves SSH key-exchange selection to OpenSSH defaults (OpenSSH 9.0
   and newer prefer hybrid post-quantum key exchange; the stock image ships
   10.2).
-- **Session startup secrets.** Startup objects carrying scoped storage grants
-  (`<prefix>/boot/<session>/bootstrap.json` and EC2's
-  `<prefix>/boot/<session>/<sha>` boot script) are deleted from storage once
-  the machine is confirmed gone or its creation is refused. Session provenance
-  and results under `<prefix>/sessions/<session>/` (`packet.json`,
-  `inbox.json`, receipts, `out/ended`, logs) and run outputs remain. Deleting
-  those files removes them from storage; it does not revoke the STS or R2
-  grants inside them, which expire at the rental deadline either way. EC2's
-  presigned boot-script link expires at the startup window rather than the
-  rental deadline. As a backup if a launcher stops before cleanup, add a 1-day
-  expiration rule on `<prefix>/boot/` in S3 (above) or R2 (safe for multi-day
-  rentals because boot files are read only at machine startup; on versioned
-  buckets, also expire noncurrent versions). See the
+- **Session startup secrets.** The STS and R2 storage grants in `bootstrap.json`
+  expire at the rental deadline. EC2's presigned boot-script link expires at
+  the startup deadline. See the
   [provider reference](dev/providers.md) for provider-specific details,
   including the Lambda terminate-key audit.
 

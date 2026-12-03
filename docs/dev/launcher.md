@@ -691,7 +691,6 @@ PREFIX/EXPERIMENT/JOB@SEED/           everything about one run
     state/save-N/                one save by run.save(), whole and never changed; replaced ones are removed
     checkpoints/CLOCK-VALUE/     each published checkpoint, never changed
   out.json                       keys, SHA256 digests and byte lengths in the last carried out
-PREFIX/boot/SESSION/             startup secrets (`bootstrap.json`, EC2 boot script); deleted on end or refusal
 PREFIX/sessions/SESSION/         one machine's instructions, inbox and notes
   out/worker.log/OFFSET          the worker's own log, in pieces named by first byte
   out/worker-log.json            where its pieces end

@@ -4,12 +4,13 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -227,6 +228,7 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     request = MachineRequest(
         session="one",
         deadline=datetime.now(UTC) + timedelta(hours=1),
+        startup_deadline=datetime.now(UTC) + timedelta(minutes=10),
         cap_usd=Decimal("1"),
         bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
@@ -241,7 +243,10 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
         assert launch["InstanceMarketOptions.SpotOptions.MaxPrice"] == [bid]
     assert region.calls["RunInstances"] == 2 and len(region.launches) == 1
     assert len(region.boot.encode()) < 16384
-    (boot,) = [v for k, v in storage.objects.items() if "/boot/" in k]
+    curl = next(line for line in region.boot.splitlines() if line.startswith("curl "))
+    url = urlsplit(shlex.split(curl)[-1])
+    assert 0 < int(parse_qs(url.query)["X-Amz-Expires"][0]) <= 600
+    boot = storage.objects[url.path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
     # A process crash between EC2 accepting the launch and receipt publication
     # leaves only the intent and the tagged instance.
@@ -363,7 +368,7 @@ def test_host_powers_off_after_work_or_failed_boot(
         "systemd-run": 'for arg do case "$arg" in --on-active=*) echo "$arg" > "$PROOF/armed";; esac; done',
         "systemctl": 'test "$*" = "--no-block poweroff" && touch "$PROOF/off"',
         "mktemp": 'echo "$PROOF"',
-        "curl": 'cp "$PROOF/payload" boot',
+        "curl": 'test "$1" = --tlsv1.3 && cp "$PROOF/payload" boot',
     }.items():
         path = tmp_path / name
         path.write_text("#!/bin/sh\n" + command + "\n")

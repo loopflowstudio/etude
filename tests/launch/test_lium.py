@@ -322,6 +322,14 @@ def test_create_revalidates_price_and_reserves_whole_hour() -> None:
     assert market.counts == {"GET public/v1/nodes": 2, f"GET executors/{NODE}/quote": 2}
 
 
+def test_rsa_is_refused_before_writing_intent_or_renting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIUM_SSH_PUBLIC_KEY", "ssh-rsa Zml4dHVyZQ==")
+    market, storage = Marketplace(), Storage()
+    with pytest.raises(Refused, match="use an ssh-ed25519 public key"):
+        machines(market, storage).create(request())
+    assert not storage.objects and not market.counts
+
+
 def test_create_acknowledges_timer_and_keeps_secrets_off_provider() -> None:
     market, storage = Marketplace(), Storage()
     wanted = request()

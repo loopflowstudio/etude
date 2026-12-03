@@ -323,14 +323,10 @@ deletion. A fresh or missing receipt leaves an empty listing unconfirmed before
 the rental deadline. When the launcher notices a spot reclaim late, its cost
 estimate uses the quoted rate through the time it noticed the loss.
 
-Before downloading the signed, digest-checked session boot script (with
-`curl --tlsv1.3`, using a link that expires at the startup window rather than
-the full rental), the host schedules that
-power-off for the rental's deadline; it also powers off when the worker exits
-for any reason. No credential that can delete anything is on the machine, and
-neither path needs the launcher. Once the instance is confirmed gone or its
-creation is refused, Etude deletes `<prefix>/boot/<session>/` (both the EC2
-boot script and `bootstrap.json`). The scheduler's loop terminates by the
+The host schedules power-off for the rental deadline before fetching the signed,
+digest-checked boot script with `curl --tlsv1.3`. The URL expires at the startup
+deadline. The host also powers off when the worker exits. The scheduler can
+terminate the instance by its
 `etude-session` tag as the third path, and `RunInstances` carries the session
 id (with the zone, for a request that names one) as its idempotency token, so a
 lost reply never rents a second instance.
@@ -398,7 +394,8 @@ Lambda service-account key has no session-scoped expiry (and best-effort bucket
 deletion is bypassed on versioned buckets). Because `user_data` is supplied to
 the host and the key can read and terminate every instance in its workspace,
 its protection is its scope (`instance-terminate` and `instance-reader` only)
-inside a dedicated Lambda workspace.
+inside a dedicated Lambda workspace. Etude has yet to verify whether the job
+container can reach Lambda's instance metadata or whether it serves `user_data`.
 
 `--gpu` is Lambda's description of the GPU, quoted, as its instance types list
 it. A name Lambda does not use is answered with the ones it does:
@@ -585,16 +582,6 @@ Lambda pass `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
 and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python. See
 [Transport, images and session secrets](../launcher.md#transport-images-and-session-secrets).
-
-Session startup objects carrying scoped storage grants
-(`<prefix>/boot/<session>/bootstrap.json` and EC2's
-`<prefix>/boot/<session>/<sha>`) are deleted when a machine is confirmed gone
-or creation is refused; `<prefix>/sessions/<session>/` (`packet.json`,
-`inbox.json`, receipts, `out/ended`, logs) and run outputs remain. Deletion
-removes the objects from storage and does not revoke the STS or R2 grants
-inside them, which expire at the rental deadline. An optional 1-day lifecycle
-rule on `<prefix>/boot/` provides backup expiry if a launcher stops before
-cleanup (see [Transport, images and session secrets](../launcher.md#transport-images-and-session-secrets)).
 
 The launcher stores its private package in the on-demand's storage under
 `PREFIX/programs/DIGEST.zip`, once per digest. Boot fetches it by a scoped link,
