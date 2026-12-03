@@ -14,20 +14,25 @@ from psycopg.types.json import Jsonb
 from etude.push import MachineAnnouncement, MachineHardware, run_path
 from etude.server.markup import age, table
 from etude.server.projection import ACTIVE_RUN, SILENT, RunLink
-from etude.spec import number
+from etude.spec import Record, number
 
 _STALE_HEARTBEAT = timedelta(seconds=120)
 
 
-class _JoinedMachine(MachineAnnouncement):
-    name: str
+class _Heartbeat(Record):
+    hardware: MachineHardware
+    labels: tuple[str, ...]
     seen_at: datetime
     ended_at: datetime | None
+
+    def idle_state(self, now: datetime) -> Literal["online", "stale", "offline"]:
+        if self.ended_at is not None:
+            return "offline"
+        return "stale" if now - self.seen_at >= _STALE_HEARTBEAT else "online"
 
 
 class _MachineRun(RunLink):
     experiment: str
-    machine: str | None
 
 
 @dataclass(frozen=True)
@@ -35,17 +40,8 @@ class MachineRow:
     """A joined machine, or a host known only from active runs that push its name."""
 
     name: str
-    joined: _JoinedMachine | None
+    heartbeat: _Heartbeat | None
     runs: tuple[_MachineRun, ...]
-
-    def state(self, now: datetime) -> Literal["online", "busy", "stale", "offline"]:
-        # A run pushing under the name is the strongest evidence the machine is up,
-        # even when its join process died without announcing an end.
-        if self.runs:
-            return "busy"
-        if self.joined is None or self.joined.ended_at is not None:
-            return "offline"
-        return "stale" if now - self.joined.seen_at >= _STALE_HEARTBEAT else "online"
 
 
 def announce_machine(db: Connection, name: str, announcement: MachineAnnouncement) -> None:
@@ -56,8 +52,8 @@ def announce_machine(db: Connection, name: str, announcement: MachineAnnouncemen
            ON CONFLICT (name) DO UPDATE SET
              labels=excluded.labels, hardware=excluded.hardware, seen_at=excluded.seen_at,
              ended_at=excluded.ended_at,
-             joined_at=CASE WHEN machines.ended_at IS NULL THEN machines.joined_at
-                            ELSE excluded.joined_at END""",
+             joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
+                            THEN excluded.joined_at ELSE machines.joined_at END""",
         (
             name,
             list(announcement.labels),
@@ -69,27 +65,19 @@ def announce_machine(db: Connection, name: str, announcement: MachineAnnouncemen
 
 def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
     with db.cursor(row_factory=dict_row) as cursor:
-        joined = [
-            _JoinedMachine.model_validate(row)
-            for row in cursor.execute(
-                "SELECT name,labels,hardware,seen_at,ended_at FROM machines ORDER BY name"
-            )
-        ]
-        runs = [
-            _MachineRun.model_validate(row)
-            for row in cursor.execute(
-                f"""SELECT uid,address,experiment,machine FROM runs WHERE {ACTIVE_RUN}
-                    ORDER BY experiment,address,uid""",
-                (now - SILENT,),
-            )
-        ]
-    hosts: defaultdict[str, list[_MachineRun]] = defaultdict(list)
-    for run in runs:
-        if run.machine:
-            hosts[run.machine].append(run)
-    rows = [MachineRow(m.name, m, tuple(hosts.pop(m.name, ()))) for m in joined]
-    rows.extend(MachineRow(host, None, tuple(runs)) for host, runs in hosts.items())
-    return sorted(rows, key=lambda row: (row.name.casefold(), row.name))
+        heartbeats = {
+            row["name"]: _Heartbeat.model_validate(row)
+            for row in cursor.execute("SELECT name,labels,hardware,seen_at,ended_at FROM machines")
+        }
+        runs: defaultdict[str, list[_MachineRun]] = defaultdict(list)
+        for row in cursor.execute(
+            f"""SELECT uid,address,experiment,machine FROM runs WHERE {ACTIVE_RUN} AND machine <> ''
+                ORDER BY experiment,address,uid""",
+            (now - SILENT,),
+        ):
+            runs[row["machine"]].append(_MachineRun.model_validate(row))
+    names = sorted(heartbeats.keys() | runs.keys(), key=lambda name: (name.casefold(), name))
+    return [MachineRow(name, heartbeats.get(name), tuple(runs.get(name, ()))) for name in names]
 
 
 def render_machines(rows: list[MachineRow], now: datetime) -> str:
@@ -103,12 +91,13 @@ def render_machines(rows: list[MachineRow], now: datetime) -> str:
 
 
 def _render_row(row: MachineRow, now: datetime) -> str:
-    state = row.state(now)
+    # An active run is stronger evidence than a missed heartbeat or a stopped join process.
+    state = row.heartbeat.idle_state(now) if row.heartbeat and not row.runs else "busy"
     badge = f'<span class="pill"><i class="state-dot" data-state="{state}" aria-hidden="true"></i>{state}</span>'
     active = "".join(f"<li>{_run_links(run)}</li>" for run in row.runs)
     runs = f"<ul>{active}</ul>" if active else "—"
     hardware, labels, heartbeat = "—", "—", "seen through its runs"
-    if machine := row.joined:
+    if machine := row.heartbeat:
         hardware = _hardware(machine.hardware)
         labels = escape(", ".join(machine.labels)) or "—"
         heartbeat = (

@@ -323,9 +323,8 @@ _Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class MachineGrant(_PushGrant):
+    # The signature domain distinguishes this grant from an attempt grant.
     _domain = b"machine\0"
-
-    scope: Literal["machine"] = "machine"
     name: _MachineName
 
     @classmethod

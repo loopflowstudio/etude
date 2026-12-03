@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import signal
 import socket
 import sys
@@ -41,7 +42,7 @@ from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
-_MACHINES = "/api/machines/"
+_MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
 
 type _Push = Literal["file", "block", "attempt", "machine"]
 _PUSH_LIMITS: dict[_Push, int] = {
@@ -189,11 +190,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 self._reply(404)
 
     def do_PUT(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path
-        machine = path.removeprefix(_MACHINES)
-        if not path.startswith(_MACHINES) or not machine or "/" in machine:
+        match = _MACHINE_ROUTE.fullmatch(urlsplit(self.path).path)
+        if match is None:
             return self._reply(404)
-        self._write("machine", machine=unquote(machine))
+        self._write("machine", machine=unquote(match[1]))
 
     def _body_size(self, kind: _Push) -> int:
         sizes = self.headers.get_all("Content-Length")

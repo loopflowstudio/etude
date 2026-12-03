@@ -356,13 +356,13 @@ def root_allowed(root: str, allowed: list[str]) -> bool:
 
 def _authorize(db: Connection, kid: str, storage_root: str | None) -> str:
     """The grant's owner, read in the accepting transaction so revocation applies at once."""
-    row: tuple[str, list[str], bool] | None = db.execute(
-        "SELECT owner,allowed_roots,revoked_at IS NULL FROM signing_keys WHERE key_id=%s",
+    row: tuple[str, list[str]] | None = db.execute(
+        "SELECT owner,allowed_roots FROM signing_keys WHERE key_id=%s AND revoked_at IS NULL",
         (kid,),
     ).fetchone()
-    if row is None or not row[2]:
+    if row is None:
         raise EtudeError("server_key_revoked", 401)
-    owner, allowed, _ = row
+    owner, allowed = row
     if storage_root is not None and not root_allowed(storage_root, allowed):
         raise EtudeError("server_storage_root_refused", 403)
     return owner

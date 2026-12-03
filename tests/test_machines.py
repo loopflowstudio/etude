@@ -22,7 +22,7 @@ from alembic import command
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
-from etude import hardware
+from etude import hardware, join
 from etude.cli import main
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
@@ -34,16 +34,22 @@ from etude.push import (
     MachineGPU,
     MachineGrant,
     MachineHardware,
-    ServerGrant,
     SigningKey,
     encode_key,
 )
 from etude.server.schema import _migrations
-from tests.test_server import KEY, _get, _live_server, _post, _wait_for
+from tests.test_server import KEY, _claims, _get, _live_server, _post, _wait_for
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
 _ORIGIN = "https://etude.example"
+_HARDWARE = MachineHardware(
+    cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
+)
+
+
+def _grant(name: str) -> MachineGrant:
+    return MachineGrant(kid=KEY.kid, origin=_ORIGIN, name=name, exp=int(time.time()) + 60)
 
 
 def _put(
@@ -72,68 +78,50 @@ def _put(
         client.close()
 
 
+def _announce(url: str, name: str, announcement: MachineAnnouncement) -> None:
+    body = announcement.model_dump_json().encode()
+    assert _put(url, name, _grant(name).sign(KEY), body, length=str(len(body))) == (200, "")
+
+
 def _machine_row(html: str, name: str) -> str:
     return html.split(f'<tr><th scope="row">{escape(name)}</th>', 1)[1].split("</tr>", 1)[0]
 
 
 def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: Path) -> None:
     sql_log = tmp_path / "sql.log"
-    expiry = int(time.time()) + 60
     name = "mini <home>"
-    announcement = MachineAnnouncement(
-        labels=("apple-silicon", "<test>"),
-        hardware=MachineHardware(
-            cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
-        ),
-    )
-    observation = AttemptObservation(
-        producer_seq=1,
-        phase="running",
-        started_at=datetime.now(UTC),
-        finished_at=None,
-        outcome=None,
-        cause=None,
-        exit_code=None,
-        clocks={},
-        tally=None,
-        context=AttemptContext(
-            machine=name, hardware=None, max_attempts=None, until=None, source=None, config=None
-        ),
-        console=None,
-    )
+    announcement = MachineAnnouncement(labels=("apple-silicon", "<test>"), hardware=_HARDWARE)
     with _live_server(postgres, None, audience=_ORIGIN) as url:
         page = url + "/machines"
         assert "No machines yet." in _get(page)
         assert '<a href="/machines">Machines</a>' in _get(url + "/")
 
-        def announce(record: MachineAnnouncement, machine: str = name) -> None:
-            token = MachineGrant(kid=KEY.kid, origin=_ORIGIN, name=machine, exp=expiry).sign(KEY)
-            body = record.model_dump_json().encode()
-            assert _put(url, machine, token, body, length=str(len(body))) == (200, "")
-
         def push(uid: str, host: str, *, done: bool = False) -> None:
-            grant = ServerGrant(
-                kid=KEY.kid,
-                origin=_ORIGIN,
-                run="lab/train@0",
-                run_uid=uid,
-                attempt="one",
-                exp=expiry,
+            grant = _claims(KEY, _ORIGIN, run_uid=uid)
+            now = datetime.now(UTC)
+            update = AttemptObservation(
+                producer_seq=1,
+                phase="done" if done else "running",
+                started_at=now,
+                finished_at=now if done else None,
+                outcome="succeeded" if done else None,
+                cause=None,
+                exit_code=None,
+                clocks={},
+                tally=None,
+                context=AttemptContext(
+                    machine=host,
+                    hardware=None,
+                    max_attempts=None,
+                    until=None,
+                    source=None,
+                    config=None,
+                ),
+                console=None,
             )
-            update = observation.model_copy(
-                update={"context": observation.context.model_copy(update={"machine": host})}
-            )
-            if done:
-                update = update.model_copy(
-                    update={
-                        "phase": "done",
-                        "finished_at": datetime.now(UTC),
-                        "outcome": "succeeded",
-                    }
-                )
             assert _post(url, grant.sign(KEY), None, update.model_dump_json().encode()) == 200
 
-        announce(announcement)
+        _announce(url, name, announcement)
         assert ">online</span>" in _machine_row(_get(page), name)
         for uid, host in (
             ("first", name),
@@ -147,7 +135,7 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             db.execute(
                 "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE uid='silent'"
             )
-        announce(MachineAnnouncement(hardware=MachineHardware()), "other-joined")
+        _announce(url, "other-joined", MachineAnnouncement(hardware=MachineHardware()))
 
         for path in ("", "/status", "?observe=1"):
             mark = sql_log.stat().st_size
@@ -196,10 +184,10 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             )
         busy = _machine_row(_get(page + "/status"), name)
         assert ">busy</span>" in busy and "2 min ago</time>" in busy
-        announce(announcement.model_copy(update={"ended": True}))
+        _announce(url, name, announcement.model_copy(update={"ended": True}))
         assert ">busy</span>" in _machine_row(_get(page + "?observe=1"), name)
 
-        announce(announcement)
+        _announce(url, name, announcement)
         with psycopg.connect(postgres) as db:
             db.execute(
                 "UPDATE machines SET seen_at=now()-interval '120 seconds' WHERE name=%s", (name,)
@@ -209,7 +197,7 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             )
         stale = _machine_row(_get(page + "/status"), name)
         assert ">stale</span>" in stale and "2 min ago</time>" in stale and "/runs/" not in stale
-        announce(announcement.model_copy(update={"ended": True}))
+        _announce(url, name, announcement.model_copy(update={"ended": True}))
         assert ">offline</span>" in _machine_row(_get(page + "?observe=1"), name)
 
 
@@ -240,19 +228,8 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
     postgres: str, tmp_path: Path
 ) -> None:
     name = "mini at home"
-    token = MachineGrant(kid=KEY.kid, origin=_ORIGIN, name=name, exp=int(time.time()) + 60).sign(
-        KEY
-    )
-    announcement = MachineAnnouncement(
-        labels=("apple", "owned"),
-        hardware=MachineHardware(
-            cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
-        ),
-    )
-
-    def send(url: str, record: MachineAnnouncement) -> None:
-        body = record.model_dump_json().encode()
-        assert _put(url, name, token, body, length=str(len(body))) == (200, "")
+    announcement = MachineAnnouncement(labels=("apple", "owned"), hardware=_HARDWARE)
+    ended = MachineAnnouncement(hardware=MachineHardware(), ended=True)
 
     def times(db: psycopg.Connection) -> list[tuple[bool, bool, bool | None]]:
         rows = db.execute(
@@ -262,34 +239,37 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
 
     first = datetime(2000, 1, 1, tzinfo=UTC)
     with _live_server(postgres, None, audience=_ORIGIN) as url:
-        send(url, announcement)
+        _announce(url, name, announcement)
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT name,labels,hardware,ended_at FROM machines").fetchall() == [
                 (name, ["apple", "owned"], announcement.hardware.model_dump(mode="json"), None)
             ]
             db.execute("UPDATE machines SET joined_at=%s,seen_at=%s", (first, first))
-        send(url, announcement)
+        _announce(url, name, announcement)
         with psycopg.connect(postgres) as db:
             assert times(db) == [(True, True, None)]
-        send(url, announcement.model_copy(update={"ended": True}))
+        _announce(url, name, ended)
+        _announce(url, name, ended)
         with psycopg.connect(postgres) as db:
             assert times(db) == [(True, True, True)]
+            assert db.execute("SELECT labels,hardware FROM machines").fetchone() == (
+                [],
+                ended.hardware.model_dump(mode="json"),
+            )
         # Announcing after a clean end is a new join.
-        send(url, announcement)
+        _announce(url, name, announcement)
         with psycopg.connect(postgres) as db:
             assert times(db) == [(False, True, None)]
             db.execute("DELETE FROM machines")
-        send(url, announcement)
+        _announce(url, name, announcement)
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT name,ended_at FROM machines").fetchall() == [(name, None)]
-    assert (tmp_path / "sql.log").read_text().count("INSERT INTO machines") == 5
+    assert (tmp_path / "sql.log").read_text().count("INSERT INTO machines") == 6
 
 
 def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
-    grant = MachineGrant(kid=KEY.kid, origin=_ORIGIN, name="mini", exp=int(time.time()) + 60)
-    attempt = ServerGrant(
-        kid=KEY.kid, origin=_ORIGIN, run="lab/train@0", run_uid="abc", attempt="one", exp=grant.exp
-    )
+    grant = _grant("mini")
+    attempt = _claims(KEY, _ORIGIN)
     body = MachineAnnouncement(hardware=MachineHardware()).model_dump_json().encode()
     size = str(len(body))
     token = grant.sign(KEY)
@@ -344,7 +324,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
     with ExitStack() as scope, psycopg.connect(postgres, autocommit=True) as db:
         # Record committed writes so the final announcement is observable once.
         db.execute("""
-            CREATE TABLE machine_changes (id bigint GENERATED ALWAYS AS IDENTITY, ended boolean);
+            CREATE TABLE machine_changes (ended boolean);
             CREATE FUNCTION record_machine_change() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 INSERT INTO machine_changes (ended) VALUES (NEW.ended_at IS NOT NULL);
@@ -428,6 +408,20 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
 def test_machine_join_requires_name(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["machine", "join"]) == 1
     assert "Missing argument 'name'" in capsys.readouterr().err
+
+
+def test_machine_join_rejects_an_oversized_live_announcement(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    monkeypatch.setattr(join, "send_push", lambda *args, **kwargs: pytest.fail("unexpected push"))
+    # JSON false takes one more byte than true. Only the clean stop fits.
+    sample = MachineAnnouncement(labels=("x",), hardware=_HARDWARE, ended=True)
+    label = "x" * (MAX_MACHINE_REQUEST_BYTES - len(sample.model_dump_json().encode()) + 1)
+    assert main(["machine", "join", "mini", "--label", label]) == 1
+    assert "machine announcement exceeds 64 KiB" in capsys.readouterr().err
 
 
 def test_machine_join_uses_local_server_configuration_with_a_remote_controller(

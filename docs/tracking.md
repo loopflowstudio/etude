@@ -357,16 +357,14 @@ $ uv run etude machine join mini
 server: https://etude.example.com/machines
 ```
 
-`join` signs with `ETUDE_SERVER_KEY`. Enroll a separate key for each machine,
-so it can be revoked alone, under the person who owns the machine. A key used
-only for joining needs no storage roots. Revoking the key stops its
-announcements. Rented
-machines receive only attempt grants and appear through the runs they push.
+Enroll each machine's key under its owner's name so you can revoke its
+announcements independently. A key used only for joining needs no storage
+roots. Rented machines receive attempt grants and appear through their runs.
 
-`etude machine join` probes local hardware (CPUs, host memory, CUDA GPUs or
-Apple Silicon Metal) and announces it outbound over HTTPS (or loopback HTTP)
-with per-request grants. It heartbeats every 30 seconds by default
-(`--heartbeat-seconds SECONDS`) and accepts repeatable `--label TAG` options.
+`join` announces CPUs, host memory, CUDA GPUs or Apple Silicon Metal over
+HTTPS or loopback HTTP. It signs each heartbeat with `ETUDE_SERVER_KEY` and
+sends one every 30 seconds by default (`--heartbeat-seconds SECONDS`).
+Use `--label TAG` for each label you want to display.
 On `SIGINT` or `SIGTERM`, the process has 5 seconds to send its final
 announcement and record the end time. During an outage, `join` logs one
 sanitized error per failure streak and retries with exponential backoff up to

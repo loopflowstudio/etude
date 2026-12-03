@@ -52,18 +52,15 @@ bound beyond loopback must pin its public HTTPS origin with `ETUDE_SERVER_URL`.
 | `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
 | `PUT /api/machines/{name}` | `MachineAnnouncement` JSON (up to 64 KiB) with labels, `MachineHardware` (from `etude.hardware`) and `ended`, set only by the final announcement of a clean shutdown. |
 
-Attempt routes accept `ServerGrant`. `PUT /api/machines/{name}` requires
-a `MachineGrant` signed per request with the machine's enrolled Ed25519 key.
-The grant names the machine and uses a distinct signing domain from attempt
-grants. The upsert checks key revocation in its transaction. The name is the
-machine's key. Every announcement is
-an idempotent upsert of `machines(name, labels, hardware, joined_at, seen_at,
-ended_at)` that sets `seen_at`, sets `ended_at` only when `ended` is true, and
-restarts `joined_at` after an end, so a server restart or
-wiped `machines` table recovers on the next heartbeat with no 404 re-register
-branch. `ServerGrant` tokens are rejected with `401 invalid_server_grant`;
-expired grants or origin/name mismatches return `403
-server_grant_refused`.
+Attempt routes accept `ServerGrant`. A machine signs a fresh `MachineGrant`
+for its name and server origin on each request. Its signature uses a distinct
+domain. The server returns `401 invalid_server_grant` for an attempt token and
+`403 server_grant_refused` for an expired grant or an origin or name mismatch.
+
+The upsert checks key revocation, replaces the named machine's hardware and
+labels, and records the heartbeat time. A clean stop also records the end
+time. The next live heartbeat clears it and starts a new join. If the row
+was deleted, the heartbeat recreates it.
 
 Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers publish evaluation seals

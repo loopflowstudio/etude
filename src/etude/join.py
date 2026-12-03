@@ -16,14 +16,7 @@ from urllib.parse import quote
 
 from etude.deadline import call, limit_time, remaining
 from etude.errors import LauncherError, sanitize
-from etude.hardware import (
-    GPU,
-    Accelerator,
-    Device,
-    available_cpus,
-    detect_accelerator,
-    memory_bytes,
-)
+from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
 from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
     MachineAnnouncement,
@@ -51,38 +44,36 @@ def _probe_hardware() -> MachineHardware:
             memory = memory_bytes(timeout=remaining())
         with suppress(OSError, ValueError, SubprocessError):
             accelerator = detect_accelerator(timeout=remaining())
-    devices: Counter[GPU] = Counter()
     kind: Device | None = None
+    gpus: tuple[MachineGPU, ...] = ()
     if isinstance(accelerator, Accelerator):
-        devices.update(accelerator.gpus)
         kind = accelerator.kind
-    elif accelerator in ("no accelerator detected", "CUDA_VISIBLE_DEVICES hides GPUs"):
-        kind = "cpu"
-    return MachineHardware(
-        cpus=cpus,
-        memory_gb=memory / 1024**3 if memory and memory > 0 else None,
-        accelerator=kind,
-        gpus=tuple(
+        gpus = tuple(
             MachineGPU(
                 name=gpu.name,
                 count=count,
                 memory_gb=gpu.memory_mib / 1024 if gpu.memory_mib else None,
             )
-            for gpu, count in devices.items()
-        ),
+            for gpu, count in Counter(accelerator.gpus).items()
+        )
+    elif accelerator in ("no accelerator detected", "CUDA_VISIBLE_DEVICES hides GPUs"):
+        kind = "cpu"
+    return MachineHardware(
+        cpus=cpus,
+        memory_gb=memory / 1024**3 if memory is not None and memory > 0 else None,
+        accelerator=kind,
+        gpus=gpus,
         platform=platform.system() or None,
         arch=platform.machine() or None,
     )
 
 
-def _announce(signer: ServerSigner, grant: MachineGrant, route: str, body: bytes) -> None:
-    now = int(time.time())
-    signed = grant.model_copy(update={"iat": now, "exp": now + 60}).sign(signer.key)
+def _announce(signer: ServerSigner, grant: MachineGrant, body: bytes) -> None:
     with send_push(
         "PUT",
-        origin=grant.origin,
-        route=route,
-        token=signed,
+        origin=signer.origin,
+        route="/api/machines/" + quote(grant.name, safe=""),
+        token=grant.sign(signer.key),
         body=body,
         headers={"Content-Type": "application/json"},
     ) as response:
@@ -101,26 +92,25 @@ def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float
     signer = ServerSigner.configured()
     if signer is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to join a machine")
-    try:
-        grant = MachineGrant(kid=signer.key.kid, origin=signer.origin, name=name, exp=0)
-    except ValueError:
-        raise LauncherError("NAME must be 1-255 characters without '/' or controls") from None
-    route = "/api/machines/" + quote(name, safe="")
     announcement = MachineAnnouncement(labels=labels, hardware=_probe_hardware())
     online = announcement.model_dump_json().encode()
     ended = announcement.model_copy(update={"ended": True}).model_dump_json().encode()
-    if len(ended) > MAX_MACHINE_REQUEST_BYTES:
+    if max(len(online), len(ended)) > MAX_MACHINE_REQUEST_BYTES:
         raise LauncherError("machine announcement exceeds 64 KiB")
 
-    failed = False
-
-    def send(body: bytes) -> bool:
-        nonlocal failed
+    def send(body: bytes, *, report_failure: bool) -> bool:
+        now = int(time.time())
+        try:
+            grant = MachineGrant(
+                kid=signer.key.kid, origin=signer.origin, name=name, iat=now, exp=now + 60
+            )
+        except ValueError:
+            raise LauncherError("NAME must be 1-255 characters without '/' or controls") from None
         try:
             with limit_time(_EXCHANGE_SECONDS):
-                call(lambda: _announce(signer, grant, route, body))
+                call(lambda: _announce(signer, grant, body))
         except (OSError, HTTPException, LauncherError) as error:
-            if not failed:
+            if report_failure:
                 # Protocol errors can quote a peer's raw response, so only report their type.
                 detail = type(error).__name__ if isinstance(error, HTTPException) else str(error)
                 print(
@@ -128,9 +118,7 @@ def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float
                     file=sys.stderr,
                     flush=True,
                 )
-            failed = True
             return False
-        failed = False
         return True
 
     with ExitStack() as scope:
@@ -152,9 +140,9 @@ def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float
         backoff = 1
         announced = False
         while stopped_at is None:
-            if send(online):
+            if send(online, report_failure=backoff == 1):
                 if not announced:
-                    print(f"server: {grant.origin}/machines", flush=True)
+                    print(f"server: {signer.origin}/machines", flush=True)
                     announced = True
                 delay = heartbeat_seconds
                 backoff = 1
@@ -167,4 +155,4 @@ def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float
         allowance = stopped_at + _SHUTDOWN_SECONDS - time.monotonic()
         if allowance > 0:
             with limit_time(allowance):
-                send(ended)
+                send(ended, report_failure=backoff == 1)
