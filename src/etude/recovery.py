@@ -8,18 +8,16 @@ for its files. The scheduler and browser never run this operation.
 from __future__ import annotations
 
 import re
+import sys
 import time
 from contextlib import closing, suppress
 from dataclasses import dataclass
-from hashlib import sha256
 from itertools import pairwise
-from pathlib import Path
 
 from etude.block_file import parse, select
-from etude.carriage import EVAL_BLOCK_PACK, open_regular_file
+from etude.carriage import EVAL_BLOCK_INDEX, open_regular_file
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError
-from etude.eval.block import Block
 from etude.home import home
 from etude.identity import run_address
 from etude.launch.database import Database, launcher_file
@@ -31,17 +29,13 @@ from etude.push import (
     MAX_FILE_BYTES,
     AttemptContext,
     AttemptExit,
-    BlockObject,
     ConsoleObservation,
     ServerGrantTarget,
     ServerSigner,
     SupersededAttempt,
-    loopback,
-    post_block,
     post_exit,
     post_file,
     split_run_key,
-    validate_storage_root,
 )
 from etude.records import RunOutcome, RunRecord, RunWriter
 from etude.storage import DirectoryStorage, ObjectVersion, Storage, storage_from_uri
@@ -88,7 +82,7 @@ def _load_allocation(run: str) -> _Allocation:
             place = db.storage(name)
             root, region = f"{place.uri}/{attempt.run}", place.region
         elif db.machine(session.machine).kind == "local":
-            # The local pool's courier delivers beside its sessions, as the scheduler's grant says.
+            # The local pool's courier delivers beside its sessions.
             root = (home() / "track" / attempt.run).resolve().as_uri()
         return _Allocation(
             uid=declaration.uid,
@@ -100,13 +94,11 @@ def _load_allocation(run: str) -> _Allocation:
 
 
 def _normalize_root(root: str) -> str:
-    if root.startswith("file://"):
-        directory = storage_from_uri(root)
-        assert isinstance(directory, DirectoryStorage)
-        root = directory.root.resolve().as_uri()
-    elif not root.startswith(("s3://", "r2://")):
-        root = Path(root).resolve().as_uri()
-    return validate_storage_root(root.rstrip("/"))
+    if root.startswith(("s3://", "r2://")):
+        return root.rstrip("/")
+    directory = storage_from_uri(root)
+    assert isinstance(directory, DirectoryStorage)
+    return directory.root.resolve().as_uri()
 
 
 def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
@@ -171,7 +163,6 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
         raise LauncherError(
             "the run has no retained run.json and the controller has no recorded exit"
         )
-    shared = not root.startswith("file://") or loopback(signer.origin)
     target = signer.issue(
         run=address,
         run_uid=uid,
@@ -179,7 +170,6 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
         attempt_number=attempt.number if attempt else None,
         expires=int(time.time()) + 3600,
         context=context,
-        storage_root=root if record and shared else None,
         repair=True,
     )
     if record is None or body is None:
@@ -273,7 +263,7 @@ def _publish_files(
 ) -> None:
     files: list[str] = []
     metrics = []
-    seals: list[str] = []
+    blocks: list[str] = []
     outcomes: list[str] = []
     members = {m for m in record.members or () if m + "/run.json" in versions}
     for key in sorted(versions):
@@ -286,30 +276,42 @@ def _publish_files(
         if member and member not in members:
             continue
         if name.startswith("blocks/"):
-            seals.append(key)
+            if key.rsplit("/", 1)[0] + "/" + EVAL_BLOCK_INDEX in versions:
+                blocks.append(key)
         elif metric := parse(key):
             metrics.append(metric)
         elif name == "outcome.json":
             outcomes.append(key)
         else:
             files.append(key)
-    # Publish declarations and prerequisites before the seals that need them.
+    # Publish declarations and Parquet tables before the indexes that need them.
     files.sort(key=lambda key: key.rpartition("/")[2] != "run.json")
     writers: set[str] = set()
+    skipped: set[str] = set()
     for key in (
         *files,
         *(metric.key for metric in select(metrics)),
-        *seals,
+        *sorted(
+            blocks, key=lambda key: (key.rsplit("/", 1)[0], key.endswith("/" + EVAL_BLOCK_INDEX))
+        ),
         *outcomes,
     ):
+        member, name = split_run_key(key)
+        folder = key.rsplit("/", 1)[0]
+        if name.startswith("blocks/") and folder in skipped:
+            continue
         version = _version(versions, key)
         assert version.size is not None and version.modified is not None
         if version.size > MAX_FILE_BYTES:
-            raise LauncherError(f"{key} exceeds the server's file limit")
+            message = f"{key} exceeds the Etude Server's {MAX_FILE_BYTES // 2**20} MiB file limit"
+            if not name.startswith("blocks/"):
+                raise LauncherError(message)
+            print(f"Etude Server: skipped {message}", file=sys.stderr, flush=True)
+            skipped.add(folder)
+            continue
         body = _read(source, key, 0, version.size + 1)
         if len(body) != version.size:
             raise LauncherError(f"{key} changed during publication")
-        member, name = split_run_key(key)
         if attempt is not None:
             if name.startswith("metrics/") and name.endswith(".json"):
                 if RunWriter.model_validate_json(body).attempt == attempt:
@@ -320,48 +322,4 @@ def _publish_files(
                 # A reused bucket root can still hold a prior attempt's mutable outcome.
                 if f"{prefix}metrics/{outcome.writer}.json" not in writers:
                     continue
-        if not name.startswith("blocks/"):
-            post_file(target, key, body, version.modified, seconds=None)
-            continue
-        if target.storage_root is None:
-            raise LauncherError("publish evaluation objects from a bucket the server can read")
-        block = Block.model_validate_json(body, context={"experiment": record.experiment})
-        folder = key.rsplit("/", 1)[0]
-        tournament = f"{member}/tournament.json" if member else "tournament.json"
-        objects = tuple(
-            _locate(
-                source,
-                f"{folder}/{name}",
-                versions,
-                block.pack.sha256 if name == EVAL_BLOCK_PACK and block.pack else None,
-            )
-            for name in block.files
-        )
-        post_block(
-            target,
-            key,
-            body,
-            version.modified,
-            objects,
-            requires_tournament=tournament in versions,
-            seconds=None,
-        )
-
-
-def _locate(
-    source: Storage, key: str, versions: dict[str, str], packed_digest: str | None
-) -> BlockObject:
-    version = _version(versions, key)
-    assert version.size is not None and version.modified is not None
-    if packed_digest is None:
-        digest = sha256()
-        for offset in range(0, version.size, LIMIT):
-            wanted = min(LIMIT, version.size - offset)
-            chunk = _read(source, key, offset, wanted)
-            if len(chunk) != wanted:
-                raise LauncherError(f"{key} changed during publication")
-            digest.update(chunk)
-        packed_digest = digest.hexdigest()
-    return BlockObject(
-        key=key, sha256=packed_digest, size_bytes=version.size, modified_at=version.modified
-    )
+        post_file(target, key, body, version.modified, seconds=None)

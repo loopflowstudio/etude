@@ -21,7 +21,6 @@ import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
-from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -40,18 +39,17 @@ import duckdb
 import psycopg
 import pytest
 from moto import mock_aws
-from psycopg.abc import Params
 from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import ConnectionPool
 
 from etude import publisher
 from etude.block_file import parse, tail_key
-from etude.cache import Cache, Content
+from etude.cache import Cache
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError, sanitize
 from etude.eval.block import Block, file_key
-from etude.eval.query import _CHECKPOINT_PRODUCERS, _open_statsdb, read_blobs, statsdb
+from etude.eval.query import _CHECKPOINT_PRODUCERS, _open_statsdb, statsdb
 from etude.eval.records import Environment, Match, Rollup, Version, checkpoint_player
 from etude.eval.result import Result, Row
 from etude.eval.tournament import StoredRuns, _open_evaluation
@@ -76,10 +74,8 @@ from etude.push import (
     AttemptContext,
     AttemptExit,
     AttemptObservation,
-    BlockObject,
     ConsoleObservation,
     IssuerKey,
-    SealedBlock,
     ServerGrant,
     ServerGrantTarget,
     ServerSigner,
@@ -107,14 +103,14 @@ from etude.server.http import EtudeServer, _ServerHandler, serve
 from etude.server.keys import create_key, generate_encryption_key
 from etude.server.pages import Pages
 from etude.server.postgres import connection_string
-from etude.server.store import ServerStore, _open_bucket, _report_evidence, _storage_location
+from etude.server.store import ServerStore, _report_evidence
 from etude.spec import Job, RunRequest, Until
-from etude.storage import DirectoryStorage, S3Storage, Storage, probe_artifact, read_artifact
+from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import Builder, encode
 from etude.train.read import RunData, read, read_all
 from etude.train.records import RowTable, TablePoint
-from tests.eval.games import play_with_evidence, play_with_large_pack
+from tests.eval.games import play_with_evidence
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import deals, pair
 from tests.experiments import authored
@@ -137,7 +133,6 @@ def _claims(
     run_uid: str = "fixture",
     attempt: str = "first",
     attempt_number: int | None = 1,
-    storage_root: str | None = None,
     repair: bool = False,
 ) -> ServerGrant:
     now = int(time.time())
@@ -151,7 +146,6 @@ def _claims(
         run_uid=run_uid,
         attempt=attempt,
         attempt_number=attempt_number,
-        storage_root=storage_root,
         repair=repair,
     )
 
@@ -200,7 +194,7 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
             monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
             assert main(["server", "upgrade"]) == 0
-            create_key(url, KEY, owner="fixture", roots=("*",))
+            create_key(url, KEY, owner="fixture")
             yield url
         finally:
             subprocess.run(
@@ -339,36 +333,14 @@ def _post_block(
     token: str,
     key: str,
     body: bytes,
-    objects: Mapping[str, bytes],
-) -> tuple[int, str]:
-    now = datetime.now(UTC)
-    seal = SealedBlock(
-        key=key,
-        sha256=sha256(body).hexdigest(),
-        modified_at=now,
-        body=body.decode(),
-        objects=tuple(
-            BlockObject(
-                key=name, sha256=sha256(data).hexdigest(), size_bytes=len(data), modified_at=now
-            )
-            for name, data in objects.items()
-        ),
-    )
-    return _receipt(origin, token, seal)
-
-
-def _receipt(origin: str, token: str, seal: SealedBlock | BlockObject) -> tuple[int, str]:
-    request = Request(
-        origin + "/api/blocks",
-        data=seal.model_dump_json().encode(),
-        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-    )
-    try:
-        with urlopen(request, timeout=5) as response:
-            return int(response.status), response.read().decode()
-    except HTTPError as error:
-        with error:
-            return error.code, error.read().decode()
+    files: Mapping[str, bytes],
+) -> int:
+    for path, data in files.items():
+        if path.endswith(".parquet"):
+            status = _post(origin, token, path, data)
+            if status != 200:
+                return status
+    return _post(origin, token, key, body)
 
 
 @contextmanager
@@ -495,70 +467,9 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
         assert '<span class="pill">finished</span> · Attempt 1' in run
 
 
-@pytest.mark.parametrize("extra_bytes", [False, True], ids=["verified", "trailing-bytes"])
-def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
-    postgres: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    extra_bytes: bool,
+def test_courier_publishes_eval_tables_before_bucket_delivery(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    member_posts: list[str] = []
-    member_received = threading.Event()
-    # The files page and projector use the same database while the block is in flight.
-    block_queries: ContextVar[list[str] | None] = ContextVar("block_queries", default=None)
-    block_requests: list[tuple[str, int, str]] = []
-    execute = psycopg.Cursor.execute
-
-    def execute_query(
-        cursor: psycopg.Cursor,
-        query: str,
-        params: Params | None = None,
-        *,
-        prepare: bool | None = None,
-        binary: bool | None = None,
-    ) -> psycopg.Cursor:
-        if (queries := block_queries.get()) is not None:
-            queries.append(query)
-        return execute(cursor, query, params, prepare=prepare, binary=binary)
-
-    monkeypatch.setattr(psycopg.Cursor, "execute", execute_query)
-
-    sql_log = tmp_path / "sql.log"
-    post = _ServerHandler.do_POST
-    accept_file = ServerStore.accept_file
-    accept_block = ServerStore.accept_block
-
-    def record_member_post(handler: _ServerHandler) -> None:
-        key = handler.headers.get("X-Etude-Key", "")
-        if key.startswith("grouped/") and "/blocks/" not in key:
-            member_posts.append(key)
-        post(handler)
-
-    def accept_member(
-        view: ServerStore,
-        grant: ServerGrant,
-        key: str,
-        digest: str,
-        modified: datetime,
-        body: bytes,
-    ) -> None:
-        accept_file(view, grant, key, digest, modified, body)
-        if key == f"{first}/run.json":
-            member_received.set()
-
-    def block_sql(view: ServerStore, grant: ServerGrant, seal: SealedBlock) -> None:
-        queries: list[str] = []
-        token = block_queries.set(queries)
-        try:
-            accept_block(view, grant, seal)
-        finally:
-            block_queries.reset(token)
-            block_requests.append((seal.key, len(seal.objects), "\n".join(queries)))
-
-    monkeypatch.setattr(_ServerHandler, "do_POST", record_member_post)
-    monkeypatch.setattr(ServerStore, "accept_file", accept_member)
-    monkeypatch.setattr(ServerStore, "accept_block", block_sql)
     session = tmp_path / "pod/sessions/s"
     attempt = session / "attempts/a"
     (attempt / "outputs").mkdir(parents=True)
@@ -572,14 +483,13 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
     (attempt / "run").write_text(address)
     players = pair(tmp_path)
     members: dict[str, Path] = {}
-    blocks: dict[str, Block] = {}
-    objects: dict[str, bytes] = {}
-    for name in ("duel",) if extra_bytes else ("duel", "metrics", "final"):
+    indexes: list[str] = []
+    for name in ("duel", "metrics", "final"):
         staged = tmp_path / "sealed" / name
         play_tournament(
             tournament(name),
             experiment="grouped",
-            play=play_with_large_pack if name == "final" else play_with_evidence,
+            play=play_with_evidence,
             enter=players,
             directory=staged,
         )
@@ -597,12 +507,7 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
             index = renamed / index.relative_to(previous)
         member = index.parents[2].relative_to(staged).as_posix()
         members[member] = index.parents[2]
-        key = index.relative_to(staged).as_posix()
-        block = Block.model_validate_json(index.read_bytes(), context={"experiment": "grouped"})
-        blocks[key] = block
-        for name in block.files:
-            path = index.with_name(name)
-            objects[path.relative_to(staged).as_posix()] = path.read_bytes()
+        indexes.append(index.relative_to(staged).as_posix())
     for name, outcome in (
         ("cached", RunOutcome(state="finished", counters=RunCounters())),
         ("blocks", RunOutcome(state="failed", counters=RunCounters())),
@@ -617,305 +522,135 @@ def test_courier_commits_the_final_eval_block_and_reports_read_exact_objects(
         os.utime(folder / "outcome.json", (claim.timestamp() - 1, claim.timestamp() - 1))
         members[member] = folder
     (root / "run.json").write_text(
-        json.dumps(
-            {"id": address, "experiment": "grouped", "kind": "evaluation", "members": list(members)}
-        )
+        RunRecord(
+            id=address,
+            uid="fixture",
+            experiment="grouped",
+            kind="evaluation",
+            members=tuple(members),
+        ).model_dump_json()
     )
     first = next(iter(members))
     early = root / first
     early.parent.mkdir(parents=True)
     members.pop(first).rename(early)
-    index_key = next(iter(blocks))
-    block = blocks[index_key]
-    pack = index_key.replace("block.json", "blobs.zip")
-    tables = {key: body for key, body in objects.items() if key.endswith(".parquet")}
-    bad_key = next(iter(tables))
     file = tmp_path / "grouped.py"
     file.write_text("""from etude.report import Report, Score
 
 def report() -> Report:
     return Report(score=Score(table="plays", value="hits"))
 """)
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="journals")
-        cache = Cache(tmp_path / "receiver-cache")
-        prefix = f"runs/{address}/"
-        storage = S3Storage("journals", client=client, cache=cache)
-        transport = BucketTransport()
-        uploading, finish_upload = threading.Event(), threading.Event()
+    prefix = f"runs/{address}/"
+    transport = BucketTransport()
+    form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
+    courier = Courier(
+        session,
+        Grant(prefix="sessions/s/out/", form=form),
+        "unused",
+        transport,
+        {address: Grant(prefix=prefix, form=form)},
+    )
+    with _live_server(postgres, file) as origin, ExitStack() as lifecycle:
+        lifecycle.callback(courier.close_publishers)
+        grant = _claims(origin, run=address, attempt="a")
+        token = grant.sign(KEY)
+        ServerGrantTarget(
+            origin=origin,
+            token=token,
+            context=AttemptContext(
+                machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
+            ),
+        ).place(session, "a")
+        courier.start_publication("a", address)
+        files_url = f"{origin}/runs/fixture?tab=files"
+        _wait_for(lambda: indexes[0] in _get(files_url))
+        assert not transport.objects
+        assert f"<code>{first}/outcome.json</code>" not in _get(files_url)
+        report = f"{origin}/experiments/grouped/report"
+        assert any(cell.value == 3 for cell in _training(_get(report)).cells)
 
-        def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-            if body and (prefix + "attempts/a/result.bin").encode() in body:
-                uploading.set()
-                assert finish_upload.wait(10)
-            response = transport(method, url, body, headers)
-            if method == "POST":
-                # The form transport put a complete object in the bucket. Its policy URL has no key.
-                for key, value in transport.objects.items():
-                    if key not in delivered:
-                        delivered.add(key)
-                        wire = (
-                            value + b"extra" if extra_bytes and key == prefix + bad_key else value
-                        )
-                        client.put_object(Bucket="journals", Key=key, Body=wire)
-            return response
-
-        delivered: set[str] = set()
-        form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
-        courier = Courier(
-            session,
-            Grant(prefix="sessions/s/out/", form=form),
-            "unused",
-            send,
-            {address: Grant(prefix=prefix, form=form)},
+        with publish_attempt(session, "a", address, threading.Event(), None):
+            for member, staged in members.items():
+                staged.rename(root / member)
+            writer = RunWriter(writer="0123456789ab", started_ms=0, host="pod")
+            (root / "metrics").mkdir()
+            (root / "metrics" / f"{writer.writer}.json").write_text(writer.model_dump_json())
+            (root / "outcome.json").write_text(
+                RunOutcome(
+                    state="finished", counters=RunCounters(), writer=writer.writer
+                ).model_dump_json()
+            )
+            (attempt / "log").write_text("Finished playing.\n")
+            (attempt / "finished.json").write_text(
+                Finished(
+                    finished_at=claim,
+                    outcome="succeeded",
+                    cause=None,
+                    clocks={},
+                    outputs=(),
+                    exit_code=0,
+                    writers=(writer,),
+                ).model_dump_json()
+            )
+        _wait_for(lambda: "Finished playing." in _get(origin + "/runs/fixture"))
+        assert "<code>outcome.json</code>" not in _get(files_url)
+        courier.carry_out(final=True)
+        files = _get(files_url)
+        assert all(key in files for key in indexes)
+        assert '<span class="pill">finished</span>' in files
+        assert "<code>outcome.json</code>" in files
+        assert "blobs.zip" not in files and any(
+            key.endswith("/blobs.zip") for key in transport.objects
         )
-        with _live_server(postgres, file) as origin, ExitStack() as lifecycle:
-            lifecycle.callback(courier.close_publishers)
-            grant = _claims(
-                origin, run=address, attempt="a", storage_root=f"s3://journals/{prefix.rstrip('/')}"
-            )
-            token = grant.sign(KEY)
-            ServerGrantTarget(
-                origin=origin,
-                token=token,
-                storage_root=grant.storage_root,
-                context=AttemptContext(
-                    machine="pod",
-                    hardware=None,
-                    max_attempts=1,
-                    until=None,
-                    source=None,
-                    config=None,
-                ),
-            ).place(session, "a")
-            courier.start_publication("a", address)
-            files_url = f"{origin}/runs/fixture?tab=files"
-            assert member_received.wait(5)
-            _wait_projection(postgres, "fixture")
+        assert Matches(tournament="metrics") in _training(_get(report)).selections
+
+        with ConnectionPool(postgres, open=False) as connections, connections.connection() as db:
+            listing = _report_evidence(db, connections, "grouped", {"grouped"}, set()).listing
+        outcomes = {run.address: run.stored_state for run in read_all(listing, "grouped")}
+        assert outcomes["grouped/cached"] == "finished"
+        assert outcomes["grouped/blocks"] == "failed"
+        assert outcomes["grouped/metrics"] == "finished"
+        replacement = grant.model_copy(update={"attempt": "b", "attempt_number": 2})
+        assert (
+            _post(origin, replacement.sign(KEY), "run.json", (root / "run.json").read_bytes())
+            == 200
+        )
+        files = _get(files_url)
+        assert "outcome.json" not in files
+        assert all(key in files for key in indexes)
+
+        with mock_aws():
+            raw = boto3.client("s3", region_name="us-east-1")
+            raw.create_bucket(Bucket="journals")
+            retained = {
+                key: value for key, value in transport.objects.items() if key.startswith(prefix)
+            }
+            for key, value in retained.items():
+                raw.put_object(Bucket="journals", Key=key, Body=value)
+            counted = CountedClient(raw)
+            bucket = S3Storage("journals", prefix, client=counted, cache=Cache(tmp_path / "cache"))
+
+            def open_bucket(uri: str, *, region: str | None = None) -> S3Storage:
+                assert uri == bucket.uri("").rstrip("/")
+                return bucket
+
+            monkeypatch.setattr("etude.recovery.storage_from_uri", open_bucket)
+            monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+            monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
             with psycopg.connect(postgres) as db:
-                assert db.execute(
-                    "SELECT kind,projection_rev FROM runs WHERE address=%s", (address,)
-                ).fetchone() == ("evaluation", 1)
-            assert not transport.objects
-            assert f"<code>{first}/run.json</code>" in _get(files_url)
-            assert f"<code>{first}/outcome.json</code>" not in _get(files_url)
-            body = (root / index_key).read_bytes()
-            early_files = {k: data for k, data in objects.items() if k.startswith(first + "/")}
-            with monkeypatch.context() as without_s3:
-                without_s3.setitem(sys.modules, "boto3", None)
-                _open_bucket.cache_clear()
-                assert _post_block(origin, token, index_key, body, early_files)[0] == 503
-            assert "s3_requires_boto3" in capsys.readouterr().err
-            notice = "could not read an evaluation block from storage"
-            assert notice in _get(origin + "/runs/fixture")
-
-            unavailable = False
-
-            def open_bucket(bucket: str) -> S3Storage:
-                nonlocal unavailable
-                if unavailable:
-                    unavailable = False
-                    page = _get(f"{origin}/runs/fixture?tab=files")
-                    assert '<span class="pill">finished</span>' in page
-                    assert "<code>outcome.json</code>" in page
-                    raise StorageUnavailable("temporary bucket outage")
-                return storage
-
-            monkeypatch.setattr(postgres_store, "_open_bucket", open_bucket)
-            # Objects still uploading are retried by the worker, and leave no rows behind.
-            assert _post_block(origin, token, index_key, body, early_files) == (
-                409,
-                "server_block_objects_undelivered",
-            )
+                db.execute("DELETE FROM runs WHERE uid=%s", (grant.run_uid,))
+                db.execute("DELETE FROM reports WHERE experiment=%s", ("grouped",))
+            assert main(["server", "publish", bucket.uri("").rstrip("/")]) == 0
+            assert counted.list_pages == 1
+            assert {
+                key: size for key, size in counted.read.items() if key.endswith(".parquet")
+            } == {key: len(value) for key, value in retained.items() if key.endswith(".parquet")}
+            assert not any(key.endswith("/blobs.zip") for key in counted.read)
+            requests = counted.requests
+            assert any(cell.value == 3 for cell in _training(_get(report)).cells)
             files = _get(files_url)
-            assert index_key not in files and notice in files
-            with psycopg.connect(postgres) as db:
-                assert db.execute("SELECT count(*) FROM run_objects").fetchone() == (0,)
-            report = f"{origin}/experiments/grouped/report"
-            mark = sql_log.stat().st_size
-            assert not _training(_get(report)).cells
-            assert sql_log.read_bytes()[mark:].decode().count(": SELECT ") == 8
-
-            baseline = client.requests
-            courier.carry_out()
-            _wait_for(lambda: index_key in _get(files_url))
-            files = _get(files_url)
-            assert notice not in files
-            assert first + "/tournament.json" in files
-            assert first + "/run.json" in files
-            assert not list((cache.root / "locators").glob("*"))
-            early_objects = len(block.files)
-            assert client.requests == baseline + early_objects
-
-            mark = sql_log.stat().st_size
-            with publish_attempt(session, "a", address, threading.Event(), None):
-                for member, staged in members.items():
-                    staged.rename(root / member)
-                writer = RunWriter(writer="0123456789ab", started_ms=0, host="pod")
-                (root / "metrics").mkdir()
-                (root / "metrics" / f"{writer.writer}.json").write_text(writer.model_dump_json())
-                (root / "outcome.json").write_text(
-                    json.dumps({"state": "finished", "counters": {}, "writer": writer.writer})
-                )
-                (attempt / "log").write_text("Finished playing.\n")
-                (attempt / "finished.json").write_text(
-                    Finished(
-                        finished_at=claim,
-                        outcome="succeeded",
-                        cause=None,
-                        clocks={},
-                        outputs=(),
-                        exit_code=0,
-                        writers=(writer,),
-                    ).model_dump_json()
-                )
-            assert "INSERT INTO run_objects" not in sql_log.read_bytes()[mark:].decode()
-            assert client.requests == baseline + early_objects
-            with psycopg.connect(postgres) as db:
-                db.execute(
-                    "UPDATE runs SET last_progress_at=now()-interval '12 minutes' WHERE address=%s",
-                    (address,),
-                )
-            landing_url = origin + "/runs/fixture"
-            _wait_for(lambda: "Finished playing." in _get(landing_url))
-            landing = _get(landing_url)
-            assert (
-                '<span class="pill">finished</span>' in landing and "Finished playing." in landing
-            )
-            assert "No open experiments" in _get(origin + "/status")
-            assert "<code>outcome.json</code>" not in _get(files_url)
-            unavailable = not extra_bytes
-            (attempt / "outputs/result.bin").write_bytes(b"eval output")
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                delivery = pool.submit(courier.carry_out, final=True)
-                try:
-                    assert uploading.wait(5)
-                    assert "No open experiments" in _get(origin + "/status")
-                    assert "<code>outcome.json</code>" not in _get(files_url)
-                finally:
-                    finish_upload.set()
-                delivery.result(timeout=10)
-            _wait_projection(postgres, "fixture")
-            files = _get(files_url)
-            assert all(key in files for key in blocks)
-            assert notice not in files
-            assert '<span class="pill">finished</span>' in files
-            assert "Evidence delivery" not in files
-            assert "<code>outcome.json</code>" in files
-            assert "<code>grouped/cached/outcome.json</code>" in files
-            assert "<code>grouped/blocks/outcome.json</code>" in files
-            assert member_posts and len(member_posts) == len(set(member_posts))
-            # Each request checks its attempt before probing and again before
-            # committing the block or recording a storage diagnostic.
-            assert all(statements.count("FOR UPDATE") == 2 for _, _, statements in block_requests)
-            committed = [
-                request for request in block_requests if "INSERT INTO run_objects" in request[2]
-            ]
-            assert sorted(key for key, _, _ in committed) == sorted(blocks)
-            assert len(block_requests) == len(blocks) + 2 + (not extra_bytes)
-            for key, count, statements in committed:
-                assert " ".join(statements.split()).count("FROM run_files WHERE") == 2
-                assert count == len(blocks[key].files)
-                assert statements.count("INSERT INTO run_objects") == 1
-                assert "SELECT projection_rev,key" not in statements
-            assert all(client.read[prefix + key] == 1 for key in objects)
-            assert client.requests == baseline + len(objects) and client.list_pages == 0
-            assert not list((cache.root / "locators").glob("*"))
-            # A delayed final worker message cannot reopen a delivered attempt.
-            with psycopg.connect(postgres) as db:
-                # Only the root declaration, writer and outcome change its projection.
-                assert db.execute(
-                    "SELECT projection_rev,published_rev FROM runs WHERE address=%s", (address,)
-                ).fetchone() == (3, 3)
-                stored_observation = db.execute(
-                    "SELECT observation FROM attempts WHERE run_uid=%s", ("fixture",)
-                ).fetchone()
-            assert stored_observation
-            final = AttemptObservation.model_validate(stored_observation[0])
-            replay = final.model_copy(update={"producer_seq": final.producer_seq + 1})
-            assert _post(origin, token, None, replay.model_dump_json().encode()) == 200
-            assert '<span class="pill">finished</span>' in _get(files_url)
-            # The resumed final flush keeps prior receipts, including receipts sent
-            # before either the worker exited or the receiver failed.
-            sql = sql_log.read_bytes()[mark:].decode()
-            assert sql.count("INSERT INTO run_objects") == len(blocks) - 1
-            diagnostics = capsys.readouterr().err
-            assert "409" not in diagnostics
-            if not extra_bytes:
-                assert "temporary bucket outage" in diagnostics
-                assert any(
-                    len(body) > 2 * 1024**2 for key, body in objects.items() if key.endswith(".zip")
-                )
-            if extra_bytes:
-                assert "Showing the last successful report" in _get(report)
-                with pytest.raises(HTTPError) as failure:
-                    urlopen(Request(report, data=b"", headers={"Origin": origin}), timeout=5)
-                with failure.value as response:
-                    error = response.read().decode()
-                    assert response.code == 503 and bad_key in error and "SHA256 mismatch" in error
-                assert cache.held(Content.of(tables[bad_key])) is None
-                return
-
-            mark = sql_log.stat().st_size
-
-            def read_table(storage: Storage, key: str, content: Content) -> bytes:
-                statements = sql_log.read_bytes()[mark:].decode()
-                # The snapshot commits before parallel bucket fetches or DuckDB read it.
-                assert statements.splitlines()[-1].endswith(": COMMIT")
-                assert statements.count(": SELECT ") == 8
-                return read_artifact(storage, key, content)
-
-            with monkeypatch.context() as reading:
-                reading.setattr(postgres_store, "read_artifact", read_table)
-                page = _training(_get(report))
-                assert any(cell.value == 3 for cell in page.cells)
-                assert Matches(tournament="metrics") in page.selections
-            statements = sql_log.read_bytes()[mark:].decode()
-            assert statements.count(": SELECT ") == 8
-            assert statements.count("INSERT INTO reports") == 1
-            assert client.requests == baseline + len(objects) + len(tables)
-            assert all(client.read[prefix + key] == 1 + len(body) for key, body in tables.items())
-            with urlopen(
-                Request(report, data=b"", headers={"Origin": origin}), timeout=5
-            ) as refreshed:
-                assert any(cell.value == 3 for cell in _training(refreshed.read().decode()).cells)
-            assert client.requests == baseline + len(objects) + len(tables)
-            with (
-                ConnectionPool(postgres, open=False) as connections,
-                connections.connection() as db,
-            ):
-                listing = _report_evidence(db, connections, "grouped", {"grouped"}, set()).listing
-            visible = listing.storage
-            outcomes = {run.address: run.stored_state for run in read_all(listing, "grouped")}
-            assert outcomes["grouped/cached"] == "finished"
-            assert outcomes["grouped/blocks"] == "failed"
-            assert outcomes["grouped/metrics"] == "finished"
-            with _open_statsdb("grouped", listing) as stats:
-                digest = next(iter(block.blobs))
-                assert (
-                    sha256(dict(read_blobs(stats, visible, [digest]))[digest]).hexdigest() == digest
-                )
-            assert client.requests == baseline + len(objects) + len(tables) + 1
-            assert client.read[prefix + pack] == 1 + block.blobs[digest].size_bytes
-            assert client.list_pages == 0
-
-            def offline(bucket: str) -> S3Storage:
-                raise OSError("offline")
-
-            with monkeypatch.context() as unavailable_storage:
-                unavailable_storage.setattr(postgres_store, "_open_bucket", offline)
-                with pytest.raises(StorageUnavailable, match="blobs.zip: offline"):
-                    visible.get_range(f"{grant.run_uid}/{pack}", 0, 1)
-
-            replacement = grant.model_copy(update={"attempt": "b", "attempt_number": 2})
-            assert (
-                _post(origin, replacement.sign(KEY), "run.json", (root / "run.json").read_bytes())
-                == 200
-            )
-            files = _get(files_url)
-            assert "outcome.json" not in files
-            assert all(key in files for key in blocks)
+            assert all(key in files for key in indexes)
+            assert counted.requests == requests
 
 
 def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
@@ -1135,12 +870,10 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
     monkeypatch.setattr(_ServerHandler, "do_POST", receive)
     with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
-        storage_root = f"s3://journals/{prefix.rstrip('/')}"
-        grant = _claims(origin, run=address, attempt="a", storage_root=storage_root)
+        grant = _claims(origin, run=address, attempt="a")
         ServerGrantTarget(
             origin=origin,
             token=grant.sign(KEY),
-            storage_root=storage_root,
             context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
@@ -1445,13 +1178,12 @@ def report() -> Report:
     heuristic = pair(tmp_path)[1].model_copy(update={"name": "heuristic"})
     with _live_server(postgres, recipe) as origin:
 
-        def token(address: str, uid: str, folder: Path | None = None) -> str:
+        def token(address: str, uid: str) -> str:
             return _claims(
                 origin,
                 run=address,
                 run_uid=uid,
                 attempt="a",
-                storage_root=folder.as_uri() if folder else None,
             ).sign(KEY)
 
         for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
@@ -1494,7 +1226,7 @@ def report() -> Report:
             for match, won in matches:
                 evaluation.store(match, Result(tables={"plays": [{"seat": 0, "won": won}]}))
         folder = root / address
-        grant = token(address, _run_uid(folder), folder)
+        grant = token(address, _run_uid(folder))
         for key in ("run.json", "environment.json"):
             assert _post(origin, grant, key, (folder / key).read_bytes()) == 200
         for index in folder.glob("blocks/*/block.json"):
@@ -1503,9 +1235,12 @@ def report() -> Report:
                 file_key(block.name, name): index.with_name(name).read_bytes()
                 for name in block.files
             }
-            assert _post_block(
-                origin, grant, file_key(block.name, index.name), index.read_bytes(), objects
-            ) == (200, "")
+            assert (
+                _post_block(
+                    origin, grant, file_key(block.name, index.name), index.read_bytes(), objects
+                )
+                == 200
+            )
 
         poll = home + "?observe=1"
         before = _observation_version(_get(poll))
@@ -1519,7 +1254,7 @@ def report() -> Report:
 
         with monkeypatch.context() as reading:
             reading.setattr(duckdb, "connect", unexpected_read)
-            reading.setattr(postgres_store, "read_artifact", unexpected_read)
+            reading.setattr(postgres_store._FileBody, "read", unexpected_read)
             html = _get(home)
             updated = _card_charts(html)
             log = tmp_path / "sql.log"
@@ -1644,7 +1379,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
 def test_refused_optional_files_leave_the_result_complete(
     postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secret = _create_issuer_key("alice", "s3://runs/alice")
+    secret = _create_issuer_key("alice")
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/s"
     journal = session / "attempts/a"
@@ -1674,9 +1409,7 @@ def test_refused_optional_files_leave_the_result_complete(
         ).model_dump_json()
     )
     with _live_server(postgres, None) as origin:
-        grant = _claims(
-            origin, key=secret, run=run, attempt="a", storage_root=root.resolve().as_uri()
-        )
+        grant = _claims(origin, key=secret, run=run, attempt="a")
         ServerGrantTarget(
             origin=origin,
             token=grant.sign(secret),
@@ -1698,213 +1431,45 @@ def test_refused_optional_files_leave_the_result_complete(
     assert err.count("skipped artifacts/") == 1 and err.count("skipped environment.json") == 1
 
 
-def test_evaluation_objects_share_one_client_across_run_roots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    key = "blocks/1/scores.parquet"
-    clients: list[CountedClient] = []
-    cache = Cache(tmp_path)
-
-    with mock_aws():
-        raw = boto3.client("s3", region_name="us-east-1")
-        raw.create_bucket(Bucket="etude-results")
-
-        def open_storage(root: str, *, region: str | None = None) -> Storage:
-            assert region == os.environ.get("AWS_REGION")
-            client = CountedClient(raw)
-            clients.append(client)
-            path = root.removeprefix("s3://")
-            bucket, _, prefix = path.partition("/")
-            return S3Storage(bucket, prefix, client=client, cache=cache)
-
-        monkeypatch.setattr(postgres_store, "storage_from_uri", open_storage)
-        _open_bucket.cache_clear()
-        try:
-            for n in range(40):
-                prefix = f"runs/%?lab#/games@{n}"
-                body = str(n).encode()
-                raw.put_object(Bucket="etude-results", Key=f"{prefix}/{key}", Body=body)
-                root = f"s3://etude-results/{prefix}"
-                storage, object_key = _storage_location(root, key)
-                assert read_artifact(storage, object_key, Content.of(body)) == body
-            assert len(clients) == 1
-            assert clients[0].requests == 40 and clients[0].list_pages == 0
-        finally:
-            _open_bucket.cache_clear()
-
-
-@pytest.mark.parametrize("component", ("run", "run/blocks", "run/blocks/scores.parquet"))
-def test_local_evaluation_objects_require_regular_files_under_the_run(
-    tmp_path: Path, component: str
-) -> None:
-    directory = tmp_path.resolve()
-    root = directory / "run"
-    key = "blocks/scores.parquet"
-    path = root / key
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"scores")
-    storage, key = _storage_location(root.as_uri(), key)
-    assert probe_artifact(storage, key)
-    assert storage.get(key) == b"scores"
-
-    entry = directory / component
-    replacement = entry.with_name(entry.name + ".saved")
-    entry.rename(replacement)
-    entry.symlink_to(replacement)
-    with pytest.raises(FileNotFoundError):
-        probe_artifact(storage, key)
-    with pytest.raises(FileNotFoundError):
-        storage.get(key)
-
-
-def test_committing_an_eval_block_refreshes_files_independently_of_charts(
-    postgres: str, tmp_path: Path
+def test_inline_index_requires_its_tables_and_refreshes_files_independently_of_charts(
+    postgres: str,
 ) -> None:
     address = "lab/games@0"
-    root = tmp_path.resolve() / address
     with _live_server(postgres, None) as origin:
-        token = _claims(origin, run=address, attempt="a", storage_root=root.as_uri()).sign(KEY)
+        token = _claims(origin, run=address, attempt="a").sign(KEY)
         record = RunRecord(id=address, experiment="lab", kind="evaluation")
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         environment = Environment(name="lab", files="0" * 64)
         assert (
             _post(origin, token, "environment.json", environment.model_dump_json().encode()) == 200
         )
-        block = Block(writer="ab", written_ns=1, matches=(), tables=("scores",))
-        key = f"blocks/{block.name}/scores.parquet"
-        table = root / key
-        table.parent.mkdir(parents=True)
-        table.write_bytes(b"scores")
+        index, body, tables = _block(1)
+        (table,) = tables
         run = origin + "/runs/fixture"
 
         def version(tab: str) -> str:
             return _observation_version(_get(f"{run}?tab={tab}&observe=1"))
 
+        _wait_projection(postgres, "fixture")
         files, charts = version("files"), version("charts")
-        metric_key = tail_key(0, "0123456789ab")
-        locator = BlockObject(
-            key=metric_key,
-            sha256="0" * 64,
-            size_bytes=MAX_FILE_BYTES + 1,
-            modified_at=datetime.now(UTC),
-        )
-        assert _receipt(origin, token, locator) == (422, "invalid_server_block")
-        assert _post(origin, token, metric_key, b"", length=MAX_FILE_BYTES + 1) == 413
+        assert _post(origin, token, table, b"", length=MAX_FILE_BYTES + 1) == 413
+        assert _post(origin, token, index, body) == 409
         assert version("files") == files
-        index = f"blocks/{block.name}/block.json"
-        assert _post_block(
-            origin, token, index, block.model_dump_json().encode(), {key: b"scores"}
-        ) == (200, "")
-        assert key in _get(f"{run}?tab=files")
+        assert _post(origin, token, table, tables[table]) == 200
+        assert index not in _get(f"{run}?tab=files")
+        assert _post(origin, token, index, body) == 200
+        assert _post(origin, token, table, b"other scores") == 409
+        files_page = _get(f"{run}?tab=files")
+        assert index in files_page and table in files_page
         assert version("files") != files
         assert version("charts") == charts
 
 
-def _block(root: Path, written_ns: int) -> tuple[str, bytes, dict[str, bytes]]:
-    """A sealed one-table block under `root`: its index key, index and objects."""
+def _block(written_ns: int) -> tuple[str, bytes, dict[str, bytes]]:
+    """The index and table for a one-table block."""
     block = Block(writer="ab", written_ns=written_ns, matches=(), tables=("scores",))
     key = f"blocks/{block.name}/scores.parquet"
-    (root / key).parent.mkdir(parents=True)
-    (root / key).write_bytes(b"scores")
     return f"blocks/{block.name}/block.json", block.model_dump_json().encode(), {key: b"scores"}
-
-
-def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_not_read(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    address = "lab/games@0"
-    root = tmp_path.resolve() / address
-    uid = secrets.token_hex(16)
-    record = (
-        RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
-        .model_dump_json()
-        .encode()
-    )
-    problem = "bucket offline"
-
-    def outage(storage: Storage, key: str) -> bool:
-        raise OSError(problem)
-
-    with _live_server(postgres, None) as origin:
-
-        def token(number: int, run_uid: str = uid) -> str:
-            return _claims(
-                origin,
-                run=address,
-                run_uid=run_uid,
-                attempt_number=number,
-                attempt="ab"[number - 1],
-                storage_root=root.as_uri(),
-            ).sign(KEY)
-
-        run = f"{origin}/runs/{uid}"
-        notice = "could not read an evaluation block from storage"
-        retry = "The worker will send it again."
-        observe = run + "?observe=1"
-        first = token(1)
-        assert _post(origin, first, "run.json", record) == 200
-        environment = Environment(name="lab", files="0" * 64)
-        assert (
-            _post(origin, first, "environment.json", environment.model_dump_json().encode()) == 200
-        )
-        one, two, three = (_block(root, n) for n in (1, 2, 3))
-        monkeypatch.setattr(postgres_store, "probe_artifact", outage)
-        assert _post_block(origin, first, *one)[0] == 503
-        assert all(text in _get(run) for text in (notice, "bucket offline", retry))
-        first_error = _get(observe)
-        problem = "another run's bucket"
-        assert _post_block(origin, token(1, secrets.token_hex(16)), *one) == (
-            409,
-            "server_block_prerequisites_pending",
-        )
-        assert "bucket offline" in _get(run) and problem not in _get(run)
-        problem = "credentials expired"
-        assert _post_block(origin, first, *one)[0] == 503
-        assert _observation_version(_get(observe)) != _observation_version(first_error)
-        for state, shown in (
-            ("running", "no end recorded"),
-            ("finished", "finished"),
-            ("failed", "failed"),
-        ):
-            with psycopg.connect(postgres) as db:
-                db.execute(
-                    """UPDATE runs SET attempt_state=%s,last_push_at=now()-interval '11 minutes'
-                       WHERE address=%s""",
-                    (state, address),
-                )
-            for url in (run, f"{origin}/experiments/lab/status"):
-                html = _get(url)
-                assert shown in html and problem in html and retry not in html
-        monkeypatch.setattr(postgres_store, "probe_artifact", probe_artifact)
-        # The next committed block shows storage is readable again.
-        assert _post_block(origin, first, *one) == (200, "")
-        assert notice not in _get(run)
-
-        # The first attempt dies with one block unreadable and one refused.
-        monkeypatch.setattr(postgres_store, "probe_artifact", outage)
-        assert _post_block(origin, first, *two)[0] == 503
-        monkeypatch.setattr(postgres_store, "probe_artifact", probe_artifact)
-        assert _post_block(origin, first, two[0], two[1], {})[0] == 422
-        assert notice in _get(run)
-
-        second = token(2)
-        assert _post(origin, second, "run.json", record) == 200
-        assert notice not in _get(run)
-        monkeypatch.setattr(postgres_store, "probe_artifact", outage)
-        assert _post_block(origin, second, *three)[0] == 503
-        monkeypatch.setattr(postgres_store, "probe_artifact", probe_artifact)
-        empty = Block(writer="ab", written_ns=4, matches=())
-        assert _post_block(
-            origin, second, f"blocks/{empty.name}/block.json", empty.model_dump_json().encode(), {}
-        ) == (200, "")
-        assert _post_block(origin, first, *two) == (409, "superseded_attempt")
-        assert notice in _get(run)
-        assert _post_block(origin, second, *three) == (200, "")
-        for tab in ("", "?tab=files", "?tab=console"):
-            assert notice not in _get(run + tab)
-        with psycopg.connect(postgres) as db:
-            rows = db.execute("SELECT key FROM run_objects ORDER BY key").fetchall()
-        assert rows == [(next(iter(block[2])),) for block in (one, three)]
 
 
 def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2222,9 +1787,9 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
         assert _post(origin, granted.sign(KEY), "run.json", run) == 200
 
 
-def _create_issuer_key(owner: str, *roots: str) -> IssuerKey:
+def _create_issuer_key(owner: str) -> IssuerKey:
     key = IssuerKey.generate()
-    create_key(os.environ["ETUDE_SERVER_DATABASE_URL"], key, owner=owner, roots=roots)
+    create_key(os.environ["ETUDE_SERVER_DATABASE_URL"], key, owner=owner)
     return key
 
 
@@ -2241,14 +1806,13 @@ def test_server_key_creation_prints_the_issuer_key_once(
     with psycopg.connect(postgres) as db:
         db.execute("DELETE FROM issuer_keys WHERE key_id=%s", (KEY.kid,))
 
-    prefix = "s3://runs/alice"
-    assert main(["server", "key", "create", "--owner", "alice", "--root", prefix]) == 0
+    assert main(["server", "key", "create", "--owner", "alice"]) == 0
     created = capsys.readouterr()
     key = IssuerKey.parse(created.out.strip())
     assert not created.err
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
-    assert f"{key.kid}  alice  active  {prefix}" in listed and key.text() not in listed
+    assert f"{key.kid}  alice  active" in listed and key.text() not in listed
 
     binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
     dump = subprocess.run(
@@ -2368,7 +1932,7 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
 
 
 def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> None:
-    rotated, other = _create_issuer_key("fixture", "*"), _create_issuer_key("other", "*")
+    rotated, other = _create_issuer_key("fixture"), _create_issuer_key("other")
     with _live_server(postgres, None) as origin:
         declaration = _DECLARATION.encode()
         assert _post(origin, _claims(origin).sign(KEY), "run.json", declaration) == 200
@@ -2389,60 +1953,13 @@ def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> 
     assert attempts == [("fixture", "first"), ("fixture", "second"), ("other", "first")]
 
 
-def test_server_checks_storage_scope_before_probing_evaluation_objects(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    allowed = tmp_path.resolve() / "lab"
-    sibling = allowed.with_name("labs")
-    key = _create_issuer_key("lab", allowed.as_uri())
-    rootless = _create_issuer_key("lab")
-    root = allowed / "coin"
-    block = _block(root, 1)
-    probes: list[str] = []
-
-    def counted(storage: Storage, key: str) -> bool:
-        probes.append(key)
-        return probe_artifact(storage, key)
-
-    monkeypatch.setattr(postgres_store, "probe_artifact", counted)
-    with _live_server(postgres, None) as origin:
-        refused = _claims(origin, key=key, storage_root=sibling.as_uri())
-        token = refused.sign(key)
-        declaration = RunRecord(id=refused.run, experiment="lab", kind="evaluation")
-        environment = Environment(name="lab", files="0" * 64)
-        for path, body in (("run.json", declaration), ("environment.json", environment)):
-            assert _post(origin, token, path, body.model_dump_json().encode()) == 200
-        empty = Block(writer="ab", written_ns=2, matches=(), tables=())
-        assert _post_block(
-            origin, token, file_key(empty.name, "block.json"), empty.model_dump_json().encode(), {}
-        ) == (200, "")
-        rooted = _claims(origin, key=rootless, storage_root=root.as_uri()).sign(rootless)
-        for denied in (token, rooted):
-            assert _post_block(origin, denied, *block) == (403, "server_storage_root_refused")
-        assert not probes
-        assert "server_storage_root_refused" in _get(origin + "/runs/fixture")
-
-        with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT key FROM run_objects").fetchall() == []
-            allowed_token = _claims(origin, key=key, storage_root=root.as_uri()).sign(key)
-            assert _post_block(origin, allowed_token, *block) == (200, "")
-            assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
-                (next(iter(block[2])), root.as_uri())
-            ]
-        assert probes == list(block[2])
-        assert "server_storage_root_refused" not in _get(origin + "/runs/fixture")
-
-
-def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path) -> None:
+def test_server_checks_grant_audience_and_lifetime(postgres: str) -> None:
     declaration = _DECLARATION.encode()
     public = "https://etude.example"
-    # Behind a loopback reverse proxy, the pinned public origin is the only audience,
-    # and that origin's grants cannot name local files.
+    # Behind a loopback reverse proxy, the pinned public origin is the only audience.
     with _live_server(postgres, None, audience=public) as origin:
         assert _post(origin, _claims(origin).sign(KEY), "run.json", declaration) == 403
         assert _post(origin, _claims(public).sign(KEY), "run.json", declaration) == 200
-        local = _claims(public, storage_root=tmp_path.resolve().as_uri())
-        assert _post(origin, local.sign(KEY), "run.json", declaration) == 403
     now = int(time.time())
     with _live_server(postgres, None) as origin:
         # An unpinned loopback server accepts only loopback audiences.
@@ -2470,7 +1987,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path
 
 
 def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Path) -> None:
-    key = _create_issuer_key("lab", "*")
+    key = _create_issuer_key("lab")
     declaration = _DECLARATION.encode()
     with _live_server(postgres, None) as first, _live_server(postgres, None) as second:
         token = _claims(first, key=key).sign(key)
@@ -3731,9 +3248,9 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
 
         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
         db.commit()
-        # A numbered controller exit can be first evidence even with a signed bucket root.
+        # A numbered controller exit can be the first evidence.
         assert _post(origin, repair.sign(KEY), None, exit_body, route="/api/attempts/exit") == 200
-        assert db.execute("SELECT storage_root,state FROM runs").fetchone() == (uri, "lost")
+        assert db.execute("SELECT state FROM runs").fetchone() == ("lost",)
         assert db.execute("SELECT key FROM run_files").fetchall() == []
         assert (
             _post(origin, repair.sign(KEY), "outcome.json", outcome.model_dump_json().encode())
@@ -3783,7 +3300,6 @@ def test_final_publication_records_the_exit_before_a_file_backlog(
                 source=None,
                 config=None,
             ),
-            storage_root=root.as_uri(),
         )
         now = datetime.now(UTC)
         worker = publisher.AttemptPublisher(
@@ -3926,61 +3442,11 @@ if __name__ == "__main__":
         assert page.report.baseline == "first" and any(cell.value == 7 for cell in page.cells)
         assert "Eval only" in _get(origin + "/reports")
         root = host / "track" / address
-        assert target.storage_root == grant.storage_root == root.as_uri()
-        index = next(root.rglob("block.json"))
-        table = next(index.parent.glob("*.parquet"))
-        key = table.relative_to(root).as_posix()
-        # A different seal time names a second block. Its staged table is hidden until the index commits.
-        name = index.parent.name
-        written, writer = name.split(".")
-        later = f"{int(written) + 1:020d}.{writer}"
-        later_key = key.replace(name, later)
-        index_key = index.relative_to(root).as_posix().replace(name, later)
-        index_data = {**json.loads(index.read_bytes()), "written_ns": int(written) + 1}
-        body = json.dumps(index_data).encode()
-        # Blocks and their objects arrive only together, on their own route.
-        assert _post(origin, token, index_key, body) == 422
-        assert _post(origin, token, later_key, table.read_bytes()) == 422
-        objects = {
-            path.relative_to(root).as_posix().replace(name, later): path.read_bytes()
-            for path in index.parent.iterdir()
-            if path != index
-        }
-        no_root = grant.model_copy(update={"storage_root": None}).sign(KEY)
-        assert _post_block(origin, no_root, index_key, body, objects) == (
-            422,
-            "server_objects_need_storage",
+        assert all(
+            key.relative_to(root).as_posix()
+            in _get(origin + "/runs/" + grant.run_uid + "?tab=files")
+            for key in root.rglob("*.parquet")
         )
-        remote = grant.model_copy(update={"origin": "https://example.invalid"}).sign(KEY)
-        assert _post_block(origin, remote, index_key, body, objects) == (
-            403,
-            "server_grant_refused",
-        )
-        assert _post_block(origin, token, index_key, body, {}) == (
-            422,
-            "server_block_objects_mismatch",
-        )
-        incomplete = {**index_data, "tables": [*index_data["tables"], "missing"]}
-        assert _post_block(origin, token, index_key, json.dumps(incomplete).encode(), objects) == (
-            422,
-            "server_block_objects_mismatch",
-        )
-        files_url = origin + "/runs/" + grant.run_uid + "?tab=files"
-        assert _post_block(origin, token, index_key, body, objects) == (
-            409,
-            "server_block_objects_undelivered",
-        )
-        assert later_key not in _get(files_url)
-        for object_key, data in objects.items():
-            (root / object_key).parent.mkdir(exist_ok=True)
-            (root / object_key).write_bytes(data)
-        assert _post_block(origin, token, index_key, body, objects) == (200, "")
-        assert later_key in _get(files_url)
-        with psycopg.connect(postgres) as db:
-            assert (
-                db.execute("SELECT key FROM run_files WHERE key ~ '\\.(parquet|zip)$'").fetchall()
-                == []
-            )
         train = tmp_path / "training.py"
         train.write_text("""from etude.train.tracking import track
 
@@ -4021,99 +3487,6 @@ with track(clocks=["steps"]) as run:
         )
 
 
-def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machine(
-    postgres: str, tmp_path: Path
-) -> None:
-    address = "lab/games@0"
-    record = RunRecord(id=address, experiment="lab", kind="evaluation")
-    notice = "No shared storage is configured for this attempt"
-    with _live_server(postgres, None) as origin:
-
-        def attempt(number: int, storage_root: str | None) -> None:
-            token = _claims(
-                origin,
-                run=address,
-                attempt_number=number,
-                attempt=f"a{number}",
-                storage_root=storage_root,
-            ).sign(KEY)
-            assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
-
-        def pages() -> list[str]:
-            status = f"{origin}/experiments/lab?run=fixture&tab="
-            return [
-                _get(origin + "/runs/fixture"),
-                _get(f"{origin}/runs/fixture?tab=files"),
-                _get(status + "console"),
-                _get(status + "curves"),
-            ]
-
-        attempt(1, None)
-        assert all(notice in page for page in pages())
-        assert "experiment report" not in pages()[0]
-
-        attempt(2, (tmp_path.resolve() / address).as_uri())
-        assert not any(notice in page for page in pages())
-        assert "experiment report" in pages()[0]
-        with psycopg.connect(postgres) as db:
-            row = db.execute("SELECT storage_root FROM runs WHERE address=%s", (address,))
-            assert row.fetchone() == ((tmp_path.resolve() / address).as_uri(),)
-
-        attempt(3, None)
-        assert all(notice in page for page in pages())
-        assert "experiment report" not in pages()[0]
-
-
-def test_rooted_evaluation_declaration_restores_the_report_link_after_an_exit_post(
-    postgres: str, tmp_path: Path
-) -> None:
-    root = (tmp_path / "coin").as_uri()
-    exit_record = AttemptExit(
-        started_at=None,
-        finished_at=datetime.now(UTC),
-        outcome="lost",
-        cause=None,
-        exit_code=None,
-        clocks={},
-        tally=None,
-        context=AttemptContext(
-            machine="spot", hardware=None, max_attempts=None, until=None, source=None, config=None
-        ),
-        console=None,
-    )
-    with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
-        controller = _claims(origin, repair=True)
-        assert (
-            _post(
-                origin,
-                controller.sign(KEY),
-                None,
-                exit_record.model_dump_json().encode(),
-                route="/api/attempts/exit",
-            )
-            == 200
-        )
-        result = "SELECT storage_root,state FROM runs WHERE uid='fixture'"
-        assert db.execute(result).fetchone() == (None, "lost")
-
-        worker = _claims(origin, storage_root=root)
-        record = RunRecord(id=worker.run, experiment="lab", kind="evaluation")
-        assert _post(origin, worker.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
-        page = _get(origin + "/runs/fixture")
-        assert "No shared storage is configured" not in page
-        assert '<a href="/experiments/lab#report">experiment report</a>' in page
-        assert db.execute(result).fetchone() == (root, "lost")
-        other = _claims(origin, storage_root=(tmp_path / "other").as_uri())
-        environment = Environment(name="lab", files="0" * 64)
-        assert (
-            _post(
-                origin, other.sign(KEY), "environment.json", environment.model_dump_json().encode()
-            )
-            == 200
-        )
-        assert db.execute(result).fetchone() == (root, "lost")
-
-
 def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4144,13 +3517,9 @@ def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(
         assert walks == started + 1
 
 
-@pytest.mark.parametrize(
-    ("command", "bucket_only"),
-    [("train", False), ("run", False), ("eval", False), pytest.param("run", True, id="rooted-key")],
-)
+@pytest.mark.parametrize("command", ["train", "run", "eval"])
 def test_local_cli_publishes_to_postgres(
     command: str,
-    bucket_only: bool,
     postgres: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4161,7 +3530,6 @@ def test_local_cli_publishes_to_postgres(
     source.mkdir()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ETUDE_TRACK_DIR", str(source))
-    secret = _create_issuer_key("alice", "s3://runs/alice") if bucket_only else KEY
     recipe = tmp_path / f"{experiment}.py"
     recipe.write_text(
         """
@@ -4196,9 +3564,10 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
     )
 """
     )
-    with _live_server(postgres, recipe) as origin:
+    with monkeypatch.context() as without_s3, _live_server(postgres, recipe) as origin:
+        without_s3.setitem(sys.modules, "boto3", None)
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         args = [command, str(recipe), "--source", str(source)]
         if command == "train":
             args.append("--json")
@@ -4230,7 +3599,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 observation = AttemptObservation.model_validate(body)
                 assert observation.outcome == "succeeded"
                 assert observation.console is None
-                assert secret.text() not in json.dumps(body)
+                assert KEY.text() not in json.dumps(body)
                 link = f"{origin}/runs/{uid}"
                 assert (
                     f"server: {link}"
@@ -4246,22 +3615,14 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                         observation.tally and observation.tally.done == observation.tally.total == 1
                     )
                     received = db.execute(
-                        "SELECT storage_root,key FROM run_objects WHERE run_uid=%s",
+                        "SELECT key FROM run_files WHERE run_uid=%s AND right(key,8)='.parquet'",
                         (uid,),
                     ).fetchone()
-                    if bucket_only:
-                        assert received is None
-                        assert "HTTP 403, server_storage_root_refused" in capture.err
-                        page = _get(link)
-                        assert "server_storage_root_refused" in page
-                        assert "The worker will send it again" not in page
-                        files = _get(f"{link}?tab=files")
-                        assert "environment.json" in files and "outcome.json" in files
-                        continue
                     assert received is not None
-                    root, key = received
-                    assert root == (source.resolve() / address).as_uri()
+                    key = received[0]
                     assert (source / address / key).is_file()
+                    report = f"{origin}/experiments/{experiment}/report"
+                    assert _training(_get(report)).cells
                     files = _get(f"{link}?tab=files")
                     assert key in files and "outcome.json" in files
                     if command == "eval":
@@ -4275,6 +3636,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                             (uid,),
                         ).fetchone() == ("finished", 1, 0)
                         assert key in _get(f"{link}?tab=files")
+                        assert _training(_get(report)).cells
 
 
 def test_independent_local_and_launched_runs_share_an_address(
@@ -4417,9 +3779,7 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
             folder = index.parents[2]
             member = folder.relative_to(root).as_posix()
             key = index.relative_to(root).as_posix()
-            grant = _claims(
-                origin, run=address, run_uid=uid, attempt="a", storage_root=root.as_uri()
-            )
+            grant = _claims(origin, run=address, run_uid=uid, attempt="a")
             token = grant.sign(KEY)
             # Both groups' members claim one UID; each stays its own group's.
             declared = folder / "run.json"
@@ -4440,7 +3800,7 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
                 ).read_bytes()
                 for name in block.files
             }
-            assert _post_block(origin, token, key, index.read_bytes(), objects) == (200, "")
+            assert _post_block(origin, token, key, index.read_bytes(), objects) == 200
             assert (
                 _post(
                     origin, token, member + "/outcome.json", (folder / "outcome.json").read_bytes()
@@ -4483,105 +3843,15 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
             listed = [run for run in evidence.listing.declarations if run.file.members is None]
             assert len(listed) == 2 and listed[0].file.uid != listed[1].file.uid
             assert listed[0].file.id == listed[1].file.id
-            assert {
-                root for (root,) in db.execute("SELECT DISTINCT storage_root FROM run_objects")
-            } == {(tmp_path.resolve() / uid).as_uri() for uid in ("first", "second")}
+            assert db.execute(
+                "SELECT count(DISTINCT run_uid) FROM run_files WHERE right(key,8)='.parquet'"
+            ).fetchone() == (2,)
         with _open_statsdb("lab", evidence.listing) as stats:
             expected = {member.key for member in listed}
             for table in ("matches", "plays"):
                 assert {
                     run for (run,) in stats.execute(f"SELECT DISTINCT run FROM {table}").fetchall()
                 } == expected
-
-
-@pytest.mark.parametrize("numbered", [True, False], ids=["controller", "local"])
-def test_replayed_evaluation_block_keeps_its_first_location(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, numbered: bool
-) -> None:
-    old_root, new_root = (tmp_path.resolve() / name for name in ("old", "new"))
-    block = _block(old_root, 1)
-    unreadable = _block(new_root, 2)
-    probes: list[str] = []
-
-    def counted(storage: Storage, key: str) -> bool:
-        probes.append(key)
-        return probe_artifact(storage, key)
-
-    monkeypatch.setattr(postgres_store, "probe_artifact", counted)
-    with _live_server(postgres, None) as origin:
-        first = _claims(
-            origin,
-            run="lab/games@0",
-            run_uid="eval",
-            attempt="one",
-            attempt_number=1 if numbered else None,
-            storage_root=old_root.as_uri(),
-        )
-        old = first.sign(KEY)
-        record = RunRecord(id=first.run, uid=first.run_uid, experiment="lab", kind="evaluation")
-        assert _post_block(origin, old, *block) == (409, "server_block_prerequisites_pending")
-        assert "No evidence received yet" in _get(f"{origin}/runs/eval?observe=1")
-        assert _post(origin, old, "run.json", record.model_dump_json().encode()) == 200
-        assert _post_block(origin, old, *block) == (409, "server_block_prerequisites_pending")
-        assert not probes
-        env = Environment(name="lab", files="0" * 64)
-        assert _post(origin, old, "environment.json", env.model_dump_json().encode()) == 200
-        repair = first.model_copy(update={"repair": True}).sign(KEY)
-        assert _post_block(origin, repair, *block) == (200, "")
-        assert probes == list(block[2])
-        assert _post(origin, old, "outcome.json", b'{"state":"finished","counters":{}}') == 200
-        _wait_projection(postgres, first.run_uid)
-
-        def unavailable(storage: Storage, key: str) -> bool:
-            raise OSError("storage is unavailable")
-
-        monkeypatch.setattr(postgres_store, "probe_artifact", unavailable)
-        newer = first.model_copy(
-            update={
-                "attempt": "two",
-                "attempt_number": 2 if numbered else None,
-                "storage_root": new_root.as_uri(),
-            }
-            # fmt: skip
-        )
-        replacement = newer.sign(KEY)
-        assert _post_block(origin, replacement, *unreadable) == (
-            503,
-            "server_block_storage_unavailable",
-        )
-        assert '<span class="pill">finished</span> · Attempt 1' in _get(f"{origin}/runs/eval")
-        assert _post_block(origin, replacement, *block) == (200, "")
-        assert _post_block(origin, old, *block) == (409, "superseded_attempt")
-
-        def supersede(storage: Storage, key: str) -> bool:
-            third = newer.model_copy(
-                update={"attempt": "three", "attempt_number": 3 if numbered else None}
-            )
-            assert (
-                _post(origin, third.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
-            )
-            return probe_artifact(storage, key)
-
-        monkeypatch.setattr(postgres_store, "probe_artifact", supersede)
-        assert _post_block(origin, replacement, *unreadable) == (409, "superseded_attempt")
-        with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
-                (next(iter(block[2])), old_root.as_uri())
-            ]
-            db.execute("SET LOCAL enable_seqscan TO off")
-            plan = db.execute(
-                """EXPLAIN SELECT key,sha256,CASE WHEN key=ANY(%s) THEN body END
-                   FROM run_files WHERE run_uid=%s AND key=ANY(%s)""",
-                ([], first.run_uid, [block[0], "run.json", "environment.json"]),
-            ).fetchall()
-            assert any("run_files_pkey" in line for (line,) in plan)
-            cleared = db.execute(
-                """EXPLAIN DELETE FROM run_files WHERE run_uid=%s
-                   AND (key='outcome.json' OR right(key,13)='/outcome.json')
-                   AND key<>'checkpoints/outcome.json'""",
-                (first.run_uid,),
-            ).fetchall()
-            assert any("run_files_pkey" in line for (line,) in cleared)
 
 
 @pytest.mark.parametrize("replacement_first", [False, True])
@@ -4675,13 +3945,11 @@ def test_eval_projections_take_the_same_winning_block(
         order = (2, 1) if replacement_first else (1, 2)
         first: dict[str, list[tuple[object, ...]]] | None = None
         for number in order:
-            token = _claims(
-                origin, run=address, run_uid=uid, attempt="a1", storage_root=roots[number].as_uri()
-            ).sign(KEY)
+            token = _claims(origin, run=address, run_uid=uid, attempt="a1").sign(KEY)
             declaration = RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
             assert _post(origin, token, "run.json", declaration.model_dump_json().encode()) == 200
             assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
-            assert _post_block(origin, token, *blocks[number]) == (200, "")
+            assert _post_block(origin, token, *blocks[number]) == 200
             if first is None:
                 first = projection()
                 assert first["totals"] == [(uid, 2, 40 if number == 2 else 15)]
@@ -4692,13 +3960,11 @@ def test_eval_projections_take_the_same_winning_block(
             writer=old.writer, written_ns=3,
             matches=tuple(record for record in old.matches if record.state == "failed"),
         )  # fmt: skip
-        old_token = _claims(
-            origin, run=address, run_uid=uid, attempt="a1", storage_root=roots[1].as_uri()
-        ).sign(KEY)
+        old_token = _claims(origin, run=address, run_uid=uid, attempt="a1").sign(KEY)
         failed_key = f"blocks/{failed.name}/block.json"
-        assert _post_block(
-            origin, old_token, failed_key, failed.model_dump_json().encode(), {}
-        ) == (200, "")
+        assert (
+            _post_block(origin, old_token, failed_key, failed.model_dump_json().encode(), {}) == 200
+        )
         assert warm == projection()
         assert warm == projection(rebuild=True)
         assert warm["totals"] == [(uid, 3, 45)] and warm["by_seat"] == [(uid, 0, 3, 45)]
@@ -4771,7 +4037,7 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
         ConnectionPool(postgres, open=False) as connections,
     ):
 
-        def publish(run: RunRecord, number: int, *, root: Path | None = None) -> str:
+        def publish(run: RunRecord, number: int) -> str:
             assert run.uid
             token = _claims(
                 origin,
@@ -4779,7 +4045,6 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
                 run_uid=run.uid,
                 attempt=f"a{number}",
                 attempt_number=number,
-                storage_root=root.as_uri() if root else None,
             ).sign(KEY)
             assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
             return token
@@ -4823,9 +4088,9 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
                 ]
 
         for run, seal in ((evaluate, evaluation), (new_eval, new_seal)):
-            token = publish(run, 1, root=source.root / run.id)
+            token = publish(run, 1)
             assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
-            assert _post_block(origin, token, *seal) == (200, "")
+            assert _post_block(origin, token, *seal) == 200
         order = (1, 2) if delivery == "original_first" else (2, 1)
         latest = ""
         for number in order:
@@ -4880,11 +4145,10 @@ def test_coverage_credits_the_same_seal_as_the_score(
                 run_uid=run.uid,
                 attempt=f"attempt-{index + 1}",
                 attempt_number=index + 1,
-                storage_root=(base / run.id).as_uri(),
             ).sign(KEY)
             assert _post(origin, token, "run.json", run.model_dump_json().encode()) == 200
             assert _post(origin, token, "environment.json", env.model_dump_json().encode()) == 200
-            assert _post_block(origin, token, *sealed) == (200, "")
+            assert _post_block(origin, token, *sealed) == 200
             with connections.connection() as db:
                 listing = _report_evidence(db, connections, "lab", {"lab"}, set()).listing
             _open_statsdb("lab", listing).close()
@@ -4948,11 +4212,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT uid FROM runs").fetchall() == []
         (old,) = delayed
-        assert (old.attempt_number, old.run_uid, old.storage_root) == (
-            1,
-            prior.uid,
-            f"s3://journals/etude/t/{address}",
-        )
+        assert (old.attempt_number, old.run_uid) == (1, prior.uid)
 
         extended = job.model_copy(update={"until": Until.parse("steps=7")})
         c.store.close()
@@ -4976,9 +4236,9 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         assert _post(origin, old_token, artifact, table) == 409
         assert artifact not in _get(f"{origin}/runs/{prior.uid}?tab=files")
         with psycopg.connect(postgres) as db:
-            assert db.execute(
-                "SELECT uid,storage_root,latest_attempt_number FROM runs"
-            ).fetchall() == [(prior.uid, f"s3://other/etude/e/{address}", 2)]
+            assert db.execute("SELECT uid,latest_attempt_number FROM runs").fetchall() == [
+                (prior.uid, 2)
+            ]
             assert db.execute("SELECT attempt_id FROM attempts ORDER BY number").fetchall() == [
                 (second.id,),
             ]
@@ -5096,14 +4356,13 @@ def train(config: Config) -> None:
 
 @pytest.mark.parametrize("first_push", ["observation", "declaration", "block"])
 def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
-    postgres: str, tmp_path: Path, first_push: str
+    postgres: str, first_push: str
 ) -> None:
     address = "lab/games@0"
     uid = secrets.token_hex(16)
-    old_root, new_root = tmp_path.resolve() / "old", tmp_path.resolve() / "new"
-    old_block = _block(old_root, 1)
-    new_block = _block(new_root, 2)
-    late_block = _block(old_root, 3)
+    old_block = _block(1)
+    new_block = _block(2)
+    late_block = _block(3)
     outcome = RunOutcome(state="finished", counters=RunCounters()).model_dump_json().encode()
     failed = RunOutcome(state="failed", counters=RunCounters()).model_dump_json().encode()
     record = RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
@@ -5111,14 +4370,13 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     environment = Environment(name="lab", files="0" * 64).model_dump_json().encode()
     began = datetime.now(UTC)
 
-    def grant(origin: str, number: int, root: Path) -> ServerGrant:
+    def grant(origin: str, number: int) -> ServerGrant:
         return _claims(
             origin,
             run=address,
             run_uid=uid,
             attempt=f"a{number}",
             attempt_number=number,
-            storage_root=root.as_uri(),
         )
 
     def heartbeat(machine: str, number: int, *, done: bool = False) -> bytes:
@@ -5151,7 +4409,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
         )
 
     with _live_server(postgres, None) as origin:
-        newer = grant(origin, 2, new_root)
+        newer = grant(origin, 2)
         token = newer.sign(KEY)
         payload = encode_base64url(newer.model_dump_json(exclude={"run_uid"}).encode()).encode()
         invalid = payload.decode() + "." + encode_base64url(KEY.sign(payload))
@@ -5163,30 +4421,30 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
         else:
             # Attempt 2 first contacts the server with a seal whose portable
             # prerequisites were already delivered by the original attempt.
-            prior = grant(origin, 1, old_root).sign(KEY)
+            prior = grant(origin, 1).sign(KEY)
             assert _post(origin, prior, None, heartbeat("older host", 1)) == 200
             assert _post(origin, prior, "run.json", declaration) == 200
             assert _post(origin, prior, "environment.json", environment) == 200
-            assert _post_block(origin, prior, *old_block) == (200, "")
-            assert _post_block(origin, token, *new_block) == (200, "")
+            assert _post_block(origin, prior, *old_block) == 200
+            assert _post_block(origin, token, *new_block) == 200
         assert _post(origin, token, "run.json", declaration) == 200
         assert _post(origin, token, "environment.json", environment) == 200
         assert _post(origin, token, None, heartbeat("newer host", 2)) == 200
-        old = grant(origin, 1, old_root).sign(KEY)
+        old = grant(origin, 1).sign(KEY)
         assert _post(origin, old, None, heartbeat("older host", 1)) == 409
         assert _post(origin, old, "run.json", declaration) == 409
         assert _post(origin, old, "outcome.json", failed) == 409
-        assert _post_block(origin, old, *old_block) == (409, "superseded_attempt")
+        assert _post_block(origin, old, *old_block) == 409
         assert _post(origin, token, "outcome.json", outcome) == 200
         assert _post(origin, token, None, heartbeat("newer host", 2, done=True)) == 200
 
     with _live_server(postgres, None) as origin:
-        old = grant(origin, 1, old_root).sign(KEY)
-        assert _post_block(origin, old, *old_block) == (409, "superseded_attempt")
-        assert _post_block(origin, old, *late_block) == (409, "superseded_attempt")
+        old = grant(origin, 1).sign(KEY)
+        assert _post_block(origin, old, *old_block) == 409
+        assert _post_block(origin, old, *late_block) == 409
         assert _post(origin, old, None, heartbeat("older host", 1, done=True)) == 409
         assert _post(origin, old, "outcome.json", failed) == 409
-        newer = grant(origin, 2, new_root)
+        newer = grant(origin, 2)
         conflict = newer.model_copy(update={"attempt": "conflict"}).sign(KEY)
         assert _post(origin, conflict, None, heartbeat("another host", 2)) == 409
         wrong_number = newer.model_copy(update={"attempt_number": 3}).sign(KEY)
@@ -5205,22 +4463,16 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
         with psycopg.connect(postgres) as db:
             assert db.execute(
                 """SELECT latest_attempt_number,state,machine,last_progress_at IS NOT NULL,
-                          storage_root,attempt_progress->'clocks'
+                          attempt_progress->'clocks'
                    FROM runs WHERE uid=%s""",
                 (uid,),
-            ).fetchone() == (2, "finished", "newer host", True, new_root.as_uri(), {"steps": 2})
+            ).fetchone() == (2, "finished", "newer host", True, {"steps": 2})
             assert db.execute(
                 "SELECT number,attempt_id FROM attempts WHERE run_uid=%s ORDER BY number", (uid,)
             ).fetchall() == ([(1, "a1"), (2, "a2")] if first_push == "block" else [(2, "a2")])
             assert db.execute(
                 "SELECT body FROM run_files WHERE run_uid=%s AND key='outcome.json'", (uid,)
             ).fetchone() == (outcome,)
-            roots = db.execute(
-                "SELECT storage_root FROM run_objects WHERE run_uid=%s ORDER BY key", (uid,)
-            ).fetchall()
-            assert roots == (
-                [(old_root.as_uri(),), (new_root.as_uri(),)] if first_push == "block" else []
-            )
             db.execute("SET LOCAL enable_seqscan TO off")
             run_lock = db.execute(
                 "EXPLAIN SELECT latest_attempt_number,kind,address FROM runs WHERE uid=%s FOR UPDATE",

@@ -65,8 +65,8 @@ Rules a caller can rely on:
   including its run and first-row cutoff. Several writers still use one attempt
   and one share of the machine's cost. `read(...).writers` gives the contexts
   that wrote a run. The Etude Server projects a subset of these records from
-  attempt-scoped pushes. Its report reads JSON row tables and registered
-  evaluation objects as needed. See [the server protocol](server.md#actor-protocols).
+  attempt-scoped pushes. Its report reads JSON row tables and evaluation Parquet
+  from Postgres as needed. See [the server protocol](server.md#push-protocol).
   A run's id is unique within its experiment. Runs stored before this
   layout, in a flat `RUN/` folder with a `state.json` outcome, read the same.
   A custom storage can return `etude.storage.ObjectVersion(tag, modified)` values

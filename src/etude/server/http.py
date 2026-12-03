@@ -17,16 +17,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
 
-from etude.cache import ContentMismatch
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
-    MAX_BLOCK_REQUEST_BYTES,
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptExit,
     AttemptObservation,
-    SealedBlock,
     ServerGrant,
     split_run_key,
 )
@@ -44,7 +41,6 @@ from etude.storage_timeout import StorageUnavailable
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _EVIDENCE_ROUTES = {
     "/api/files": ("file", MAX_FILE_BYTES),
-    "/api/blocks": ("block", MAX_BLOCK_REQUEST_BYTES),
     "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES),
     "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES),
 }
@@ -272,7 +268,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         except (Exception, SystemExit) as error:
             reason = explain(error)
             print(reason, file=sys.stderr, flush=True)
-            unavailable = isinstance(error, (OperationalError, StorageUnavailable, ContentMismatch))
+            unavailable = isinstance(error, (OperationalError, StorageUnavailable))
             code = 503 if unavailable else 500
             if report and rail is not None and not refresh:
                 return self._reply(code, report_error_page(report[1], reason, rail), "text/html")
@@ -311,9 +307,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 data = self._read_body(size)
                 if len(data) != size:
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
-                if evidence == "block":
-                    self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
-                elif evidence == "exit":
+                if evidence == "exit":
                     if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)
                     self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))

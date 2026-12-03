@@ -3,7 +3,7 @@
 ```bash
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
+issuer_key="$(uv run --extra server etude server key create --owner alice)"
 uv run --extra server etude server run --experiments examples/prototype.py
 ```
 
@@ -21,10 +21,9 @@ covers the full local setup and the live pages.
   TLS. See [Cloudflare's post-quantum settings](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-cloudflare-products/).
 - Use Debian Trixie or newer with OpenSSL 3.5+ for hosted containers. Verify
   that the Python HTTPS client and libpq actually use a TLS stack with
-  `X25519MLKEM768` enabled for Postgres and outbound HTTPS to WorkOS,
-  S3/R2 and provider APIs. Both peers must support the group to negotiate it.
-  Use `PSYCOPG_IMPL=python` with system
-  libpq when the bundled wheel's libraries do not offer the required group.
+  `X25519MLKEM768` enabled for Postgres and outbound HTTPS to WorkOS. Both
+  peers must support the group to negotiate it. Use `PSYCOPG_IMPL=python` with
+  system libpq when the bundled wheel's libraries do not offer the required group.
   See the [OpenSSL group defaults](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/)
   and [Psycopg installation modes](https://www.psycopg.org/psycopg3/docs/basic/install.html).
 - For remote Postgres, including Neon, set `sslmode=verify-full` on the
@@ -49,14 +48,14 @@ covers the full local setup and the live pages.
 An issuer signs `ServerGrant` with its 384-bit HMAC-SHA384 key in
 `ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
 in the parent process. A grant names one origin, run UID and attempt, its
-issue time and expiration, and optionally a storage root. The server uses its
+issue time and expiration. The server uses its
 256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key with AES-256-GCM.
 The wrapping authenticates the key ID and owner. Before listening, the server
 unwraps every active key and caches them in memory. If startup reports a key
 unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against the key saved for
 this database. The server rereads `issuer_keys` for an unknown `kid` at most
 every five seconds. The accepting transaction checks revocation and enforces
-the run's owner and the issuer key's storage scope.
+the run's owner.
 
 Controller grants carry the allocation's attempt number. Postgres assigns
 local attempts a number on their first accepted push. The run row lock
@@ -68,9 +67,8 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 ## Push protocol
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
-publisher and server. Each route requires a bearer grant. Local file roots
-require a loopback grant origin; a server bound beyond loopback must pin its
-HTTPS origin with `ETUDE_SERVER_URL`.
+publisher and server. Each route requires a bearer grant. A server bound
+beyond loopback must pin its HTTPS origin with `ETUDE_SERVER_URL`.
 
 Grants require explicit `v` and `iat` claims and reject unknown claims.
 Version 1 uses HMAC-SHA384.
@@ -84,13 +82,13 @@ The server retains the submitted bytes and validates the fields it understands.
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
-| `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics and checkpoint descriptors. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
+| `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 
 Each attempt has one publisher. Local commands and directory or SSH workers
-publish directly from the run folder. Bucket couriers publish evaluation seals
-and outcomes after successful bucket delivery. The courier clears inherited
-root and group member outcomes after restore, before handing over the attempt.
+publish directly from the run folder. Bucket couriers also publish blocks
+from the run folder and send outcomes after successful bucket delivery. The
+courier clears inherited root and group member outcomes after restore, before
+handing over the attempt.
 Directory and SSH workers clear them before starting. The last push prioritizes
 the terminal observation and root outcome ahead of buffered files, and retries
 within five seconds of the remaining delivery allowance.
@@ -98,8 +96,6 @@ within five seconds of the remaining delivery allowance.
 The scheduler posts the ledger exit once after settling an attempt. It gives
 the request up to one second and records failures in the run's diagnostics.
 The exit can be recorded before the worker has published any tracking data.
-If registration has no storage root, the first accepted file with a rooted
-grant supplies it for the attempt's run page.
 
 `etude server publish --run RUN` is an explicit wait on the controller. It uses
 the latest allocation and its configured bucket root from `launcher.sqlite`,
@@ -115,24 +111,20 @@ publish command lists storage, from the client.
 
 ## Storage and reads
 
-The bucket holds the portable scientific record, including checkpoints, raw
-Parquet and replay packs. The server uses the signed root and reads evaluation
-objects by exact key with its own credentials. On ingest it checks the attempt,
-run and member prerequisites and the key's storage scope before probing each
-object with a one-byte read. A root outside that scope sets
-`server_storage_root_refused` on the active run. The probes release the run
-lock. The commit rechecks the prerequisites and stores the index and object
-locators together. Reports read object locations from `run_objects` and
-verify each table's SHA256 and byte length through the shared cache. These
-paths make zero bucket listing requests.
+The bucket or run directory holds the portable scientific record, including
+checkpoints, raw Parquet and replay packs. Publishers send Parquet tables
+through `/api/files` before sending their `block.json`. The server verifies
+each file's SHA256 and the block index's prerequisites before accepting it.
+The index makes the block visible to reports. The publisher skips oversized
+files with a diagnostic, and replay packs travel only with the portable record.
+Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 
 | Postgres table | Contents |
 | --- | --- |
-| `issuer_keys` | Each wrapped issuer key with its owner, storage roots and revocation |
+| `issuer_keys` | Each wrapped issuer key with its owner and revocation |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
 | `attempts` | Ordered worker observations and controller exits |
-| `run_files` | Validated run files and sealed training metrics |
-| `run_objects` | Evaluation object locators and fingerprints |
+| `run_files` | Validated run files, sealed training metrics and evaluation files |
 | `run_charts` | Projected training series |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
 
@@ -148,9 +140,9 @@ and publishes only if its revision is still current. Startup reconciles
 unfinished projections. A custom report
 loads the trusted Python declarations under `--experiments` on the server;
 pushed eval blocks contribute rows, and only the declaration's rollups run as SQL.
-Report builds release the Postgres snapshot before fetching registered tables
-or opening DuckDB. A failed rebuild retains the last successful report.
-Experiment cards read the cached chart from Postgres. Polls read its build
+Report builds release the Postgres snapshot before fetching Parquet and row
+table bodies by digest or opening DuckDB. A failed rebuild retains the last
+successful report. Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
 Each connection takes one request slot through response or disconnect. The

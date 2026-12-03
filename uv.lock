@@ -475,7 +475,6 @@ controller = [
 ]
 server = [
     { name = "alembic" },
-    { name = "boto3" },
     { name = "cryptography" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "sqlalchemy" },
@@ -495,7 +494,6 @@ dev = [
 requires-dist = [
     { name = "alembic", marker = "extra == 'server'", specifier = ">=1.14,<2" },
     { name = "boto3", marker = "extra == 'controller'", specifier = ">=1.35,<2" },
-    { name = "boto3", marker = "extra == 'server'", specifier = ">=1.35,<2" },
     { name = "cryptography", marker = "extra == 'server'", specifier = ">=44,<52" },
     { name = "duckdb", specifier = ">=1.1,<2" },
     { name = "numpy", specifier = ">=1.26,<3" },

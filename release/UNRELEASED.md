@@ -640,7 +640,7 @@ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
+issuer_key="$(uv run --extra server etude server key create --owner alice)"
 # Save the encryption key and issuer_key in your secret store.
 uv run --extra server etude server run --experiments examples/prototype.py
 
@@ -653,14 +653,12 @@ uv run etude run examples/prototype.py
 `etude server run [--experiments PATH]` serves one Postgres-backed Etude Server
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
-block registrations over HTTP with attempt-scoped HMAC-SHA384 grants.
+files over HTTP with attempt-scoped HMAC-SHA384 grants.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
 `ETUDE_SERVER_KEY`. Postgres stores it with AES-256-GCM encryption under
 `ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can unwrap every
-active issuer key before listening. A run belongs to the key's owner. A key's `--root`
-prefixes govern server reads of evaluation objects. To change scope, issue a
-key for the same owner with the new prefixes and revoke the previous key.
-The run page names an out-of-scope block refusal while inline evidence continues.
+active issuer key before listening. A run belongs to the key's owner.
+Rotate a key by creating one for the same owner and revoking the previous key.
 Run `etude server upgrade` to apply its Alembic migrations
 before starting a release. A server bound beyond loopback requires
 `ETUDE_SERVER_URL`, its public HTTPS origin, and accepts only grants for it;
@@ -695,7 +693,7 @@ and print `server:` links.
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
   `etude report --source`). Install `etude-sdk[server]` on the server host
-  (Postgres, Alembic and the S3/R2 client, with DuckDB from base). The old
+  (Postgres and Alembic, with DuckDB from base). The old
   `s3`, `eval`, `hosted`, `train` and `hanabi` extras are removed; supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
@@ -706,16 +704,11 @@ and print `server:` links.
   server or were missed during an outage. Machine inventory and spend live on
   the controller (`etude machines`, `etude limits`); the server's Machines page
   is removed until controller push lands.
-- **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
-  `blobs.zip` stay in the run's bucket or, when both the server URL and bind
-  address are loopback, the local run directory. Postgres records their exact
-  keys, byte lengths and SHA256 digests.
-  Each sealed block commits only after the server confirms its objects are
-  readable in storage; reports fetch each table by exact key with SHA256
-  verification and local caching (zero bucket `LIST` calls). A replay keeps
-  the block's original locators.
-  Supply read-only S3/R2 credentials on the server host to serve bucket-backed evaluation
-  reports.
+- **Inline evaluation tables.** Local and launched evaluations push Parquet
+  tables and block indexes directly to Postgres, up to 32 MiB per file.
+  Oversized files produce a diagnostic and their block stays in the portable
+  record. Replay packs (`blobs.zip`) stay in canonical storage. The server
+  builds reports from Postgres with no bucket credentials.
 - **Evaluation SQL.** The `run` columns join by UID, or by the full address
   for historical records. Use `runs.name` for display. When one run seals a
   match twice, success comes first and the latest portable block name breaks
@@ -727,8 +720,7 @@ and print `server:` links.
   accepted number owns the live stream. The server rejects pushes from
   superseded attempts.
   A bucket courier publishes live curves, run metadata, attempt state and
-  console during uploads. Evaluation blocks and outcomes follow bucket
-  delivery. A successful exit reads **finished**. A failed or stopped outcome
+  console during uploads. Outcomes follow bucket delivery. A successful exit reads **finished**. A failed or stopped outcome
   can refine the process exit for the same attempt.
   Once tracking or evaluation reports progress, 10 minutes with unchanged clocks
   or tally while heartbeats continue reads **stalled**; 10 silent minutes with

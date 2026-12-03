@@ -1,7 +1,7 @@
 """Store issuer keys encrypted under the server's encryption key and manage their lifetime.
 
 The operator creates issuer keys on the server host. Servers unwrap the keys
-for verification. A revoked key retains its owner and storage policy.
+for verification. A revoked key retains its owner.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg.rows import class_row
 
 from etude.errors import LauncherError
-from etude.push import IssuerKey, decode_base64url, encode_base64url, validate_storage_root
+from etude.push import IssuerKey, decode_base64url, encode_base64url
 from etude.server.postgres import connection_string
 from etude.server.schema import check
 from etude.spec import Record
@@ -31,7 +31,6 @@ class IssuerKeyInfo(Record):
 
     kid: str
     owner: str
-    allowed_roots: tuple[str, ...]
     created_at: datetime
     revoked_at: datetime | None
 
@@ -70,14 +69,8 @@ def unwrap_key(encryption_key: AESGCM, kid: str, owner: str, wrapped: bytes) -> 
         ) from None
 
 
-def create_key(url: str, key: IssuerKey, *, owner: str, roots: tuple[str, ...]) -> None:
+def create_key(url: str, key: IssuerKey, *, owner: str) -> None:
     encryption_key = configured_encryption_key()
-    try:
-        for root in roots:
-            if root != "*":
-                validate_storage_root(root)
-    except ValueError:
-        raise LauncherError("pass storage roots such as s3://bucket/prefix, or *") from None
     if not owner:
         raise LauncherError("name the key's owner")
     nonce = os.urandom(_NONCE_BYTES)
@@ -85,9 +78,9 @@ def create_key(url: str, key: IssuerKey, *, owner: str, roots: tuple[str, ...]) 
     with psycopg.connect(connection_string(url)) as db:
         check(db)
         db.execute(
-            """INSERT INTO issuer_keys(key_id,owner,wrapped_key,allowed_roots)
-               VALUES (%s,%s,%s,%s)""",
-            (key.kid, owner, wrapped, list(roots)),
+            """INSERT INTO issuer_keys(key_id,owner,wrapped_key)
+               VALUES (%s,%s,%s)""",
+            (key.kid, owner, wrapped),
         )
 
 
@@ -111,7 +104,7 @@ def list_keys(url: str) -> list[IssuerKeyInfo]:
         return (
             db.cursor(row_factory=class_row(IssuerKeyInfo))
             .execute(
-                """SELECT key_id AS kid,owner,allowed_roots,created_at,revoked_at FROM issuer_keys
+                """SELECT key_id AS kid,owner,created_at,revoked_at FROM issuer_keys
                ORDER BY owner,created_at"""
             )
             .fetchall()

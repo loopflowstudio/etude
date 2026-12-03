@@ -2,7 +2,7 @@
 
 from alembic import op
 
-revision = "initial_server_issuer_keys"
+revision = "initial_server_inline_files"
 down_revision = None
 
 
@@ -13,9 +13,6 @@ def upgrade() -> None:
             -- Who the runs belong to. An owner can have more than one key.
             owner text NOT NULL,
             wrapped_key bytea NOT NULL,
-            -- Storage-root prefixes the server may read for the key's evaluation objects;
-            -- '*' allows any root.
-            allowed_roots text[] NOT NULL,
             created_at timestamptz NOT NULL DEFAULT now(),
             revoked_at timestamptz
         )
@@ -30,8 +27,6 @@ def upgrade() -> None:
             -- Non-NULL once the run declaration has arrived.
             job text,
             latest_attempt_number bigint NOT NULL DEFAULT 0,
-            -- The first storage root named when the latest attempt registers or accepts a file.
-            storage_root text,
             accepted_rev bigint NOT NULL DEFAULT 0,
             projection_rev bigint NOT NULL DEFAULT 0,
             published_rev bigint NOT NULL DEFAULT 0,
@@ -39,8 +34,6 @@ def upgrade() -> None:
             last_push_at timestamptz NOT NULL DEFAULT now(),
             last_progress_at timestamptz,
             projection_error text,
-            -- Why the latest attempt's last evaluation block could not be read from storage.
-            block_error text,
             file_state text,
             attempt_state text,
             state text GENERATED ALWAYS AS (
@@ -82,15 +75,6 @@ def upgrade() -> None:
     op.execute("""
         CREATE INDEX run_writer_blocks ON run_files(run_uid, writer, seq_first, seq_last)
         WHERE writer IS NOT NULL
-    """)
-    op.execute("""
-        CREATE TABLE run_objects (
-            run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
-            key text NOT NULL, storage_root text NOT NULL, sha256 text NOT NULL,
-            size_bytes bigint NOT NULL,
-            modified_at timestamptz NOT NULL,
-            PRIMARY KEY (run_uid, key)
-        )
     """)
     op.execute("""
         CREATE TABLE run_charts (

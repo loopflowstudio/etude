@@ -44,7 +44,7 @@ from etude.launch import source
 from etude.launch.commands import ProviderKind
 from etude.launch.database import Database, RentalSupply
 from etude.launch.errors import LaunchError, ProviderRejected, ProviderUnavailable, Refused
-from etude.launch.executor import Execution, Executor, ProviderService
+from etude.launch.executor import Execution, ProviderService
 from etude.launch.logging import bounded
 from etude.launch.provisioner.machines import (
     Allocation,
@@ -128,9 +128,7 @@ from etude.push import (
     ServerGrantTarget,
     ServerSigner,
     SupersededAttempt,
-    loopback,
     post_exit,
-    validate_storage_root,
 )
 from etude.records import Cause, Outcome, RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest, expand_runs, job_id
@@ -2659,32 +2657,12 @@ class Scheduler:
             else self._clock()
             + timedelta(seconds=max(13 * 3600, attempt.limit_seconds + (delivery or 3600)))
         )
-        root = None
-        if storage := self._store.session_storage(session):
-            place = self._store.storage(storage)
-            try:
-                root = validate_storage_root(f"{place.uri}/{attempt.run}")
-            except ValueError as error:
-                self._diagnose(
-                    "Etude Server",
-                    "attempt will skip evaluation objects",
-                    error,
-                    attempt=attempt.id,
-                )
-        elif (
-            loopback(signer.origin)
-            and self._store.machine(session.machine).kind == "local"
-            and isinstance(execution := self._service(session), Executor)
-            and (directory := execution.track_directory) is not None
-        ):
-            root = (directory.resolve() / attempt.run).as_uri()
         return signer.issue(
             run=attempt.run,
             run_uid=uid,
             attempt=attempt.id,
             attempt_number=attempt.number,
             expires=int(expires.timestamp()),
-            storage_root=root,
             context=describe_attempt(session, run),
         )
 
@@ -3118,7 +3096,6 @@ class Scheduler:
                 attempt_number=attempt.number,
                 expires=int(time.time()) + 60,
                 context=context,
-                storage_root=None,
                 repair=True,
             )
             post_exit(target, build_exit(attempt, finished, context), seconds=_EXIT_SECONDS)

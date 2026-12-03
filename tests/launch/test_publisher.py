@@ -1,4 +1,3 @@
-import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,9 +15,9 @@ from etude.launch.schemas import ConsoleTail, Finished
 from etude.launch.worker.attempts import AttemptJournal, publish_attempt
 from etude.publisher import AttemptPublisher
 from etude.push import (
+    MAX_FILE_BYTES,
     AttemptContext,
     AttemptObservation,
-    SealedBlock,
     ServerGrantTarget,
 )
 from etude.records import RESULT, RunCounters, RunOutcome, RunProgress, RunRecord, RunWriter, Tally
@@ -39,7 +38,6 @@ class _Receiver(ThreadingHTTPServer):
         # Replies queued for a file or block index key before it is accepted.
         self.replies: dict[str, list[tuple[int, str]]] = {}
         self.posted: list[str] = []  # Every file and block index key posted, accepted or not.
-        self.blocks: list[SealedBlock] = []  # Every block posted, accepted or not.
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -65,10 +63,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.observations.append(observation)
             if observation.phase == "done":
                 self.server.final_evidence = tuple(self.server.evidence)
-        elif self.path in ("/api/files", "/api/blocks"):
-            if self.path == "/api/blocks":
-                self.server.blocks.append(SealedBlock.model_validate_json(body))
-            key = self.headers["X-Etude-Key"] or json.loads(body)["key"]
+        elif self.path == "/api/files":
+            key = self.headers["X-Etude-Key"]
             self.server.posted.append(key)
             if queued := self.server.replies.get(key):
                 status, code = queued.pop(0) if len(queued) > 1 else queued[0]
@@ -289,33 +285,6 @@ def test_console_byte_limit_counts_retained_text(max_bytes: int | None, body: st
     assert seen.gaps == (max_bytes is not None)
 
 
-def test_bucketless_publisher_skips_evaluation_blocks(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    run = "lab/games@0"
-    session = tmp_path / "sessions" / "s"
-    journal = session / "attempts" / "a"
-    journal.mkdir(parents=True)
-    (journal / "claim").write_text(datetime.now(UTC).isoformat())
-    block = tmp_path / "track" / run / "blocks" / "00000000000000000001.ab"
-    block.mkdir(parents=True)
-    (block / "block.json").write_text("{}")
-    (block / "scores.parquet").write_bytes(b"scores")
-    with _receiver() as receiver:
-        origin = f"http://127.0.0.1:{receiver.server_port}"
-        ServerGrantTarget(
-            origin=origin,
-            token="t",
-            context=AttemptContext(
-                machine="ssh", hardware=None, max_attempts=1, until=None, source=None, config=None
-            ),
-        ).place(session, "a")
-        with publish_attempt(session, "a", run, threading.Event(), None):
-            pass
-        assert [o.phase for o in receiver.observations] == ["running"] and not receiver.evidence
-    assert capsys.readouterr().err.count("no storage root for evaluation blocks") == 1
-
-
 def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: Path) -> None:
     journal = tmp_path / "attempts" / "a"
     outputs = journal / "outputs"
@@ -359,7 +328,7 @@ def test_courier_waits_for_the_delivery_that_selected_the_new_outcome(tmp_path: 
 
 
 def _evaluation(tmp_path: Path) -> tuple[Path, Path, ServerGrantTarget]:
-    """A finished evaluation with one local block, published to a receiver with storage."""
+    """A finished evaluation with one local block, ready to send from disk."""
     address = "lab/games@0"
     session = tmp_path / "sessions" / "s"
     journal = session / "attempts" / "a"
@@ -396,7 +365,6 @@ def _evaluation(tmp_path: Path) -> tuple[Path, Path, ServerGrantTarget]:
         context=AttemptContext(
             machine="local", hardware=None, max_attempts=1, until=None, source=None, config=None
         ),
-        storage_root=(tmp_path / "bucket").as_uri(),
     )
     return session, root, target
 
@@ -405,7 +373,7 @@ def test_a_refused_evaluation_block_keeps_the_successful_exit_visible(tmp_path: 
     session, root, target = _evaluation(tmp_path)
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
-        receiver.replies[index] = [(409, "server_block_pack_mismatch")]
+        receiver.replies[index] = [(409, "invalid_server_file")]
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         target.place(session, "a")
         with publish_attempt(session, "a", "lab/games@0", threading.Event(), None):
@@ -417,51 +385,39 @@ def test_a_refused_evaluation_block_keeps_the_successful_exit_visible(tmp_path: 
         assert "outcome.json" in receiver.evidence
 
 
-@pytest.mark.parametrize("bad", ["refused", "empty"])
-def test_a_bad_evaluation_object_holds_back_only_its_block(tmp_path: Path, bad: str) -> None:
+def test_oversized_parquet_skips_only_its_block(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     session, root, target = _evaluation(tmp_path)
     folder = "blocks/00000000000000000001.ab"
-    if bad == "empty":
-        (root / folder / "scores.parquet").write_bytes(b"")
+    with (root / folder / "scores.parquet").open("wb") as table:
+        table.truncate(MAX_FILE_BYTES + 1)
     second = root / "blocks" / "00000000000000000002.cd"
     second.mkdir()
     (second / "block.json").write_text("{}")
     (second / "scores.parquet").write_bytes(b"more scores")
     (second / "blobs.zip").write_bytes(b"pack")
     with _receiver() as receiver:
-        if bad == "refused":
-            receiver.replies[folder + "/block.json"] = [(422, "server_block_objects_mismatch")]
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
-            root,
-            lambda: target,
-            AttemptJournal(session / "attempts" / "a").read,
+            root, lambda: target, AttemptJournal(session / "attempts" / "a").read
         )
-        # Nothing is left in flight, so the publisher keeps its ordinary cadence.
-        assert attempt._publish(final=True) == (False, None)
-        assert (folder + "/block.json" in receiver.posted) == (bad == "refused")
-        # One request carries the later block's index and both of its objects.
-        later = [b for b in receiver.blocks if b.key.startswith("blocks/00000000000000000002")]
-        assert [[o.key for o in b.objects] for b in later] == [
-            [
-                "blocks/00000000000000000002.cd/blobs.zip",
-                "blocks/00000000000000000002.cd/scores.parquet",
-            ]
+        for _ in range(2):
+            assert attempt._publish(final=True) == (False, None)
+        assert [key for key in receiver.posted if key.startswith("blocks/")] == [
+            "blocks/00000000000000000002.cd/scores.parquet",
+            "blocks/00000000000000000002.cd/block.json",
         ]
+        assert receiver.observations[-1].outcome == "succeeded"
         assert "outcome.json" in receiver.evidence
-        final = receiver.observations[-1]
-        assert final.phase == "done"
-        assert final.console and final.console.complete and "Scored" in final.console.body
-        # A refused block is not sent again until its files change.
-        posted = len(receiver.posted)
-        assert attempt._publish(final=True) == (False, None)
-        assert len(receiver.posted) == posted
+        diagnostic = capsys.readouterr().err
+        assert (
+            diagnostic.count("32 MiB file limit") == 1 and f"{folder}/scores.parquet" in diagnostic
+        )
 
-        (root / folder / "scores.parquet").unlink()
         (root / folder / "scores.parquet").write_bytes(b"replacement scores")
-        receiver.replies.clear()
         assert attempt._publish(final=True) == (False, None)
-        assert receiver.evidence[-1] == folder + "/block.json"
+        assert receiver.evidence[-2:] == [f"{folder}/scores.parquet", f"{folder}/block.json"]
 
 
 def test_superseded_attempt_stops_publishing(tmp_path: Path) -> None:
@@ -476,11 +432,11 @@ def test_superseded_attempt_stops_publishing(tmp_path: Path) -> None:
         assert not receiver.evidence and not receiver.observations
 
 
-def test_an_evaluation_block_commits_once_its_objects_reach_storage(tmp_path: Path) -> None:
+def test_an_evaluation_index_retries_when_the_server_needs_prerequisites(tmp_path: Path) -> None:
     session, root, target = _evaluation(tmp_path)
     index = "blocks/00000000000000000001.ab/block.json"
     with _receiver() as receiver:
-        receiver.replies[index] = [(409, "server_block_objects_undelivered"), (200, "")]
+        receiver.replies[index] = [(409, "server_block_prerequisites_pending"), (200, "")]
         target = target.model_copy(update={"origin": f"http://127.0.0.1:{receiver.server_port}"})
         attempt = AttemptPublisher(
             root,

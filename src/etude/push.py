@@ -2,7 +2,7 @@
 
 An issuer (a controller or a CLI run) signs one grant per attempt with its
 HMAC key from `ETUDE_SERVER_KEY`. The server verifies the grant and checks
-the issuer's owner and storage scope before accepting evidence.
+the issuer's owner before accepting evidence.
 """
 
 from __future__ import annotations
@@ -21,13 +21,11 @@ from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, Self, TextIO
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_validator
 
 from etude.block_file import NAME
-from etude.cache import Content
-from etude.carriage import within
 from etude.deadline import call, limit_time, remaining
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
@@ -36,12 +34,10 @@ from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
-# A block request carries its index as JSON text, which escaping can enlarge.
-MAX_BLOCK_REQUEST_BYTES = 2 * MAX_FILE_BYTES
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
-_EVAL_OBJECT = re.compile(_BLOCK + r"(?:[A-Za-z0-9_]+\.parquet|blobs\.zip)")
+_EVAL_TABLE = re.compile(_BLOCK + r"[A-Za-z0-9_]+\.parquet")
 _ARTIFACT = re.compile(r"artifacts/[0-9a-f]{64}\.json")
 
 
@@ -54,12 +50,12 @@ def member_folder(name: str) -> bool:
 
 def evaluation_file(key: str) -> bool:
     return key in ("run.json", "outcome.json", "tournament.json", "environment.json") or bool(
-        _WRITER_RECORD.fullmatch(key) or _EVAL_INDEX.fullmatch(key)
+        _WRITER_RECORD.fullmatch(key) or _EVAL_INDEX.fullmatch(key) or evaluation_table(key)
     )
 
 
-def evaluation_object(key: str) -> bool:
-    return bool(_EVAL_OBJECT.fullmatch(key))
+def evaluation_table(key: str) -> bool:
+    return bool(_EVAL_TABLE.fullmatch(key))
 
 
 def run_file(key: str) -> bool:
@@ -71,16 +67,14 @@ def run_file(key: str) -> bool:
     )
 
 
-def split_run_key(key: str, *, object_key: bool = False) -> tuple[str, str]:
+def split_run_key(key: str) -> tuple[str, str]:
     """Split a group-relative key. The receiver checks membership against the root declaration."""
-    root_file = evaluation_object if object_key else run_file
-    member_file = evaluation_object if object_key else evaluation_file
-    if root_file(key):
+    if run_file(key):
         return "", key
     parts = key.split("/")
     for count in (1, 2):
         folder, name = "/".join(parts[:count]), "/".join(parts[count:])
-        if member_folder(folder) and member_file(name):
+        if member_folder(folder) and evaluation_file(name):
             return folder, name
     raise ValueError("invalid server evidence key")
 
@@ -107,28 +101,6 @@ def _origin(value: str) -> str:
 
 
 ServerOrigin = Annotated[str, AfterValidator(_origin)]
-
-
-def validate_storage_root(value: str) -> str:
-    scheme, _, location = value.partition("://")
-    if scheme in ("s3", "r2"):
-        # Bucket locators carry literal object keys, including URL punctuation.
-        bucket, _, key = location.partition("/")
-        if re.fullmatch(r"[a-z0-9][a-z0-9.\-]*", bucket) and within(key):
-            return value
-    if scheme == "file":
-        url = urlsplit(value)
-        path = unquote(url.path)
-        if (
-            not (url.netloc or url.query or url.fragment)
-            and path.startswith("/")
-            and within(path[1:])
-        ):
-            return value
-    raise ValueError("invalid server storage root")
-
-
-StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 
 
 # A grant names its attempt's deadline; longer windows are reissued, never trusted.
@@ -198,7 +170,6 @@ class ServerGrant(Record):
     attempt_number: int | None = Field(
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
-    storage_root: StorageRoot | None = None
     # Authorize numbered controller exits and prevent unnumbered repairs from
     # starting a new attempt on an existing run.
     repair: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -221,7 +192,7 @@ class ServerGrant(Record):
         """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
 
         `find_key` returns an issuer key or None; its own failures propagate.
-        Ingest checks revocation and ownership. Object reads also check storage scope.
+        Ingest checks revocation and ownership.
         """
         try:
             payload, signature = token.split(".")
@@ -241,12 +212,6 @@ class ServerGrant(Record):
             or (grant.origin != audience if audience else not loopback(grant.origin))
         ):
             raise EtudeError("server_grant_refused", 403)
-        if (
-            grant.storage_root
-            and grant.storage_root.startswith("file://")
-            and not loopback(grant.origin)
-        ):
-            raise EtudeError("server_file_root_refused", 403)
         return grant
 
 
@@ -296,7 +261,6 @@ class ServerSigner:
         attempt_number: int | None = None,
         expires: int,
         context: AttemptContext,
-        storage_root: StorageRoot | None,
         repair: bool = False,
     ) -> ServerGrantTarget:
         now = int(time.time())
@@ -310,14 +274,12 @@ class ServerSigner:
             attempt=attempt,
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
-            storage_root=storage_root,
             repair=repair,
         )
         return ServerGrantTarget(
             origin=self.origin,
             token=grant.sign(self.key),
             context=context,
-            storage_root=storage_root,
         )
 
 
@@ -335,25 +297,6 @@ class ConsoleObservation(Record):
     body: str
     gaps: bool
     complete: bool
-
-
-class BlockObject(Content):
-    """An evaluation object at the signed storage root."""
-
-    key: str
-    size_bytes: int = Field(ge=1, le=2**63 - 1)
-    modified_at: AwareDatetime
-
-
-class SealedBlock(Record):
-    """A sealed evaluation block: its `block.json` and every object it names, committed together."""
-
-    key: str
-    sha256: str
-    modified_at: AwareDatetime
-    body: str = Field(max_length=MAX_FILE_BYTES)
-    objects: tuple[BlockObject, ...]
-    requires_tournament: bool = False
 
 
 class AttemptStatus(Record):
@@ -397,7 +340,6 @@ class ServerGrantTarget(Record):
     origin: ServerOrigin
     token: str = Field(repr=False)
     context: AttemptContext
-    storage_root: StorageRoot | None = None
 
     def place(self, session: Path, attempt: str) -> None:
         folder = session / ".server"
@@ -442,33 +384,6 @@ def post_file(
     )
 
 
-def post_block(
-    target: ServerGrantTarget,
-    key: str,
-    body: bytes,
-    modified: datetime,
-    objects: tuple[BlockObject, ...],
-    *,
-    requires_tournament: bool,
-    seconds: float | None = 5,
-) -> None:
-    seal = SealedBlock(
-        key=key,
-        sha256=sha256(body).hexdigest(),
-        modified_at=modified,
-        body=body.decode(errors="replace"),
-        objects=objects,
-        requires_tournament=requires_tournament,
-    )
-    post_evidence(
-        target,
-        "/api/blocks",
-        seal.model_dump_json().encode(),
-        {"Content-Type": "application/json"},
-        seconds=seconds,
-    )
-
-
 def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
     """Send one controller exit on the attempt's repair grant."""
     post_evidence(
@@ -505,12 +420,7 @@ def _exchange(target: ServerGrantTarget, route: str, body: bytes, headers: dict[
             if response.status == 200:
                 return
             code = response.read(128).decode("ascii", errors="replace")
-            if response.status == 409 and code in (
-                "server_block_objects_undelivered",
-                "server_block_prerequisites_pending",
-            ):
-                raise EvidencePending(code)
-            if response.status == 503 and code == "server_block_storage_unavailable":
+            if response.status == 409 and code == "server_block_prerequisites_pending":
                 raise EvidencePending(code)
             if response.status == 409 and code == "superseded_attempt":
                 raise SupersededAttempt

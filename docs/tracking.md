@@ -181,7 +181,7 @@ Etude's three roles share the same workflow locally and in a team. The
 controller on your laptop or SSH host launches jobs. Workers on local or
 rented compute run jobs with the base install and push live observations.
 The shared server serves curves, consoles, checkpoint metadata and reports
-from Postgres and registered evaluation tables.
+from evidence pushed to Postgres.
 
 ```text
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
@@ -191,7 +191,7 @@ $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude 
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
-$ issuer_key="$(uv run --extra server etude server key create --owner alice --root '*')"
+$ issuer_key="$(uv run --extra server etude server key create --owner alice)"
 # Save both keys in your secret store. Give the issuer only issuer_key.
 $ uv run --extra server etude server run --experiments examples/prototype.py
 http://127.0.0.1:8765/
@@ -217,13 +217,10 @@ server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
 unwrap all active issuer keys. It then serves health checks at `/healthz`
 and reconciles chart projections in the background.
 
-Install `etude-sdk[server]` on the server host (it brings Postgres, Alembic and
-the S3/R2 client, alongside DuckDB from the base package for evaluation
-reports). When rendering custom experiment reports, install your project beside
-`etude-sdk[server]` in the server's environment. To serve bucket-backed
-evaluation results, supply read-only bucket credentials in the server's
-environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
+Install `etude-sdk[server]` on the server host. It includes the Postgres
+client and Alembic, with DuckDB from the base package. For custom reports,
+install your project beside `etude-sdk[server]`. Only the processes that
+write or replay the portable bucket record need bucket credentials.
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
 launch experiments. Each issuer, such as a person or controller, signs its
@@ -233,17 +230,11 @@ It prints the issuer key once and stores it in Postgres encrypted with
 AES-256-GCM. Inject the same 256-bit encryption key into every server replica
 and keep it in your secret store alongside your database backup procedures.
 
-A run belongs to the owner whose key created it. To change an issuer's
-storage scope or rotate a key, create a key with the same owner and the
-desired roots, switch the issuer to it, then revoke the old key.
-The local example uses `--root '*'` to read its evaluation tables.
-On a shared server, scope the key to a literal prefix such as
-`--root s3://runs/alice`. Repeat `--root` to allow multiple prefixes.
-Omit it to allow training curves, console tails and run files with no
-evaluation storage access. `etude server key list` shows each key's ID,
-owner, status and roots. `etude server key revoke KID` refuses its grants
-from the next request on, across replicas. Allow up to five seconds for a new key
-to be recognized.
+A run belongs to the owner whose key created it. To rotate a key, create a
+key with the same owner, switch the issuer to it, then revoke the old key.
+`etude server key list` shows each key's ID, owner and status.
+`etude server key revoke KID` refuses its grants from the next request on,
+across replicas. Allow up to five seconds for a new key to be recognized.
 
 Remote Postgres URLs require `sslmode=verify-full` and a trusted CA.
 Localhost and Unix sockets work with local defaults. See the
@@ -253,8 +244,7 @@ Each attempt receives a private grant scoped to its run, attempt and server
 origin, for at most 30 days. A server bound beyond loopback needs
 `ETUDE_SERVER_URL` set to its public HTTPS origin, including behind a reverse
 proxy, and then accepts only grants for that origin; an unpinned loopback server
-accepts only loopback origins. Grants for an HTTPS origin cannot name local file
-roots. Job child processes never receive `ETUDE_SERVER_*`, and publishers refuse
+accepts only loopback origins. Job child processes never receive `ETUDE_SERVER_*`, and publishers refuse
 HTTP redirects. Protect the UI with an authentication proxy or private network
 when sharing it beyond loopback.
 
@@ -262,14 +252,9 @@ With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run publishes
 and prints a `server:` link:
 
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
-  grant in the parent process and stream state, curves and file metadata.
-  Evaluation uses files in the run directory when the server URL and bind
-  address are both loopback. The quickstart's `--root '*'` covers that
-  directory; a narrower key needs a `file://` root covering it to show local
-  evaluation scores. A remote server reads objects
-  in the supplied bucket. If the key's roots exclude the objects, the run page
-  shows `server_storage_root_refused` and the publisher continues with inline
-  evidence.
+  grant in the parent process and stream state, curves and run files.
+  Local evaluations push their scores directly from the run directory to a
+  loopback or remote server, with or without a bucket.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
   `etude queue`, `etude continue` and `etude status RUN` inherit the
   controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
@@ -340,22 +325,19 @@ counters and diagnostics in `ml` then `perf` order, followed by ungrouped metric
 publication retains up to 1 MiB of text. Stored-run replay reads the last
 1 MiB of log bytes. Plain `etude train` writes its console to your terminal.
 **Files** lists committed run records, metric blocks, checkpoint descriptors,
-JSON row tables and registered evaluation
-Parquet tables and `blobs.zip` packs, refreshing as evidence commits. Changing
+JSON row tables and evaluation Parquet tables, refreshing as evidence commits. Changing
 a clock or smoothing preserves the choice in the URL across refreshes.
 
 **Reports.** Open **Report** on an experiment (or browse `/reports`) to view
 the experiment report. The first visit and visits after new evidence arrives
-build from a Postgres snapshot and registered evaluation tables fetched from
-storage by exact key, including baselines named by `Report(include=...)`. The
-server verifies each table's byte length and SHA256 before caching it, with
-zero bucket `LIST` calls. The server renders the experiment declarations
+build from a Postgres snapshot, including baselines named by
+`Report(include=...)`. Evaluation tables are fetched from Postgres as needed
+for DuckDB. The server renders the experiment declarations
 installed with it (`--experiments PATH`), not your local copy: an edit to
 `report()` reaches the server when you redeploy or update that path, after which
 **Refresh report** rebuilds at once from the browser on the server's configured
-public origin (or its printed local origin). Unchanged tables stay cached, and
-the last successful report survives declaration errors, storage faults and
-server restarts.
+public origin (or its printed local origin). The last successful report
+survives declaration errors, report build failures and server restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. Charts update in the background after the server accepts
@@ -373,17 +355,11 @@ same attempt can refine the process exit.
   Open; setup, non-tracking scripts and console output alone do not trigger or
   clear `stalled`. After 10 minutes without any push, an unfinished attempt
   reads **no end recorded** and stops holding its experiment Open.
-- **Bring your own bucket.** Each inline file can be up to 32 MiB. Model
-  weights and `out/` stay in canonical storage. Evaluation `*.parquet` tables
-  and `blobs.zip` stay in the run's bucket (or local run directory on a
-  loopback server) without a 32 MiB cap and are registered by exact key, byte
-  length and SHA256. Training metric blocks are pushed inline. The server
-  reads 1 byte of each evaluation object directly from storage
-  before committing the seal. If storage cannot be read, the run notes
-  the error until the current attempt publishes a block whose objects pass
-  the storage probe or a newer attempt starts. A run without a shared bucket
-  pushing to an HTTPS server publishes curves, console and state and notes
-  that its evaluation tables remain on its machine.
+- **Inline evaluation results.** Each pushed file can be up to 32 MiB.
+  Publishers send Parquet tables before their block index. If a file is
+  oversized, the publisher logs the skipped file and leaves that block out
+  of the hosted report. The complete portable record, including replay packs
+  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for

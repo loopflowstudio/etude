@@ -82,7 +82,7 @@ from etude.push import ServerSigner, print_server
 from etude.records import Digest, Record
 from etude.run import RunListing, declare, destinations, run_key
 from etude.stopping import Stopped
-from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
+from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
 __all__ = ("evaluating", "scores", "ScorePoint", "Scores")
 
@@ -239,15 +239,11 @@ def _open_evaluation(
         uid = declared.record.uid
         assert uid is not None
         print_server(uid, origin=server.origin)
-        bucket = next(
-            (place.uri(address) for place in storages if isinstance(place, S3Storage)), None
-        )
         publishing = publish_local(
             server,
             address,
             declared.base.resolve() / declared.root.relative_to(declared.base),
             run_uid=uid,
-            storage_root=bucket,
             stops=(Stopped, Terminated),
         )
     with publishing as outputs:

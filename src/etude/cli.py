@@ -573,10 +573,6 @@ server_app.add_typer(key_app, name="key")
 @kind(Kind.wait)
 def key_create(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
-    root: Annotated[
-        list[str] | None,
-        typer.Option(help="a storage-root prefix the server may read, or * for any; repeatable"),
-    ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
     """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
@@ -584,7 +580,7 @@ def key_create(
     from etude.server.keys import create_key
 
     key = IssuerKey.generate()
-    create_key(_server_database_url(database_url), key, owner=owner, roots=tuple(root or ()))
+    create_key(_server_database_url(database_url), key, owner=owner)
     print(key.text())
 
 
@@ -606,13 +602,12 @@ def key_revoke(
 def key_list(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Show issuer keys, their owners and the evaluation storage the server may read."""
+    """Show issuer keys, their owners and status."""
     from etude.server.keys import list_keys
 
     for key in list_keys(_server_database_url(database_url)):
         state = "revoked" if key.revoked_at else "active"
-        roots = " ".join(key.allowed_roots) or "(no storage)"
-        print(f"{key.kid}  {key.owner}  {state}  {roots}")
+        print(f"{key.kid}  {key.owner}  {state}")
 
 
 @app.command()

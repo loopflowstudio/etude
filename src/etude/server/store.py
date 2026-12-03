@@ -6,7 +6,6 @@ holding that lock, then publishes only if its revision still names that evidence
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from collections import defaultdict
@@ -15,14 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from functools import lru_cache
 from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from typing import NoReturn
-from urllib.parse import unquote, urlsplit
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -30,8 +26,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from etude.block_file import BlockFile, parse
-from etude.cache import Content, ContentMismatch
-from etude.carriage import EVAL_BLOCK_PACK, OUTCOME_FILES, immutable, open_regular_file
+from etude.carriage import EVAL_BLOCK_PACK, OUTCOME_FILES, immutable
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError, explain
 from etude.eval.block import Block
@@ -48,13 +43,12 @@ from etude.page import (
     run_chart_data,
 )
 from etude.push import (
-    MAX_FILE_BYTES,
     AttemptExit,
     AttemptObservation,
     AttemptStatus,
     IssuerKey,
-    SealedBlock,
     ServerGrant,
+    evaluation_table,
     member_folder,
     split_run_key,
 )
@@ -80,65 +74,19 @@ from etude.server.reports import (
     stale_report,
 )
 from etude.server.schema import check
-from etude.storage import (
-    DirectoryStorage,
-    ObjectVersion,
-    Storage,
-    probe_artifact,
-    read_artifact,
-    storage_from_uri,
-)
+from etude.storage import ObjectVersion
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import decode
 from etude.train.read import read_located
 from etude.train.records import RowTable
 
-_storage_lock = Lock()
 # Unknown key ids trigger a refresh at most this often.
 _KEY_REFRESH_SECONDS = 5.0
-BLOCK_STORAGE_ROOT_REFUSED = "server_storage_root_refused"
-
-
-@lru_cache(maxsize=32)
-def _open_bucket(bucket: str) -> Storage:
-    return storage_from_uri(bucket, region=os.environ.get("AWS_REGION"))
-
-
-class _LocalRunFiles(DirectoryStorage):
-    def get(self, key: str) -> bytes:
-        with open_regular_file(self._path(key)) as stream:
-            return stream.read()
-
-    def get_range(self, key: str, start: int, length: int) -> bytes:
-        with open_regular_file(self._path(key)) as stream:
-            stream.seek(start)
-            return stream.read(length)
-
-    def uri(self, key: str) -> str:
-        return self._path(key).as_uri()
 
 
 @dataclass(frozen=True)
-class _RunObject:
-    root: str
-    key: str
-    content: Content
-
-
-def _storage_location(root: str, key: str) -> tuple[Storage, str]:
-    if root.startswith(("s3://", "r2://")):
-        scheme, _, path = root.partition("://")
-        bucket, _, prefix = path.partition("/")
-        # Bucket URIs carry literal object keys, including URL punctuation.
-        with _storage_lock:
-            storage = _open_bucket(f"{scheme}://{bucket}")
-        return storage, f"{prefix.rstrip('/')}/{key}" if prefix else key
-    return _LocalRunFiles(unquote(urlsplit(root).path)), key
-
-
-@dataclass(frozen=True)
-class _RowTableFile:
-    """A content-addressed row table survives projection and metric compaction."""
+class _FileBody:
+    """Read a large immutable file after releasing the report snapshot."""
 
     pool: ConnectionPool
     run_uid: str
@@ -152,14 +100,14 @@ class _RowTableFile:
                 (self.run_uid, self.key, self.digest),
             ).fetchone()
         if row is None:
-            raise StorageUnavailable(f"{self.run_uid}/{self.key}: row table missing")
+            raise StorageUnavailable(f"{self.run_uid}/{self.key}: report file missing")
         return bytes(row[0])
 
 
 @dataclass(frozen=True)
 class _Evidence:
     version: ObjectVersion
-    value: bytes | _RunObject | _RowTableFile
+    value: bytes | _FileBody
 
 
 class EvidenceSnapshot:
@@ -189,29 +137,10 @@ class EvidenceSnapshot:
 
     def get(self, key: str) -> bytes:
         value = self._entry(key).value
-        if isinstance(value, _RunObject):
-            return self._read_object(key, value)
-        return value.read() if isinstance(value, _RowTableFile) else value
+        return value.read() if isinstance(value, _FileBody) else value
 
     def get_range(self, key: str, start: int, length: int) -> bytes:
-        value = self._entry(key).value
-        if isinstance(value, _RunObject):
-            return self._read_object(key, value, start=start, length=length)
-        body = value.read() if isinstance(value, _RowTableFile) else value
-        return body[start : start + length]
-
-    def _read_object(
-        self, key: str, value: _RunObject, *, start: int = 0, length: int | None = None
-    ) -> bytes:
-        try:
-            storage, object_key = _storage_location(value.root, value.key)
-            if length is None:
-                return read_artifact(storage, object_key, value.content)
-            return storage.get_range(object_key, start, length)
-        except ContentMismatch as error:
-            raise ContentMismatch(f"{key}: {error}") from None
-        except (EtudeError, OSError) as error:
-            raise StorageUnavailable(f"{key}: {error}") from None
+        return self.get(key)[start : start + length]
 
     def uri(self, key: str) -> str:
         return self._uri + key
@@ -244,7 +173,8 @@ def _report_files(
     files: dict[str, dict[str, _Evidence]] = {}
     for uid, key, digest, at, body in db.execute(
         f"""SELECT uid,key,sha256,modified_at,
-                   CASE WHEN NOT starts_with(key,'artifacts/') THEN body END
+                   CASE WHEN NOT starts_with(key,'artifacts/') AND right(key,8)<>'.parquet'
+                        THEN body END
             FROM runs JOIN run_files ON run_files.run_uid=runs.uid
             WHERE experiment=ANY(%s) AND job IS NOT NULL {keys}""",
         (sorted(experiments),),
@@ -252,7 +182,7 @@ def _report_files(
         files.setdefault(uid, {})[key] = (
             _file(digest, at, body)
             if body is not None
-            else _Evidence(ObjectVersion(digest, at), _RowTableFile(pool, uid, key, digest))
+            else _Evidence(ObjectVersion(digest, at), _FileBody(pool, uid, key, digest))
         )
     return files
 
@@ -292,7 +222,7 @@ def _report_listing(
                 nested.model_copy(update={"uid": identity}),
             )
         for key, entry in evidence.items():
-            member, _ = split_run_key(key, object_key=isinstance(entry.value, _RunObject))
+            member, _ = split_run_key(key)
             if not member or member in members:
                 entries[root + key] = entry
         entries[root + "run.json"] = declaration
@@ -322,16 +252,6 @@ def _report_evidence(
     lines = (find_line_experiments(tournaments) | extra_lines) - full
     if lines:
         files.update(_report_files(db, pool, lines, lines_only=True))
-    for uid, key, root, digest, size, at in db.execute(
-        """SELECT uid,key,run_objects.storage_root,sha256,size_bytes,modified_at
-           FROM runs JOIN run_objects ON run_objects.run_uid=runs.uid
-           WHERE experiment=ANY(%s) AND job IS NOT NULL""",
-        (sorted(full),),
-    ):
-        files[uid][key] = _Evidence(
-            ObjectVersion(digest, at, size=size),
-            _RunObject(root, key, Content(sha256=digest, size_bytes=size)),
-        )
     experiments = tuple(sorted(full | lines))
     revisions: dict[str, int] = dict(
         db.execute(
@@ -346,14 +266,6 @@ def _report_evidence(
 class _ReportLines(Exception):
     def __init__(self, names: set[str]) -> None:
         self.names = names
-
-
-def root_allowed(root: str, allowed: list[str]) -> bool:
-    """Whether a storage root lies at or below one of a key's literal prefixes."""
-    return any(
-        prefix == "*" or root == prefix or root.startswith(prefix.rstrip("/") + "/")
-        for prefix in allowed
-    )
 
 
 def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str | None, bool]:
@@ -414,13 +326,13 @@ def _register_attempt(
                AND (key='outcome.json' OR right(key,13)='/outcome.json')
                AND key<>'checkpoints/outcome.json'
            )
-           UPDATE runs SET latest_attempt_number=%s,storage_root=%s,last_push_at=now(),
+           UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),
                last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
                accepted_rev=accepted_rev+(accepted_rev>0)::int,
                projection_rev=projection_rev+(projection_rev>published_rev)::int,
-               file_state=NULL,block_error=NULL WHERE uid=%s
+               file_state=NULL WHERE uid=%s
            RETURNING projection_rev>published_rev""",
-        (uid, number, grant.storage_root, uid),
+        (uid, number, uid),
     ).fetchone()
     assert pending is not None
     return number, kind, pending[0]
@@ -470,7 +382,8 @@ class _RunFile:
     member: str
     record: RunRecord | None
     block: BlockFile | None
-    objects: dict[str, Content | None]
+    tables: frozenset[str]
+    evaluation: bool
 
     def check_member(self, receipts: dict[str, _FileReceipt]) -> None:
         if not self.member:
@@ -491,7 +404,8 @@ class _RunFile:
     ) -> _RunFile:
         member, name = split_run_key(key)
         block = parse(name)
-        objects: dict[str, Content | None] = {}
+        tables: set[str] = set()
+        evaluation = name.startswith("blocks/")
         record = None
         if block:
             try:
@@ -533,11 +447,11 @@ class _RunFile:
                 raise EtudeError("server_block_name_mismatch", 422)
             folder = key.rsplit("/", 1)[0]
             for file in index.files:
-                object_key = f"{folder}/{file}"
-                if split_run_key(object_key, object_key=True)[0] != member:
-                    raise EtudeError("invalid_server_object", 422)
-                objects[object_key] = index.pack if file == EVAL_BLOCK_PACK else None
-        else:
+                if file != EVAL_BLOCK_PACK:
+                    if not evaluation_table(f"blocks/{index.name}/{file}"):
+                        raise EtudeError("invalid_server_file", 422)
+                    tables.add(f"{folder}/{file}")
+        elif not evaluation:
             writer = RunWriter.model_validate_json(body)
             if name != f"metrics/{writer.writer}.json":
                 raise EtudeError("writer_record_name_mismatch", 422)
@@ -549,21 +463,18 @@ class _RunFile:
             member=member,
             record=record,
             block=block,
-            objects=objects,
+            tables=frozenset(tables),
+            evaluation=evaluation,
         )
 
-    def receipt(
-        self, db: Connection, uid: str, kind: str | None, seal: SealedBlock | None
-    ) -> _FileReceipt | None:
-        """Check the current declaration, membership and other evidence a write depends on."""
-        required: set[str] = set()
-        if seal is not None:
+    def receipt(self, db: Connection, uid: str, kind: str | None) -> _FileReceipt | None:
+        """Check the current declaration, membership and dependencies under the run lock."""
+        required = set(self.tables)
+        if self.evaluation:
             folder = self.member + "/" if self.member else ""
-            required = {"run.json", folder + "environment.json"}
+            required.update(("run.json", folder + "environment.json"))
             if self.member:
                 required.add(folder + "run.json")
-            if seal.requires_tournament:
-                required.add(folder + "tournament.json")
         bodies = {self.key} if self.record is not None else set()
         if self.member:
             bodies.add("run.json")
@@ -571,7 +482,7 @@ class _RunFile:
         self.check_member(receipts)
         if required - receipts.keys():
             raise EtudeError("server_block_prerequisites_pending", 409)
-        if seal is not None and not self.member and kind != "evaluation":
+        if self.evaluation and not self.member and kind != "evaluation":
             raise EtudeError("server_block_requires_evaluation", 422)
         return receipts.get(self.key)
 
@@ -689,23 +600,23 @@ class ServerStore:
             for kid, owner, wrapped in rows
         }
 
-    def _authorize(self, db: Connection, grant: ServerGrant) -> tuple[str, list[str]]:
+    def _authorize(self, db: Connection, grant: ServerGrant) -> str:
         # A key row's only update is revocation. Check it in the accepting transaction.
         issuer = self._keys.get(grant.kid)
         if issuer is not None:
-            row: tuple[list[str]] | None = db.execute(
-                """SELECT allowed_roots FROM issuer_keys
+            row: tuple[int] | None = db.execute(
+                """SELECT 1 FROM issuer_keys
                    WHERE key_id=%s AND revoked_at IS NULL""",
                 (grant.kid,),
             ).fetchone()
             if row is not None:
-                return issuer.owner, row[0]
+                return issuer.owner
         raise EtudeError("server_key_revoked", 401)
 
     @contextmanager
     def _attempt(self, grant: ServerGrant) -> Iterator[tuple[Connection, int, str | None]]:
         with self.pool.connection() as db:
-            owner, _ = self._authorize(db, grant)
+            owner = self._authorize(db, grant)
             number, kind, pending = _register_attempt(db, grant, owner)
             yield db, number, kind
         if pending:
@@ -800,88 +711,12 @@ class ServerStore:
     def accept_file(
         self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
-        _, name = split_run_key(key)
-        if name.startswith("blocks/"):
-            raise EtudeError("server_block_needs_objects", 422)
-        self._accept(grant, _RunFile.read(grant, key, digest, modified, body))
-
-    def accept_block(self, grant: ServerGrant, seal: SealedBlock) -> None:
-        """Probe new evaluation objects outside the lock, then commit the whole seal."""
-        key = seal.key
-        _, name = split_run_key(key)
-        body = seal.body.encode()
-        if (
-            not name.startswith("blocks/")
-            or len(body) > MAX_FILE_BYTES
-            or sha256(body).hexdigest() != seal.sha256
-        ):
-            raise EtudeError("invalid_server_block", 422)
-        file = _RunFile.read(grant, key, seal.sha256, seal.modified_at, body)
-        objects = {item.key: item for item in seal.objects}
-        if len(objects) != len(seal.objects) or objects.keys() != file.objects.keys():
-            raise EtudeError("server_block_objects_mismatch", 422)
-        for object_key, pack in file.objects.items():
-            obj = objects[object_key]
-            if pack is not None and (pack.sha256, pack.size_bytes) != (obj.sha256, obj.size_bytes):
-                raise EtudeError("server_block_pack_mismatch", 422)
-        root = grant.storage_root
-        if objects and root is None:
-            raise EtudeError("server_objects_need_storage", 422)
-        with self.pool.connection() as db:
-            owner, allowed = self._authorize(db, grant)
-            _, kind, registered = _lock_run(db, grant, owner)
-            prior = file.receipt(db, grant.run_uid, kind, seal)
-            refused = bool(objects) and root is not None and not root_allowed(root, allowed)
-            if refused and registered:
-                db.execute(
-                    "UPDATE runs SET block_error=%s WHERE uid=%s",
-                    (BLOCK_STORAGE_ROOT_REFUSED, grant.run_uid),
-                )
-        if refused:
-            # Commit the notice before returning the refusal to the publisher.
-            raise EtudeError(BLOCK_STORAGE_ROOT_REFUSED, 403)
-        if prior is None:
-            for obj in objects.values():
-                assert root is not None
-                try:
-                    storage, object_key = _storage_location(root, obj.key)
-                    if not probe_artifact(storage, object_key):
-                        raise FileNotFoundError(obj.key)
-                except Exception as error:
-                    self._block_failed(grant, error)
-        # A replay keeps the committed index and object locations. The lock still
-        # fences attempts that were replaced while the object store was being read.
-        self._accept(grant, file, seal=seal)
-
-    def _block_failed(self, grant: ServerGrant, error: Exception) -> NoReturn:
-        reason = " ".join(explain(error).splitlines())
-        with self.pool.connection() as db:
-            owner, _ = self._authorize(db, grant)
-            _, _, registered = _lock_run(db, grant, owner)
-            if isinstance(error, FileNotFoundError):
-                raise EtudeError("server_block_objects_undelivered", 409) from None
-            # A later attempt can clear the previous one's storage error on registration.
-            if registered:
-                db.execute("UPDATE runs SET block_error=%s WHERE uid=%s", (reason, grant.run_uid))
-        print(
-            f"Etude Server: evaluation storage probe failed: {reason}", file=sys.stderr, flush=True
-        )
-        raise EtudeError("server_block_storage_unavailable", 503) from None
-
-    def _accept(
-        self,
-        grant: ServerGrant,
-        file: _RunFile,
-        *,
-        seal: SealedBlock | None = None,
-    ) -> None:
-        """Retain one validated file, and a block's objects with its index, under the run lock."""
-        key, block = file.key, file.block
+        file = _RunFile.read(grant, key, digest, modified, body)
+        block = file.block
         uid = grant.run_uid
-        objects = seal.objects if seal else ()
         with self._attempt(grant) as (db, _, kind):
             record = file.record
-            old = file.receipt(db, uid, kind, seal)
+            old = file.receipt(db, uid, kind)
             if old is not None:
                 if old.digest == file.digest:
                     return
@@ -912,22 +747,6 @@ class ServerStore:
                     """DELETE FROM run_files WHERE run_uid=%s AND writer=%s
                        AND seq_first>=%s AND seq_last<=%s""",
                     cover[:4],
-                )
-            if objects:
-                db.execute(
-                    """INSERT INTO run_objects(run_uid,key,storage_root,sha256,size_bytes,
-                                               modified_at)
-                       SELECT %s,key,%s,sha256,size_bytes,modified_at
-                       FROM unnest(%s::text[],%s::text[],%s::bigint[],%s::timestamptz[])
-                           AS o(key,sha256,size_bytes,modified_at)""",
-                    (
-                        uid,
-                        grant.storage_root,
-                        [o.key for o in objects],
-                        [o.sha256 for o in objects],
-                        [o.size_bytes for o in objects],
-                        [o.modified_at for o in objects],
-                    ),
                 )
             db.execute(
                 """
@@ -969,11 +788,9 @@ class ServerStore:
             )
             db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
-                       projection_rev=projection_rev+%s,last_push_at=now(),
-                       storage_root=coalesce(storage_root,%s),
-                       block_error=CASE WHEN %s THEN NULL ELSE block_error END
+                       projection_rev=projection_rev+%s,last_push_at=now()
                    WHERE uid=%s""",
-                (int(projects), grant.storage_root, bool(objects), uid),
+                (int(projects), uid),
             )
         if projects:
             self._queue_projection(uid)
@@ -1329,8 +1146,7 @@ class Snapshot:
                 else "CASE WHEN kind='evaluation' THEN coalesce(controller_exit,observation)::text END"
             )
         files = (
-            """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid
-                 UNION SELECT key FROM run_objects WHERE run_uid=runs.uid ORDER BY key)"""
+            """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid ORDER BY key)"""
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
         )
@@ -1356,8 +1172,7 @@ class Snapshot:
                            {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            state,summary,reached,attempt_progress AS progress,run_clock,
                            {facts},{parent} AS parent,
-                           {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files,
-                           runs.storage_root,block_error
+                           {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files
                     FROM runs {join} LEFT JOIN attempts ON attempts.run_uid=runs.uid
                         AND attempts.number=runs.latest_attempt_number WHERE runs.uid=%s""",
                 args,

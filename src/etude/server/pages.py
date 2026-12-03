@@ -16,7 +16,7 @@ from etude.page import read_asset, render_overview, render_run
 from etude.push import AttemptStatus, run_path
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow
-from etude.server.store import BLOCK_STORAGE_ROOT_REFUSED, Snapshot
+from etude.server.store import Snapshot
 from etude.spec import number
 
 _REFRESH = 5
@@ -62,9 +62,7 @@ class Pages:
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
-        details = json.dumps(
-            (chart.error, chart.block_error, chart.parent.uid if chart.parent else None)
-        )
+        details = json.dumps((chart.error, chart.parent.uid if chart.parent else None))
         token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
         if tab in ("files", "overview", "console", "config"):
             token += f"-{chart.evidence_revision}"
@@ -85,9 +83,7 @@ class Pages:
             + f"<p>{_run_summary(chart, state)}</p>"
         )
         if evaluation:
-            heading += _evaluation_storage(chart, state)
-            if chart.storage_root is not None:
-                heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
+            heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
@@ -222,9 +218,7 @@ class Pages:
                 found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
                 assert found is not None
                 evaluation = found.kind == "evaluation"
-                if tab == "curves" and evaluation and found.storage_root is None:
-                    section = ""
-                elif tab == "curves":
+                if tab == "curves":
                     generation = f"{found.uid}-{found.revision}"
                     section = (
                         _curves_section(found.kind, generation, found.payload)
@@ -233,8 +227,6 @@ class Pages:
                     )
                 else:
                     section = _attempt_panel(found, tab)
-                if evaluation:
-                    section += _evaluation_storage(found, state)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
                 detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
@@ -531,35 +523,6 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
             else:
                 facts.append(("Ends about", end.strftime("%Y-%m-%d %H:%M UTC")))
     return "".join(f"<p><b>{label}</b> {escape(value)}</p>" for label, value in facts)
-
-
-def _block_error(chart: RunDetail, state: str) -> str:
-    if chart.block_error == BLOCK_STORAGE_ROOT_REFUSED:
-        return (
-            '<p role="status">The issuer key does not allow reads from this evaluation\'s '
-            f"storage root. {BLOCK_STORAGE_ROOT_REFUSED}</p>"
-        )
-    if chart.block_error:
-        retry = (
-            " The worker will send it again."
-            if state in ("running", "setting up", "stalled")
-            else ""
-        )
-        return (
-            '<p role="status">The server could not read an evaluation block from storage.'
-            f"{retry} {escape(chart.block_error)}</p>"
-        )
-    return ""
-
-
-def _evaluation_storage(chart: RunDetail, state: str) -> str:
-    """Where an evaluation's tables can be read, or why the server cannot read them."""
-    if chart.storage_root is None:
-        return (
-            '<p role="status">No shared storage is configured for this attempt; '
-            "evaluation tables remain on its machine.</p>"
-        )
-    return _block_error(chart, state)
 
 
 def _attempt_panel(chart: RunDetail, tab: str) -> str:

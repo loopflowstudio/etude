@@ -757,13 +757,6 @@ class _StoredFile:
         pass
 
 
-def probe_artifact(storage: Storage, key: str) -> bool:
-    """Check that storage can serve a byte now, without consulting or filling the cache."""
-    if isinstance(storage, S3Storage):
-        return len(_Object(storage, key).read(0, 0, None).body) == 1
-    return len(storage.get_range(key, 0, 1)) == 1
-
-
 def read_artifact(
     storage: Storage,
     key: str,
