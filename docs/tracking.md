@@ -221,14 +221,15 @@ items. Use **Categories × Policies** to transpose the table.
   solved, partial, missed and unscored items. **Missed** filters to scores of
   zero or less. `details=` requires `item=` and shows columns with a value in
   the visible items. Omit `item=` for a summary table.
-- **Missing results.** Cells count unscored items separately. A failed match
-  shows the policy and its error. Missing tables or required columns appear on
-  the panel. Each policy shows its newest environment with a score, or its
-  newest items if all are unscored. The report lists other environments in the
-  “also played in” note.
-- **Curve.** A checkpoint's point against the scripted opponent matches its
-  scorecard Overall. Baselines appear as dashed anchor lines against the same
-  opponent.
+- **Missing results.** Cells count unscored items separately. A policy with a
+  failed match and no delivered results shows an error in its row. Missing
+  tables or required columns appear on the panel. Each policy shows its newest
+  environment with a score, or its newest items if all are unscored. The
+  report lists other environments in the “also played in” note.
+- **Curve.** The curve uses each checkpoint's Overall score against the
+  scripted opponent. For a multi-seed job, it draws the mean once every seed
+  at that position has a score. Baselines appear as dashed anchor lines
+  against the same opponent when the curve draws.
 
 ## Live view
 

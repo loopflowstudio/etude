@@ -106,7 +106,8 @@ Headless route: `uv run --with playwright python SCRIPT.py file://…/experiment
 `p.chromium.launch(channel="chrome", headless=True)` and `color_scheme="dark"` for the dark theme.
 When a report includes a scorecard, open a cell with `.score-grid button.score-value` (its `aria-label`
 names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
-Its **Missed** segment appears only when some but not all of a cell's items scored zero.
+Its **Missed** segment appears when the cell contains both a score of zero or
+less and an item with another outcome.
 For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a small
 `tactics_game.py` beside it (`load_scenarios()` hashing its positions, one null-score
 position, an env var that adds a position for a version change and one that raises for a
