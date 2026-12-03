@@ -1274,27 +1274,28 @@ OnDemand(name="slow-image", template=template, startup_seconds=None)
 Pool(name="lab", startup_seconds=120)
 ```
 
-`startup_seconds` is the one startup allowance on an on-demand or pool, and
-defaults to `None` (no startup cutoff). A session snapshots its cutoff deadline
-when creation is claimed. Package delivery, image acquisition and client
-installation share that allowance until the worker's start receipt. Changing a
-pool or on-demand affects future sessions. `None` removes the cutoff; rental
-time and dollar limits still apply. Arbitrary setup inside `Job.command` is part
-of job execution, outside this startup allowance.
+`startup_seconds` is how long a session may take to start, on an on-demand or
+pool. A session snapshots its cutoff deadline when creation is claimed. Package
+delivery, image acquisition and client installation share that allowance until
+the worker's start receipt. Changing a pool or on-demand affects future
+sessions. Arbitrary setup inside `Job.command` is part of job execution, outside
+this startup allowance.
 
-For launch-rented machines, Etude adds `startup_seconds` to the paid job
-window when set and uses the provider default otherwise (30 minutes on Lium,
-15 minutes on other providers).
+On a pool, `None` (the default) means no startup cutoff. On an on-demand,
+`startup_seconds` is also the paid reserve added to the job window of a
+launch-rented machine; with `None` (the default) the quote reserves the
+provider's usual boot time (30 minutes on Lium, 15 minutes elsewhere) and
+nothing ends an unstarted machine before its rental deadline (that reserve plus
+the job's hours). Rental time and dollar limits always apply.
 
 ```sh
 etude ondemand add gpu --provider runpod --gpu "NVIDIA L4" --startup-seconds 900
 etude ondemand startup rtx5090 --seconds 2400   # 40-minute startup reserve and cutoff
-etude ondemand startup gpu --seconds 0          # remove cutoff; keep provider reserve
+etude ondemand startup gpu --seconds 0          # provider reserve; no cutoff before the deadline
 etude logs --run baseline --follow
 ```
 
-CLI zero means no startup cutoff (and uses the provider's usual boot reserve for
-rentals). Install output is retained while it runs; logs
+On the command line, zero means `None`. Install output is retained while it runs; logs
 identify the effective deadline when it expires. SSH startup detaches installation
 and returns pending; a lost reply never authorizes a second installer or worker.
 Image pull occurs before the in-machine guardian starts, so cleanup during that
