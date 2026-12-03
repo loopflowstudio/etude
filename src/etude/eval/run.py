@@ -356,7 +356,9 @@ def _scenario_rows(scenarios: Scenarios, rows: Sequence[Row]) -> list[Row]:
         seat = row.get("seat", 0)
         if type(seat) is not int or seat != 0:
             raise EtudeError("scenario_row_needs_first_seat", 422, detail=scenarios.table)
-        if not isinstance(item, str) or item not in categories:
+        if not isinstance(item, str):
+            raise EtudeError("scenario_row_needs_item", 422, detail=scenarios.table)
+        if item not in categories:
             raise EtudeError("unknown_scenario_item", 422, detail=f"{scenarios.table}: {item!r}")
         if item in seen:
             raise EtudeError("duplicate_scenario_row", 422, detail=f"{scenarios.table}: {item!r}")

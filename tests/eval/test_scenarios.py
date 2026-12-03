@@ -43,6 +43,7 @@ def test_scenarios_version_and_items_identify_the_environment() -> None:
     ("rows", "error"),
     (
         ([{"seat": 0, "item": "unknown"}], "unknown_scenario_item"),
+        ([{"seat": 0, "position": "fork"}], "scenario_row_needs_item"),
         ([{"seat": 0, "item": "fork", "category": "defense"}], "scenario_category_mismatch"),
         ([{"seat": 0, "item": "fork"}] * 2, "duplicate_scenario_row"),
         ([{"seat": 1, "item": "fork"}], "scenario_row_needs_first_seat"),

@@ -339,7 +339,7 @@ class Failure(Record):
 
 
 class ScorecardMatch(Record):
-    """One policy's outcome. Columns are aligned by row, including repeats of an item."""
+    """One policy's outcome over a declared scenario set, one row per reported item."""
 
     subject: int
     environment: int

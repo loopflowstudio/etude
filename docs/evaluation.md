@@ -164,10 +164,12 @@ the declared category. It refuses other seats, unknown items, duplicate
 rows and conflicting categories. A null score marks an unscored item.
 An omitted item appears as **not reported** in the scorecard.
 
-The checkpoint seating fills the first seat from `state.checkpoints`. The
-example gives it two games per checkpoint because the two training seeds
-share that count. This schedules one match per seed when both seeds saved
-a checkpoint at the same step. Each baseline plays once.
+The checkpoint seating fills the first seat from `state.checkpoints`. Its
+`games` counts per training step of a job and is shared by the job's seeds,
+so the example gives two games for two seeds; a job with one seed wants
+`games=1`. When only one seed has saved a checkpoint at a step, that
+checkpoint plays both games and its items are counted twice. Each baseline
+plays once.
 
 Add a [scorecard](tracking.md#scenario-scorecards) to see how each policy
 scored by category and open the outcomes behind each cell.
