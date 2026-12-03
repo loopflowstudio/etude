@@ -41,6 +41,11 @@ A block costs one read of its index and one of each table and rollup. Its blobs 
 `read_blobs`. Within one run, success wins over failure, then the greater
 portable block name wins. The match record, seats, blobs, tables and rollups
 all follow that choice. Rollups add and remove only the affected partials.
+A rollup's `sums` and `where` are SQL. A caller that names `approved` rollup
+digests (a report build, whose blocks come from workers) evaluates only those
+and ignores other rollups' partials; catch-up writers may touch only the store,
+the cache and temporary files, and every arriving column must be an
+identifier of a known type.
 An eval run still kept a file per match raises `eval_run_not_converted`. The
 summary tables (`runs`, `players`, `tournaments`, `schedule`) are rebuilt from what the
 database holds whenever something arrives. Etude's bookkeeping lives in the
@@ -159,6 +164,9 @@ _FETCH_WORKERS = 8
 _NEWEST_FIRST = "m.wall_ms desc, m.run desc"
 
 _ENVIRONMENT_FILE = "environment.json"
+# What a table or rollup's Parquet columns may be: author column types, Etude's
+# keys, `opponents` and a column no row gave (INTEGER nulls).
+_ARRIVED_TYPES = frozenset(("BOOLEAN", "BIGINT", "DOUBLE", "VARCHAR", "VARCHAR[]", "INTEGER"))
 # mypy reports this alias as an arg-type error or not depending on its cache; pydantic accepts it.
 _PLAYER: TypeAdapter[Player] = TypeAdapter(Player)  # type: ignore[arg-type, unused-ignore]
 
@@ -191,10 +199,15 @@ def _open_statsdb(
     *,
     rebuild: bool = False,
     rollups: Sequence[Rollup] = (),
+    approved: frozenset[Digest] | None = None,
     extra_experiments: Sequence[str] = (),
     cache_suffix: str = "",
 ) -> duckdb.DuckDBPyConnection:
-    """Open a read-only snapshot, ingesting new files from this listing when needed."""
+    """Open a read-only snapshot, ingesting new files from this listing when needed.
+
+    With `approved`, only rollups of those digests are held or summed: a
+    block's other rollups are untrusted SQL and their partial totals are ignored.
+    """
     if not SAFE_NAME.match(experiment):
         raise EtudeError("unsafe_run_or_experiment_name", 422)
     allowed = frozenset((experiment, *extra_experiments))
@@ -212,7 +225,7 @@ def _open_statsdb(
             return None
         db = duckdb.connect(path.resolve(), read_only=True)
         try:
-            if not _needs_catch_up(db, listing, rollups):
+            if not _needs_catch_up(db, listing, rollups, approved):
                 return db
         except BaseException:
             db.close()
@@ -233,7 +246,9 @@ def _open_statsdb(
                 return db
         except (duckdb.IOException, duckdb.ConnectionException) as locked:
             raise EtudeError("statsdb_in_use", 409) from locked
-        _write_catch_up(path, experiment, allowed, listing, rollups, rebuild=rebuild)
+        _write_catch_up(
+            path, experiment, allowed, listing, rollups, approved=approved, rebuild=rebuild
+        )
         return duckdb.connect(path.resolve(), read_only=True)
 
 
@@ -261,6 +276,7 @@ def _write_catch_up(
     listing: RunListing,
     rollups: Sequence[Rollup],
     *,
+    approved: frozenset[Digest] | None,
     rebuild: bool,
 ) -> None:
     """Catch `path` up in place when uncontested, or publish a new generation when readers hold it."""
@@ -289,20 +305,28 @@ def _write_catch_up(
         # Cold start: publish an empty-schema generation under `.lock` so in-place
         # catch-up below preserves committed chunks across an interrupt.
         def seed_empty(target: Path) -> None:
-            with closing(duckdb.connect(target)) as writer:
+            with closing(_writer(target, listing.storage)) as writer:
                 _ensure_schema(writer, experiment, listing.storage, rollups, summarize=True)
 
         current = _publish_generation(path, seed_empty).resolve()
     if not rebuild and current is not None:
         try:
-            db = duckdb.connect(current)
+            db = _writer(current, listing.storage)
         except (duckdb.IOException, duckdb.ConnectionException):
             db = None
         if db is not None:
             try:
                 rebuild = not can_keep(db)
                 if not rebuild:
-                    _catch_up(db, experiment, allowed, listing, rollups, per_chunk_summaries=True)
+                    _catch_up(
+                        db,
+                        experiment,
+                        allowed,
+                        listing,
+                        rollups,
+                        approved,
+                        per_chunk_summaries=True,
+                    )
                     _sweep_stale_generations(path, current)
                     return
             finally:
@@ -323,8 +347,10 @@ def _write_catch_up(
                             shutil.copy2(wal, Path(f"{target}.wal"))
             except (duckdb.IOException, duckdb.ConnectionException) as locked:
                 raise EtudeError("statsdb_in_use", 409) from locked
-        with closing(duckdb.connect(target)) as writer:
-            _catch_up(writer, experiment, allowed, listing, rollups, per_chunk_summaries=False)
+        with closing(_writer(target, listing.storage)) as writer:
+            _catch_up(
+                writer, experiment, allowed, listing, rollups, approved, per_chunk_summaries=False
+            )
             writer.execute("checkpoint")
 
     generation = _publish_generation(path, build_generation)
@@ -333,6 +359,35 @@ def _write_catch_up(
         Path(f"{old_generation}.wal").unlink(missing_ok=True)
     Path(f"{path}.wal").unlink(missing_ok=True)
     _sweep_stale_generations(path, generation.resolve())
+
+
+def _writer(path: Path, storage: Storage) -> duckdb.DuckDBPyConnection:
+    """A catch-up connection that can reach only the store's directory, the cache and temporary files.
+
+    Rollup SQL runs here; locking the configuration keeps it from widening its own reach.
+    """
+    # Load DuckDB when opening the evaluation query database.
+    import duckdb  # noqa: PLC0415
+
+    places = {path.parent, Path(tempfile.gettempdir())}
+    if isinstance(storage, DirectoryStorage):
+        places.add(storage.root)
+    # DuckDB compares path text, so name each place as given and as resolved.
+    allowed = sorted({str(form) for place in places for form in (place, place.resolve())})
+    db = duckdb.connect(path)
+    try:
+        db.execute("set allowed_directories = ?", [allowed])
+        for setting in (
+            "set enable_external_access = false",
+            "set autoinstall_known_extensions = false",
+            "set autoload_known_extensions = false",
+            "set lock_configuration = true",
+        ):
+            db.execute(setting)
+    except BaseException:
+        db.close()
+        raise
+    return db
 
 
 def _sweep_stale_generations(path: Path, keep: Path | None, *, min_age_s: float = 60.0) -> None:
@@ -481,6 +536,7 @@ def _needs_catch_up(
     db: duckdb.DuckDBPyConnection,
     listing: RunListing,
     rollups: Sequence[Rollup],
+    approved: frozenset[Digest] | None,
 ) -> bool:
     """Whether the listing or requested rollups contain anything new for this database."""
     if _schema(db) != SCHEMA:
@@ -510,10 +566,18 @@ def _needs_catch_up(
         db.execute(
             "select 1 from kept.rollups r cross join kept.blocks b"
             " anti join kept.summed s on s.name = r.name and s.run = b.run and s.block = b.block"
-            " limit 1"
+            f"{_where_approved(approved)} limit 1"
         ).fetchone()
         is not None
     )
+
+
+def _where_approved(approved: frozenset[Digest] | None, *, also: str = "") -> str:
+    """A filter of held rollups `r` to the approved digests, joined with `also`."""
+    terms = [also] if also else []
+    if approved is not None:
+        terms.append(f"r.digest in ({', '.join(map(quote, sorted(approved))) or 'null'})")
+    return (" where " + " and ".join(terms)) if terms else ""
 
 
 def _kept_path(experiment: str, storage: Storage, *, suffix: str = "") -> Path:
@@ -756,6 +820,7 @@ def _catch_up(
     allowed: frozenset[str],
     listing: RunListing,
     rollups: Sequence[Rollup],
+    approved: frozenset[Digest] | None,
     *,
     per_chunk_summaries: bool = True,
 ) -> None:
@@ -779,7 +844,7 @@ def _catch_up(
 
         def flush(pending: _Chunk) -> None:
             nonlocal eval_changed
-            if _flush_chunk(db, storage, pool, pending, summarize=per_chunk_summaries):
+            if _flush_chunk(db, storage, pool, pending, approved, summarize=per_chunk_summaries):
                 eval_changed = True
 
         chunk = _Chunk()
@@ -824,7 +889,7 @@ def _catch_up(
                     _refuse_unconverted(db, run, kept.runs[run].name, new)
         if chunk.has_work():
             flush(chunk)
-        _backfill_rollups(db, storage, pool, located_by_run)
+        _backfill_rollups(db, storage, pool, located_by_run, approved)
         metadata_changed = _ingest_metadata(
             db, listing, pool, kept, folders_by_run, summarize=per_chunk_summaries
         )
@@ -1002,6 +1067,7 @@ def _flush_chunk(
     storage: Storage,
     pool: ThreadPoolExecutor | None,
     chunk: _Chunk,
+    approved: frozenset[Digest] | None,
     *,
     summarize: bool,
 ) -> bool:
@@ -1026,7 +1092,7 @@ def _flush_chunk(
                 for table in original.tables:
                     file = file_key(block_name, f"{table}.parquet")
                     parquet_targets.append((place + file, copies / part.run / file))
-                for rollup in original.summed:
+                for rollup in _trusted(original, approved):
                     file = file_key(block_name, f"{rollup.name}.parquet")
                     parquet_targets.append((place + file, copies / part.run / file))
         _fetch_files(pool, storage, parquet_targets)
@@ -1068,6 +1134,7 @@ def _flush_chunk(
                         copies,
                         experiment=part.experiment,
                         original=parsed[(part.run, block_name)],
+                        approved=approved,
                     )
                     block_names.append(block_name)
                     eval_changed = True
@@ -1079,6 +1146,7 @@ def _flush_chunk(
                         part.located,
                         copies,
                         block_names,
+                        approved,
                         experiment=part.experiment,
                     )
                 if part.old:
@@ -1198,6 +1266,7 @@ def _block(
     *,
     experiment: str,
     original: Block,
+    approved: frozenset[Digest] | None,
 ) -> None:
     """Take in block `name`: its match records, where its blobs lie, then its tables and rollups."""
     # Kept as stored: `_sum_missing` reads its tables' own match keys again.
@@ -1236,11 +1305,19 @@ def _block(
         for table in block.tables:
             file = file_key(name, f"{table}.parquet")
             _table(db, run, table, name, _local(storage, place + file, copies / run / file))
-        for rollup in block.summed:
+        summed = _trusted(block, approved)
+        for rollup in summed:
             file = file_key(name, f"{rollup.name}.parquet")
             _rollup(db, run, rollup, name, _local(storage, place + file, copies / run / file))
         _put(db, "kept.summed", {"name": "VARCHAR", "run": "VARCHAR", "block": "VARCHAR"},
-             [[rollup.name, run, name] for rollup in block.summed])  # fmt: skip
+             [[rollup.name, run, name] for rollup in summed])  # fmt: skip
+
+
+def _trusted(block: Block, approved: frozenset[Digest] | None) -> tuple[Rollup, ...]:
+    """The block's partial totals to take in: all of them, or only approved rollups'."""
+    if approved is None:
+        return block.summed
+    return tuple(rollup for rollup in block.summed if rollup.digest in approved)
 
 
 @contextmanager
@@ -1398,9 +1475,16 @@ def _stage_rows(
         " join kept.match_blocks b on coalesce(q.qualified, a.match) = b.match"
         f" where b.run = {quote(run)} and b.block = {quote(block)}"
     )
+    columns = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
+    # Column names and types reach DDL (`_widen`); a block from a worker must not choose them.
+    if refused := sorted(
+        column
+        for column, kind in columns.items()
+        if not IDENTIFIER.match(column) or kind not in _ARRIVED_TYPES
+    ):
+        raise EtudeError("eval_column_refused", 422) from ValueError(f"{path.name}: {refused[:5]}")
     if not players or not db.execute("select 1 from _qualified_players limit 1").fetchone():
         return
-    columns = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
     if columns.get("player") == "VARCHAR":
         db.execute(
             "update _arrived set player = q.qualified from _qualified_players q where player = q.stored"
@@ -1536,6 +1620,7 @@ def _sum_missing(
     located: Mapping[str, str],
     copies: Path,
     blocks: Sequence[str],
+    approved: frozenset[Digest] | None,
     *,
     experiment: str,
 ) -> None:
@@ -1549,8 +1634,8 @@ def _sum_missing(
     missing = db.execute(
         "select r.rollup, b.block, b.held from kept.rollups r cross join kept.blocks b"
         " anti join kept.summed s on s.name = r.name and s.run = b.run and s.block = b.block"
-        f" where b.run = {quote(run)} and b.block in ({wanted})"
-        " order by b.block, r.name"
+        + _where_approved(approved, also=f"b.run = {quote(run)} and b.block in ({wanted})")
+        + " order by b.block, r.name"
     ).fetchall()
     if not missing:
         return
@@ -1595,12 +1680,14 @@ def _backfill_rollups(
     storage: Storage,
     pool: ThreadPoolExecutor | None,
     located_by_run: Mapping[_RunFolder, Mapping[str, str]],
+    approved: frozenset[Digest] | None,
 ) -> None:
     """Sum newly requested rollups for blocks ingested in earlier opens, in chunks."""
     missing = db.execute(
         "select b.run, b.block, r.rollup, b.held from kept.rollups r cross join kept.blocks b"
         " anti join kept.summed s on s.name = r.name and s.run = b.run and s.block = b.block"
-        " order by b.run, b.block, r.name"
+        + _where_approved(approved)
+        + " order by b.run, b.block, r.name"
     ).fetchall()
     if not missing:
         return
