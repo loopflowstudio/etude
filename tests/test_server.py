@@ -308,11 +308,11 @@ def _receipt(origin: str, token: str, seal: SealedBlock | BlockObject) -> tuple[
 
 @contextmanager
 def _live_server(
-    postgres: str, file: Path | None, secret: bytes, *, origin: str | None = None
+    postgres: str, file: Path | None, secret: bytes, *, origin: str | None = None, port: int = 0
 ) -> Iterator[str]:
     store = ServerStore(postgres, file)
     try:
-        with EtudeServer(("127.0.0.1", 0), store, secret, origin) as server:
+        with EtudeServer(("127.0.0.1", port), store, secret, origin) as server:
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             worker.start()
             try:

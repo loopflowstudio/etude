@@ -18,11 +18,10 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
-from urllib.parse import urlsplit
 
 from etude.block_file import parse, select
 from etude.carriage import Publication, open_directory, open_regular_file
@@ -42,6 +41,7 @@ from etude.push import (
     loopback,
     member_folder,
     run_file,
+    send_push,
     split_run_key,
 )
 from etude.records import Cause, Outcome, RunProgress, RunRecord, Tally, read_result
@@ -414,39 +414,35 @@ class AttemptPublisher:
 
     def _exchange(self, route: str, body: bytes, headers: dict[str, str]) -> None:
         target = self._target()
-        url = urlsplit(target.origin)
-        assert url.hostname is not None
-        connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-        # A single exchange never follows a redirect carrying the grant.
-        client = connection(url.hostname, url.port, timeout=remaining(5))
-        try:
-            client.request(
-                "POST", route, body, {**headers, "Authorization": "Bearer " + target.token}
-            )
-            with client.getresponse() as response:
-                if response.status == 200:
-                    return
-                code = response.read(128).decode("ascii", errors="replace")
-                if response.status == 409 and code in (
-                    "server_block_objects_undelivered",
-                    "server_block_prerequisites_pending",
-                ):
-                    raise _InTransit(code)
-                if response.status == 503 and code == "server_block_storage_unavailable":
-                    raise _InTransit(code)
-                if response.status == 409 and code == "superseded_attempt":
-                    raise _Superseded
-                if response.status in (409, 413, 422):
-                    suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
-                    raise _Refused(f"Etude Server refused {route} (HTTP {response.status}{suffix})")
-                if response.status == 401:
-                    raise HTTPException(
-                        "Etude Server rejected this attempt's grant (HTTP 401); "
-                        "check that ETUDE_SERVER_SECRET matches the server's"
-                    )
-                raise HTTPException(f"Etude Server returned HTTP {response.status}")
-        finally:
-            client.close()
+        with send_push(
+            "POST",
+            origin=target.origin,
+            route=route,
+            token=target.token,
+            body=body,
+            headers=headers,
+        ) as response:
+            if response.status == 200:
+                return
+            code = response.read(128).decode("ascii", errors="replace")
+            if response.status == 409 and code in (
+                "server_block_objects_undelivered",
+                "server_block_prerequisites_pending",
+            ):
+                raise _InTransit(code)
+            if response.status == 503 and code == "server_block_storage_unavailable":
+                raise _InTransit(code)
+            if response.status == 409 and code == "superseded_attempt":
+                raise _Superseded
+            if response.status in (409, 413, 422):
+                suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
+                raise _Refused(f"Etude Server refused {route} (HTTP {response.status}{suffix})")
+            if response.status == 401:
+                raise HTTPException(
+                    "Etude Server rejected this attempt's grant (HTTP 401); "
+                    "check that ETUDE_SERVER_SECRET matches the server's"
+                )
+            raise HTTPException(f"Etude Server returned HTTP {response.status}")
 
 
 def _delivered_keys(delivered: tuple[str, ...], members: tuple[str, ...]) -> list[str]:

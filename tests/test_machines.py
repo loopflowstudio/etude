@@ -1,8 +1,13 @@
 """Verify the outbound registration protocol against the served Postgres registry."""
 
+import os
+import platform
 import shutil
+import signal
 import subprocess
+import sys
 import time
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
 from http.client import HTTPConnection
@@ -28,7 +33,7 @@ from etude.push import (
     ServerGrant,
 )
 from etude.server.schema import _migrations
-from tests.test_server import _live_server
+from tests.test_server import _live_server, _wait_for
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
@@ -196,6 +201,127 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
         assert _put(url, "mini", token, b"{}", length="2") == (422, "invalid_server_machine")
     with psycopg.connect(postgres) as db:
         assert db.execute("SELECT machine_id FROM machines").fetchall() == []
+
+
+def test_worker_join_heartbeats_through_restart_and_drains_on_term(
+    postgres: str, tmp_path: Path
+) -> None:
+    errors = tmp_path / "stderr"
+    with ExitStack() as scope, psycopg.connect(postgres, autocommit=True) as db:
+        # Record committed state changes so a missed draining write is observable.
+        db.execute("""
+            CREATE TABLE machine_changes (id bigint GENERATED ALWAYS AS IDENTITY, state text);
+            CREATE FUNCTION record_machine_change() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO machine_changes (state) VALUES (NEW.state);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER machine_change AFTER INSERT OR UPDATE OF state ON machines
+                FOR EACH ROW EXECUTE FUNCTION record_machine_change();
+            """)
+        server = scope.enter_context(ExitStack())
+        url = server.enter_context(_live_server(postgres, None, _SECRET))
+        process = scope.enter_context(
+            subprocess.Popen(
+                [
+                    Path(sys.executable).with_name("etude"),
+                    "worker",
+                    "join",
+                    "--name",
+                    "mini at home",
+                    "--provider",
+                    "fixture",
+                    "--pool",
+                    "home",
+                    "--label",
+                    "one",
+                    "--label",
+                    "two",
+                    "--ephemeral",
+                    "--hourly-rate",
+                    "0.1234",
+                    "--heartbeat-seconds",
+                    "0.25",
+                ],
+                env={
+                    **os.environ,
+                    "ETUDE_SERVER_URL": url,
+                    "ETUDE_SERVER_SECRET": _SECRET.decode(),
+                    "ETUDE_RUN_UID": "abc",
+                    "ETUDE_ATTEMPT": "attempt",
+                },
+                stdout=subprocess.PIPE,
+                stderr=scope.enter_context(errors.open("w")),
+                text=True,
+            )
+        )
+
+        def stop_process() -> None:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+        def has_updates() -> bool:
+            return (
+                db.execute("SELECT 1 FROM machine_changes OFFSET 1 LIMIT 1").fetchone() is not None
+            )
+
+        scope.callback(stop_process)
+        _wait_for(has_updates)
+        row = db.execute("""
+            SELECT machine_id, name, provider, pool, labels, ephemeral, hourly_rate, state,
+                   active_runs, last_heartbeat_at > registered_at, hardware FROM machines
+            """).fetchone()
+        assert row is not None
+        assert row[:-1] == (
+            "mini at home",
+            "mini at home",
+            "fixture",
+            "home",
+            ["one", "two"],
+            True,
+            Decimal("0.1234"),
+            "online",
+            [{"run_uid": "abc", "attempt_id": "attempt"}],
+            True,
+        )
+        inventory = MachineHardware.model_validate(row[-1])
+        assert inventory.cpus and inventory.memory_gb
+        assert inventory.platform == platform.system() and inventory.arch == platform.machine()
+
+        server.close()
+        _wait_for(lambda: bool(errors.read_text()))
+        db.execute("DELETE FROM machines")
+        port = urlsplit(url).port
+        assert port is not None
+        with _live_server(postgres, None, _SECRET, port=port) as restarted:
+            assert restarted == url
+
+            def recovered() -> bool:
+                return db.execute("SELECT state FROM machines").fetchone() == ("online",)
+
+            _wait_for(recovered)
+            process.send_signal(signal.SIGTERM)
+            output, _ = process.communicate(timeout=5)
+        assert process.returncode == 0
+        assert output.splitlines() == [f"server: {url}/machines"]
+        diagnostics = errors.read_text().splitlines()
+        assert len(diagnostics) == 1 and diagnostics[0].startswith("Etude Server: ")
+        assert db.execute("""
+            SELECT state, ended_at=last_heartbeat_at, active_runs FROM machines
+            """).fetchall() == [("offline", True, [])]
+        assert db.execute("""
+            SELECT state FROM machine_changes WHERE state <> 'online' ORDER BY id
+            """).fetchall() == [("draining",), ("offline",)]
+
+
+def test_worker_join_requires_server_configuration(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_SECRET", raising=False)
+    assert main(["worker", "join"]) == 1
+    assert "set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET" in capsys.readouterr().err
 
 
 def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.MonkeyPatch) -> None:

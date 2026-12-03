@@ -7,7 +7,10 @@ import hmac
 import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, Self, TextIO
@@ -18,6 +21,7 @@ from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 from etude.block_file import NAME
 from etude.cache import Content
 from etude.carriage import within
+from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Outcome, RunUid, Tally
@@ -97,6 +101,29 @@ def _origin(value: str) -> str:
 
 
 ServerOrigin = Annotated[str, AfterValidator(_origin)]
+
+
+@contextmanager
+def send_push(
+    method: Literal["POST", "PUT"],
+    *,
+    origin: str,
+    route: str,
+    token: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> Iterator[HTTPResponse]:
+    """Exchange one signed request at a validated origin without following redirects."""
+    url = urlsplit(origin)
+    assert url.hostname is not None
+    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    client = connection(url.hostname, url.port, timeout=remaining())
+    try:
+        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
+        with client.getresponse() as response:
+            yield response
+    finally:
+        client.close()
 
 
 def validate_storage_root(value: str) -> str:

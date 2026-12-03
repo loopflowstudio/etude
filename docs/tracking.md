@@ -341,11 +341,13 @@ seconds (`--heartbeat-seconds SECONDS`). Pass `--name NAME` (defaults to the
 host name; match the name used with `etude machine add` so runs launched on
 that host attach to the same row), `--provider NAME` (default `self-hosted`),
 `--pool NAME`, repeatable `--label TAG`, `--ephemeral`, or
-`--hourly-rate USD`. Sending `SIGINT` or `SIGTERM` marks the machine `draining`
-then `offline` (with its end time recorded) within a 5-second shutdown window.
-During a server outage or after a server restart, `join` logs one sanitized
-error per failure streak, retries with exponential backoff up to 30 seconds,
-and re-registers automatically on the next upsert.
+`--hourly-rate USD`. The join process reports its assigned run UID and attempt
+when it inherits them. The server learns about other jobs from their own pushes.
+On `SIGINT` or `SIGTERM`, the process has 5 seconds to send `draining` and then
+`offline`, which records the end time. If the server is unreachable, the last
+heartbeat ages into `stale`. During an outage, `join` logs one sanitized error
+per failure streak and retries with exponential backoff up to 30 seconds. The
+next successful heartbeat registers the machine again if its row is gone.
 
 Open `/machines` (or **Machines** in the left rail) to inspect every joined
 machine: derived liveness state (`online`, `busy`, `draining`, `stale` after

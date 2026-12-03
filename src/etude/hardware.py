@@ -51,14 +51,21 @@ def available_cpus() -> int:
     return max(1, count)
 
 
-def memory_bytes() -> int:
+def memory_bytes(*, timeout: float | None = None) -> int:
     """Host memory capped by the container's inherited memory limits."""
     physical = (
         os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") if sys.platform != "darwin" else 0
     )
     if not physical:
         # macOS exposes physical memory through sysctl, not SC_PHYS_PAGES.
-        physical = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
+        physical = int(
+            subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+        )
     for folder in _cgroups("memory"):
         limit = folder / "memory.max"
         if limit.is_file() and (value := limit.read_text().strip()) != "max":

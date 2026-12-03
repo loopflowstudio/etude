@@ -101,9 +101,34 @@ def worker(
 
 @worker_app.command()
 @kind(Kind.wait)
-def join() -> None:
+def join(
+    name: Annotated[
+        str | None,
+        typer.Option(help="Defaults to the hostname. Use the name from etude machine add."),
+    ] = None,
+    provider: str = "self-hosted",
+    pool: str | None = None,
+    label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
+    ephemeral: bool = False,
+    hourly_rate: Annotated[str | None, typer.Option(help="Rental rate in USD per hour.")] = None,
+    heartbeat_seconds: float = 30,
+) -> None:
     """Announce this machine to the Etude Server and keep its heartbeat current."""
-    raise typer.Exit(1)
+    from etude.launch.worker.join import join_machine
+
+    try:
+        rate = Decimal(hourly_rate) if hourly_rate is not None else None
+    except InvalidOperation:
+        raise typer.BadParameter("must be a dollar amount", param_hint="--hourly-rate") from None
+    join_machine(
+        name=name,
+        provider=provider,
+        pool=pool,
+        labels=tuple(label or ()),
+        ephemeral=ephemeral,
+        hourly_rate=rate,
+        heartbeat_seconds=heartbeat_seconds,
+    )
 
 
 @app.command()
