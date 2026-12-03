@@ -58,15 +58,19 @@ def _start_ssh() -> None:
         authorized.write_text("\n".join(lines) + "\n")
         authorized.chmod(0o600)
         Path("/run/sshd").mkdir(mode=0o755, parents=True, exist_ok=True)
-        subprocess.run(
-            ["ssh-keygen", "-A"],
-            check=True,
-            capture_output=True,
-            timeout=startup_timeout(),
-        )
+        host_key = Path("/etc/ssh/ssh_host_ed25519_key")
+        if not host_key.exists():
+            subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(host_key)],
+                check=True,
+                capture_output=True,
+                timeout=startup_timeout(),
+            )
         subprocess.run(
             [
                 "/usr/sbin/sshd",
+                "-h",
+                str(host_key),
                 "-o",
                 "PasswordAuthentication=no",
                 "-o",

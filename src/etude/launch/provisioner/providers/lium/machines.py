@@ -149,11 +149,10 @@ class LiumMachines:
                 raise ProviderUnavailable("Lium accepted creation; pod not yet visible")
             return found
         public_key = os.environ.get("LIUM_SSH_PUBLIC_KEY", "").strip()
-        if (
-            not public_key.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-"))
-            or "\n" in public_key
-        ):
-            raise Refused("LIUM_SSH_PUBLIC_KEY must contain the server's public SSH key")
+        if not public_key.startswith(("ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in public_key:
+            raise Refused(
+                "LIUM_SSH_PUBLIC_KEY must contain an ssh-ed25519 or ecdsa-sha2 public SSH key"
+            )
         offer = self._api.offer(self._template)  # revalidate current stock, resources and price
         if offer is None:
             raise Refused("no compatible Lium allocation")
