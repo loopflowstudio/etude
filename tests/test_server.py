@@ -161,7 +161,7 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             monkeypatch.setenv("ETUDE_SERVER_DATABASE_URL", url)
             monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
             assert main(["server", "upgrade"]) == 0
-            public = encode_key(KEY.public)
+            public = KEY.public_text()
             assert main(["server", "key", "add", public, "--owner", "fixture", "--root", "*"]) == 0
             yield url
         finally:
@@ -2158,9 +2158,44 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
 
 def _enroll(owner: str, *roots: str) -> SigningKey:
     key = SigningKey.generate()
-    added = ["server", "key", "add", encode_key(key.public), "--owner", owner]
+    added = ["server", "key", "add", key.public_text(), "--owner", owner]
     assert main([*added, *(arg for root in roots for arg in ("--root", root))]) == 0
     return key
+
+
+def test_server_key_commands_distinguish_signing_key_halves(
+    postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["server", "key", "generate"]) == 0
+    generated = capsys.readouterr()
+    private = generated.out.strip()
+    public = generated.err.splitlines()[0].removeprefix("public key: ")
+    assert private.startswith("etudekey_") and public.startswith("etudepub_")
+    enroll = ["server", "key", "add"]
+    owner = ["--owner", "alice"]
+    assert main([*enroll, private, *owner]) == 1
+    error = capsys.readouterr().err
+    assert "received an etudekey_ private key" in error and "etudepub_ public key" in error
+    assert private not in error
+    assert main([*enroll, public.removeprefix("etudepub_"), *owner]) == 1
+    with psycopg.connect(postgres) as db:
+        assert db.execute("SELECT key_id FROM signing_keys WHERE owner='alice'").fetchall() == []
+
+    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", public)
+    with pytest.raises(LauncherError, match="ETUDE_SERVER_KEY.*received an etudepub_ public key"):
+        ServerSigner.configured()
+    monkeypatch.setenv("ETUDE_SERVER_KEY", private.removeprefix("etudekey_"))
+    with pytest.raises(LauncherError, match="expected the etudekey_ key"):
+        ServerSigner.configured()
+    monkeypatch.setenv("ETUDE_SERVER_KEY", private)
+    signer = ServerSigner.configured()
+    assert signer is not None and signer.key.public_text() == public
+    assert main([*enroll, public, *owner]) == 0
+    with psycopg.connect(postgres) as db:
+        assert db.execute(
+            "SELECT key_id,public_key FROM signing_keys WHERE owner='alice'"
+        ).fetchall() == [(sha256(signer.key.public).hexdigest()[:16], signer.key.public)]
 
 
 def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:

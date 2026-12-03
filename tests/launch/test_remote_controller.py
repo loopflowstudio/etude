@@ -560,7 +560,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     shim.write_text(
         shim.read_text().replace(
             "import json, os, subprocess, sys",
-            "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://server.example', ETUDE_SERVER_KEY='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')",
+            "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://server.example', ETUDE_SERVER_KEY='etudekey_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')",
         )
     )
     queued = command("queue", str(path), "--pool", "waiting")

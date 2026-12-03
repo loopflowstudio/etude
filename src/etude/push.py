@@ -2,8 +2,8 @@
 
 An issuer (a controller, or a CLI run) holds an Ed25519 `SigningKey` in
 `ETUDE_SERVER_KEY` and signs one `ServerGrant` per attempt. The server enrolls
-only public keys (`etude server key add`); each key belongs to an owner and may
-name the storage roots its grants can point at.
+only public keys (`etude server key add`), each with an owner and the storage
+roots the server can read on its behalf.
 """
 
 from __future__ import annotations
@@ -139,6 +139,8 @@ StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 MAX_GRANT_SECONDS = 30 * 24 * 3600
 # Issuer and server clocks may disagree by this much about when a grant was issued.
 _CLOCK_SKEW_SECONDS = 300
+_PRIVATE_KEY_PREFIX = "etudekey_"
+_PUBLIC_KEY_PREFIX = "etudepub_"
 
 
 def encode_key(data: bytes) -> str:
@@ -152,6 +154,20 @@ def decode_key(text: str) -> bytes:
         return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except binascii.Error:
         raise ValueError("expected unpadded base64url") from None
+
+
+def _decode_key_half(text: str, prefix: str) -> bytes:
+    if text.startswith(prefix):
+        data = decode_key(text[len(prefix) :])
+        if len(data) == 32:
+            return data
+    raise ValueError(f"expected the {prefix} key from etude server key generate")
+
+
+def decode_public_key(text: str) -> bytes:
+    if text.startswith(_PRIVATE_KEY_PREFIX):
+        raise ValueError("received an etudekey_ private key. Enroll the etudepub_ public key.")
+    return _decode_key_half(text, _PUBLIC_KEY_PREFIX)
 
 
 def key_id(public: bytes) -> str:
@@ -190,11 +206,17 @@ class SigningKey:
 
     @classmethod
     def parse(cls, text: str) -> SigningKey:
-        return cls(decode_key(text))
+        if text.startswith(_PUBLIC_KEY_PREFIX):
+            raise ValueError("received an etudepub_ public key. Use the etudekey_ private key.")
+        return cls(_decode_key_half(text, _PRIVATE_KEY_PREFIX))
 
     def text(self) -> str:
         """The private key as `ETUDE_SERVER_KEY` holds it."""
-        return encode_key(self.seed)
+        return _PRIVATE_KEY_PREFIX + encode_key(self.seed)
+
+    def public_text(self) -> str:
+        """The public key as `etude server key add` takes it."""
+        return _PUBLIC_KEY_PREFIX + encode_key(self.public)
 
     @cached_property
     def _private(self) -> Ed25519PrivateKey:
@@ -321,10 +343,8 @@ class ServerSigner:
         if origin and text:
             try:
                 return cls(origin, SigningKey.parse(text))
-            except ValueError:
-                raise LauncherError(
-                    "ETUDE_SERVER_KEY must be a key from etude server key generate"
-                ) from None
+            except ValueError as error:
+                raise LauncherError(f"ETUDE_SERVER_KEY: {error}") from None
         if origin or text:
             raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY together")
         return None

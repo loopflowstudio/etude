@@ -193,15 +193,15 @@ $ uv run --extra server etude server upgrade
 
 # Wherever you train or launch: make a signing key and enroll its public half
 $ uv run etude server key generate > etude-server-key   # keep it in your secret store
-public key: q3Vd...
-$ uv run --extra server etude server key add q3Vd... --owner alice --root s3://runs/alice
+public key: etudepub_q3Vd...
+$ uv run --extra server etude server key add etudepub_q3Vd... --owner alice --root s3://runs/alice
 enrolled 4a057bd2f577a659 for alice
 $ uv run --extra server etude server run --experiments examples/prototype.py
 http://127.0.0.1:8765/
 
 # In another terminal, or in a remote `etude controller` environment
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=...   # the private key, injected from your secret store
+$ export ETUDE_SERVER_KEY=etudekey_...   # injected from your secret store
 $ uv run etude run examples/prototype.py
 ...
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
@@ -228,9 +228,9 @@ environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments, injecting the private key from your secret store. Each
-issuer, such as a person or a controller, has its own Ed25519 key; the server
-holds only public keys. An enrolled key belongs to an **owner**: a run belongs to
+launch experiments, injecting the `etudekey_` private key from your secret
+store. Each issuer, such as a person or a controller, has its own Ed25519 key.
+Enroll its `etudepub_` public key on the server. A run belongs to
 the owner whose key created it, and only that owner's keys can push to it, so
 rotating a key keeps its runs. `--root` grants the server read access to
 evaluation objects under a literal storage prefix. Repeat `--root` to allow

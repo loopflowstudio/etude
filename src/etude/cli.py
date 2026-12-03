@@ -562,12 +562,12 @@ server_app.add_typer(key_app, name="key")
 @kind(Kind.read)
 def key_generate() -> None:
     """Print a new private key for ETUDE_SERVER_KEY; its public key goes to stderr."""
-    from etude.push import SigningKey, encode_key
+    from etude.push import SigningKey
 
     key = SigningKey.generate()
     print(key.text())
     print(
-        f"public key: {encode_key(key.public)}\n"
+        f"public key: {key.public_text()}\n"
         "keep the private key in ETUDE_SERVER_KEY where you train or launch, and enroll the "
         "public key with etude server key add",
         file=sys.stderr,
@@ -577,7 +577,9 @@ def key_generate() -> None:
 @key_app.command("add")
 @kind(Kind.wait)
 def key_add(
-    public: Annotated[str, typer.Argument(help="the public key etude server key generate printed")],
+    public: Annotated[
+        str, typer.Argument(help="the etudepub_ key etude server key generate printed")
+    ],
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
     root: Annotated[
         list[str] | None,

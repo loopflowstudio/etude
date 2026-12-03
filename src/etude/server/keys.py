@@ -11,7 +11,7 @@ from datetime import datetime
 import psycopg
 
 from etude.errors import LauncherError
-from etude.push import decode_key, key_id, validate_storage_root
+from etude.push import decode_public_key, key_id, validate_storage_root
 from etude.spec import Record
 
 
@@ -26,17 +26,15 @@ class EnrolledKey(Record):
 def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> EnrolledKey:
     """Enroll a public key for `owner`. `roots` are storage-root prefixes, or `*` for any."""
     try:
-        key = decode_key(public)
-        if len(key) != 32:
-            raise ValueError
+        key = decode_public_key(public)
+    except ValueError as error:
+        raise LauncherError(str(error)) from None
+    try:
         for root in roots:
             if root != "*":
                 validate_storage_root(root)
     except ValueError:
-        raise LauncherError(
-            "pass the public key etude server key generate printed and storage roots "
-            "such as s3://bucket/prefix, or *"
-        ) from None
+        raise LauncherError("pass storage roots such as s3://bucket/prefix, or *") from None
     if not owner:
         raise LauncherError("name the key's owner")
     with psycopg.connect(url) as db:

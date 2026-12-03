@@ -163,7 +163,7 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
 
     monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
     monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", "etudekey_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     with pytest.raises(OSError, match="tournament storage unavailable"):
         advance(
             _shared_experiment(("first", "shared")),

@@ -5,7 +5,7 @@ uv run --extra server etude server upgrade
 uv run --extra server etude server run --experiments examples/prototype.py
 ```
 
-Set the Postgres URL and enroll each issuer's public key
+Set the Postgres URL and enroll each issuer's `etudepub_` public key
 (`etude server key add`) before starting the server. The
 [tracking guide](../tracking.md#etude-server) covers deployment settings and
 the live pages.
@@ -23,7 +23,7 @@ the live pages.
 
 The controller signs an Ed25519 grant (`ServerGrant`) for one origin, run UID,
 attempt, issue time and expiration, with an optional storage root, using the
-private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their own grants in the
+`etudekey_` private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their grants in the
 parent process. The grant names its key by fingerprint (`kid`). The server
 caches enrolled public keys and rereads `signing_keys` for an unknown `kid` at
 most every five seconds, so unauthenticated requests cannot hold Postgres
@@ -34,6 +34,9 @@ fences writes to the highest accepted number. A superseded publisher stops on
 `409 superseded_attempt`. Registering a new attempt clears the preceding
 attempt's run and member outcomes. Previous sealed results stay available.
 The run UID keeps `/runs/UID` stable across attempts and storage roots.
+
+For an existing development key, prepend `etudekey_` to the saved private key.
+Its public bytes and enrolled fingerprint stay the same.
 
 ## Push protocol
 
