@@ -770,7 +770,7 @@ def test_run_reports_an_underfunded_eval_after_training_cleanup(
     file.write_text(text)
     assert main(["run", *args, "--timeout", "90"]) == 1
     output = capsys.readouterr()
-    assert "job dollars do not cover the hours" in output.err
+    assert "max_usd 0.00001 does not cover the requested rental at $0.59/hour" in output.err
     rows = b.scheduler.standing("attached")
     assert rows[0].status.rental_ended
     assert b.service.creates == 1
@@ -1764,12 +1764,12 @@ def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
     file.write_text(TRAINING.replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")'))
     args = ["run", str(file), "--gpu", "L4"]
     assert main([*args, "--quote"]) == 1
-    assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err
+    assert "cannot rent a GPU: max_usd 0.10 does not cover" in capsys.readouterr().err
     assert not launcher_file(automatic.home).exists()
     automatic.offers.clear()
     _set_limit("underfunded")
     assert main(args) == 1
-    assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err
+    assert "cannot rent a GPU: max_usd 0.10 does not cover" in capsys.readouterr().err
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert automatic.service.creates == 0
     scheduler = client.default()

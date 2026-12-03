@@ -39,16 +39,28 @@ class Budget(Record):
         """A run without its own duration can use the remaining rental window."""
         return window if isinf(self.seconds) else self.seconds
 
-    def funded_limit(self, price: Decimal, *, window: float = inf) -> tuple[int, Limit] | None:
-        """A funded attempt must fit on its machine and last at least a whole second."""
-        seconds = int(self.requested_seconds(window))
-        kind: Limit = "out_of_time"
+    def funded_limit(
+        self,
+        price: Decimal,
+        *,
+        window: float = inf,
+        reservation_hours: int = 0,
+        startup_reserve: float = 0,
+    ) -> tuple[int, Limit] | None:
+        """A funded attempt has at least one second after the startup reserve."""
         if self.usd <= 0:
             return None
-        paid = affordable_seconds(price, self.usd)
-        if paid < seconds:
-            seconds, kind = int(paid), "over_budget"
-        return (seconds, kind) if 1 <= seconds <= window else None
+        window -= startup_reserve
+        requested = self.requested_seconds(window)
+        paid = affordable_seconds(price, self.usd, reservation_hours) - startup_reserve
+        chosen = min(requested, paid)
+        if chosen < 1 or isinf(chosen):
+            return None
+        seconds = int(chosen)
+        if seconds > window:
+            return None
+        kind: Limit = "over_budget" if isinf(requested) or paid < int(requested) else "out_of_time"
+        return seconds, kind
 
 
 class Place(Record):
@@ -137,20 +149,19 @@ def run_share(run: str, places: Collection[Place], rental: Rental, machine: Mach
 
 
 def group_shares(
-    seconds: Mapping[str, int],
+    seconds: Mapping[str, float],
     price: Decimal,
     now: datetime,
     peers: Collection[Place],
     *,
-    startup_reserve: float,
     reservation_hours: int,
 ) -> dict[str, Decimal]:
     """Price the requested limits together, including any earlier place held by a retry."""
     places = list(peers)
     for run, duration in seconds.items():
-        end = now + timedelta(seconds=startup_reserve + duration)
+        end = now + timedelta(seconds=duration)
         places.append(Place(run=run, start=now, active_until=end, held_until=end))
-    window = startup_reserve + max(seconds.values())
+    window = max(seconds.values())
     billed = rental_cost(price, window, reservation_hours)
     shares = dict.fromkeys(seconds, Decimal(0))
     for start, end, counts in _occupied_intervals(places):

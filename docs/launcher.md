@@ -490,11 +490,11 @@ grant window (36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays
 for boot too, while a timed job's `max_hours` start after boot. If `max_usd`
 cannot afford a billing unit at the quoted rate, launch and `--quote` refuse
 with a message naming `max_usd`, the rate and any whole-hour minimum (for
-example, `max_usd 1.00 does not cover one hour at $1.52/hour (Lium rents whole
-hours)`), and `queue` marks the run blocked without staging source.
+example, `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves
+whole hours)`), and `queue` marks the run blocked without staging source.
 
 When an hourless run reaches its attempt limit, Etude checks its remaining
-dollars:
+dollars after the rental time reserved for delivery:
 
 - If what is left cannot fund another billing unit at the rental's rate (a run
   alone on a machine whose cap ran out, or a Lium run with under an hour's

@@ -156,7 +156,7 @@ the 30-minute startup reserve, a job up to 30 minutes (`max_hours=0.5`) reserves
 example, $0.92 at a quoted $0.46/hour). When `max_hours` is omitted, `max_usd`
 pays for boot too and rounds down to whole hours at the quoted rate (capped by
 the storage grant window); a budget below one hour is refused before staging
-(`max_usd 1.00 does not cover one hour at $1.52/hour (Lium rents whole hours)`).
+(`max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`).
 Lium bills by the second. The scheduler
 rechecks stock, allocation and price before sending one create.
 

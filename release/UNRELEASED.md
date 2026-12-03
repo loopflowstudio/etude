@@ -714,8 +714,8 @@ rate, any whole-hour reservation (such as Lium) and the storage grant window
 (36 hours on S3, 7 days on R2). An hourless job's `max_usd` pays for boot too,
 while a timed job's `max_hours` start after boot. Budgets below the rental
 minimum are refused with `max_usd`, the rate and any whole-hour minimum (for
-example, `max_usd 1.00 does not cover one hour at $1.52/hour (Lium rents whole
-hours)`). Live rented VMs accept queued hourless runs for their remaining
+example, `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves
+whole hours)`). Live rented VMs accept queued hourless runs for their remaining
 window, and automatic rentals retire once the queue drains.
 
 When an hourless attempt reaches its limit, remaining dollars decide the
