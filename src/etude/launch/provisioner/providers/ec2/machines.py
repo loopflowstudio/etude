@@ -93,7 +93,6 @@ class EC2Machines(Machines):
         boot = container_boot(image.resolved, env).encode()
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
-        self.bucket.put(key, boot)
         startup_seconds = math.ceil((cutoff - datetime.now(UTC)).total_seconds())
         if startup_seconds <= 0:
             raise Refused("EC2 create window expired")
@@ -104,6 +103,7 @@ class EC2Machines(Machines):
         ).encode()
         if len(script) > 16 * 1024:
             raise Refused("EC2 user data exceeds 16 KiB")
+        self.bucket.put(key, boot)
         fields = {
             "MinCount": "1",
             "MaxCount": "1",

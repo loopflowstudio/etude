@@ -32,7 +32,7 @@ from etude.launch.provisioner.providers.colab.api import (
     RuntimeProxyInfo,
     resolve_template,
 )
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.program import Program
 from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -237,9 +237,7 @@ class ColabMachines(Machines):
                 proxy = self._proxy_for(receipt.endpoint)
             if proxy is not None:
                 env = self._program.prepare(bounded_request)
-                code = _kernel_bootstrap_code(
-                    env, boot_source("etude.launch.provisioner.providers.watchdog")
-                )
+                code = _kernel_bootstrap_code(env, self._program.boot_source())
                 with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
                     kernel_id = self._api.execute(proxy, code)
                 self._bucket.put(self._key(request.session, "booted"), b"true")

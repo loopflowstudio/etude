@@ -366,6 +366,7 @@ class Bucket:
         """
         if self._keys.session_token:
             return None
+        expires = self._clock().astimezone(UTC) + timedelta(seconds=seconds)
         policy = {
             "Version": "2012-10-17",
             "Statement": [
@@ -377,7 +378,19 @@ class Bucket:
                         "s3:AbortMultipartUpload",
                     ],
                     "Resource": f"arn:aws:s3:::{self.name}/{prefix}*",
-                }
+                },
+                # STS credentials last at least 15 minutes. This deny also
+                # applies if a bucket grants access directly to the session.
+                {
+                    "Effect": "Deny",
+                    "Action": "s3:*",
+                    "Resource": "*",
+                    "Condition": {
+                        "DateGreaterThanEquals": {
+                            "aws:CurrentTime": expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        }
+                    },
+                },
             ],
         }
         form = {

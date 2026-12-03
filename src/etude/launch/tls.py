@@ -16,8 +16,12 @@ __all__ = ("TLSFailure", "open_http", "tls_context")
 class TLSFailure(OSError):
     """A TLS connection could not be established."""
 
-    def __init__(self) -> None:
-        super().__init__("TLS connection failed (TLS 1.3 and a trusted certificate required)")
+    def __init__(self, error: ssl.SSLError) -> None:
+        self.reason = error.reason
+        detail = f": {self.reason}" if self.reason else ""
+        super().__init__(
+            f"TLS connection failed (TLS 1.3 and a trusted certificate required){detail}"
+        )
 
 
 @cache
@@ -34,9 +38,9 @@ def open_http(request: urllib.request.Request, *, timeout: float | None) -> HTTP
         return cast(
             HTTPResponse, urllib.request.urlopen(request, timeout=timeout, context=tls_context())
         )
-    except ssl.SSLError:
-        raise TLSFailure from None
+    except ssl.SSLError as error:
+        raise TLSFailure(error) from None
     except urllib.error.URLError as error:
         if isinstance(error.reason, ssl.SSLError):
-            raise TLSFailure from None
+            raise TLSFailure(error.reason) from None
         raise

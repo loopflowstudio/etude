@@ -90,9 +90,7 @@ def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
         )
         result = subprocess.run(
             argv,
-            input=json.dumps(
-                {"env": env, "code": boot_source("etude.launch.provisioner.providers.watchdog")}
-            ).encode(),
+            input=json.dumps({"env": env, "code": boot_source()}).encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=remaining(),
@@ -150,7 +148,9 @@ class LiumMachines:
             return found
         public_key = os.environ.get("LIUM_SSH_PUBLIC_KEY", "").strip()
         if public_key.split(maxsplit=1)[:1] == ["ssh-rsa"]:
-            raise Refused("LIUM_SSH_PUBLIC_KEY uses ssh-rsa; use an ssh-ed25519 public key")
+            raise Refused(
+                "LIUM_SSH_PUBLIC_KEY uses ssh-rsa; use an ssh-ed25519 or ECDSA public key"
+            )
         if not public_key.startswith(("ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in public_key:
             raise Refused("LIUM_SSH_PUBLIC_KEY must contain the server's public SSH key")
         offer = self._api.offer(self._template)  # revalidate current stock, resources and price

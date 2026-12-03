@@ -70,6 +70,7 @@ def _start_ssh() -> None:
                 "/usr/sbin/sshd",
                 "-h",
                 str(host_key),
+                # Explicit HostKey entries from custom images are additive with -h.
                 "-o",
                 "HostKeyAlgorithms=ssh-ed25519",
                 "-o",

@@ -7,7 +7,7 @@ import os
 import shlex
 import subprocess
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -248,6 +248,11 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     assert 0 < int(parse_qs(url.query)["X-Amz-Expires"][0]) <= 600
     boot = storage.objects[url.path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
+    package = next(
+        line for line in boot.decode().splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
+    )
+    package_url = urlsplit(shlex.split(package)[-1].partition("=")[2])
+    assert 0 < int(parse_qs(package_url.query)["X-Amz-Expires"][0]) <= 3600
     # A process crash between EC2 accepting the launch and receipt publication
     # leaves only the intent and the tagged instance.
     del storage.objects["test/sessions/one/receipt.json"]
@@ -351,6 +356,44 @@ def test_missing_host_image_refuses_before_acquisition() -> None:
         machine.create(request)
     assert machine.find("one") is None
     assert region.calls["RunInstances"] == 0
+
+
+def test_startup_window_ending_during_preparation_leaves_no_boot_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    region, storage = Region(), Storage()
+    keys = Keys(access_key="fixture", secret_key="fixture")
+    machine = EC2Machines(
+        MachineTemplate(provider="aws", gpu="L4"),
+        EC2API(keys, "us-west-2", region),
+        None,
+        Bucket("test", "us-west-2", keys, storage),
+        "test",
+    )
+    start = datetime.now(UTC)
+    cutoff = start + timedelta(seconds=60)
+
+    class Clock:
+        @staticmethod
+        def now(tz: tzinfo | None = None) -> datetime:
+            return (
+                cutoff
+                if any(key.startswith("test/programs/") for key in storage.objects)
+                else start
+            )
+
+    monkeypatch.setattr("etude.launch.provisioner.providers.ec2.machines.datetime", Clock)
+    request = MachineRequest(
+        session="one",
+        deadline=start + timedelta(hours=1),
+        startup_deadline=cutoff,
+        cap_usd=Decimal("1"),
+        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
+    )
+    with pytest.raises(Refused, match="EC2 create window expired"):
+        machine.create(request)
+    assert region.calls["RunInstances"] == 0
+    assert not any(method == "PUT" and "/sessions/one/" in key for method, key in storage.asked)
 
 
 @pytest.mark.parametrize(

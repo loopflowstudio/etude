@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import io
 import zipfile
+from collections.abc import Iterable
 from itertools import chain
 from pathlib import Path
+from typing import Literal
 
 from etude.launch.provenance import frontier
 
-FILES = {
+type GuardianModule = Literal["watchdog", "runpod.pod", "vast.instance"]
+
+_FILES = {
     "__init__.py",
     "errors.py",
     "launch/__init__.py",
@@ -18,13 +22,6 @@ FILES = {
     "launch/provisioner/providers/__init__.py",
     "launch/provisioner/providers/bootstrap.py",
     "launch/provisioner/providers/http.py",
-    "launch/provisioner/providers/watchdog.py",
-    "launch/provisioner/providers/vast/__init__.py",
-    "launch/provisioner/providers/vast/http.py",
-    "launch/provisioner/providers/vast/instance.py",
-    "launch/provisioner/providers/runpod/__init__.py",
-    "launch/provisioner/providers/runpod/http.py",
-    "launch/provisioner/providers/runpod/pod.py",
     "launch/environment.py",
     "launch/logging.py",
     "launch/tls.py",
@@ -33,27 +30,33 @@ FILES = {
     "launch/storage/__init__.py",
     "launch/storage/transport.py",
 }
+_ENTRIES: dict[GuardianModule, tuple[str, ...]] = {
+    "watchdog": ("watchdog.py",),
+    "runpod.pod": ("runpod/__init__.py", "runpod/http.py", "runpod/pod.py"),
+    "vast.instance": ("vast/__init__.py", "vast/http.py", "vast/instance.py"),
+}
 
 
-def program_archive(*, guardian: bool = False) -> bytes:
+def program_archive(*, guardian: GuardianModule | None = None) -> bytes:
     """Stable ZIP bytes, including when an installed client forwards itself."""
     out = io.BytesIO()
     root = Path(__file__).resolve().parents[3]
     migrations = root / "launch" / "migrations"
-    paths = (
-        (root / name for name in FILES)
-        if guardian
-        else chain(root.rglob("*.py"), migrations.glob("*.sql"), (migrations / "released.json",))
-    )
+    paths: Iterable[Path]
+    if guardian is None:
+        paths = chain(root.rglob("*.py"), migrations.glob("*.sql"), (migrations / "released.json",))
+    else:
+        entries = {f"launch/provisioner/providers/{name}" for name in _ENTRIES[guardian]}
+        paths = (root / name for name in _FILES | entries)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(paths):
             _write(archive, "etude/" + path.relative_to(root).as_posix(), path.read_bytes())
-        if not guardian:
+        if guardian is None:
             _write(archive, "etude/launch/migrations/merged.json", frontier(root))
         package = root / "_package"
         if not package.exists():
             package = root.parents[1]
-        for name in () if guardian else ("pyproject.toml", "uv.lock"):
+        for name in ("pyproject.toml", "uv.lock") if guardian is None else ():
             body = (package / name).read_text()
             if name == "pyproject.toml":
                 body = body.split("[tool.hatch.build.targets.wheel.force-include]")[0].rstrip()

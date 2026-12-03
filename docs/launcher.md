@@ -650,42 +650,6 @@ Run source is a git snapshot, and restarting on edited source is an explicit
 resume/continuation decision. The [source reference](dev/launcher.md#a-runs-source-in-git)
 explains recovery and retention.
 
-## Transport, images and session secrets
-
-```sh
-# Pin a framework image when a job relies on preinstalled PyTorch:
-uv run etude ondemand image gpu pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
-```
-
-- **Default rental image.** Rented machines default to
-  `runpod/base:2.1.1-ubuntu2604` (pinned at
-  `runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`):
-  Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2. It does not
-  bundle PyTorch or other ML frameworks. Typed jobs install their own
-  dependencies from `pyproject.toml`/`uv.lock`; jobs that expect preinstalled
-  PyTorch need a pinned image through `--image` or `etude ondemand image`.
-- **TLS 1.3 and hybrid key exchange.** The launcher, its workers and
-  guardians require TLS 1.3 for S3 and R2 storage, provider APIs (Vast uses
-  `https://cloud.vast.ai/`), log publication and Colab WebSockets. Tracking, reports and eval reads
-  through `etude.storage` use boto3's defaults. EC2 and Lambda
-  host scripts also require TLS 1.3 for their `curl` calls. OpenSSL 3.5 offers
-  the hybrid group `X25519MLKEM768` by default. The TLS handshake selects the
-  group and depends on what both peers support and prefer. Etude uses the
-  OpenSSL shipped with its Python and enforces the protocol version. See
-  [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
-  and [RFC 10024](https://datatracker.ietf.org/doc/html/rfc10024).
-- **SSH.** RunPod pods generate and serve one Ed25519 host key
-  (`ssh-keygen -t ed25519`). Lium refuses `ssh-rsa` public keys in
-  `LIUM_SSH_PUBLIC_KEY` before writing session intent; use an `ssh-ed25519`
-  key. Etude leaves SSH key-exchange selection to OpenSSH defaults (OpenSSH 9.0
-  and newer prefer hybrid post-quantum key exchange; the stock image ships
-  10.2).
-- **Session startup secrets.** The STS and R2 storage grants in `bootstrap.json`
-  expire at the rental deadline. EC2's presigned boot-script link expires at
-  the startup deadline. See the
-  [provider reference](dev/providers.md) for provider-specific details,
-  including the Lambda terminate-key audit.
-
 ## The server
 
 The optional SSH server keeps the scheduler running independently of this

@@ -128,23 +128,27 @@ class BucketJournal:
         """
         with attribute(session=packet.session, purpose="control"):
             root = self._session_prefix(packet.session)
-            seconds = _seconds_until(expires_at or packet.deadline)
+            deadline = expires_at or packet.deadline
             # Grants first: where none can be issued, nothing is written and nothing rented.
-            out = self._bucket.grant(root + "out/", seconds, packet.session)
-            runs = {work.run: self._run_grant(work.run, seconds) for work in packet.work}
+            out = self._bucket.grant(root + "out/", _seconds_until(deadline), packet.session)
+            runs = {
+                work.run: self._run_grant(work.run, _seconds_until(deadline))
+                for work in packet.work
+            }
             self._bucket.put(root + "packet.json", packet.model_dump_json().encode(), once=True)
             bootstrap = Bootstrap(
                 packet=packet,
                 out=out,
                 runs=runs,
-                inbox_url=self._bucket.get_url(root + "inbox.json", seconds),
-                fetch=self._fetch(packet.work),
-                restore=self._restore(packet.work),
+                inbox_url=self._bucket.get_url(root + "inbox.json", _seconds_until(deadline)),
+                fetch=self._fetch(packet.work, deadline),
+                restore=self._restore(packet.work, deadline),
             )
             self._bucket.put(root + "inbox.json", Inbox().model_dump_json().encode())
             self._bucket.put(
                 root + "bootstrap.json", bootstrap.model_dump_json(round_trip=True).encode()
             )
+            seconds = _seconds_until(deadline)
             return BootstrapLinks(
                 url=self._bucket.get_url(root + "bootstrap.json", seconds),
                 log_url=self._bucket.put_url(root + "out/bootstrap.log", seconds),
@@ -188,7 +192,7 @@ class BucketJournal:
         """
         self._source(repo, commit)
 
-    def _source(self, repo: str, commit: str) -> Download:
+    def _source(self, repo: str, commit: str, deadline: datetime | None = None) -> Download:
         if (repo, commit) not in self._sources:
             with attribute(purpose="source"):
                 archive = source_archive(repo, commit)
@@ -199,17 +203,17 @@ class BucketJournal:
             self._sources[repo, commit] = (key, digest, len(archive))
         key, digest, size = self._sources[repo, commit]
         return Download(
-            url=self._bucket.get_url(key, _GRANT_SECONDS), sha256=digest, size_bytes=size
+            url=self._bucket.get_url(key, _seconds_until(deadline)), sha256=digest, size_bytes=size
         )
 
-    def _fetch(self, works: Sequence[Work]) -> Fetch:
+    def _fetch(self, works: Sequence[Work], deadline: datetime | None) -> Fetch:
         """Links to the files this work needs."""
         sources: dict[str, Download] = {}
         inputs: dict[str, Download] = {}
         for work in works:
             # Runs share sources and inputs; link each only once.
             if work.repo is not None and work.commit is not None and work.commit not in sources:
-                sources[work.commit] = self._source(work.repo, work.commit)
+                sources[work.commit] = self._source(work.repo, work.commit, deadline)
             for given in work.inputs:
                 # A run's file is where its folder was carried.
                 key = given.key if given.run is None else self._run_prefix(given.run) + given.key
@@ -226,13 +230,13 @@ class BucketJournal:
                         key = source_key
                 # Named by digest, so attempts given the same file share one download.
                 inputs[given.sha256] = Download(
-                    url=self._bucket.get_url(key, _GRANT_SECONDS),
+                    url=self._bucket.get_url(key, _seconds_until(deadline)),
                     sha256=given.sha256,
                     size_bytes=given.size_bytes,
                 )
         return Fetch(sources=sources, inputs=tuple(inputs.values()))
 
-    def _restore(self, works: Sequence[Work]) -> dict[str, str]:
+    def _restore(self, works: Sequence[Work], deadline: datetime | None) -> dict[str, str]:
         """One listing per resumed run: read links to records, checkpoints and all out files."""
         links: dict[str, str] = {}
         for work in works:
@@ -260,7 +264,7 @@ class BucketJournal:
                     or relative.startswith(("checkpoints/", "out/"))
                 ):
                     links[f"{work.run}/{relative}"] = self._bucket.get_url(
-                        folder + relative, _GRANT_SECONDS
+                        folder + relative, _seconds_until(deadline)
                     )
         return links
 
@@ -504,8 +508,8 @@ class BucketJournal:
             entry = Delivery(
                 work=work,
                 access=self._run_grant(work.run, _seconds_until(deadline)),
-                fetch=self._fetch([work]),
-                restore=self._restore([work]),
+                fetch=self._fetch([work], deadline),
+                restore=self._restore([work], deadline),
             )
             updates["work"] = (*inbox.work, entry)
         if finish and not inbox.finish:

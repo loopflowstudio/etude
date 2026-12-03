@@ -41,8 +41,9 @@ class HTTPReply:
     headers: dict[str, str] = field(default_factory=dict)
 
 
-# Sends one request within the enclosing deadline. Connection failures can
-# raise OSError or a provider or storage diagnostic.
+# Sends one request within the enclosing deadline. I/O failures raise OSError.
+# TLS connection failures raise StorageUnavailable for storage requests and
+# ProviderUnavailable for provider requests.
 Send = Callable[[str, str, bytes | None, dict[str, str]], HTTPReply]
 
 

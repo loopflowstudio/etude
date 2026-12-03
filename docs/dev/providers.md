@@ -100,9 +100,8 @@ $ etude fetch RUN checkpoint.pt out
 ```
 
 Use a funded Lium account with `read` and `rent` permissions.
-`LIUM_SSH_PUBLIC_KEY` must not be an `ssh-rsa` key: Etude refuses `ssh-rsa`
-before writing session intent or renting, and asks for an `ssh-ed25519` key
-instead. Keep the private SSH
+Set `LIUM_SSH_PUBLIC_KEY` to an Ed25519 or ECDSA public key. Etude refuses
+`ssh-rsa` before writing session intent or renting. Keep the private SSH
 key in the launcher's OpenSSH agent or configuration. Because Lium exposes no SSH
 host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-use
 (`StrictHostKeyChecking=accept-new`) with a private per-session `known_hosts` file
@@ -565,12 +564,16 @@ allows only machines rented by hand.
 A zero limit still permits an explicit `rent`; a positive limit bounds
 concurrent rented windows. Lowering the limit leaves current windows intact.
 The limit and ceiling belong to the on-demand, so every launch that names it shares them.
-Every provider defaults to the pinned stock image
-`runpod/base:2.1.1-ubuntu2604`
-(`runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`):
-Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2. It does not
-preinstall PyTorch; jobs install their own dependencies via `uv` or pin a
-framework image with `--image` / `etude ondemand image`. Custom images need
+
+### Rental startup
+
+Rented machines default to `runpod/base:2.1.1-ubuntu2604`, with Ubuntu 26.04,
+Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2. Jobs install PyTorch and other
+framework dependencies via `uv` or pin a framework image with `--image` or
+`etude ondemand image`. The digest is pinned in
+[`STOCK_IMAGE`](../../src/etude/launch/records.py).
+
+Custom images need
 Python 3.12 on `PATH`; when `uv` is absent, boot fetches `uv` 0.8.22 for Linux
 `x86_64` and verifies its SHA-256
 `741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf`
@@ -581,8 +584,17 @@ provider APIs, log publication and Colab WebSockets (`etude.launch.tls`);
 `etude.storage` reads through boto3 keep its defaults. Host `curl` calls on EC2 and
 Lambda pass `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
 and the group that the handshake selects depends on both peers. Etude uses
-the OpenSSL linked to the launcher or worker's Python. See
-[Transport, images and session secrets](../launcher.md#transport-images-and-session-secrets).
+the OpenSSL linked to the launcher or worker's Python.
+[OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
+
+Rental startup files contain scoped storage grants and signed links bounded
+by the rental deadline. EC2's host boot link uses the earlier of the startup
+and rental deadlines. To expire old startup files through bucket lifecycle
+rules, use a dedicated bucket or a literal prefix whose entire contents can
+expire after your retention window, including any run outputs and session
+logs under it. On versioned S3 buckets, expire noncurrent versions as well.
+[S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+[R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
 
 The launcher stores its private package in the on-demand's storage under
 `PREFIX/programs/DIGEST.zip`, once per digest. Boot fetches it by a scoped link,

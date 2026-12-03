@@ -27,7 +27,7 @@ from etude.launch.provisioner.machines import (
     Safeguards,
     check_creation,
 )
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.program import Program
 from etude.launch.provisioner.providers.vast.api import (
     BidOffer,
     Create,
@@ -70,7 +70,7 @@ class VastMachines(Machines):
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
         self._now = now
         self._offers: tuple[VastOffer, ...] | None = None
-        self._program = Program(bucket, prefix)
+        self._program = Program(bucket, prefix, guardian="vast.instance")
 
     def offer(self) -> Offer:
         self._offers = self._api.offers(self._template)
@@ -135,8 +135,7 @@ class VastMachines(Machines):
         boot = (
             "import base64,json,lzma,os\n"
             "os.environ.update(json.loads(lzma.decompress(base64.b64decode("
-            "os.environ.pop('ETUDE_BOOT')))))\n"
-            + boot_source("etude.launch.provisioner.providers.vast.instance")
+            "os.environ.pop('ETUDE_BOOT')))))\n" + self._program.boot_source()
         )
         creation_deadline = min(request.deadline, request.startup_deadline or request.deadline)
         now = datetime.now(UTC)

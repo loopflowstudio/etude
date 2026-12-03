@@ -25,7 +25,7 @@ from etude.errors import LauncherError
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_provider
 from etude.launch.storage.transport import HTTPReply, Send
-from etude.launch.tls import tls_context
+from etude.launch.tls import TLSFailure, tls_context
 from etude.spec import Record
 
 COLAB_DOMAIN = "https://colab.research.google.com"
@@ -399,7 +399,7 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
                     } if parent_id == msg_id:
                         return
         raise ProviderUnavailable("Colab kernel did not acknowledge bootstrap execution")
-    except ssl.SSLError:
-        raise ProviderUnavailable("Colab kernel TLS connection failed (TLS 1.3 required)") from None
+    except ssl.SSLError as error:
+        raise ProviderUnavailable(f"Colab kernel: {TLSFailure(error)}") from None
     except (OSError, WebSocketException, ValueError):
         raise ProviderUnavailable("Colab kernel bootstrap reply unconfirmed") from None

@@ -887,7 +887,8 @@ def test_shared_inputs_are_prepared_once(tmp_path: Path) -> None:
     assert counting.snapshot() == Counts()
 
 
-def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("seconds", [360, 30 * 3600])
+def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, seconds: int) -> None:
     class Federation(Storage):
         def __init__(self) -> None:
             super().__init__()
@@ -901,6 +902,12 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path) -> Non
             return super().__call__(method, url, body, headers)
 
     storage = Federation()
+    repo = repository(tmp_path)
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    weights = b"fixture weights"
+    storage.objects["test/one/out/weights.pt"] = weights
     journal = BucketJournal(
         Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
         Bucket("journal", "us-west-2", Keys(access_key="access", secret_key="secret"), storage),
@@ -913,15 +920,37 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path) -> Non
         seed=None,
         until=None,
         config=None,
-        repo=None,
-        commit=None,
+        repo=str(repo),
+        commit=commit,
         run="one",
+        resumes=True,
+        inputs=(
+            Input(
+                name="weights.pt",
+                key="test/one/out/weights.pt",
+                sha256=hashlib.sha256(weights).hexdigest(),
+                size_bytes=len(weights),
+            ),
+        ),
     )
-    deadline = datetime.now(UTC) + timedelta(hours=30)
-    journal.prepare(Packet(session="long", deadline=deadline, work=(work,)))
-    # The session's own folder and its run's, each for the whole 30 hours.
+    deadline = datetime.now(UTC) + timedelta(seconds=seconds)
+    links = journal.prepare(Packet(session="long", deadline=deadline, work=(work,)))
+    # The session's own folder and its run's, subject to the STS minimum.
     assert len(storage.durations) == 2
-    assert all(30 * 3600 - 60 <= seconds <= 30 * 3600 for seconds in storage.durations)
+    assert all(
+        max(900, seconds - 60) <= duration <= max(900, seconds) for duration in storage.durations
+    )
+    bootstrap = Bootstrap.model_validate_json(storage.objects["test/sessions/long/bootstrap.json"])
+    for url in (
+        links.url,
+        links.log_url,
+        links.worker_log_url,
+        bootstrap.inbox_url,
+        bootstrap.fetch.sources[commit].url,
+        bootstrap.fetch.inputs[0].url,
+        bootstrap.restore["one/out/weights.pt"],
+    ):
+        assert seconds - 60 <= int(parse_qs(urlsplit(url).query)["X-Amz-Expires"][0]) <= seconds
 
 
 def test_lost_start_receipt_reply_cannot_leave_unreported_running_code(tmp_path: Path) -> None:

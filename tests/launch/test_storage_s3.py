@@ -132,9 +132,9 @@ GRANTED = (
 )
 
 
-def test_an_s3_grant_asks_sts_for_keys_to_one_folder_and_brings_a_form() -> None:
+def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
     storage = Storage([HTTPReply(status=200, body=GRANTED)])
-    grant = bucket(storage).grant("etude/r1/out/", 13 * 3600, "r1/with spaces")
+    grant = bucket(storage).grant("etude/r1/out/", 30, "r1/with spaces")
     assert grant.bucket is not None and grant.form is not None
     assert grant.bucket.keys == Keys(access_key="ASIA", secret_key="secret", session_token="token")
     assert (grant.prefix, grant.bucket.host) == ("etude/r1/out/", "examplebucket.s3.amazonaws.com")
@@ -142,11 +142,17 @@ def test_an_s3_grant_asks_sts_for_keys_to_one_folder_and_brings_a_form() -> None
     assert (method, url) == ("POST", "https://sts.us-east-1.amazonaws.com/")
     assert "/us-east-1/sts/aws4_request" in headers["authorization"]
     form = {name: values[0] for name, values in parse_qs((body or b"").decode()).items()}
-    assert form["Action"] == "GetFederationToken" and form["DurationSeconds"] == "46800"
+    assert form["Action"] == "GetFederationToken" and form["DurationSeconds"] == "900"
     assert form["Name"] == "etude-r1withspaces"
-    (statement,) = json.loads(form["Policy"])["Statement"]
+    statement, cutoff = json.loads(form["Policy"])["Statement"]
     assert statement["Resource"] == "arn:aws:s3:::examplebucket/etude/r1/out/*"
     assert "s3:DeleteObject" in statement["Action"] and "s3:GetObject" not in statement["Action"]
+    assert cutoff == {
+        "Effect": "Deny",
+        "Action": "s3:*",
+        "Resource": "*",
+        "Condition": {"DateGreaterThanEquals": {"aws:CurrentTime": "2013-05-24T00:00:30Z"}},
+    }
 
 
 def test_an_s3_grant_is_a_form_alone_when_sts_refuses_or_the_caller_holds_temporary_keys() -> None:
@@ -348,7 +354,9 @@ def test_a_run_grant_cannot_write_to_another_experiments_same_named_run() -> Non
     grant = journal._run_grant("one/baseline-seed-7", 3600)
     assert grant.prefix == "runs/one/baseline-seed-7/"
     form = parse_qs((transport.asked[0][2] or b"").decode())
-    (statement,) = json.loads(form["Policy"][0])["Statement"]
+    (statement,) = [
+        rule for rule in json.loads(form["Policy"][0])["Statement"] if rule["Effect"] == "Allow"
+    ]
     assert statement["Resource"] == "arn:aws:s3:::examplebucket/runs/one/baseline-seed-7/*"
 
 
@@ -389,7 +397,8 @@ def test_input_links_keep_literal_keys_in_unsigned_source_locators(scheme: str) 
                 run="child",
                 inputs=(given,),
             )
-        ]
+        ],
+        None,
     )
     (download,) = fetched.inputs
     assert urlsplit(download.url).path == "/etude/physical/r/out/model%2520weights%3F%23.bin"

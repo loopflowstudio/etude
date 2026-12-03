@@ -76,8 +76,10 @@ failure recovery requires.
   on S3). The launcher, its workers and guardians require TLS 1.3;
   tracking and report reads through boto3 keep its defaults. The TLS handshake
   selects the key exchange group from those supported by both peers.
-  The STS and R2 grants in session startup files expire at the rental
-  deadline. Queues and detached or interrupted `etude run` invocations require a
+  Rental startup files contain scoped storage grants and signed links that
+  stop working by the rental deadline. See
+  [rental startup](dev/providers.md#rental-startup) for bucket retention.
+  Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or

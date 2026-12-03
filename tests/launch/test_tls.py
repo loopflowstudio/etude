@@ -69,7 +69,7 @@ def tls_server(
 
 
 def test_https_provider_storage_and_log_publication(
-    tls_server: ssl.SSLContext, tmp_path: Path
+    tls_server: ssl.SSLContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     received: list[bytes] = []
     log = tmp_path / "worker.log"
@@ -96,18 +96,22 @@ def test_https_provider_storage_and_log_publication(
         url = f"https://127.0.0.1:{server.server_port}/?signed=fixture-signature"
         try:
             with limit_time(5):
+                publish(log, url)
                 if tls_server.maximum_version == ssl.TLSVersion.TLSv1_3:
                     assert send_to_provider("GET", url, None, {}).body == b"ok"
                     assert send("GET", url, None, {}).body == b"ok"
+                    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+                    tls_context.cache_clear()
+                    reason = "CERTIFICATE_VERIFY_FAILED"
                 else:
-                    with pytest.raises(ProviderUnavailable) as provider:
-                        send_to_provider("GET", url, None, {})
-                    with pytest.raises(StorageUnavailable) as storage:
-                        send("GET", url, None, {})
-                    for failure in (provider.value, storage.value):
-                        assert "TLS 1.3" in sanitize(str(failure))
-                        assert "fixture-signature" not in str(failure)
-                publish(log, url)
+                    reason = "TLSV1_ALERT_PROTOCOL_VERSION"
+                with pytest.raises(ProviderUnavailable) as provider:
+                    send_to_provider("GET", url, None, {})
+                with pytest.raises(StorageUnavailable) as storage:
+                    send("GET", url, None, {})
+                for failure in (provider.value, storage.value):
+                    assert reason in sanitize(str(failure))
+                    assert "fixture-signature" not in str(failure)
         finally:
             server.shutdown()
             thread.join()
@@ -143,7 +147,7 @@ def test_wss_kernel_execution(tls_server: ssl.SSLContext) -> None:
                     execute_in_kernel(url, "fixture", "test-kernel", "print(1)")
                     assert received == ["print(1)"]
                 else:
-                    with pytest.raises(ProviderUnavailable, match="TLS 1.3"):
+                    with pytest.raises(ProviderUnavailable, match="TLSV1_ALERT_PROTOCOL_VERSION"):
                         execute_in_kernel(url, "fixture", "test-kernel", "print(1)")
                     assert received == []
         finally:

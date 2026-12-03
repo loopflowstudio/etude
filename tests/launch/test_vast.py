@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import lzma
@@ -241,7 +242,7 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     machine = machines(market, storage)
     machine.offer()
     # AWS session credentials add the same large token to each signed URL.
-    token = "session-token-" * 130
+    token = base64.urlsafe_b64encode(hashlib.shake_256(b"session token").digest(1450)).decode()
     links = BootstrapLinks(
         url=f"https://fixture/bootstrap?token={token}",
         log_url=f"https://fixture/log?token={token}",
@@ -255,9 +256,7 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert len(storage.asked) == 5  # intent read, package read/write, intent and receipt writes
     created = market.created
     assert created is not None and created.disk == 40
-    assert created.image == (
-        "runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac"
-    )
+    assert created.image == STOCK_IMAGE.resolved
     assert created.cancel_unavail and created.runtype == "ssh_direct"
     assert len(created.onstart) < 4048
     assert "fixture-account-key" not in created.model_dump_json()
@@ -268,6 +267,7 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert env["ETUDE_DEADLINE"] == rental.deadline.isoformat()
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(env["ETUDE_PROGRAM"]))) as archive:
         assert "etude/launch/provisioner/providers/vast/instance.py" in archive.namelist()
+        assert "etude/launch/provisioner/providers/runpod/pod.py" not in archive.namelist()
         assert "etude/launch/worker/main.py" not in archive.namelist()
     assert b"fixture-not-retained" not in storage.objects["test/sessions/session/receipt.json"]
     market.counts.clear()

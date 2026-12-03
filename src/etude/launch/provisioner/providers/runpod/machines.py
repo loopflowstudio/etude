@@ -20,7 +20,7 @@ from etude.launch.provisioner.machines import (
     Safeguards,
     check_creation,
 )
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.program import Program
 from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, RunPodAPI
 from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
@@ -44,7 +44,7 @@ class RunPodMachines:
     ) -> None:
         self._provider, self._template, self._api = provider, template, api
         self._bucket, self._prefix = bucket, prefix
-        self._program = Program(bucket, prefix)
+        self._program = Program(bucket, prefix, guardian="runpod.pod")
 
     def offer(self) -> Offer:
         template = self._template
@@ -114,7 +114,7 @@ class RunPodMachines:
                 entrypoint=(
                     "python3.12",
                     "-c",
-                    boot_source("etude.launch.provisioner.providers.runpod.pod"),
+                    self._program.boot_source(),
                 ),
                 disk_gb=template.disk_gb or _disk_gb(hardware),
                 data_center=template.data_center,

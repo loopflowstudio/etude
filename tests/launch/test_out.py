@@ -104,7 +104,7 @@ def test_courier_hashes_mutable_out_and_restores_every_file_once(
         resumes=True,
     )
     before = len(storage.asked)
-    links = journal._restore([work])
+    links = journal._restore([work], None)
     assert len(storage.asked) == before + 1  # one publication; links make no requests
     fresh, _, restored = machine(tmp_path / "fresh", storage)
     before = len(storage.asked)
@@ -202,7 +202,7 @@ def test_a_retry_on_the_same_machine_restores_out_only_when_its_folder_is_gone(
         resumes=True,
         here=True,
     )
-    links = journal._restore([work])
+    links = journal._restore([work], None)
     (root / "out/state").write_bytes(b"update 13, not yet carried")
     before = len(storage.asked)
     courier.restore(links, [work])
@@ -275,7 +275,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
         resumes=True,
     )
     before = len(storage.asked)
-    links = journal._restore([work])
+    links = journal._restore([work], None)
     assert len(storage.asked) == before + 1
     fresh, _, restored = machine(tmp_path / "fresh", storage)
     (restored / "out").mkdir()
@@ -318,7 +318,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     assert OutFiles.model_validate_json(storage.objects[member]).files == (
         OutFile(key="out/state", sha256=sha256(b"saved").hexdigest(), size_bytes=5),
     )
-    fresh.restore(journal._restore([work]), [work])
+    fresh.restore(journal._restore([work], None), [work])
     assert (restored / "out/state").read_bytes() == b"saved"
     assert not (restored / "out/final.pt").exists()
     assert storage.writes["etude/run1/out/state"] == 2

@@ -413,7 +413,7 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         assert payload["image"] == STOCK_IMAGE and payload["registry"] == ""
         assert payload["ports"] == ["22/tcp"] and payload["startSsh"] is True
         assert "PUBLIC_KEY" not in payload["env"]  # RunPod injects the account's keys.
-        boot = boot_source("etude.launch.provisioner.providers.runpod.pod")
+        boot = boot_source("runpod.pod")
         assert payload["entrypoint"] == ["python3.12", "-c", boot]
         assert len(boot.encode()) < 512  # below the previously accepted small bootstrap
         assert len(base64.b64decode(payload["env"]["ETUDE_PROGRAM"])) < 32_000

@@ -18,7 +18,7 @@ def container_boot(image: str, env: dict[str, str]) -> str:
             "python3.12",
             image,
             "-c",
-            boot_source("etude.launch.provisioner.providers.watchdog"),
+            boot_source(),
         ]
     )
     return f"set -eu\n{exports}\nexec {shlex.join(command)}\n"
