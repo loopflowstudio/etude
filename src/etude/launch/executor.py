@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -159,17 +159,6 @@ class Executor:
         return self.machines.offer()
 
     def create(self, packet: Packet) -> str:
-        deadline = packet.deadline
-        # Storage needs time to deliver its final evidence before the machine ends.
-        if not self.machines.owned and packet.delivery_seconds is not None:
-            assert deadline is not None
-            life = max(0.0, (deadline - datetime.now(UTC)).total_seconds())
-            packet = packet.model_copy(
-                update={
-                    "deadline": deadline - timedelta(seconds=min(packet.delivery_seconds, life)),
-                    "access_deadline": deadline,
-                }
-            )
         try:
             bootstrap = self.journal.prepare(packet)
         except StorageUnavailable as error:
@@ -181,7 +170,7 @@ class Executor:
             MachineRequest(
                 session=packet.session,
                 startup_deadline=packet.startup_deadline,
-                deadline=deadline,
+                deadline=packet.deadline,
                 cap_usd=packet.cap_usd,
                 cap_units=packet.cap_units,
                 max_units_per_hour=packet.max_units_per_hour,

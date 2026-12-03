@@ -546,8 +546,7 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
         c.storage.objects[f"etude/t/sessions/{session}/packet.json"]
     )
     deadline = datetime.fromisoformat(c.provider.envs[0]["ETUDE_DEADLINE"])
-    assert packet.deadline == deadline - timedelta(seconds=delivery_seconds or 0)
-    assert (packet.access_deadline or packet.deadline) == deadline
+    assert packet.deadline == deadline
     c.scheduler.wait(first, every=0.05, timeout=30)
     status = released(c.scheduler, first)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 3})
@@ -571,13 +570,12 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
     assert copy.read_text() == "trained to 3\ntrained to 7\n"
     assert c.provider.creates == 2 and c.provider.pods == {}
 
-    # Only an explicit delivery allowance reserves time before rental termination.
+    # The journal retains the rental deadline when a delivery allowance is set.
     session = c.scheduler.attempts(second)[-1].session
     sent = json.loads(c.storage.objects[f"etude/t/sessions/{session}/packet.json"])
     pod_deadline = datetime.fromisoformat(c.provider.envs[-1]["ETUDE_DEADLINE"])
-    assert (pod_deadline - datetime.fromisoformat(sent["deadline"])).total_seconds() == (
-        delivery_seconds or 0
-    )
+    assert datetime.fromisoformat(sent["deadline"]) == pod_deadline
+    assert "access_deadline" not in sent
     assert sent["delivery_seconds"] == delivery_seconds
 
     held = next(r for r in c.store.rentals() if r.machine == status.machine or "")

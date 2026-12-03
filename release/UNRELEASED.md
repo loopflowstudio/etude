@@ -6,7 +6,7 @@ These notes help existing Etude users upgrade their experiments to the next rele
 
 ```sh
 # Jobs that relied on PyTorch preinstalled in the old stock image can pin one:
-uv run etude ondemand image gpu pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime
+uv run etude ondemand image gpu runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851
 
 # Use an Ed25519 or ECDSA public key for Lium:
 export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
@@ -31,6 +31,9 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   deadline to sign download links and request scoped storage grants. The
   presigned link for EC2's host boot script uses the earlier of the startup
   and rental deadlines.
+  Let rentals configured with `--delivery-seconds` finish before upgrading.
+  Work added to those rentals after the upgrade can lose storage access when
+  the delivery window begins.
 - **SSH hardening.** RunPod pods now generate and serve one Ed25519 host key
   (`ssh-keygen -t ed25519`) instead of RSA/ECDSA/Ed25519 keys. Lium refuses
   `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY` before writing session intent. SSH

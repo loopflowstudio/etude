@@ -117,8 +117,7 @@ class BucketJournal:
         """Write the packet and grants. A session without a deadline gets 13 hours of access."""
         with attribute(session=packet.session, purpose="control"):
             root = self._session_prefix(packet.session)
-            deadline = packet.access_deadline or packet.deadline
-            until = deadline or datetime.now(UTC) + _GRANT
+            until = packet.deadline or datetime.now(UTC) + _GRANT
             # Grants first: where none can be issued, nothing is written and nothing rented.
             out = self._bucket.grant(root + "out/", until, packet.session)
             runs = {work.run: self._run_grant(work.run, until) for work in packet.work}
@@ -484,12 +483,7 @@ class BucketJournal:
         if all(entry.work.attempt != work.attempt for entry in inbox.work):
             raw = self._once(self._session_prefix(session_id) + "packet.json")
             packet = Packet.model_validate_json(raw) if raw else None
-            deadline = None
-            if packet is not None:
-                deadline = packet.access_deadline
-                if deadline is None and packet.deadline is not None:
-                    # Journals from before access_deadline recorded the work cutoff and buffer.
-                    deadline = packet.deadline + timedelta(seconds=packet.delivery_seconds or 0)
+            deadline = None if packet is None else packet.deadline
             until = deadline or datetime.now(UTC) + _GRANT
             entry = Delivery(
                 work=work,

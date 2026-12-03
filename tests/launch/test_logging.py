@@ -912,8 +912,7 @@ def test_failure_after_atomic_admission_does_not_relabel_it_as_failed_admission(
     assert b.service.creates == 1
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_initial_and_added_capabilities_share_the_rental_deadline(legacy: bool) -> None:
+def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
     now = datetime(2026, 10, 17, tzinfo=UTC)
 
     storage = MemoryStorage()
@@ -931,10 +930,9 @@ def test_initial_and_added_capabilities_share_the_rental_deadline(legacy: bool) 
     until = now + timedelta(seconds=120)
     packet = Packet(
         session="s",
-        deadline=now,
-        access_deadline=until,
+        deadline=until,
         # A short rental may have less time than the configured delivery buffer.
-        delivery_seconds=120 if legacy else 150,
+        delivery_seconds=150,
         cap_usd=Decimal(1),
         work=(),
         kept=False,
@@ -943,12 +941,14 @@ def test_initial_and_added_capabilities_share_the_rental_deadline(legacy: bool) 
     links = journal.prepare(packet)
     key = "p/sessions/s/packet.json"
     assert Packet.model_validate_json(storage.objects[key]) == packet
-    if legacy:
-        storage.objects[key] = packet.model_dump_json(exclude={"access_deadline"}).encode()
     for url in (links.log_url, links.worker_log_url):
         assert parse_qs(url.split("?", 1)[1])["X-Amz-Expires"] == ["120"]
     # The session folder's grant, packet, inbox and bootstrap; signing makes no requests.
     assert len(storage.asked) == 4
+    bootstrap = Bootstrap.model_validate_json(storage.objects["p/sessions/s/bootstrap.json"])
+    assert bootstrap.out.form is not None
+    policy = json.loads(base64.b64decode(bootstrap.out.form.fields["policy"]))
+    assert datetime.fromisoformat(policy["expiration"]) == until
     work = Work(
         attempt="a",
         run="r",
