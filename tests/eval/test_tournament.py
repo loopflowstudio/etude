@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -239,7 +240,7 @@ def test_checkpoints_held_on_the_go_then_a_seating_added_in_batch(
 
     lines = {line.seating: line for line in scores(statsdb(EXPERIMENT, bucket), "anchors", table="plays",
                                                    value="won")}  # fmt: skip
-    assert sorted(lines) == sorted(each.name for each in grown.seatings)
+    assert lines.keys() == {each.name for each in grown.seatings}
     for line in lines.values():
         assert (line.run, line.experiment) == ("ppo-1", "ppo")
         assert [(p.ordinal, authored(p.at)) for p in line.points] == [
@@ -426,7 +427,7 @@ def test_a_hold_launched_on_a_machine_keeps_its_tournament_in_its_own_run(
         shutil.copytree(tracked / "ppo" / held.name, bucket.root / "delivered" / held.name)
     monkeypatch.delenv("ETUDE_RUN")
     lines = scores(statsdb(EXPERIMENT, bucket), "anchors", table="plays", value="won")
-    assert sorted(line.seating for line in lines) == sorted(m.name for m in progress.seatings)
+    assert Counter(line.seating for line in lines) == Counter(m.name for m in progress.seatings)
     assert all([p.ordinal for p in line.points] == [1, 2, 3] for line in lines)
 
 

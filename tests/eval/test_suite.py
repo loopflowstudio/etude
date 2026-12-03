@@ -176,8 +176,12 @@ def test_cli_plays_a_suite_beside_a_benchmark_and_versions_it_by_environment(
     assert (plans["benchmark"]["matches"], plans["benchmark"]["games"]) == (8, 8)
     assert main(["smoke", *args, "--step", "eval"]) == 0
     smoked = capsys.readouterr().err
-    assert "smoke eval paired: passed" in smoked
-    assert "smoke eval tactics: passed" in smoked
+    paired, solo = (
+        next(line for line in smoked.splitlines() if name in line)
+        for name in ("smoke eval paired: passed", "smoke eval tactics: passed")
+    )
+    assert paired.endswith("(4 matches, 1 game each)")
+    assert solo.endswith("(6 matches)")
     assert main(["eval", *args]) == 0
     evaluated = capsys.readouterr().out
     assert "eval paired: 8 new, 0 running, 0 failed, 8 played" in evaluated
