@@ -97,8 +97,9 @@ timestamp with the run summaries and load the chart when that version changes.
 Hardware detection lives in the shared standard-library `etude.hardware` module
 (used by both the eval pool and `etude machine join`, reporting
 accelerators as `cuda`, `metal` or `cpu`). On `/machines`, state is derived on
-read: `offline` (`ended_at` set) → `stale` (`seen_at` ≥ 120s old) → `busy`
-(an active run whose `runs.machine` equals the name) → `online`. Active runs
+read: `busy` (an active run whose `runs.machine` equals the name, whatever the
+heartbeat says) → `offline` (`ended_at` set) → `stale` (`seen_at` ≥ 120s old)
+→ `online`. Active runs
 use the same 10-minute silent window as open experiments. Active runs whose
 host matches no joined name appear in the same table as `busy`, with Last seen
 reading `seen through its runs`.

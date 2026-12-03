@@ -353,8 +353,9 @@ per failure streak and retries with exponential backoff up to 30 seconds. The
 next successful heartbeat registers the machine again if its row is gone.
 
 Open `/machines` (or **Machines** in the left rail) to inspect every joined
-machine: liveness (`online`, `busy` while a run pushes from its name, `stale`
-after 120 seconds without a heartbeat, or `offline`), detected hardware (for
+machine: liveness (`busy` while a run pushes from its name, even if `join` has
+stopped; otherwise `online`, `stale` after 120 seconds without a heartbeat, or
+`offline`), detected hardware (for
 example `1× Apple M4 Max (Metal) · 16 CPUs · 128 GB`), labels, heartbeat age,
 and clickable links to active runs (`/runs/UID`) and their experiments
 (`/experiments/NAME`). Hosts that push runs without joining, such as rented

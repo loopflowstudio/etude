@@ -94,7 +94,7 @@ failure recovery requires.
   `etude machine join` and live heartbeat/run status (plus hosts seen only
   through active runs); joining does not dispatch work from the server,
   and a joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after
-  120 seconds without a heartbeat.
+  120 seconds without a heartbeat (or `busy` while a run still pushes from it).
   After the first tracking progress report or initial match tally, 10 minutes
   with unchanged clocks or tally while heartbeats continue reads **stalled**
   (console output does not count as progress, and a job that seals less often

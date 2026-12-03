@@ -672,7 +672,7 @@ def machine_join(
     heartbeat_seconds: float = 30,
 ) -> None:
     """Announce a machine you own to the Etude Server and keep its heartbeat current."""
-    from etude.launch.worker.join import join_machine
+    from etude.join import join_machine
 
     join_machine(name=name, labels=tuple(label or ()), heartbeat_seconds=heartbeat_seconds)
 

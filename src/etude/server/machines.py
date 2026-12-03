@@ -39,12 +39,13 @@ class MachineRow:
     runs: tuple[_MachineRun, ...]
 
     def state(self, now: datetime) -> Literal["online", "busy", "stale", "offline"]:
-        if self.joined is not None:
-            if self.joined.ended_at is not None:
-                return "offline"
-            if now - self.joined.seen_at >= _STALE_HEARTBEAT:
-                return "stale"
-        return "busy" if self.runs else "online"
+        # A run pushing under the name is the strongest evidence the machine is up,
+        # even when its join process died without announcing an end.
+        if self.runs:
+            return "busy"
+        if self.joined is None or self.joined.ended_at is not None:
+            return "offline"
+        return "stale" if now - self.joined.seen_at >= _STALE_HEARTBEAT else "online"
 
 
 def announce_machine(db: Connection, name: str, announcement: MachineAnnouncement) -> None:

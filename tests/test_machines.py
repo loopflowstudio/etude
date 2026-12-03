@@ -185,8 +185,20 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             db.execute(
                 "UPDATE machines SET seen_at=now()-interval '120 seconds' WHERE name=%s", (name,)
             )
+        assert ">busy</span>" in _machine_row(_get(page + "/status"), name)
+        announce(announcement.model_copy(update={"ended": True}))
+        assert ">busy</span>" in _machine_row(_get(page + "?observe=1"), name)
+
+        announce(announcement)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE machines SET seen_at=now()-interval '120 seconds' WHERE name=%s", (name,)
+            )
+            db.execute(
+                "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE machine=%s", (name,)
+            )
         stale = _machine_row(_get(page + "/status"), name)
-        assert ">stale</span>" in stale and "2 min ago</time>" in stale
+        assert ">stale</span>" in stale and "2 min ago</time>" in stale and "/runs/" not in stale
         announce(announcement.model_copy(update={"ended": True}))
         assert ">offline</span>" in _machine_row(_get(page + "?observe=1"), name)
 

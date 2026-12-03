@@ -25,6 +25,7 @@ SHARED = (
     "push",
     "publisher",
     "hardware",
+    "join",
 )
 
 
