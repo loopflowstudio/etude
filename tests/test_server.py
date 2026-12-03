@@ -3245,7 +3245,7 @@ if __name__ == "__main__":
         remote = grant.model_copy(update={"origin": "https://example.invalid"}).sign(secret)
         assert _post_block(origin, remote, index_key, body, objects) == (
             403,
-            "server_file_root_refused",
+            "server_grant_refused",
         )
         assert _post_block(origin, token, index_key, body, {}) == (
             422,
@@ -3466,7 +3466,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 observation = AttemptObservation.model_validate_json(body)
                 assert observation.outcome == "succeeded"
                 assert observation.console is None
-                assert secret not in body
+                assert secret.text() not in body
                 link = f"{origin}/runs/{uid}"
                 assert (
                     f"server: {link}"
