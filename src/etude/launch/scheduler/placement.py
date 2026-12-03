@@ -1,11 +1,10 @@
 """Placement values selected before attempts and machines are claimed."""
 
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from itertools import chain, islice
-from math import isinf
+from math import inf, isinf
 
 from etude.errors import LauncherError
 from etude.launch.records import (
@@ -31,6 +30,29 @@ from etude.launch.scheduler.costs import (
 )
 from etude.records import RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest
+
+
+class WaitingRun(Record):
+    """A placement candidate and its remaining budget on this machine."""
+
+    run: RunRecord
+    budget: Budget
+
+    def funding_refusal(self, price: Decimal, reservation_hours: int) -> str:
+        budget, max_usd = self.budget, self.run.launch.spec.max_usd
+        rate = f"${price}/hour"
+        dollars = (
+            f"${budget.usd:f} left of max_usd"
+            if max_usd is not None and budget.usd < max_usd
+            else f"max_usd {budget.usd:f}"
+        )
+        minimum = ""
+        if reservation_hours:
+            hours = "one hour" if reservation_hours == 1 else f"{reservation_hours} hours"
+            if isinf(budget.seconds) and budget.usd < price * reservation_hours:
+                return f"{dollars} does not cover {hours} at {rate} (rental reserves whole hours)"
+            minimum = f" (reservation increment: {hours})"
+        return f"{dollars} does not cover the requested rental at {rate}{minimum}"
 
 
 class PlannedRun(Record):
@@ -76,52 +98,58 @@ class Placement(Record):
 
 
 def funded_group(
-    candidates: Iterable[RunRecord],
+    candidates: Iterable[WaitingRun],
     free: int,
-    budget_for: Callable[[RunRecord], Budget],
     price: Decimal,
     now: datetime,
-    peers: Collection[Place],
     *,
-    startup_reserve: float,
-    reservation_hours: int,
-    window: float,
+    peers: Collection[Place] = (),
+    startup_reserve: float = 0,
+    reservation_hours: int = 0,
+    window: float = inf,
     full_rate_for_timed: bool = False,
-) -> tuple[PlannedRun, ...]:
-    """Keep queue order, replacing the least funded place until every member fits."""
-    caps: dict[str, Decimal] = {}
+) -> tuple[PlannedRun, ...] | PlacementWait:
+    """Fill the slots in queue order, or explain why no group fits."""
+    waiting = iter(candidates)
+    group: dict[str, WaitingRun] = {}
     timed: dict[str, tuple[int, Limit]] = {}
-
-    def eligible() -> Iterator[RunRecord]:
-        for run in candidates:
-            budget = budget_for(run)
-            caps[run.id] = budget.usd
-            if isinf(budget.seconds):
-                if budget.usd > 0 and window >= 1:
-                    yield run
+    first: WaitingRun | None = None
+    work_window = window - startup_reserve
+    while True:
+        while len(group) < free and (candidate := next(waiting, None)) is not None:
+            key, budget = candidate.run.id, candidate.budget
+            dollar_only = isinf(budget.seconds)
+            if min(budget.seconds, window) < 1:
                 continue
-            limit: tuple[int, Limit] | None = None
-            if full_rate_for_timed:
-                limit = budget.funded_limit(
-                    price,
-                    window=window,
-                    reservation_hours=reservation_hours,
-                    startup_reserve=startup_reserve,
-                )
-            elif 1 <= int(budget.seconds) <= window - startup_reserve:
-                limit = int(budget.seconds), "out_of_time"
-            if limit is not None:
-                timed[run.id] = limit
-                yield run
+            # Strict admission promises the job's hours. Queue placement can
+            # shorten a timed attempt to what it can fund at the full rate.
+            if not dollar_only and not full_rate_for_timed and budget.seconds > work_window:
+                continue
+            if first is None:
+                first = candidate
+            if dollar_only:
+                if budget.usd <= 0:
+                    continue
+            else:
+                limit: tuple[int, Limit] | None = (int(budget.seconds), "out_of_time")
+                if full_rate_for_timed:
+                    limit = budget.timed_limit(
+                        price, reservation_hours=reservation_hours, startup_reserve=startup_reserve
+                    )
+                if limit is None or limit[0] > work_window:
+                    continue
+                timed[key] = limit
+            group[key] = candidate
+        if not group:
+            if first is None:
+                return PlacementWait("rented machine has too little time remaining")
+            return PlacementWait(first.funding_refusal(price, reservation_hours), blocked=True)
 
-    waiting = eligible()
-    group = list(islice(waiting, free))
-    while group:
-        limits = {run.id: timed[run.id] for run in group if run.id in timed}
+        limits = timed.copy()
         occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}
-        dollars = {run.id: caps[run.id] for run in group if run.id not in timed}
+        dollars = {key: c.budget.usd for key, c in group.items() if key not in timed}
         if dollars:
-            funded = shared_limits(
+            shared = shared_limits(
                 occupied,
                 dollars,
                 price,
@@ -130,28 +158,27 @@ def funded_group(
                 window=window,
                 reservation_hours=reservation_hours,
             )
-            occupied.update(funded)
-            for key, seconds in funded.items():
+            occupied.update(shared)
+            for key, seconds in shared.items():
                 limits[key] = seconds, "over_budget" if seconds + 1 <= window else "out_of_time"
-        unfunded = [run for run in group if limits[run.id][0] == 0]
+        unfunded = [key for key in group if limits[key][0] == 0]
         if unfunded:
-            worst = min(unfunded, key=lambda run: caps[run.id])
+            worst = min(unfunded, key=dollars.__getitem__)
         else:
             shares = group_shares(occupied, price, now, peers, reservation_hours=reservation_hours)
-            worst = max(group, key=lambda run: shares[run.id] - caps[run.id])
-            if shares[worst.id] <= caps[worst.id]:
+            worst = max(group, key=lambda key: shares[key] - group[key].budget.usd)
+            if shares[worst] <= group[worst].budget.usd:
                 return tuple(
                     PlannedRun(
-                        run=run,
-                        usd=shares[run.id],
-                        seconds=limits[run.id][0],
-                        limit=limits[run.id][1],
+                        run=candidate.run,
+                        usd=shares[key],
+                        seconds=limits[key][0],
+                        limit=limits[key][1],
                     )
-                    for run in group
+                    for key, candidate in group.items()
                 )
-        group.remove(worst)
-        group.extend(islice(waiting, 1))
-    return ()
+        del group[worst]
+        timed.pop(worst, None)
 
 
 @dataclass(frozen=True)
@@ -162,8 +189,7 @@ class RentalWave:
 
 def rental_wave(
     ondemand: OnDemand,
-    pending: dict[str, RunRecord],
-    budgets: Mapping[str, Budget],
+    candidates: Mapping[str, WaitingRun],
     now: datetime,
     *,
     startup_reserve: float,
@@ -173,36 +199,26 @@ def rental_wave(
     reservation_hours: int,
     full_rate_for_timed: bool = False,
 ) -> RentalWave:
-    """Place and remove pending runs, funding extensions from those still waiting."""
+    """Place the first wave, funding extensions from those still waiting."""
+    pending = dict(candidates)
     placed: list[Placement] = []
     wait = None
     while pending:
         offered = offer(len(placed))
         if offered is None:
             break
-        eligible = (r for r in pending.values() if budgets[r.id].seconds >= 1)
-        first = next(eligible, None)
-        if first is None:
-            wait = PlacementWait("rented machine has too little time remaining")
-            break
-        price = offered.usd_per_hour or Decimal(0)
         planned = funded_group(
-            chain((first,), eligible),
+            pending.values(),
             ondemand.slots,
-            lambda run: budgets[run.id],
-            price,
+            offered.usd_per_hour or Decimal(0),
             now,
-            (),
             startup_reserve=startup_reserve,
             reservation_hours=reservation_hours,
             window=longest,
             full_rate_for_timed=full_rate_for_timed,
         )
-        if not planned:
-            reason = funding_refusal(
-                budgets[first.id], price, reservation_hours, max_usd=first.launch.spec.max_usd
-            )
-            wait = PlacementWait(reason, blocked=True)
+        if isinstance(planned, PlacementWait):
+            wait = planned
             break
         placed.append(
             Placement(
@@ -221,8 +237,8 @@ def rental_wave(
         runs = [p for placement in placed for p in placement.runs]
         requested = (len(runs) + len(pending) + ondemand.slots - 1) // ondemand.slots
         machines = max(len(placed), min(requested, ondemand.max_machines - in_use()))
-        work = sum(p.seconds for p in runs) + sum(budgets[key].seconds for key in pending)
-        cap = sum((budgets[key].usd for key in pending), Decimal(0)) / machines
+        work = sum(p.seconds for p in runs) + sum(c.budget.seconds for c in pending.values())
+        cap = sum((c.budget.usd for c in pending.values()), Decimal(0)) / machines
         seconds = min(longest, startup_reserve + work / (machines * ondemand.slots))
         placed = [placement.extend(seconds, cap, reservation_hours) for placement in placed]
     return RentalWave(placed, wait)
@@ -312,24 +328,6 @@ def validate_rental_job(
         )
 
 
-def funding_refusal(
-    budget: Budget, price: Decimal, reservation_hours: int, *, max_usd: Decimal | None
-) -> str:
-    rate = f"${price}/hour"
-    dollars = (
-        f"${budget.usd:f} left of max_usd"
-        if max_usd is not None and budget.usd < max_usd
-        else f"max_usd {budget.usd:f}"
-    )
-    minimum = ""
-    if reservation_hours:
-        hours = "one hour" if reservation_hours == 1 else f"{reservation_hours} hours"
-        if isinf(budget.seconds) and budget.usd < price * reservation_hours:
-            return f"{dollars} does not cover {hours} at {rate} (rental reserves whole hours)"
-        minimum = f" (reservation increment: {hours})"
-    return f"{dollars} does not cover the requested rental at {rate}{minimum}"
-
-
 def quote_new_rental(
     runs: Sequence[RunRequest],
     ondemand: OnDemand,
@@ -341,17 +339,16 @@ def quote_new_rental(
     reservation_hours: int,
 ) -> Quote:
     """Quote an unstored on-demand through the same rental planner used by admission."""
-    records: dict[str, RunRecord] = {}
-    budgets: dict[str, Budget] = {}
+    candidates: dict[str, WaitingRun] = {}
     for run in runs:
         validate_rental_job(run.job, ondemand, longest, startup_reserve)
         assert run.id is not None and run.job.max_usd is not None
-        records[run.id] = quote_record(run, run.id, now, rent=ondemand.name)
-        budgets[run.id] = Budget.from_job(run.job)
+        candidates[run.id] = WaitingRun(
+            run=quote_record(run, run.id, now, rent=ondemand.name), budget=Budget.from_job(run.job)
+        )
     wave = rental_wave(
         ondemand,
-        records,
-        budgets,
+        candidates,
         now,
         startup_reserve=startup_reserve,
         offer=lambda additional: offer if additional < ondemand.max_machines else None,
@@ -364,7 +361,7 @@ def quote_new_rental(
         raise LauncherError(f"cannot rent a GPU: {reason}")
     return quote_placements(
         wave.placements,
-        {key: key for key in budgets},
+        {key: key for key in candidates},
         lambda _: ondemand,
-        sum((budget.usd for budget in budgets.values()), Decimal(0)),
+        sum((c.budget.usd for c in candidates.values()), Decimal(0)),
     )

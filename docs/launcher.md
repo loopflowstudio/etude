@@ -119,15 +119,11 @@ file's own training flags.
 An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
 Later passes see new checkpoints and submit their eval matches. Supply a
-positive, finite `max_hours` on every job that can run on an owned pool
-(including combined `--pool` and `--rent`), and `max_usd` on every job that
-can rent. Owned machines have no automatic rental deadline, so they need
-`max_hours`. Any rental target (`--gpu` or `--rent`, across RunPod, Vast,
-Lium, EC2, Lambda and Colab) accepts jobs that omit `max_hours` when `max_usd`
-is set; see [Dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`,
-`smoke` and launched `run` refuse a job that omits both `max_hours` and
-`max_usd`. Training seeds make independent runs. Eval seeds are indices in the
-match generator's panel.
+positive, finite `max_hours` on every job that can use an owned pool and
+`max_usd` on every job that can rent. Any rental provider accepts
+[dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`, `smoke` and
+launched `run` require at least one of the two limits. Training seeds make
+independent runs. Eval seeds are indices in the match generator's panel.
 
 Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
@@ -503,8 +499,9 @@ full reservation increment where required. Insufficient funding blocks `queue`
 before source staging. Launch and `--quote` show the same reason, for example
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
 
-When a dollar-only run reaches its attempt limit, Etude checks its remaining
-dollars after the rental time reserved for delivery:
+At the attempt limit, Etude checks the remaining dollars. If work stopped for
+final delivery at the end of the rental, the check includes the rest of that
+paid window.
 
 - If the remaining dollars cannot fund a second at the rental's rate or its
   required reservation increment, the run ends `over_budget`.

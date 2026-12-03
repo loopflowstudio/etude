@@ -686,55 +686,35 @@ def training_jobs() -> etude.TrainingJob:
 
 ```text
 $ uv run etude check exp.py
-exp.py: ok, as a first launch sees it (no stored runs)
-training  1 run, $5.00
+...
   exp/base@0  no max_hours: rentals only  max_usd 5.00
-next: etude run exp.py
+...
 GPU quote: etude run exp.py --gpu NAME --quote
 $ uv run etude run exp.py --gpu L4 --quote
 ...
-gpu L4
-  runpod  NVIDIA L4  $0.43/hour  rentable now
-  ...
-exp/base@0  new, would launch
 exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00, up to 11.6 hours
 planned first-wave rental cost: $5.00; nothing rented
-job rental budget: $5.00
-Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+...
 ```
 
-`TrainingJob`, `EvalJob` and `Job` may omit `max_hours` whenever `max_usd` is
-set and the target is any rental provider (`--gpu` or `--rent` across RunPod,
-Vast, Lium, EC2, Lambda and Colab). Owned pools (`--pool`, including combined
-`--pool P --rent R`) continue to require `max_hours` because owned machines
-have no rental deadline. Grouped evaluations keep hours unset if any member
-omits them. `etude check` labels dollar-only jobs `no max_hours: rentals only` and
-prints the normal `GPU quote: etude run FILE --gpu NAME --quote` line.
+`TrainingJob`, `EvalJob` and `Job` can omit `max_hours` on any rental when
+`max_usd` is set. Owned pools still require hours, including with a rental
+fallback. Grouped evaluations keep hours unset if any member omits them.
 
-Each rental window and attempt limit come from `max_usd`, the quoted hourly
-rate, any whole-hour reservation (such as Lium) and the storage grant window
-(36 hours on S3, 7 days on R2). Quotes show each run's funded attempt limit.
-Dollar-only runs placed together on a new rental fund it by their shares. A
-dollar-only job's `max_usd` pays for boot too. A job with `max_hours` gets its
-hours after boot. A new rental needs funding for at least one second or the
-required reservation increment. For example,
-`max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
-Queued dollar-only runs can join live rentals for as much of the remaining
-window as their share covers. A later join can lower an earlier run's share
-enough that it reaches its original attempt limit with dollars left. The run
-can then restart on the same machine. Raise `max_attempts` for dollar-only
-runs that share a machine with later joins. Automatic rentals retire once the
-queue drains.
+The cap pays for boot and execution. Each quote shows what the run's share
+buys at the quoted rate, within the storage grant and any whole-hour
+reservation. Queued runs can share the time left on a live rental.
 
-When a dollar-only attempt reaches its limit, the run ends `over_budget` if its
-remaining dollars cannot fund one second or the required reservation increment.
-With enough dollars for another attempt, Etude records `lost` and resumes from
-the latest checkpoint while attempts remain, using a fresh rental if its window
-ended. An attempt that reaches its limit uses one of `max_attempts` (default 3).
-On Colab at a positive CU price, the observed rate bounds each attempt by its
-dollar cap. With an unknown rate, status reports `CU rate unobserved: max_usd not enforced`.
-At `$0/CU` the CU balance limits renting. See
-[Dollar-only jobs](../docs/launcher.md#dollar-only-jobs) and
+At the attempt limit, a dollar-only run ends `over_budget` if its balance
+cannot fund another second or the provider's minimum reservation. Otherwise
+it can retry from its latest checkpoint. A later join can lower an earlier
+run's cost enough for it to restart on the same machine. Each such stop counts
+toward `max_attempts` (default 3), so allow for retries when sharing a machine
+or spanning rental windows. See [Dollar-only jobs](../docs/launcher.md#dollar-only-jobs).
+
+On Colab the rate can become known at assignment. Status reports
+`CU rate unobserved: max_usd not enforced` while a priced account's rate is
+unknown. At `$0/CU` the CU balance limits renting. See
 [Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers

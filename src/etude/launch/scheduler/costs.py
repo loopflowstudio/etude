@@ -37,32 +37,22 @@ class Budget(Record):
             usd=Decimal("Infinity") if dollars is None else max(Decimal(0), dollars - spent),
         )
 
-    def requested_seconds(self, window: float) -> float:
-        """A run without its own duration can use the remaining rental window."""
-        return window if isinf(self.seconds) else self.seconds
-
-    def funded_limit(
+    def timed_limit(
         self,
         price: Decimal,
         *,
-        window: float = inf,
         reservation_hours: int = 0,
         startup_reserve: float = 0,
     ) -> tuple[int, Limit] | None:
-        """A funded attempt has at least one second after the startup reserve."""
+        """Shorten a finite attempt to what its dollars buy at the given rate."""
         if self.usd <= 0:
             return None
-        window -= startup_reserve
-        requested = self.requested_seconds(window)
+        requested = int(self.seconds)
         paid = affordable_seconds(price, self.usd, reservation_hours) - startup_reserve
-        chosen = min(requested, paid)
-        if chosen < 1 or isinf(chosen):
+        seconds = int(min(requested, paid))
+        if seconds < 1:
             return None
-        seconds = int(chosen)
-        if seconds > window:
-            return None
-        kind: Limit = "over_budget" if isinf(requested) or paid < int(requested) else "out_of_time"
-        return seconds, kind
+        return seconds, "over_budget" if seconds < requested else "out_of_time"
 
 
 class Place(Record):
@@ -199,27 +189,24 @@ def shared_limits(
     bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
 
     def fit(end: float, rounding: int = 0) -> dict[str, int]:
-        seconds = dict(timed)
-        pending = set(dollars)
         limits: dict[str, int] = {}
-        horizon = int(end)
         previous = 0
         for cap, runs in groupby(sorted(dollars, key=dollars.__getitem__), dollars.__getitem__):
             same_cap = tuple(runs)
+            settled = {**timed, **limits}
+            pending = dollars.keys() - limits.keys()
 
             def exceeds_cap(candidate: int) -> bool:
                 # Larger caps stay beside this run through the candidate limit.
-                occupied = seconds | dict.fromkeys(pending, candidate)
+                occupied = settled | dict.fromkeys(pending, candidate)
                 shares = group_shares(
                     occupied, price, now, peers, reservation_hours=rounding, reservation_window=end
                 )
                 return any(shares[run] > cap for run in same_cap)
 
-            candidates = range(previous + 1, horizon + 1)
+            candidates = range(previous + 1, int(end) + 1)
             previous += bisect_left(candidates, True, key=exceeds_cap)
             limits.update(dict.fromkeys(same_cap, previous))
-            seconds.update(dict.fromkeys(same_cap, previous))
-            pending.difference_update(same_cap)
         return limits
 
     horizon = min(window, bound)
