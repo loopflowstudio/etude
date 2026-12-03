@@ -93,7 +93,7 @@ Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
 Hardware detection lives in the shared standard-library `etude.hardware` module
-(used by both `etude.eval.resources` and `etude.launch.worker.join`, reporting
+(used by both the eval pool and `etude worker join`, reporting
 accelerators as `cuda`, `metal` or `cpu`). On `/machines`, a joined row's
 display state resolves in order: `offline` (stored) → `stale` (heartbeat ≥ 120s
 old) → `draining` (stored) → `busy` (≥ 1 attached active run) → `online`.

@@ -34,6 +34,7 @@ from etude.eval.result import Emit, EvalResult, Tables
 from etude.eval.run import Playing, play_together
 from etude.eval.schedule import Router, Scheduled, bucket_matches
 from etude.eval.tournament import evaluating
+from etude.hardware import Accelerator
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, evaluation_group, hold_group
 from etude.reconciler.check import check_file
 from etude.records import ArtifactRef
@@ -259,7 +260,7 @@ def test_worker_overrides_are_honored_despite_a_small_memory_budget(
     monkeypatch.setenv("ETUDE_EVAL_WORKERS", "1" if explicit else "2")
     monkeypatch.setattr(pool, "memory_bytes", lambda: 4 * 1024**3)
     monkeypatch.setattr(pool, "available_cpus", lambda: 2)
-    monkeypatch.setattr(pool, "detect_accelerator", lambda: "metal")
+    monkeypatch.setattr(pool, "detect_accelerator", lambda **kwargs: Accelerator("metal", ()))
     matches = _matches([(("a",), 2), (("b",), 2), (("c",), 2)])
     with evaluating(
         _WORLD, experiment="routed", matches=matches, run="panel", directory=tmp_path
@@ -310,7 +311,8 @@ def test_mixed_lanes_report_their_own_work(
     monkeypatch.delenv("ETUDE_EVAL_WORKERS", raising=False)
     monkeypatch.setattr(pool, "available_cpus", lambda: 8)
     monkeypatch.setattr(pool, "memory_bytes", lambda: 32 * 1024**3)
-    monkeypatch.setattr(pool, "detect_accelerator", lambda: detected)
+    accelerator = Accelerator("metal", ()) if detected == "metal" else detected
+    monkeypatch.setattr(pool, "detect_accelerator", lambda **kwargs: accelerator)
     function = Function(module=__name__, name="_play_rules")
     with (
         evaluating(
@@ -550,7 +552,7 @@ def test_stop_in_checkpoint_lane_does_not_spawn_code_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_STOP_FILE", str(tmp_path / "stop"))
-    monkeypatch.setattr(pool, "detect_accelerator", lambda: "metal")
+    monkeypatch.setattr(pool, "detect_accelerator", lambda **kwargs: Accelerator("metal", ()))
     spawned: list[str] = []
     spawn = pool._spawn
 

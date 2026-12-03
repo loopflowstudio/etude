@@ -1,4 +1,4 @@
-"""Receive authenticated attempt evidence and serve the committed pages over HTTP."""
+"""Receive authenticated attempt evidence and machine announcements, and serve their pages."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from types import FrameType
+from typing import Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
@@ -19,8 +20,11 @@ from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
     MAX_BLOCK_REQUEST_BYTES,
     MAX_FILE_BYTES,
+    MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptObservation,
+    MachineAnnouncement,
+    MachineGrant,
     SealedBlock,
     ServerGrant,
     split_run_key,
@@ -37,6 +41,15 @@ from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_MACHINES = "/api/machines/"
+
+type _Push = Literal["file", "block", "attempt", "machine"]
+_PUSH_LIMITS: dict[_Push, int] = {
+    "file": MAX_FILE_BYTES,
+    "block": MAX_BLOCK_REQUEST_BYTES,
+    "attempt": MAX_OBSERVATION_BYTES,
+    "machine": MAX_MACHINE_REQUEST_BYTES,
+}
 
 
 class EtudeServer(ThreadingHTTPServer):
@@ -163,15 +176,60 @@ class _ServerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
             return self._respond(refresh=True)
-        is_file = self.path == "/api/files"
-        is_block = self.path == "/api/blocks"
-        if not (is_file or is_block) and self.path != "/api/attempts":
+        match self.path:
+            case "/api/files":
+                self._write("file")
+            case "/api/blocks":
+                self._write("block")
+            case "/api/attempts":
+                self._write("attempt")
+            case _:
+                self._reply(404)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        machine_id = path.removeprefix(_MACHINES)
+        if not path.startswith(_MACHINES) or not machine_id or "/" in machine_id:
             return self._reply(404)
-        evidence = "file" if is_file else "block" if is_block else "attempt"
+        self._write("machine", machine_id=unquote(machine_id))
+
+    def _body_size(self, kind: _Push) -> int:
+        sizes = self.headers.get_all("Content-Length")
+        if (
+            not sizes
+            or len(sizes) != 1
+            or not sizes[0].isascii()
+            or not sizes[0].isdecimal()
+            or "Transfer-Encoding" in self.headers
+        ):
+            raise EtudeError("content_length_required", 411)
+        digits = sizes[0].lstrip("0") or "0"
+        limit = _PUSH_LIMITS[kind]
+        if len(digits) > len(str(limit)) or (size := int(digits)) > limit:
+            raise EtudeError("server_file_too_large", 413)
+        return size
+
+    def _json_body(self, kind: _Push) -> bytes:
+        size = self._body_size(kind)
+        if self.headers.get_content_type() != "application/json":
+            raise EtudeError("expected_json", 415)
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise EtudeError(f"incomplete_server_{kind}", 422)
+        return data
+
+    def _write(self, kind: _Push, *, machine_id: str | None = None) -> None:
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
+            if kind == "machine":
+                assert machine_id is not None
+                MachineGrant.verify(token, self.server.secret, self.server.origin, machine_id)
+                self.server.store.accept_machine(
+                    machine_id, MachineAnnouncement.model_validate_json(self._json_body(kind))
+                )
+                return self._reply(200)
             grant = ServerGrant.verify(token, self.server.secret, self.server.origin)
             if (
                 grant.storage_root
@@ -179,38 +237,17 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 and not self.server.allows_file_roots
             ):
                 raise EtudeError("server_file_root_refused", 403)
-            sizes = self.headers.get_all("Content-Length")
-            if (
-                not sizes
-                or len(sizes) != 1
-                or not sizes[0].isascii()
-                or not sizes[0].isdecimal()
-                or "Transfer-Encoding" in self.headers
-            ):
-                raise EtudeError("content_length_required", 411)
-            size = int(sizes[0])
-            limit = (
-                MAX_FILE_BYTES
-                if is_file
-                else MAX_BLOCK_REQUEST_BYTES
-                if is_block
-                else MAX_OBSERVATION_BYTES
-            )
-            if size > limit:
-                raise EtudeError("server_file_too_large", 413)
-            if not is_file:
-                if self.headers.get_content_type() != "application/json":
-                    raise EtudeError("expected_json", 415)
-                data = self.rfile.read(size)
-                if len(data) != size:
-                    raise EtudeError(f"incomplete_server_{evidence}", 422)
-                if is_block:
-                    self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
-                else:
-                    self.server.store.accept_observation(
-                        grant, AttemptObservation.model_validate_json(data)
-                    )
+            if kind == "block":
+                self.server.store.accept_block(
+                    grant, SealedBlock.model_validate_json(self._json_body(kind))
+                )
                 return self._reply(200)
+            if kind == "attempt":
+                self.server.store.accept_observation(
+                    grant, AttemptObservation.model_validate_json(self._json_body(kind))
+                )
+                return self._reply(200)
+            size = self._body_size(kind)
             if self.headers.get_content_type() != "application/octet-stream":
                 raise EtudeError("expected_binary_file", 415)
             key = self.headers.get("X-Etude-Key", "")
@@ -226,7 +263,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         except EtudeError as error:
             return self._reply(error.status, error.code)
         except (ValueError, LauncherError):
-            return self._reply(422, f"invalid_server_{evidence}")
+            return self._reply(422, f"invalid_server_{kind}")
         except _DISCONNECTED:
             raise
         except Exception as error:

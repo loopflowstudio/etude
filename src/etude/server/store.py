@@ -49,6 +49,7 @@ from etude.page import (
 from etude.push import (
     MAX_FILE_BYTES,
     AttemptObservation,
+    MachineAnnouncement,
     SealedBlock,
     ServerGrant,
     evaluation_file,
@@ -58,6 +59,7 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
+from etude.server.machines import announce_machine
 from etude.server.projection import (
     AttemptProgress,
     RunDetail,
@@ -563,6 +565,10 @@ class ServerStore:
                 self.files = {file.stem: file for file in files}
         except Exception as error:
             print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
+
+    def accept_machine(self, machine_id: str, announcement: MachineAnnouncement) -> None:
+        with self.pool.connection() as db:
+            announce_machine(db, machine_id, announcement)
 
     def accept_observation(self, grant: ServerGrant, observation: AttemptObservation) -> None:
         position = observation.console.position if observation.console else -1

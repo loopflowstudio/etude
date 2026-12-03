@@ -111,7 +111,7 @@ from tests.train.tracking import open_run
 
 
 @pytest.fixture
-def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+def postgres_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     # The test wheel supplies PostgreSQL locally even when the host has only libpq.
     binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
     data = tmp_path / "postgres"
@@ -152,7 +152,6 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             url = "postgresql://etude@/postgres?" + urlencode({"host": socket})
             monkeypatch.setenv("ETUDE_SERVER_DATABASE_URL", url)
             monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-            assert main(["server", "upgrade"]) == 0
             yield url
         finally:
             subprocess.run(
@@ -160,6 +159,12 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
                 check=True,
                 capture_output=True,
             )
+
+
+@pytest.fixture
+def postgres(postgres_database: str) -> str:
+    assert main(["server", "upgrade"]) == 0
+    return postgres_database
 
 
 @contextmanager
@@ -302,10 +307,12 @@ def _receipt(origin: str, token: str, seal: SealedBlock | BlockObject) -> tuple[
 
 
 @contextmanager
-def _live_server(postgres: str, file: Path | None, secret: bytes) -> Iterator[str]:
+def _live_server(
+    postgres: str, file: Path | None, secret: bytes, *, origin: str | None = None
+) -> Iterator[str]:
     store = ServerStore(postgres, file)
     try:
-        with EtudeServer(("127.0.0.1", 0), store, secret, None) as server:
+        with EtudeServer(("127.0.0.1", 0), store, secret, origin) as server:
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             worker.start()
             try:

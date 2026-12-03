@@ -153,7 +153,7 @@ def test_a_piped_state_line_precedes_an_eval_diagnostic(tmp_path: Path) -> None:
 def test_run_plays_an_eval_only_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
     file = tmp_path / "only_matches.py"
     file.write_text(EVAL_ONLY)
     assert main(["run", str(file)]) == 0
@@ -644,7 +644,7 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     storage = DirectoryStorage(root)
     observe = b.service.observe
     delivered: set[str] = set()
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 1)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
 
     def with_delivery(session: str) -> Observation:
         observation = observe(session)

@@ -13,21 +13,16 @@ import tempfile
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from multiprocessing.connection import Connection, Pipe, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from etude.deadline import remaining
 from etude.errors import EtudeError, RetryRequested
-from etude.eval.resources import (
-    THREAD_VARIABLES,
-    Device,
-    available_cpus,
-    detect_accelerator,
-    memory_bytes,
-    seconds_left,
-)
 from etude.eval.schedule import Batch, Bucket, Router, Scheduled, bucket_matches
 from etude.eval.worker import Assign, BatchEnd, Fault, Outcome, Stop
+from etude.hardware import Device, available_cpus, detect_accelerator, memory_bytes
 from etude.stopping import _block_interrupt
 
 if TYPE_CHECKING:
@@ -38,6 +33,26 @@ if TYPE_CHECKING:
 _CHECKPOINT_PROCESS_BYTES = 2 * 1024**3
 _CODE_PROCESS_BYTES = 256 * 1024**2
 _STOP_SECONDS = 2.0
+_THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+)
+
+
+def _seconds_left() -> float | None:
+    """Seconds before the run or caller's deadline, never negative."""
+    deadline = os.environ.get("ETUDE_DEADLINE")
+    left = (
+        max(0.0, datetime.fromisoformat(deadline).timestamp() - time.time()) if deadline else None
+    )
+    try:
+        return remaining(left)
+    except TimeoutError:
+        return 0.0
 
 
 class Terminated(RetryRequested):
@@ -68,7 +83,7 @@ class _Lane:
             "ETUDE_EVAL_HOST_MEMORY_MB": str(self.memory_mb),
             "ETUDE_SCRATCH_DIR": str(scratch),
             "TMPDIR": str(scratch),
-            **dict.fromkeys(THREAD_VARIABLES, str(threads)),
+            **dict.fromkeys(_THREAD_VARIABLES, str(threads)),
         }
 
 
@@ -114,11 +129,14 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
     checkpoint = tuple(bucket for bucket in buckets if bucket.key.checkpoints)
     if not checkpoint:
         return (size(buckets, "cpu", _CODE_PROCESS_BYTES),)
-    detected = detect_accelerator()
+    try:
+        detected = detect_accelerator(timeout=_seconds_left())
+    except subprocess.TimeoutExpired as error:
+        raise RetryRequested("nvidia-smi did not answer before the deadline") from error
     cost = _CHECKPOINT_PROCESS_BYTES + max(bucket.checkpoint_bytes for bucket in checkpoint)
-    if detected != "metal" and detected != "cuda":
+    if isinstance(detected, str):
         return (size(buckets, "cpu", cost, fallback=detected),)
-    accelerated = size(checkpoint, detected, cost)
+    accelerated = size(checkpoint, detected.kind, cost)
     code = tuple(bucket for bucket in buckets if not bucket.key.checkpoints)
     return (accelerated, size(code, "cpu", _CODE_PROCESS_BYTES)) if code else (accelerated,)
 
@@ -357,7 +375,7 @@ class _Pool:
                         except OSError:
                             self._crashed(child)
                 pipes = {child.pipe: child for child in self.live.values()}
-                remaining = seconds_left()
+                remaining = _seconds_left()
                 interval = 0.1 if remaining is None else min(0.1, remaining)
                 for pipe in _ready(pipes, interval):
                     child = pipes[pipe]
@@ -377,7 +395,7 @@ def _ready(pipes: Iterable[Connection], timeout: float) -> list[Connection]:
 
 
 def _stop_allowance() -> float:
-    left = seconds_left()
+    left = _seconds_left()
     return _STOP_SECONDS if left is None else min(left, _STOP_SECONDS)
 
 

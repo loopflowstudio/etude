@@ -219,6 +219,11 @@ def test_several_run_git_and_database_counts(
             ("numpy", "pydantic", "etude.launch.worker", "etude.launch.scheduler"),
         ),
         (
+            ["worker", "join", "--help"],
+            8,
+            ("numpy", "pydantic", "etude.launch.worker", "etude.launch.scheduler"),
+        ),
+        (
             ["guide"],
             8,
             ("numpy", "pydantic", "etude.launch.remote_controller", "etude.launch.database"),

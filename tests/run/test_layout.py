@@ -24,6 +24,7 @@ SHARED = (
     "checkpoints",
     "push",
     "publisher",
+    "hardware",
 )
 
 

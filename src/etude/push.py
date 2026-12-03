@@ -1,4 +1,4 @@
-"""Etude Server push protocol: attempt grants, evidence keys and request bodies."""
+"""Etude Server push protocol: grants, evidence keys and request bodies."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hmac
 import os
 import re
 import time
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, Self, TextIO
@@ -26,6 +27,7 @@ MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 # A block request carries its index as JSON text, which escaping can enlarge.
 MAX_BLOCK_REQUEST_BYTES = 2 * MAX_FILE_BYTES
+MAX_MACHINE_REQUEST_BYTES = 64 * 1024
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
@@ -119,6 +121,27 @@ def validate_storage_root(value: str) -> str:
 StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
 
 
+def _sign(grant: Record, secret: bytes, domain: bytes = b"") -> str:
+    payload = base64.urlsafe_b64encode(grant.model_dump_json().encode())
+    return payload.decode() + "." + hmac.digest(secret, domain + payload, "sha256").hex()
+
+
+def _verify[T: Record](model: type[T], token: str, secret: bytes, domain: bytes = b"") -> T:
+    try:
+        payload, signature = token.split(".")
+        expected = hmac.digest(secret, domain + payload.encode("ascii"), "sha256").hex()
+        if not signature.isascii() or not hmac.compare_digest(expected, signature):
+            raise ValueError
+        return model.model_validate_json(base64.urlsafe_b64decode(payload))
+    except ValueError:
+        raise EtudeError("invalid_server_grant", 401) from None
+
+
+def _check_grant(expires: int, granted_origin: str, origin: str | None) -> None:
+    if expires <= time.time() or origin is not None and granted_origin != origin.rstrip("/"):
+        raise EtudeError("server_grant_refused", 403)
+
+
 class ServerGrant(Record):
     v: Literal[1] = 1
     origin: ServerOrigin
@@ -137,21 +160,12 @@ class ServerGrant(Record):
         return self.run.partition("/")[0].partition("@")[0]
 
     def sign(self, secret: bytes) -> str:
-        payload = base64.urlsafe_b64encode(self.model_dump_json().encode())
-        return payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
+        return _sign(self, secret)
 
     @classmethod
     def verify(cls, token: str, secret: bytes, origin: str | None) -> ServerGrant:
-        try:
-            payload, signature = token.split(".")
-            expected = hmac.digest(secret, payload.encode("ascii"), "sha256").hex()
-            if not hmac.compare_digest(expected, signature):
-                raise ValueError
-            grant = cls.model_validate_json(base64.urlsafe_b64decode(payload))
-        except ValueError:
-            raise EtudeError("invalid_server_grant", 401) from None
-        if grant.exp <= time.time() or origin is not None and grant.origin != origin.rstrip("/"):
-            raise EtudeError("server_grant_refused", 403)
+        grant = _verify(cls, token, secret)
+        _check_grant(grant.exp, grant.origin, origin)
         if (
             grant.storage_root
             and grant.storage_root.startswith("file://")
@@ -159,6 +173,63 @@ class ServerGrant(Record):
         ):
             raise EtudeError("server_file_root_refused", 403)
         return grant
+
+
+_MACHINE_DOMAIN = b"machine\0"
+_MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
+_MachineId = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
+_Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class MachineGrant(Record):
+    v: Literal[1] = 1
+    scope: Literal["machine"] = "machine"
+    origin: ServerOrigin
+    machine_id: _MachineId
+    exp: int
+
+    def sign(self, secret: bytes) -> str:
+        return _sign(self, secret, _MACHINE_DOMAIN)
+
+    @classmethod
+    def verify(cls, token: str, secret: bytes, origin: str | None, machine_id: str) -> MachineGrant:
+        grant = _verify(cls, token, secret, _MACHINE_DOMAIN)
+        _check_grant(grant.exp, grant.origin, origin)
+        if grant.machine_id != machine_id:
+            raise EtudeError("server_grant_refused", 403)
+        return grant
+
+
+class MachineGPU(Record):
+    name: _MachineText
+    count: int = Field(default=1, ge=1)
+    memory_gb: _Gigabytes | None = None
+
+
+class MachineHardware(Record):
+    cpus: int | None = Field(default=None, ge=1)
+    memory_gb: _Gigabytes | None = None
+    gpus: tuple[MachineGPU, ...] = ()
+    accelerator: Literal["cuda", "metal", "cpu"] | None = None
+    platform: _MachineText | None = None
+    arch: _MachineText | None = None
+
+
+class MachineActiveRun(Record):
+    run_uid: RunUid
+    attempt_id: _MachineText | None = None
+
+
+class MachineAnnouncement(Record):
+    name: _MachineText = Field(max_length=255)
+    provider: _MachineText = "self-hosted"
+    pool: _MachineText | None = None
+    labels: tuple[_MachineText, ...] = ()
+    hardware: MachineHardware
+    ephemeral: bool = False
+    hourly_rate: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=4)
+    state: Literal["online", "draining", "offline"] = "online"
+    active_runs: tuple[MachineActiveRun, ...] = ()
 
 
 def configured_origin() -> str | None:

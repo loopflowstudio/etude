@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import typer
+from typer._click.core import Context
+from typer.core import TyperGroup
 
 from etude.launch.commands import Kind, ProviderKind, kind
 
@@ -42,7 +44,19 @@ def _app(*, help: str | None = None, invoke_without_command: bool = False) -> ty
     )
 
 
+class _WorkerGroup(TyperGroup):
+    def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
+        # A leading "join" is a subcommand. The ordinary parser would consume it
+        # as DIRECTORY. Hand the rest to Typer's normal subcommand invocation.
+        if args[:1] == ["join"]:
+            super().parse_args(ctx, [])
+            ctx._protected_args, ctx.args = args[:1], args[1:]
+            return ctx.args
+        return super().parse_args(ctx, args)
+
+
 app = _app(help="Launch runs on your own or rented machines, and track what they record.")
+worker_app = _app(help="Run a working session on this machine.", invoke_without_command=True)
 pool_app = _app(help="Add a pool of machines you own, or change whether it takes runs.")
 ondemand_app = _app(help="Add an on-demand to rent from: a machine template and a budget.")
 limit_app = _app(help="Set or remove a stored spending limit for an experiment label.")
@@ -63,22 +77,33 @@ for name, sub in (
     ("storage", storage_app),
 ):
     app.add_typer(sub, name=name)
+app.add_typer(worker_app, name="worker", cls=_WorkerGroup)
 
 
-@app.command()
+@worker_app.callback()
 @kind(Kind.wait)
 def worker(
+    ctx: typer.Context,
     directory: Annotated[Path | None, typer.Argument()] = None,
     bootstrap: str | None = None,
     root: Path = Path("/run/etude/sessions"),
     cleanup: Annotated[str | None, typer.Option(hidden=True)] = None,
 ) -> None:
     """Run a working session on this machine."""
+    if ctx.invoked_subcommand:
+        return
     from etude.launch.worker.main import work
 
     if bool(directory) == bool(bootstrap):
         raise typer.BadParameter("worker needs DIRECTORY or --bootstrap URL")
     raise typer.Exit(work(directory, bootstrap, root, cleanup))
+
+
+@worker_app.command()
+@kind(Kind.wait)
+def join() -> None:
+    """Announce this machine to the Etude Server and keep its heartbeat current."""
+    raise typer.Exit(1)
 
 
 @app.command()
