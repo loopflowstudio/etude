@@ -462,7 +462,7 @@ def test_worker_leaves_cleanup_to_parent_only_when_explicit(
         status = 200
         headers: dict[str, str] = {}
 
-    def read(request: Request, *, timeout: float) -> _Response:
+    def read(request: Request, *, timeout: float, context: object = None) -> _Response:
         return _Response(b"{}")  # malformed bootstrap fails before a receipt or user code
 
     def delete(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -632,7 +632,7 @@ def test_bootstrap_publication_is_one_bounded_request_and_keeps_local_evidence(
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
     allowances: list[float] = []
 
-    def denied(request: Request, *, timeout: float) -> io.BytesIO:
+    def denied(request: Request, *, timeout: float, context: object = None) -> io.BytesIO:
         assert isinstance(request.data, bytes)
         received.append(request.data)
         allowances.append(timeout)
@@ -757,7 +757,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
     allowances: list[float] = []
 
-    def upload(request: Request, *, timeout: float) -> io.BytesIO:
+    def upload(request: Request, *, timeout: float, context: object = None) -> io.BytesIO:
         assert isinstance(request.data, bytes)
         allowances.append(timeout)
         if storage_denied:
@@ -980,7 +980,7 @@ def test_courier_owns_child_through_failure_cleanup_and_cached_restart(
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
     allowances: list[float] = []
 
-    def upload(request: Request, *, timeout: float) -> io.BytesIO:
+    def upload(request: Request, *, timeout: float, context: object = None) -> io.BytesIO:
         assert isinstance(request.data, bytes)
         uploaded.append(request.data)
         allowances.append(timeout)

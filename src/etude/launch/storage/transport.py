@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +26,13 @@ from etude.errors import sanitize
 from etude.launch.logging import write_log
 from etude.storage_timeout import socket_timeout
 
+def _tls_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    return ctx
+
+
+_TLS_CONTEXT = _tls_context()
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("transfer_sink", default=None)
 _context: ContextVar[dict[str, str]] = ContextVar("transfer_context", default={})
 _size_bytes: ContextVar[int | None] = ContextVar("transfer_size_bytes", default=None)
@@ -161,7 +169,9 @@ def request(
         )
         try:
             reply = urllib.request.urlopen(
-                outgoing, timeout=remaining(socket_timeout(len(body or b"")))
+                outgoing,
+                timeout=remaining(socket_timeout(len(body or b""))),
+                context=_TLS_CONTEXT,
             )  # noqa: S310
         except urllib.error.HTTPError as error:
             reply = error

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 import urllib.error
 import urllib.request
 
@@ -10,6 +11,17 @@ from etude.launch.storage.transport import HTTPReply
 
 MAX_ERROR_BYTES = 2048
 MAX_REPLY_BYTES = 8 * 1024 * 1024
+
+
+def _provider_tls_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    # Vast.ai currently negotiates TLS 1.2 only; RunPod, Lium, and Lambda negotiate
+    # TLS 1.3 + X25519MLKEM768 automatically on OpenSSL 3.5+ without lowering their floor.
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+_PROVIDER_TLS_CONTEXT = _provider_tls_context()
 
 
 def send_to_provider(
@@ -22,7 +34,9 @@ def send_to_provider(
     """
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=remaining()) as reply:  # noqa: S310
+        with urllib.request.urlopen(
+            request, timeout=remaining(), context=_PROVIDER_TLS_CONTEXT
+        ) as reply:  # noqa: S310
             return HTTPReply(status=reply.status, body=reply.read(MAX_REPLY_BYTES + 1))
     except urllib.error.HTTPError as error:
         with error:

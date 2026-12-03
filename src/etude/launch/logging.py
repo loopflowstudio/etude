@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 from urllib.request import Request, urlopen
+import ssl
 
 from etude.deadline import call, limit_time, remaining
 from etude.errors import sanitize
@@ -180,8 +181,12 @@ def publish(path: Path, url: str) -> None:
             return
         try:
             body = bounded(path.read_text()).encode()
+            tls = ssl.create_default_context()
+            tls.minimum_version = ssl.TLSVersion.TLSv1_3
             with urlopen(
-                Request(url, data=body, method="PUT"), timeout=remaining(socket_timeout(len(body)))
+                Request(url, data=body, method="PUT"),
+                timeout=remaining(socket_timeout(len(body))),
+                context=tls,
             ):
                 pass
         finally:
