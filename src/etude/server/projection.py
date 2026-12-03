@@ -18,7 +18,9 @@ from etude.server.markup import table
 from etude.spec import Record, Until, number
 from etude.train.read import RunData
 
-_SILENT = timedelta(minutes=10)
+SILENT = timedelta(minutes=10)
+# Keep this predicate aligned with the partial index on runs.
+ACTIVE_RUN = "state IN ('running','setting_up') AND last_push_at > %s"
 
 
 class RunPace(Record):
@@ -55,10 +57,10 @@ class _RunStatus(RunLink):
     revision: int
 
     def display_state(self, now: datetime) -> str:
-        if self.state in ("running", "setting_up") and now - self.received >= _SILENT:
+        if self.state in ("running", "setting_up") and now - self.received >= SILENT:
             return "no end recorded"
         last = self.last_progress_at
-        if self.state == "running" and last is not None and now - last >= _SILENT:
+        if self.state == "running" and last is not None and now - last >= SILENT:
             return "stalled"
         return self.state.replace("_", " ")
 

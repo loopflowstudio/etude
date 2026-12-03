@@ -14,7 +14,8 @@ from urllib.parse import quote
 from etude.identity import SAFE_NAME, run_address
 from etude.page import read_asset, render_overview, render_run
 from etude.push import AttemptObservation, run_path
-from etude.server.markup import table
+from etude.server.machines import render_machines
+from etude.server.markup import age, table
 from etude.server.projection import RunDetail, RunLink, RunRow
 from etude.server.store import Snapshot
 from etude.spec import number
@@ -43,6 +44,7 @@ class Pages:
         for path, label in (
             ("/", "Experiments"),
             ("/reports", "Reports"),
+            ("/machines", "Machines"),
         ):
             current = ' aria-current="location"' if path == section else ""
             nav.append(f'<a href="{path}"{current}>{label}</a>')
@@ -271,6 +273,10 @@ class Pages:
         elif route == "/reports":
             title, status = "Reports", self.reports(files)
             section = route
+        elif route == "/machines":
+            title = "Machines"
+            status = _live_status(render_machines(self.snapshot.machines(), self.snapshot.now))
+            section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
             fragment = observe or match[2] == "/status"
             title = match[1]
@@ -403,7 +409,7 @@ def _card(name: str, data: str | None, runs: list[RunRow], now: datetime) -> str
             f'<i class="state-dot" aria-hidden="true" data-state="{escape(state)}"></i></a>'
         )
     totals = " · ".join(f"{count} {escape(state)}" for state, count in sorted(counts.items()))
-    age = _age(max(r.received for r in runs), now)
+    last_push = age(max(r.received for r in runs), now)
     chart = ""
     if data is not None:
         data = data.replace("<", "\\u003c")
@@ -412,7 +418,7 @@ def _card(name: str, data: str | None, runs: list[RunRow], now: datetime) -> str
         f'<article class="card experiment-card" data-experiment="{escape(name)}">'
         f'<h3><a href="/experiments/{quote(name)}">{escape(name)}</a></h3>'
         f'{chart}<div class="run-dots">{"".join(dots)}</div>'
-        f"<p>{totals}</p><footer>Last push {age}</footer></article>"
+        f"<p>{totals}</p><footer>Last push {last_push}</footer></article>"
     )
 
 
@@ -431,14 +437,6 @@ def _retained_output(body: str, gaps: bool) -> str:
         f"{escape(body)}</pre>"
     )
     return html + ("<p>Some console output is missing from retention.</p>" if gaps else "")
-
-
-def _age(at: datetime, now: datetime) -> str:
-    seconds = max(0, int((now - at).total_seconds()))
-    for unit, scale in (("d", 86400), ("h", 3600), ("min", 60)):
-        if seconds >= scale:
-            return f"{seconds // scale} {unit} ago"
-    return f"{seconds} s ago"
 
 
 def _observation(page: str, token: str, message: str) -> str:
@@ -599,11 +597,11 @@ def _attempt_console(attempt: AttemptObservation | None) -> str:
 
 
 def _freshness(received: datetime, last_progress_at: datetime | None, now: datetime) -> str:
-    push = "Last push " + _age(received, now)
+    push = "Last push " + age(received, now)
     return (
         push
         if last_progress_at is None
-        else push + " · Last progress " + _age(last_progress_at, now)
+        else push + " · Last progress " + age(last_progress_at, now)
     )
 
 

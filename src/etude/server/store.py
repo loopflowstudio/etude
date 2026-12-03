@@ -59,8 +59,10 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
-from etude.server.machines import announce_machine
+from etude.server.machines import MachineRow, announce_machine, read_machines
 from etude.server.projection import (
+    ACTIVE_RUN,
+    SILENT,
     AttemptProgress,
     RunDetail,
     RunRow,
@@ -1073,12 +1075,13 @@ class Snapshot:
 
     def open_experiments(self) -> tuple[str, ...]:
         rows = self.db.execute(
-            """SELECT DISTINCT experiment FROM runs
-               WHERE last_push_at > %s-interval '10 minutes'
-               AND state IN ('running','setting_up') ORDER BY experiment""",
-            (self.now,),
+            f"SELECT DISTINCT experiment FROM runs WHERE {ACTIVE_RUN} ORDER BY experiment",
+            (self.now - SILENT,),
         )
         return tuple(row[0] for row in rows)
+
+    def machines(self) -> list[MachineRow]:
+        return read_machines(self.db, self.now)
 
     def rows(self, experiment: str | None, *, observe: bool = False) -> list[RunRow]:
         # Only the full cards render downsampled headlines. The experiment table needs the latest values.

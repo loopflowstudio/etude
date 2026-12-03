@@ -634,9 +634,13 @@ and print `server:` links.
   view (`etude view`, `etude view-upgrade`, `ETUDE_HOME/view` advertisement) is
   removed. `uv add etude-sdk` alone gives terminal progress and static
   `etude report` HTML; use `etude report` to read stored runs that predate the
-  server or were missed during an outage. Machine inventory and spend live on
-  the controller (`etude machines`, `etude limits`); the server's Machines page
-  is removed until controller push lands.
+  server or were missed during an outage. Controller rental management and
+  spending totals stay in `etude machines` and `etude limits`.
+- **Server machine inventory.** Run `etude server upgrade` to add the machine
+  registry, then run `etude worker join` on an owned host to announce it
+  over HTTPS. The server's **Machines** page shows detected hardware, heartbeat
+  age and links to active runs. It also shows hosts seen through run pushes
+  with a **not joined** badge. See [Machines](../docs/tracking.md#etude-server).
 - **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
   `blobs.zip` stay in the run's bucket or, when both the server URL and bind
   address are loopback, the local run directory. Postgres records their exact

@@ -97,12 +97,13 @@ Hardware detection lives in the shared standard-library `etude.hardware` module
 accelerators as `cuda`, `metal` or `cpu`). On `/machines`, a joined row's
 display state resolves in order: `offline` (stored) → `stale` (heartbeat ≥ 120s
 old) → `draining` (stored) → `busy` (≥ 1 attached active run) → `online`.
-Active runs (within the same 10-minute silent window as open experiments)
-attach to the machine whose `machine_id` or `name` equals `runs.machine`, else
-to a machine reporting that run UID; active runs matching no joined row appear
-in the same table badged `not joined`. `/machines`, `/machines/status` and
-`/machines?observe=1` run scalar-only SQL (4 `SELECT`s) without reading
-`run_files`, `run_charts`, `run_objects`, `reports` or `attempts.observation`.
+Active runs use the same 10-minute silent window as open experiments. The
+server matches `runs.machine` first by machine ID, then by display name, then
+by reported run UID. A reported UID can link to a run before its first push.
+Active runs matching no joined row appear in the same table badged `not joined`.
+`/machines`, `/machines/status` and `/machines?observe=1` each read the snapshot
+clock, open experiment names, machine announcements and selected run summaries
+in four `SELECT`s.
 
 ## Deferred
 

@@ -1,7 +1,8 @@
-"""Verify the outbound registration protocol against the served Postgres registry."""
+"""Verify outbound registration and live inventory against the served Postgres registry."""
 
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -10,6 +11,7 @@ import time
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
+from html import escape
 from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +27,8 @@ from etude import hardware
 from etude.cli import main
 from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
+    AttemptContext,
+    AttemptObservation,
     MachineActiveRun,
     MachineAnnouncement,
     MachineGPU,
@@ -33,7 +37,7 @@ from etude.push import (
     ServerGrant,
 )
 from etude.server.schema import _migrations
-from tests.test_server import _live_server, _wait_for
+from tests.test_server import _get, _live_server, _post, _wait_for
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
@@ -65,6 +69,161 @@ def _put(
             return response.status, response.read().decode()
     finally:
         client.close()
+
+
+def _machine_row(html: str, name: str) -> str:
+    return html.split(f'<tr><th scope="row">{escape(name)}</th>', 1)[1].split("</tr>", 1)[0]
+
+
+def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: Path) -> None:
+    sql_log = tmp_path / "sql.log"
+    expiry = int(time.time()) + 60
+    name, machine_id = "mini <home>", "mac-mini"
+    announcement = MachineAnnouncement(
+        name=name,
+        provider="owned",
+        pool="home",
+        labels=("apple-silicon", "<test>"),
+        hardware=MachineHardware(
+            cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
+        ),
+        ephemeral=True,
+        hourly_rate=Decimal("1.2345"),
+    )
+    observation = AttemptObservation(
+        producer_seq=1,
+        phase="running",
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        outcome=None,
+        cause=None,
+        exit_code=None,
+        clocks={},
+        tally=None,
+        context=AttemptContext(
+            machine=name, hardware=None, max_attempts=None, until=None, source=None, config=None
+        ),
+        console=None,
+    )
+    with _live_server(postgres, None, _SECRET, origin=_ORIGIN) as url:
+        page = url + "/machines"
+        assert "No machines yet. Run <code>etude worker join</code>" in _get(page)
+        assert '<a href="/machines">Machines</a>' in _get(url + "/")
+
+        def announce(record: MachineAnnouncement, identity: str = machine_id) -> None:
+            token = MachineGrant(origin=_ORIGIN, machine_id=identity, exp=expiry).sign(_SECRET)
+            body = record.model_dump_json().encode()
+            assert _put(url, identity, token, body, length=str(len(body))) == (200, "")
+
+        def push(uid: str, host: str, *, done: bool = False) -> None:
+            grant = ServerGrant(
+                origin=_ORIGIN, run="lab/train@0", run_uid=uid, attempt="one", exp=expiry
+            )
+            update = observation.model_copy(
+                update={"context": observation.context.model_copy(update={"machine": host})}
+            )
+            if done:
+                update = update.model_copy(
+                    update={
+                        "phase": "done",
+                        "finished_at": datetime.now(UTC),
+                        "outcome": "succeeded",
+                    }
+                )
+            assert _post(url, grant.sign(_SECRET), None, update.model_dump_json().encode()) == 200
+
+        announce(announcement)
+        assert ">online</span>" in _machine_row(_get(page), name)
+        for uid, host in (
+            ("by-name", name),
+            ("by-id", machine_id),
+            ("reported", "moved"),
+            ("push-only", "other-host"),
+            ("silent", "silent-host"),
+        ):
+            push(uid, host)
+        push("finished", "finished-host", done=True)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE uid='silent'"
+            )
+        reported = announcement.model_copy(
+            update={
+                "active_runs": tuple(
+                    MachineActiveRun(run_uid=uid)
+                    for uid in ("reported", "by-name", "pending", "finished", "silent", "pending")
+                )
+            }
+        )
+        announce(reported)
+        announce(
+            MachineAnnouncement(
+                name="other-joined",
+                hardware=MachineHardware(),
+                active_runs=(MachineActiveRun(run_uid="by-id"),),
+            ),
+            "other-joined",
+        )
+
+        for path in ("", "/status", "?observe=1"):
+            mark = sql_log.stat().st_size
+            html = _get(page + path)
+            statements = sql_log.read_bytes()[mark:].decode()
+            assert (
+                len(re.findall(r"LOG: +(?:execute [^:\n]+|statement):\s*SELECT\b", statements)) == 4
+            )
+            assert all(
+                word not in statements
+                for word in (
+                    "run_files",
+                    "run_charts",
+                    "run_objects",
+                    "reports",
+                    "attempts",
+                    "observation",
+                )
+            )
+            assert '<a href="/machines" aria-current="location">Machines</a>' in html
+            assert '<div id="experiment-status" data-refresh="5000">' in html
+            if path:
+                assert html.startswith('<div id="experiment-status"')
+                assert '</div><nav id="experiment-rail"' in html
+            else:
+                assert "<h1>Machines</h1>" in html
+            mini = _machine_row(html, name)
+            assert ">busy</span>" in mini
+            assert "1× Apple M4 Max (Metal) · 16 CPUs · 128 GB" in mini
+            assert "owned · home<br>apple-silicon, &lt;test&gt;" in mini
+            assert "Ephemeral · $1.2345/h" in mini and "s ago</time>" in mini
+            for uid in ("by-name", "by-id", "reported", "pending"):
+                assert mini.count(f'href="/runs/{uid}"') == 1
+            assert '<a href="/experiments/lab">lab</a>' in mini
+            assert ">online</span>" in _machine_row(html, "other-joined")
+            unjoined = _machine_row(html, "other-host")
+            assert ">not joined</span></td><td>—</td>" in unjoined
+            assert '<a href="/runs/push-only">' in unjoined
+            assert '<a href="/experiments/lab">lab</a>' in unjoined and "<time" not in unjoined
+            assert all(f"/runs/{uid}" not in html for uid in ("silent", "finished"))
+            assert all(f">{host}</th>" not in html for host in ("moved", "mac-mini", "silent-host"))
+
+        announce(reported.model_copy(update={"state": "draining"}))
+        assert ">draining</span>" in _machine_row(_get(page + "/status"), name)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                """UPDATE machines SET last_heartbeat_at=now()-interval '120 seconds'
+                        WHERE machine_id=%s""",
+                (machine_id,),
+            )
+        stale = _machine_row(_get(page + "/status"), name)
+        assert ">stale</span>" in stale and "2 min ago</time>" in stale
+        announce(announcement.model_copy(update={"state": "offline"}))
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                """UPDATE machines SET last_heartbeat_at=now()-interval '120 seconds'
+                        WHERE machine_id=%s""",
+                (machine_id,),
+            )
+        assert ">offline</span>" in _machine_row(_get(page + "?observe=1"), name)
 
 
 def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) -> None:
@@ -288,6 +447,8 @@ def test_worker_join_heartbeats_through_restart_and_drains_on_term(
         inventory = MachineHardware.model_validate(row[-1])
         assert inventory.cpus and inventory.memory_gb
         assert inventory.platform == platform.system() and inventory.arch == platform.machine()
+        joined = _machine_row(_get(url + "/machines"), "mini at home")
+        assert ">busy</span>" in joined and '<a href="/runs/abc">abc</a>' in joined
 
         server.close()
         _wait_for(lambda: bool(errors.read_text()))
@@ -303,6 +464,8 @@ def test_worker_join_heartbeats_through_restart_and_drains_on_term(
             _wait_for(recovered)
             process.send_signal(signal.SIGTERM)
             output, _ = process.communicate(timeout=5)
+            stopped = _machine_row(_get(url + "/machines/status"), "mini at home")
+            assert ">offline</span>" in stopped and "/runs/abc" not in stopped
         assert process.returncode == 0
         assert output.splitlines() == [f"server: {url}/machines"]
         diagnostics = errors.read_text().splitlines()
