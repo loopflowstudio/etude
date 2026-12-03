@@ -259,8 +259,9 @@ and prints a `server:` link:
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
   grant in the parent process and stream state, curves and file metadata.
   Evaluation uses files in the run directory when the server URL and bind
-  address are both loopback. Enroll the issuer with a `file://` root covering
-  that directory to see local evaluation scores. A remote server reads objects
+  address are both loopback. The quickstart's `--root '*'` covers that
+  directory; a narrower key needs a `file://` root covering it to show local
+  evaluation scores. A remote server reads objects
   in the supplied bucket. If the key's roots exclude the objects, the run page
   shows `server_storage_root_refused` and the publisher continues with inline
   evidence.
@@ -405,7 +406,7 @@ etude server publish ~/.etude/track/prototype
 ```
 
 Use the original owner's signing key or a newly enrolled key for that owner.
-Enroll the storage prefix under which that key can publish.
+Its roots must cover the bucket prefix for the server to read evaluation tables.
 For launched runs, `--run` uses the latest allocation in this controller's
 `launcher.sqlite`. Bucket-backed allocations use the configured bucket root.
 If you also supply a bucket URI, it must match that root.
