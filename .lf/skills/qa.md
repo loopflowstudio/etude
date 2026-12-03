@@ -443,11 +443,16 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
 (a short socket folder fits Darwin's path limit). Set
-`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'` and a
-throwaway `ETUDE_SERVER_SECRET`, run `etude server upgrade`, then
+`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, run
+`etude server upgrade`, then `etude server key generate > key.txt 2> pub.txt` and
+`etude server key add PUB --owner alice --root '*'`. A key without `--root` has its
+local-file training pushes refused with a bare `HTTP 403`. Start
 `etude server run --experiments experiment.py --host 127.0.0.1 --port PORT` in the background.
-Pick a free port. With `ETUDE_SERVER_URL` and the same secret, run
-`etude run experiment.py` and follow its `server:` link. For a declared
+Pick a free port. With `ETUDE_SERVER_URL=http://127.0.0.1:PORT` (not `localhost`: grants
+name the printed origin) and `ETUDE_SERVER_KEY=$(cat key.txt)`, run
+`etude run experiment.py` and follow its `server:` link. For `/machines`, run
+`etude machine join NAME --heartbeat-seconds 5` in the background. A local run pushes
+as `socket.gethostname()`, so join under that name to see a joined host turn busy. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
 `examples/prototype.py` imports `coin_model`: copy `examples/coin_model.py` into the
