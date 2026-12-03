@@ -1735,12 +1735,7 @@ class Scheduler:
             estimated=any(self._estimated(self._store.session(a.session), now) for a in paid),
             unit=spend.unit,
             units=spend.units,
-            unobserved_unit=rental.unit
-            if rental is not None
-            and rental.unit != "usd"
-            and rental.usd_per_unit > 0
-            and rental.units_per_hour is None
-            else None,
+            unobserved_unit=None if rental is None else rental.unobserved_unit,
             shared=1
             if last is None or session is None
             else self._shared(last, session, rental, now),
@@ -2722,25 +2717,27 @@ class Scheduler:
             return
         if session.provider_id is None:
             provider_id = service.find(session.id)
-            if provider_id is not None:
-                self._store.record_provider_id(session, provider_id)
-                self._diagnose(
-                    "reconciliation",
-                    "existing machine confirmed; no duplicate create",
-                    session=session.id,
-                )
-            elif rental is None:
-                # An owned host answered that no start reached it. Ending fences
-                # any start still in flight, so the machine is free at once.
-                self._end_session(session)
-            elif now >= rental.deadline:
-                # The provider confirmed no machine on every pass of the paid
-                # window: none was made, so none is paid for or holds the pool.
-                for attempt in attempts:
-                    if attempt.outcome is None:
-                        self._store.finish(attempt, now, "lost", cause="create_unconfirmed")
-                self._store.record_refusal(session, now, None)
-            return
+            if provider_id is None:
+                if rental is None:
+                    # Ending fences any start still in flight on the owned host.
+                    self._end_session(session)
+                elif now >= rental.deadline:
+                    # No machine appeared during the paid window. Release the claim.
+                    for attempt in attempts:
+                        if attempt.outcome is None:
+                            self._store.finish(attempt, now, "lost", cause="create_unconfirmed")
+                    self._store.record_refusal(session, now, None)
+                return
+            self._store.record_provider_id(session, provider_id)
+            self._diagnose(
+                "reconciliation",
+                "existing machine confirmed; no duplicate create",
+                session=session.id,
+            )
+            if rental is None or rental.unobserved_unit is None:
+                return
+            # Read the recovered price before this tick can fill any free slots.
+            session = self._store.session(session.id)
         if not attempts and (rental is None or not rental.kept):
             self._end_session(session)
             return

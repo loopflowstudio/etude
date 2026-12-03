@@ -241,6 +241,7 @@ def _scheduler(
     template: MachineTemplate = TEMPLATE,
     max_usd_per_hour: Decimal | None = None,
     delivery_seconds: float | None = None,
+    slots: int = 1,
 ) -> Scheduler:
     store = open_database(launcher_file(tmp_path))
     place = Place(
@@ -279,6 +280,7 @@ def _scheduler(
             name="colab-l4",
             template=template,
             max_machines=1,
+            slots=slots,
             max_usd_per_hour=max_usd_per_hour,
             delivery_seconds=delivery_seconds,
         )
@@ -927,6 +929,36 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
     assert scheduler.read(second).rental_ended
     assert colab.counts["POST /tun/m/assign"] == 1
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
+
+
+def test_colab_recovers_the_rate_before_giving_its_free_slot_to_a_queued_job(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    colab, storage = FakeColab(burn_rate=2.0), Storage()
+    scheduler = _scheduler(
+        tmp_path, colab, storage, clock=lambda: now, usd_per_unit=Decimal("0.10"), slots=2
+    )
+    repo = str(repository(tmp_path))
+    colab.lost_create_reply = True
+    (first,) = scheduler.queue(
+        Job(command="true", repo=repo, max_usd=Decimal("0.50")), rent="colab-l4"
+    )
+    scheduler.tick()
+    assert not colab.executed
+
+    (second,) = scheduler.queue(
+        Job(command="true", repo=repo, max_usd=Decimal("0.10")), rent="colab-l4"
+    )
+    colab.lost_create_reply = False
+    scheduler.tick()
+
+    (reserved,) = scheduler.attempts(first)
+    (added,) = scheduler.attempts(second)
+    assert added.session == reserved.session
+    assert (reserved.limit_seconds, reserved.limit_kind) == (9000, "over_budget")
+    assert (added.limit_seconds, added.limit_kind) == (1800, "over_budget")
+    assert colab.counts["POST /tun/m/assign"] == 1
 
 
 def test_colab_cli_quotes_and_queues_training_and_grouped_evals_without_hours(

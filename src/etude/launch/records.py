@@ -471,6 +471,12 @@ class Rental(HourlyRate):
     billed_through: datetime | None = None
     kept: bool = False  # stays when idle until its deadline or explicit termination
 
+    @property
+    def unobserved_unit(self) -> str | None:
+        if self.unit != "usd" and self.usd_per_unit > 0 and self.units_per_hour is None:
+            return self.unit
+        return None
+
     @field_validator("unit", mode="before")
     @classmethod
     def _default_unit(cls, value: object) -> object:
