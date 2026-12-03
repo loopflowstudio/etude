@@ -380,10 +380,11 @@ stopped run's outcome intact.
   `evaluating(round_robin)` then plays every pair of every entrant so far that no
   eval run delivered, such as a late entrant against the earlier ones.
 - **Scenarios.** Seat the policy first and the scripted opponent second in a
-  `Benchmark`. Code baselines use fixed seatings. The game owns its
-  categorized positions and puts their content identity in the environment.
-  Its item table carries the category and item columns, with rows attributed
-  to seat 0 for a `Scorecard`.
+  `Benchmark`. Code baselines use fixed seatings. The environment's
+  `Scenarios` record stores the position revision, item names and categories
+  and contributes to environment identity. The parent checks the declared
+  table's seat-0 rows before staging and adds the declared category. A
+  `Scorecard` uses the declaration to show missing rows.
 - **CheckpointSlot for an experiment.** A tournament only decides which matches to
   play. `evaluating(..., experiment=...)` makes its eval run the experiment's, so
   its results sit beside the experiment's training runs and their

@@ -120,12 +120,15 @@ function line(host, series, o = {}) {
       return [...reasons].map(reason => `${s.label}: ${reason}`);
     });
     for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", "na chart-empty", text));
-    return false;
+    if (!o.refs?.length) return false;
   }
   const positions = new Set(series.flatMap(s => s.points.filter(p => p.x != null).map(p => p.x)));
   if (o.checkpoint != null) positions.add(o.checkpoint);
   // A reference needs a segment even when every run saved at the same position.
-  if (positions.size === 1 && o.refs?.length) positions.add(positions.has(0) ? 1 : 0);
+  if (positions.size < 2 && o.refs?.length) {
+    positions.add(0);
+    if (positions.size === 1) positions.add(1);
+  }
   const xs = [...positions].sort((a, b) => a - b);
   const maps = series.map(s => new Map(s.points.filter(p => p.x != null).map(p => [p.x, p])));
   const column = (m, f) => breakBeside(xs.map(x => { const p = m.get(x); if (!p || p.skip) return undefined; return drawn(p) ? f(p) : null; }));
@@ -415,8 +418,10 @@ function model(D) {
   const usesSelection = (D.panel_selections || []).some(p => p.control);
   // Offer the unplaced players checkpoints met, in name order.
   function opponents(score, sel, allowed = null) {
-    const seen = new Set(D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed && placed(c.subject)
-      && (allowed == null || allowed.has(c.subject))).map(c => c.opponent));
+    const cells = D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed);
+    const seen = new Set(cells.filter(c => placed(c.subject) && (allowed == null || allowed.has(c.subject))).map(c => c.opponent));
+    if (!seen.size && allowed == null)
+      for (const c of cells) if (isAnchorCell(c)) seen.add(c.opponent);
     // Use the same name order as the served headline, independent of browser locale.
     const names = i => D.players[i].name.toLowerCase();
     const unplaced = [...seen].filter(o => o != null && !placed(o)).sort((a, b) =>
@@ -501,18 +506,19 @@ function panelScore(D, panel, selected) {
   return D.scores.findIndex(s => Object.keys(panel.score).every(k => JSON.stringify(s[k]) === JSON.stringify(panel.score[k])));
 }
 
-// A Scorecard pools opportunities within a policy, the same ratio that compare
-// calculates for a Curve. Its category cells and drawer share these rows.
-const itemStatus = ({value, per}) => value == null ? "unscored" : value <= 0 ? "missed" : per > 0 && value >= per ? "solved" : "partial";
+// Within a checkpoint, pool opportunities as compare does. A job gives its seeds equal weight.
+const itemStatus = ({value, per, missing}) => missing ? "not reported" : value == null ? "unscored" : value <= 0 ? "missed" : per > 0 && value >= per ? "solved" : "partial";
 class ScorecardCell {
   items = [];
   value = 0;
   opportunities = 0;
   unscored = 0;
+  missing = 0;
 
   add(item) {
     this.items.push(item);
-    if (item.value == null) this.unscored++;
+    if (item.missing) this.missing++;
+    else if (item.value == null) this.unscored++;
     else {
       this.value += item.value;
       this.opportunities += item.per ?? 0;
@@ -522,56 +528,120 @@ class ScorecardCell {
   get rate() { return this.opportunities ? this.value / this.opportunities : null; }
 }
 
+function meanScorecardCell(cells) {
+  const rates = cells.map(c => c.rate).filter(rate => rate != null);
+  return {
+    rate: rates.length ? mean(rates) : null,
+    items: cells.flatMap(c => c.items),
+    value: cells.reduce((n, c) => n + c.value, 0),
+    opportunities: cells.reduce((n, c) => n + c.opportunities, 0),
+    unscored: cells.reduce((n, c) => n + c.unscored, 0),
+    missing: cells.reduce((n, c) => n + c.missing, 0),
+  };
+}
+
+function scorecardPositions(rows, group, clock) {
+  const byPosition = new Map();
+  for (const row of rows) {
+    // Keep environment versions and inference variants separate when averaging seeds.
+    const position = row.align ?? [row.member, row.ordinal];
+    const key = JSON.stringify([position, row.environment, row.config]);
+    if (!byPosition.has(key)) byPosition.set(key, []);
+    byPosition.get(key).push(row);
+  }
+  const positions = [...byPosition.values()].map(seeds => {
+    const first = seeds[0], at = seeds.map(s => s.at).filter(x => x != null);
+    const position = at.length ? `${clock} ${num(mean(at))}` : first.position;
+    const scored = seeds.filter(s => s.overall.rate != null);
+    const count = new Set(scored.map(s => s.member)).size;
+    const complete = count === group.size && count === scored.length;
+    const seedNote = group.size === 1 ? "" : complete ? `mean of ${count} seeds` : `${count} of ${group.size} seeds`;
+    const split = [...seeds].sort((a, b) => a.member.localeCompare(b.member) || a.name.localeCompare(b.name));
+    if (seeds.length === 1) return {...first, position, seedNote, complete, split};
+    const categories = new Set(seeds.flatMap(s => [...s.cells.keys()]));
+    return {
+      ...first, name: group.label, at: at.length ? mean(at) : undefined, position, seedNote, complete, split,
+      overall: meanScorecardCell(seeds.map(s => s.overall)),
+      cells: new Map([...categories].map(category => [category,
+        meanScorecardCell(seeds.flatMap(s => s.cells.has(category) ? [s.cells.get(category)] : []))])),
+      failure: seeds.find(s => s.failure)?.failure,
+    };
+  });
+  const coordinate = row => row.align ?? row.ordinal ?? -Infinity;
+  return positions.sort((a, b) => coordinate(b) - coordinate(a) || (a.environment ?? Infinity) - (b.environment ?? Infinity));
+}
+
 function scorecardRows(D, M, panel, card, view, clock, visible) {
-  const grouped = new Map(), policies = new Map(), categories = new Map();
-  function policy(subject) {
+  const groups = new Map(), policies = new Map(), categories = new Map();
+  function policy(subject, environment) {
     if (policies.has(subject)) return policies.get(subject);
-    const player = D.players[subject];
-    const key = player.run != null ? runMember(player.run).key : player.placed ? lineMember(player.line ?? "").key : "baselines";
-    const job = M.memberJobs.get(key);
+    const player = D.players[subject], name = M.playerLabel(subject);
+    const member = player.run != null ? runMember(player.run) : lineMember(player.line ?? "");
+    const job = player.placed ? M.memberJobs.get(member.key) : null;
     if (job && !visible.has(job.key)) return null;
-    if (!grouped.has(key)) {
-      const label = player.run != null
-        ? job && job.runs.length > 1 ? `${job.label} · ${player.run}` : job?.label ?? player.run
-        : player.placed ? job?.label ?? "External checkpoints" : "Baselines";
-      const rank = key === "baselines" ? -1 : job?.index ?? Infinity;
-      grouped.set(key, {label, rank, rows: []});
+    const baseline = !player.placed;
+    const key = job?.key ?? (baseline ? `baseline:${subject}` : member.key);
+    if (!groups.has(key)) {
+      groups.set(key, {key, label: job?.label ?? (baseline ? name : member.name || name),
+        size: job?.members.length ?? 1, baseline: baseline || job?.baseline, rows: []});
     }
     const mark = player.run != null ? M.markOf(player.run, player.ordinal) : null;
-    const at = player.at[clock] ?? mark?.at[clock], fallback = player.at[M.alignClock] ?? mark?.at[M.alignClock];
-    const position = at != null ? `${clock} ${num(at)}` : fallback != null ? `${M.alignClock} ${num(fallback)}` : "";
-    const row = {name: M.playerLabel(subject), position, at, fallback, ordinal: player.ordinal, overall: new ScorecardCell(), cells: new Map()};
+    const at = player.at[clock] ?? mark?.at[clock], align = mark?.align ?? player.at[M.alignClock];
+    const position = at != null ? `${clock} ${num(at)}` : align != null ? `${M.alignClock} ${num(align)}` : "";
+    const row = {name, position, at, align, ordinal: player.ordinal, environment, config: player.config,
+      member: member.name, overall: new ScorecardCell(), cells: new Map()};
     policies.set(subject, row);
-    grouped.get(key).rows.push(row);
+    groups.get(key).rows.push(row);
     return row;
   }
+  function add(row, id, result) {
+    const {category, name} = card.items[id];
+    const item = {name, category, member: row.member, ...result};
+    row.overall.add(item);
+    if (!row.cells.has(category)) row.cells.set(category, new ScorecardCell());
+    const cell = row.cells.get(category);
+    cell.add(item);
+    if (!categories.has(category)) categories.set(category, {category, label: categoryName(category), names: new Set(), count: 0});
+    const column = categories.get(category);
+    if (name != null || panel.item) column.names.add(name);
+    column.count = column.names.size || Math.max(column.count, cell.items.length);
+  }
+  function addMissing(row, environment, reported) {
+    for (const id of card.expected?.[environment] ?? [])
+      if (!reported?.has(id)) add(row, id, {missing: true, details: {}});
+  }
   for (const i of view.failures) {
-    const failure = D.failures[i], row = policy(failure.players[0]);
-    if (row) row.failure = failure;
+    const failure = D.failures[i], row = policy(failure.players[0], failure.environment);
+    if (row) {
+      row.failure ??= failure;
+      addMissing(row, failure.environment);
+    }
   }
   for (const i of view.matches) {
-    const match = card.matches[i], row = policy(match.subject);
+    const match = card.matches[i], row = policy(match.subject, match.environment);
     if (!row) continue;
-    match.items.forEach((id, i) => {
-      const {category, name} = card.items[id];
-      const item = {name, category, value: match.values[i], per: match.opportunities == null ? 1 : match.opportunities[i], details: match.details, index: i};
-      row.overall.add(item);
-      if (!row.cells.has(category)) row.cells.set(category, new ScorecardCell());
-      const cell = row.cells.get(category);
-      cell.add(item);
-      if (!categories.has(category)) categories.set(category, {category, label: categoryName(category), names: new Set(), count: 0});
-      const column = categories.get(category);
-      if (panel.item) column.names.add(name);
-      column.count = panel.item ? column.names.size : Math.max(column.count, cell.items.length);
-    });
+    match.items.forEach((id, i) => add(row, id, {
+      value: match.values[i], per: match.opportunities == null ? 1 : match.opportunities[i], details: match.details, index: i,
+    }));
+    addMissing(row, match.environment, new Set(match.items));
   }
-  const groups = [...grouped.values()].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
-  for (const group of groups) group.rows.sort((a, b) => (group.rank === -1
-    ? (b.overall.rate ?? -Infinity) - (a.overall.rate ?? -Infinity)
-    : (a.at ?? Infinity) - (b.at ?? Infinity) || (a.fallback ?? Infinity) - (b.fallback ?? Infinity) || a.ordinal - b.ordinal)
-    || a.name.localeCompare(b.name));
+  const ranked = [...groups.values()].map(group => {
+    if (!group.rows[0].position && group.rows.length === 1 && group.baseline)
+      return {...group, current: group.rows[0], history: []};
+    const positions = scorecardPositions(group.rows, group, clock);
+    const latest = positions.find(p => p.complete);
+    const current = latest ?? (group.size === 1 && positions[0].overall.rate == null ? positions[0] : {
+      overall: new ScorecardCell(), cells: new Map(), position: "", seedNote: "No position scored across all seeds",
+      failure: positions.find(p => p.failure)?.failure,
+    });
+    const history = positions.filter(p => p !== current);
+    if (current.split?.length > 1)
+      history.push(...current.split.map(seed => ({...seed, seedNote: current.position})));
+    return {...group, current, history};
+  }).sort((a, b) => (b.current.overall.rate ?? -Infinity) - (a.current.overall.rate ?? -Infinity)
+      || a.label.localeCompare(b.label));
   const columns = [...categories.values()].sort((a, b) => a.label.localeCompare(b.label));
-  return {groups, columns};
+  return {ranked, columns};
 }
 
 function headline(D, M, panels) {

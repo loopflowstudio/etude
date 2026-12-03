@@ -89,19 +89,28 @@ starting positions. Seat the policy first, including each code baseline.
 
 ```python
 import etude
-from tactics_game import evaluate_scenario, load_scenarios
+from tactics_game import evaluate_scenario, load_positions
 
-SCENARIOS = load_scenarios()
+POSITIONS = load_positions()
+SCENARIOS = etude.Scenarios(
+    table="tactics",
+    version=POSITIONS.identity,
+    items=tuple(
+        etude.Scenario(name=position.name, category=position.category)
+        for position in POSITIONS.items
+    ),
+)
+TRAINING_SEEDS = (0, 1)
 OPPONENT = etude.Code(name="scripted-search")
 TACTICS = etude.Benchmark(
     name=f"tactics-{SCENARIOS.identity[:8]}",
-    environment=etude.environment("tactics", config={"scenarios": SCENARIOS.identity}),
+    environment=etude.environment("tactics", scenarios=SCENARIOS),
     seatings=tuple(
-        etude.Seating(name=name, players=(policy, OPPONENT), games=1)
-        for name, policy in (
-            ("checkpoints", etude.CheckpointSlot()),
-            ("random", etude.Code(name="random")),
-            ("heuristic", etude.Code(name="heuristic")),
+        etude.Seating(name=name, players=(policy, OPPONENT), games=games)
+        for name, policy, games in (
+            ("checkpoints", etude.CheckpointSlot(), len(TRAINING_SEEDS)),
+            ("random", etude.Code(name="random"), 1),
+            ("heuristic", etude.Code(name="heuristic"), 1),
         )
     ),
 )
@@ -110,13 +119,12 @@ TACTICS = etude.Benchmark(
 def play_scenarios(match: etude.Match) -> etude.Tables:
     policy, opponent = match.players
     rows = []
-    for scenario in SCENARIOS.items:
-        outcome = evaluate_scenario(policy, opponent, scenario, seed=match.seed)
+    for position in POSITIONS.items:
+        outcome = evaluate_scenario(policy, opponent, position, seed=match.seed)
         rows.append(
             {
                 "seat": 0,
-                "item": scenario.name,
-                "category": scenario.category,
+                "item": position.name,
                 "solved": outcome.solved,
                 "trials": outcome.trials,
                 "reason": outcome.reason,
@@ -134,29 +142,33 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-Your game owns the starting positions, their categories and their stable
-content identity. Use the same loaded scenarios in the environment
-declaration and in `play_scenarios`. A content change gives the matches a
-new environment and the benchmark a new name. Reusing a tournament name
-with a different environment raises `tournament_conflict`.
+Your game owns the starting positions. Use their content revision as
+`version` and declare the item names and categories in `Scenarios`. Etude
+derives the record's identity from the declaration and includes it in the
+environment. A content change gives the matches a new environment and the
+benchmark a new name. Reusing a tournament name with a different environment
+raises `tournament_conflict`.
 
 ```text
 $ uv run etude check tactics.py --source ./runs
 tactics.py: ok, from local runs in ./runs
 eval
-  tactics-21ba8c1e  benchmark  2 checkpoints  4 matches  4 games  max_hours 0.5  no max_usd: owned pools only
+  tactics-21ba8c1e  benchmark  4 checkpoints  6 matches  6 games  max_hours 0.5  no max_usd: owned pools only
 $ uv run etude eval tactics.py --source ./runs
-eval tactics-21ba8c1e: 4 new, 0 running, 0 failed, 4 played
+eval tactics-21ba8c1e: 6 new, 0 running, 0 failed, 6 played
 $ uv run etude eval tactics.py --source ./runs
 eval tactics-21ba8c1e: nothing to play
 ```
 
-Each match runs the positions and records one row per scenario. A null score
-marks an unscored scenario. Baseline seatings play once, and the checkpoint
-seating fills the first seat from `state.checkpoints`. As with any benchmark,
-`games=` on the checkpoint seating is shared across training seeds at each
-checkpoint position. Set the count to the number of seeds when each point
-has that many seeds and you want one match per seed.
+Return one seat-0 row for each item the match reports. Etude fills in its
+declared category and refuses unknown items, duplicate rows and conflicting
+categories. A null score marks an unscored item. An omitted item appears as
+**not reported** in the scorecard.
+
+The checkpoint seating fills the first seat from `state.checkpoints`. The
+example gives it two games per checkpoint position because the two training
+seeds share that count. This schedules one match per seed when both seeds have
+a checkpoint there. Each baseline plays once.
 
 Add a [scorecard](tracking.md#scenario-scorecards) to see how each policy
 scored by category and open the outcomes behind each cell.

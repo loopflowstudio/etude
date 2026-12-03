@@ -45,7 +45,7 @@ const TRAINED = T.runs.length > 0;
 const ownClock = c => !BUILT_IN.includes(c);
 const clockNames = [...new Set([...T.clocks.map(c => c.name).filter(ownClock), ...M.atClocks.filter(ownClock), ...BUILT_IN.filter(c => TRAINED || !M.atClocks.length || M.atClocks.includes(c))])];
 const firstClock = clockNames.includes(R.clock) ? R.clock : clockNames[0];
-const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", transpose: "", smooth: "on", fpath: "", fscale: "share", live: "1", commit: ""};
+const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", smooth: "on", fpath: "", fscale: "share", live: "1", commit: ""};
 const keys = D.run_charts ? ["mlclock", "pclock", "smooth", "fpath", "fscale"] : Object.keys(defaults);
 const params = new URLSearchParams(location.hash.slice(1));
 const S = {...defaults, ...Object.fromEntries(keys.filter(k => params.has(k)).map(k => [k, params.get(k)])), commit: COMMIT};
@@ -148,25 +148,26 @@ function series(jobs, points) {
 }
 
 const fraction = (value, opportunities) => `${fmt(value)} / ${fmt(opportunities)}`;
-const scorecardLabel = row => caption(row.position, row.name);
+const openScorecardRows = new Map();
 const noResults = "Nothing recorded for this selection";
 
-function showScorecardItems(panel, row, group, column, items) {
+function showScorecardItems(panel, label, position, column, items) {
   const drawer = document.getElementById("scorecard-items");
-  const title = node("h2", null, caption(column.label, scorecardLabel(row)));
+  const title = node("h2", null, caption(column.label, label, position));
   title.id = "scorecard-item-title";
   const close = node("button", "jbtn", "Close"); close.autofocus = true; close.onclick = () => drawer.close();
   const head = node("div", "score-drawer-head"); head.append(title, close);
-  drawer.replaceChildren(head, node("div", "mini-title", group));
+  drawer.replaceChildren(head);
   const list = node("div", "scroll"), table = node("table"), thead = node("thead"), body = node("tbody");
   table.append(thead, body); list.appendChild(table);
   const outcomes = items.map(item => ({item, status: itemStatus(item)}));
   const missed = outcomes.filter(outcome => outcome.status === "missed");
+  const seeds = new Set(items.map(item => item.member)).size > 1;
   const draw = selection => {
     const shown = selection === "missed" ? missed : outcomes;
     const details = [...new Set(panel.details)].filter(k => shown.some(({item}) => item.details[k]?.[item.index] != null));
     const headers = node("tr");
-    for (const label of [panel.item, ...(column.overall ? [panel.by] : []), "Result", ...details]) {
+    for (const label of [panel.item, ...(column.overall ? [panel.by] : []), ...(seeds ? ["Seed"] : []), "Result", ...details]) {
       const th = node("th", null, label); th.scope = "col"; headers.appendChild(th);
     }
     thead.replaceChildren(headers); body.replaceChildren();
@@ -174,8 +175,9 @@ function showScorecardItems(panel, row, group, column, items) {
       const tr = node("tr"), name = node("th", null, item.name == null ? "—" : show(item.name));
       name.scope = "row"; tr.appendChild(name);
       if (column.overall) tr.appendChild(node("td", null, categoryName(item.category)));
-      const result = node("td"); result.appendChild(node("span", `pill ${status}`, status));
-      if (status !== "unscored") result.append(` ${fraction(item.value, item.per)}`);
+      if (seeds) tr.appendChild(node("td", null, item.member));
+      const result = node("td"); result.appendChild(node("span", `pill ${status === "not reported" ? "missing" : status}`, status));
+      if (item.value != null) result.append(` ${fraction(item.value, item.per)}`);
       tr.appendChild(result);
       for (const k of details) {
         const value = item.details[k]?.[item.index];
@@ -190,86 +192,92 @@ function showScorecardItems(panel, row, group, column, items) {
   drawer.showModal();
 }
 
-function renderScorecard(host, panel, number, groups, categories, score) {
+function renderScorecard(host, panel, number, ranked, categories, score) {
   const columns = [{label: "Overall", overall: true}, ...categories];
-  const rates = groups.flatMap(g => g.rows.flatMap(r => [r.overall, ...r.cells.values()]).map(c => c.rate)).filter(v => v != null);
+  const rates = ranked.flatMap(g => [g.current, ...g.history].flatMap(r =>
+    [r.overall, ...r.cells.values()].map(c => c.rate))).filter(v => v != null);
   // A declared score range keeps the colour of a rate stable as jobs are hidden.
   const paint = painter(rates, null, score.range);
-  const wrap = node("div", "scroll score-grid");
+  const wrap = node("div", "scroll score-grid"), table = node("table"), head = node("thead"), top = node("tr");
   wrap.tabIndex = 0;
   wrap.setAttribute("role", "region");
   wrap.setAttribute("aria-label", panel.title || `Scores by ${panel.by}`);
-  const header = (text, scope) => { const th = node("th", null, text); if (scope) th.scope = scope; return th; };
-  const categoryHeader = (col, scope) => {
-    const th = header(col.label, scope);
+  const header = (text, scope) => { const th = node("th", null, text); th.scope = scope; return th; };
+  top.appendChild(header("Policy", "col"));
+  for (const col of columns) {
+    const th = header(col.label, "col");
     if (col.count != null) th.appendChild(node("small", null, `${col.count} item${col.count === 1 ? "" : "s"}`));
-    return th;
-  };
-  const policyHeader = (row, scope) => {
-    const th = header(row.position || row.name, scope);
-    if (row.position) th.appendChild(node("small", null, row.name));
-    if (row.failure) {
-      th.appendChild(node("small", "score-failure", caption("Failed", row.failure.error)));
-    }
-    return th;
-  };
-  function cell(row, group, col) {
+    top.appendChild(th);
+  }
+  head.appendChild(top); table.appendChild(head);
+
+  function cell(row, label, col) {
     const td = node("td", "score-td"), summary = col.overall ? row.overall : row.cells.get(col.category);
     if (!summary?.items.length) { td.textContent = "—"; return td; }
     const button = !!panel.item;
     const value = node(button ? "button" : "div", "score-value");
     const rate = scoreFormat(summary.rate);
-    const count = summary.rate == null ? "" : fraction(summary.value, summary.opportunities);
+    const count = summary.rate == null ? "" :
+      fraction(summary.value, summary.opportunities) + (row.split?.length > 1 ? " total" : "");
     const unscored = summary.unscored ? `${summary.unscored} unscored` : "";
+    const missing = summary.missing ? `${summary.missing} not reported` : "";
     if (summary.rate != null) {
       const color = paint(summary.rate); value.style.background = color; value.style.color = inkOn(color);
     }
-    value.append(node("b", null, rate), node("small", null, caption(count, unscored)));
+    value.append(node("b", null, rate), node("small", null, caption(count, unscored, missing)));
     if (button) {
       value.type = "button";
-      value.setAttribute("aria-label", caption(group.label, scorecardLabel(row), col.label, rate, count, unscored));
-      value.onclick = () => showScorecardItems(panel, row, group.label, col, summary.items);
+      value.setAttribute("aria-label", caption(label, row.position, col.label, rate, count, unscored, missing));
+      value.onclick = () => showScorecardItems(panel, label, row.position, col, summary.items);
     }
     td.appendChild(value); return td;
   }
-  function draw(layout) {
-    const table = node("table"), head = node("thead"), top = node("tr");
-    table.appendChild(head); head.appendChild(top);
-    if (layout === "categories") {
-      const policies = node("tr"), body = node("tbody");
-      const corner = header(panel.by, "col"); corner.rowSpan = 2; top.appendChild(corner);
-      for (const g of groups) {
-        const label = header(g.label); label.colSpan = g.rows.length; top.appendChild(label);
-        for (const row of g.rows) policies.appendChild(policyHeader(row, "col"));
-      }
-      head.appendChild(policies); table.appendChild(body);
-      for (const col of columns) {
-        const tr = node("tr"); tr.appendChild(categoryHeader(col, "row"));
-        for (const g of groups) for (const row of g.rows) tr.appendChild(cell(row, g, col));
-        body.appendChild(tr);
-      }
-    } else {
-      top.append(header("Policy", "col"), ...columns.map(col => categoryHeader(col, "col")));
-      for (const g of groups) {
-        const body = node("tbody"), title = node("tr", "score-group"), label = header(g.label, "rowgroup");
-        label.colSpan = columns.length + 1; title.appendChild(label); body.appendChild(title);
-        for (const row of g.rows) {
-          const tr = node("tr"); tr.append(policyHeader(row, "row"), ...columns.map(col => cell(row, g, col)));
-          body.appendChild(tr);
-        }
-        table.appendChild(body);
-      }
+
+  function resultRow(row, label, detail, toggle, job = null) {
+    const tr = node("tr", job ? "score-history" : null), th = header(toggle ? "" : label, "row");
+    if (toggle) th.appendChild(toggle);
+    if (detail) th.appendChild(node("small", null, detail));
+    if (row.failure) {
+      const error = row.failure.error ?? "";
+      const message = node("small", "score-failure", caption("Failed", error.split(/\r?\n/, 1)[0]));
+      message.title = error;
+      th.appendChild(message);
     }
-    wrap.replaceChildren(table);
+    const policy = job ? caption(job, row.split == null ? row.member : null) : label;
+    tr.append(th, ...columns.map(col => cell(row, policy, col)));
+    return tr;
   }
-  const id = String(number);
-  const layout = S.transpose.split(",").includes(id) ? "categories" : "policies";
-  host.append(segments("Scorecard layout", [["policies", "Policies × Categories"], ["categories", "Categories × Policies"]], layout, value => {
-    const transposed = new Set(S.transpose.split(",").filter(Boolean));
-    if (value === "categories") transposed.add(id); else transposed.delete(id);
-    S.transpose = [...transposed].join(","); writeHash(); draw(value);
-  }), wrap);
-  draw(layout);
+
+  if (!openScorecardRows.has(number)) openScorecardRows.set(number, new Set());
+  const expanded = openScorecardRows.get(number);
+  for (const {key, label, baseline, current, history} of ranked) {
+    const body = node("tbody");
+    const toggle = history.length ? node("button", "score-toggle") : null;
+    const detail = caption(baseline ? "baseline" : "", current.position, current.seedNote);
+    body.appendChild(resultRow(current, label, detail, toggle));
+    table.appendChild(body);
+    if (!toggle) continue;
+    const entries = node("tbody"), arrow = node("span");
+    entries.id = `scorecard-${number}-history-${table.children.length}`;
+    toggle.type = "button";
+    arrow.setAttribute("aria-hidden", "true");
+    toggle.setAttribute("aria-controls", entries.id);
+    toggle.append(arrow, label);
+    const update = () => {
+      const open = expanded.has(key);
+      toggle.setAttribute("aria-expanded", String(open));
+      arrow.textContent = open ? "▾ " : "▸ ";
+      entries.replaceChildren(...(open ? history.map(row => {
+        const seed = row.split == null;
+        return resultRow(row, seed ? row.member : row.position || row.name,
+          seed ? caption(row.seedNote, row.name) : row.seedNote, null, label);
+      }) : []));
+    };
+    toggle.onclick = () => { expanded.has(key) ? expanded.delete(key) : expanded.add(key); update(); };
+    update();
+    table.appendChild(entries);
+  }
+  wrap.appendChild(table); host.appendChild(wrap);
 }
 
 function render() {
@@ -353,9 +361,9 @@ function renderReport(hidden, vis) {
     function drawCurve(host, extra, options) {
       const refs = M.references(E.score, sel, opp, {...F, ...extra});
       later(() => {
-        const plotted = line(host, series(vis, j => curveOf(j, sel, extra, opp)),
+        line(host, series(vis, j => curveOf(j, sel, extra, opp)),
           {...eOpts, ...options, refs: S.lines === "on" ? refs : []});
-        if (plotted && refs.length) hasAnchors = true;
+        if (refs.length) hasAnchors = true;
       });
     }
     if (panel.kind === "curve" && !panel.split) {
@@ -380,8 +388,8 @@ function renderReport(hidden, vis) {
         c.appendChild(node("div", "na", absent ?? noResults)); continue;
       }
       if (absent) c.appendChild(node("div", "na", absent));
-      const {groups, columns} = scorecardRows(D, M, panel, data, view, S.eclock, new Set(vis.map(j => j.key)));
-      if (groups.length) renderScorecard(c, panel, k, groups, columns, E.info);
+      const {ranked, columns} = scorecardRows(D, M, panel, data, view, S.eclock, new Set(vis.map(j => j.key)));
+      if (ranked.length) renderScorecard(c, panel, k, ranked, columns, E.info);
       else c.appendChild(node("div", "na", "No scores for the visible jobs"));
     } else if (panel.kind === "matrix") {
       const c = card(body, panel.title || `${panel.columns} × ${panel.rows}`, caption(where, `${panel.columns} across`, `${panel.rows} down`, score), "full");

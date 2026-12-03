@@ -7,9 +7,12 @@ from textwrap import dedent
 import pytest
 
 from etude.cli import main
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
+from etude.eval.match import environment
 from etude.eval.query import compare, statsdb
-from etude.eval.tournament import scores
+from etude.eval.records import Code, Environment, Match, Scenario, Scenarios
+from etude.eval.result import Row
+from etude.eval.tournament import evaluating, scores
 from etude.jobs import EvalJob
 from etude.page import Page
 from tests.eval.games import play
@@ -18,6 +21,51 @@ from tests.eval.games import play
 def test_short_evaluation_requires_an_opponent() -> None:
     with pytest.raises(LauncherError, match="an EvalJob needs an opponent and a game count"):
         EvalJob(play=play, games=1)
+
+
+def test_scenarios_version_and_items_identify_the_environment() -> None:
+    fork = Scenario(name="fork", category="attack")
+    scenarios = Scenarios(table="tactics", version="1", items=(fork,))
+    original = Environment(name="probes", files="0" * 64, scenarios=scenarios)
+    assert Environment.model_validate_json(original.model_dump_json()).identity == original.identity
+    for different in (
+        Scenarios(table="tactics", version="2", items=(fork,)),
+        Scenarios(table="tactics", version="1", items=(Scenario(name="fork", category="pin"),)),
+        Scenarios(table="tactics", version="1", items=(Scenario(name="other", category="attack"),)),
+    ):
+        assert different.identity != scenarios.identity
+        assert original.model_copy(update={"scenarios": different}).identity != original.identity
+    with pytest.raises(ValueError, match="duplicate_scenario_item"):
+        Scenarios(table="tactics", version="1", items=(fork, fork))
+
+
+@pytest.mark.parametrize(
+    ("rows", "error"),
+    (
+        ([{"seat": 0, "item": "unknown"}], "unknown_scenario_item"),
+        ([{"seat": 0, "item": "fork", "category": "defense"}], "scenario_category_mismatch"),
+        ([{"seat": 0, "item": "fork"}] * 2, "duplicate_scenario_row"),
+        ([{"seat": 1, "item": "fork"}], "scenario_row_needs_first_seat"),
+    ),
+)
+def test_bad_scenario_rows_fail_the_match_before_tables_are_stored(
+    tmp_path: Path, rows: list[Row], error: str
+) -> None:
+    scenarios = Scenarios(
+        table="tactics", version="1", items=(Scenario(name="fork", category="attack"),)
+    )
+    match = Match(players=(Code(name="policy"), Code(name="opponent")))
+    with evaluating(
+        environment("probes", scenarios=scenarios),
+        experiment="invalid_scenarios",
+        matches=[match],
+        directory=tmp_path,
+    ) as active:
+        with pytest.raises(EtudeError, match=error):
+            active.store(match, {"ordinary": [{"seat": 0, "won": 1}], "tactics": rows})
+    with statsdb("invalid_scenarios", tmp_path) as db:
+        assert db.sql("select state from matches").fetchall() == [("failed",)]
+        assert "ordinary" not in {name for (name,) in db.sql("show tables").fetchall()}
 
 
 def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
@@ -60,9 +108,9 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
             else:
                 solved = 3 if player.name == "heuristic" else 0
             return {"tactics": [
-                {"seat": 0, "item": "fork", "category": "attack", "solved": solved, "trials": 4, "band": "hard"},
-                {"seat": 0, "item": "pin", "category": "attack", "solved": None, "trials": 1, "reason": "no position"},
-                {"seat": 0, "item": "guard", "category": "defense", "solved": solved // 2, "trials": 2, "band": "easy"},
+                {"seat": 0, "item": "fork", "solved": solved, "trials": 4, "band": "hard"},
+                {"seat": 0, "item": "pin", "solved": None, "trials": 1, "reason": "no position"},
+                {"seat": 0, "item": "guard", "solved": solved // 2, "trials": 2, "band": "easy"},
             ]}
 
         def eval_jobs(state: etude.ExperimentState) -> list[etude.EvalJob]:
@@ -70,7 +118,13 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
             name = os.environ.get("ETUDE_TEST_SCENARIO_NAME", "tactics")
             random = etude.Code(name="random")
             heuristic = etude.Code(name="heuristic")
-            world = etude.environment("probes", config={"version": version})
+            scenarios = etude.Scenarios(
+                table="tactics", version=version,
+                items=tuple(etude.Scenario(name=item, category=category) for item, category in
+                            (("fork", "attack"), ("pin", "attack"), ("guard", "defense"),
+                             ("bishop", "endgame"))),
+            )
+            world = etude.environment("probes", scenarios=scenarios)
             common = dict(workers=1, max_hours=0.1, repo=None)
             if os.environ.get("ETUDE_TEST_SCENARIO_KIND") == "round_robin":
                 ladder = etude.RoundRobin(name=name, environment=world, config={}, games=1)
@@ -163,8 +217,11 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
     assert (scorecard.panel, scorecard.score) == (2, 1)
     (view,) = scorecard.views
     assert len(view.matches) == 6
-    assert {i.category for i in scorecard.items} == {"attack", "defense"}
     (baseline,) = (m for m in scorecard.matches if page.players[m.subject].name == "heuristic")
+    assert {
+        (scorecard.items[item].name, scorecard.items[item].category)
+        for item in scorecard.expected[baseline.environment]
+    } == {("fork", "attack"), ("pin", "attack"), ("guard", "defense"), ("bishop", "endgame")}
     assert {
         scorecard.items[item].name: value
         for item, value in zip(baseline.items, baseline.values, strict=True)

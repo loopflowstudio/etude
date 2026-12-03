@@ -108,11 +108,14 @@ When a report includes a scorecard, open a cell with `.score-grid button.score-v
 names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
 Its **Missed** segment appears when the cell contains both a score of zero or
 less and an item with another outcome.
-For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a small
-`tactics_game.py` beside it (`load_scenarios()` hashing its positions, one null-score
-position, an env var that adds a position for a version change and one that raises for a
-named baseline). With two training seeds, `games=1` on the checkpoint seating leaves the
-Curve empty ("1 of 2 seeds evaluated"); `games=2` draws it with baseline anchors.
+For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a
+`tactics_game.py` beside it. Let `load_positions()` hash its positions. Return a
+null score for one declared item and omit another. Check the drawer for both
+statuses and use the job button to open its history. Change the position set to
+check version isolation. Raise a multiline error for a named baseline and check
+its row, hover title and Failed matches. With two training seeds, `games=1`
+withholds the incomplete checkpoint line and leaves baseline anchors visible.
+`games=2` can draw the seed mean.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
 print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`

@@ -89,6 +89,8 @@ __all__ = (
     "Aligned",
     "Match",
     "Environment",
+    "Scenario",
+    "Scenarios",
     "Player",
     "Rollup",
 )
@@ -481,6 +483,31 @@ def restore(player: Player) -> object:
     return _restore(player) if isinstance(player, Composition) else player
 
 
+class Scenario(Record):
+    """The name and category of one authored starting position."""
+
+    name: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+
+
+class Scenarios(Record):
+    """The expected items in one result table, at a version of the game's positions."""
+
+    table: TableIdentifier
+    version: str = Field(min_length=1)
+    items: tuple[Scenario, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_items(self) -> Self:
+        if len({item.name for item in self.items}) != len(self.items):
+            raise ValueError("duplicate_scenario_item")
+        return self
+
+    @property
+    def identity(self) -> Digest:
+        return digest(self.model_dump(mode="json"))
+
+
 class Environment(Record):
     """What matches are played in. Results from different identities are never pooled.
 
@@ -492,10 +519,14 @@ class Environment(Record):
     # The digest of the files that define it.
     files: Digest
     config: Config = {}
+    scenarios: Scenarios | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def identity(self) -> Digest:
-        return digest([self.name, self.files, identifying(self.config)])
+        parts = [self.name, self.files, identifying(self.config)]
+        if self.scenarios is not None:
+            parts.append(self.scenarios.identity)
+        return digest(parts)
 
 
 _MatchConfig = TypeVar(

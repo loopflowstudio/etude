@@ -31,6 +31,8 @@ from etude.eval.records import (
     Fraction,
     Match,
     Player,
+    Scenario,
+    Scenarios,
     Seating,
     checkpoint_player,
 )
@@ -1471,6 +1473,54 @@ def report():
         )
     (indexed,) = reports.index(runs, {file: page}).entries
     assert indexed.page is not None and indexed.page.scorecards == ()
+
+
+def test_scorecard_keeps_scenarios_without_a_scored_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    file = experiment_file(
+        tmp_path,
+        "scorecard_missing_scenarios",
+        """
+from etude.report import Report, Score, Scorecard
+
+def report():
+    return Report(evals=(Scorecard(by="category", item="item",
+                  score=Score(table="tactics", value="solved")),))
+""",
+    )
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    scenarios = Scenarios(
+        table="tactics", version="probes-1", items=(Scenario(name="fork", category="attack"),)
+    )
+    opponent = Code(name="opponent")
+    blank, unscored, failed = [
+        duel(Code(name=name), opponent) for name in ("blank", "unscored", "failed")
+    ]
+    with evaluating(
+        environment("probes", scenarios=scenarios),
+        experiment=file.stem,
+        matches=[blank, unscored, failed],
+        directory=runs,
+    ) as active:
+        active.store(blank, {"other": [{"seat": 0, "finished": True}]})
+        active.store(unscored, {"tactics": [{"seat": 0, "item": "fork", "solved": None}]})
+        with pytest.raises(EtudeError, match="match_failed"):
+            active.fail(failed, ValueError("unable to load position"))
+
+    page = build(runs, file)
+    (card,) = page.scorecards
+    (view,) = card.views
+    assert {
+        page.players[card.matches[i].subject].name: card.matches[i].values for i in view.matches
+    } == {
+        "blank": (),
+        "unscored": (None,),
+    }
+    assert card.expected == {0: (0,)}
+    assert card.items[0].name == "fork"
+    assert [page.players[page.failures[i].players[0]].name for i in view.failures] == ["failed"]
 
 
 def test_scorecard_views_isolate_environments_and_show_latest_evaluated_headline(

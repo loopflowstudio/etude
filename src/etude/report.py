@@ -154,7 +154,8 @@ class Scorecard(Record):
     """First-seat scores by category, with optional item drill-down.
 
     `by`, `item` and `details` name columns in the score's table. Only seat 0
-    rows count. Null values are unscored. Details are shown in the drawer enabled by `item`.
+    rows count. A scenario table uses `by="category"` and `item="item"` to
+    open the expected items, including those without rows.
     """
 
     kind: Literal["scorecard"] = "scorecard"

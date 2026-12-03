@@ -209,27 +209,31 @@ def report() -> etude.Report:
     )
 ```
 
-The scorecard shows the rate and fraction from seat 0's rows, overall and by
-category. Each theme uses a sequential colour scale. Category headers count
-items. Use **Categories × Policies** to transpose the table.
+The scorecard ranks jobs and code baselines by Overall score. Category
+headers count items, and each theme uses a sequential colour scale.
 
-- **Policies.** Code baselines appear first, ordered by overall score. Checkpoints
-  follow in training-run groups ordered by the selected Evals clock. Job
-  visibility and `Report.labels` apply. External checkpoints appear on their
-  own lines.
+- **Policies.** Each job shows its latest checkpoint position with a score
+  from every seed. The rate averages seed rates and the fraction shows the
+  reported totals. Select **▸** to unfold its history, newest first, followed
+  by individual seeds at the ranked position. A partial position shows how
+  many seeds scored. Baselines are marked in the rankings. Job visibility
+  and `Report.labels` apply.
 - **Items.** With `item=`, click a cell or focus it and press Enter to see its
-  solved, partial, missed and unscored items. **Missed** filters to scores of
-  zero or less. `details=` requires `item=` and shows columns with a value in
-  the visible items. Omit `item=` for a summary table.
-- **Missing results.** Cells count unscored items separately. A policy with a
-  failed match and no delivered results shows an error in its row. Missing
-  tables or required columns appear on the panel. Each policy shows its newest
-  environment with a score, or its newest items if all are unscored. The
-  report lists other environments in the “also played in” note.
+  solved, partial, missed, unscored and not reported items. A
+  `Scenarios` declaration supplies every expected item, including categories
+  with no reported rows. **Missed** filters to scores of zero or less.
+  `details=` requires `item=` and shows columns with a value in the visible
+  items. Omit `item=` for a summary table.
+- **Missing results.** A policy with a failed match and no delivered results
+  shows the first error line in its row. The full error is on hover and in
+  **Failed matches**. Missing tables or required columns appear on the panel.
+  Each checkpoint uses its newest environment with a score, or its newest
+  items if all are unscored. The report lists other environments in the
+  “also played in” note.
 - **Curve.** The curve uses each checkpoint's Overall score against the
   scripted opponent. For a multi-seed job, it draws the mean once every seed
-  at that position has a score. Baselines appear as dashed anchor lines
-  against the same opponent when the curve draws.
+  at that position has a score. Dashed baseline anchors remain visible when
+  checkpoint scores are still incomplete.
 
 ## Live view
 

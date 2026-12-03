@@ -77,7 +77,9 @@ uv run etude run experiment.py --open
   for a short benchmark. For scenarios, load the authored starting positions
   once and include their content identity in the benchmark's environment
   and name. Seat the checkpoint or code baseline first and the scripted
-  opponent second. Return one seat-0 row per scenario with its category.
+  opponent second. Declare the versioned items with
+  `etude.environment(..., scenarios=etude.Scenarios(...))` and return
+  seat-0 rows named by their items.
   Use `etude.Benchmark(environment=...)` to set a custom paired environment.
   When expanding a short job, use `etude.environment(play)` and keep
   the tournament name, seating name, players and base seed to reuse completed

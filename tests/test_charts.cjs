@@ -149,20 +149,19 @@ test("Anchor lines is available only for a curve with a reference to toggle", ()
   assert.doesNotMatch(renderPage(data).controls("evals"), /Anchor lines/);
 });
 
-test("an empty curve split cannot toggle anchor lines", () => {
+test("a curve split can draw an anchor while its checkpoints have no score", () => {
   const players = [player("u100", "learner", 100), ...["alpha", "beta"].map(name =>
     ({name, placed: false, config: "{}", at: {}}))];
   const data = page(players, [[0, 1, 0.25], [2, 1, 0.5]]);
   data.report.evals = [{kind: "curve", title: "Score", split: "side"}];
   data.cells[1].split = {side: "first"};
-  const empty = renderPage(data);
-  assert.equal(empty.plots.length, 0);
-  assert.doesNotMatch(empty.controls("evals"), /Anchor lines/);
-
-  data.cells.push({...data.cells[0], split: {side: "first"}});
   const view = renderPage(data);
   assert.match(view.controls("evals"), /Anchor lines/);
-  assert.ok(view.plots.at(-1).options.series.some(s => s.label === "beta"));
+  const plot = view.plots[0], anchor = plot.options.series.findIndex(s => s.label === "beta");
+  assert.ok(plot.values[anchor].every(y => y === 0.5));
+  assert.ok(plot.values[1].every(y => y == null));
+  view.click("evals", "Off");
+  assert.match(view.text, /Nothing recorded/);
 });
 
 test("the Anchors panel lists unplaced players who have a strength or played each other", () => {
@@ -361,8 +360,8 @@ function scenarioPage() {
   data.report = {clock: "updates", labels: {small: "Small net", outside: "External policy"}, evals: [{kind: "curve", title: "Tactics curve"}, panel]};
   data.panel_selections = [{selection: 0}, {selection: 0}];
   data.commits = [{commit: "earlier", matches: 1}];
-  data.failures = [{tournament: "tactics", players: [5, 7], error: "<bad & broken>"}];
-  const outcome = (subject, values, opportunities) => ({subject, items: values.map((_, i) => i), values, opportunities, details: {}});
+  data.failures = [{tournament: "tactics", players: [5, 7], environment: 0, error: "<bad & broken>\nFull failure details"}];
+  const outcome = (subject, values, opportunities) => ({subject, environment: 0, items: values.map((_, i) => i), values, opportunities, details: {}});
   data.scorecards = [{
     panel: 1, score: 0,
     items: [
@@ -370,7 +369,9 @@ function scenarioPage() {
       {category: "defense", name: "Guard"},
       {category: "defense", name: "Block"},
       {category: "<attack>", name: "Pin"},
+      {category: "endgame", name: "King"},
     ],
+    expected: {0: [0, 1, 2, 3, 4]},
     matches: [
       {...outcome(0, [2, 1, 0, null], [2, 3, 1, null]), details: {band: [0, null, null, null], reason: [null, null, null, "<offline>"]}},
       outcome(1, [0], [2]), outcome(2, [1], [4]), outcome(3, [2], [2]), outcome(4, [3], [4]),
@@ -382,59 +383,74 @@ function scenarioPage() {
   return data;
 }
 
-test("Scorecard ranks baselines, groups checkpoint runs and transposes the same cells", () => {
+test("Scorecard ranks jobs and baselines at the latest position and unfolds history", () => {
   const d = scenarioPage(), view = renderPage(d);
-  const grid = () => descendants(view.element("evals-body")).find(e => e.className === "scroll score-grid").children[0];
-  const headers = grid().children[0].children[0].children.map(th => th.textContent);
-  assert.deepEqual(headers, ["Policy", "Overall", "<attack>2 items", "defense2 items"]);
-  const groups = grid().children.slice(1).map(tbody => tbody.children.map(tr => tr.children[0].textContent));
-  assert.deepEqual(groups, [
-    ["Baselines", "heuristic", "random", "brokenFailed · <bad & broken>"],
-    ["Small net · 1 seed", "updates 10first", "updates 20second"],
-    ["large", "updates 50other"], ["External policy", "updates 30saved"],
+  const grid = descendants(view.element("evals-body")).find(e => e.className === "scroll score-grid").children[0];
+  const headers = grid.children[0].children[0].children.map(th => th.textContent);
+  assert.deepEqual(headers, ["Policy", "Overall", "<attack>2 items", "defense2 items", "endgame1 item"]);
+  const bodies = grid.children.slice(1);
+  const policies = () => bodies.flatMap(body => body.children.map(tr => tr.children[0].textContent));
+  assert.deepEqual(policies(), [
+    "heuristicbaseline", "▸  Small net · 1 seed updates 20", "largeupdates 50",
+    "External policyupdates 30", "randombaseline", "brokenbaseline Failed · <bad & broken>",
   ]);
-  const cell = buttons(grid()).find(b => b.attributes["aria-label"].includes("second · Overall"));
-  assert.match(cell.textContent, /0\.50.*3 \/ 6.*1 unscored/);
+  const error = descendants(grid).find(e => e.className === "score-failure");
+  assert.equal(error.title, "<bad & broken>\nFull failure details");
+  assert.match(view.element("failures").textContent, /Full failure details/);
+
+  const cell = buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 1 seed · updates 20 · Overall"));
+  assert.match(cell.textContent, /0\.50.*3 \/ 6.*1 unscored.*1 not reported/);
   const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 seed")];
   assert.deepEqual(Array.from(checkpoints).filter(v => v != null), [1, Number(cell.children[0].textContent)]);
-  const transpose = buttons(view.element("evals-body")).find(b => b.text === "Categories × Policies");
-  transpose.onclick();
-  assert.equal(transpose.attributes["aria-pressed"], "true");
-  assert.equal(view.location.hash, "#transpose=1");
-  assert.equal(grid().children[0].children[0].children[1].textContent, "Baselines");
-  assert.equal(grid().children[1].children[0].children[0].textContent, "Overall");
-  const transposed = buttons(grid()).find(b => b.attributes["aria-label"] === cell.attributes["aria-label"]);
-  assert.equal(transposed.textContent, cell.textContent);
+
+  const toggle = buttons(grid).find(b => b.className === "score-toggle");
+  assert.equal(toggle.attributes["aria-expanded"], "false");
+  toggle.onclick();
+  assert.equal(toggle.attributes["aria-expanded"], "true");
+  assert.match(policies()[2], /^updates 10/);
+  toggle.onclick();
+  assert.ok(policies().every(row => !row.includes("updates 10")));
   const switched = renderPage(d, "#eclock=steps&hide=large");
-  assert.match(switched.text, /Small net.*steps 100second.*steps 300first/s);
-  assert.doesNotMatch(switched.text, /updates 50other/);
+  assert.match(switched.text, /Small net.*steps 100/s);
+  assert.doesNotMatch(switched.text, /updates 50/);
 });
 
-test("transposing one Scorecard preserves the layout of the other", () => {
-  const data = scenarioPage();
-  data.report.evals.push(data.report.evals[1]);
-  data.panel_selections.push(data.panel_selections[1]);
-  data.scorecards.push({...data.scorecards[0], panel: 2});
-  const view = renderPage(data);
-  const controls = buttons(view.element("evals-body"));
-  const [first, second] = controls.filter(b => b.text === "Categories × Policies");
-  first.onclick();
-  second.onclick();
-  assert.equal(view.location.hash, "#transpose=1%2C2");
-  controls.find(b => b.text === "Policies × Categories").onclick();
-  assert.equal(view.location.hash, "#transpose=2");
+test("Scorecard averages complete seed rates, with newer partial history and seed rows last", () => {
+  const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards[0];
+  job.runs.push("small@1");
+  d.training.runs.push({name: "small@1"});
+  const second = player("first", "small@1", 10, "small@1", 1);
+  const subject = d.players.push(second) - 1;
+  d.training.checkpoints.push({run: second.run, ordinal: 1, at: second.at, align: 10});
+  d.cells.push({...d.cells.find(c => c.subject === 3), subject, value: 0.2});
+  card.views[0].matches.push(card.matches.push({
+    ...card.matches[3], subject, values: [2], opportunities: [10],
+  }) - 1);
+  const view = renderPage(d), body = view.element("evals-body");
+  const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 seeds · updates 10 · Overall"));
+  assert.match(score.textContent, /0\.60.*4 \/ 12/);
+  const points = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 2 seeds")];
+  assert.deepEqual(Array.from(points).filter(v => v != null), [0.6]);
+
+  const toggle = buttons(body).find(b => b.className === "score-toggle");
+  toggle.onclick();
+  const history = descendants(body).filter(e => e.className === "score-history");
+  assert.deepEqual(history.map(row => row.children[0].textContent), [
+    "updates 201 of 2 seeds", "small@0updates 10 · first", "small@1updates 10 · first",
+  ]);
+  assert.match(history[0].children[1].textContent, /0\.50/);
 });
 
 test("Scorecard cells expose a modal item drawer with sparse details and a Missed filter", () => {
   const view = renderPage(scenarioPage());
   const grid = view.element("evals-body"), drawer = view.element("scorecard-items");
-  const cell = name => buttons(grid).find(b => b.attributes?.["aria-label"]?.includes(`second · ${name}`));
+  const cell = name => buttons(grid).find(b => b.attributes?.["aria-label"]?.includes(`updates 20 · ${name}`));
   assert.equal(cell("Overall").type, "button");
   cell("Overall").onclick();
   assert.equal(drawer.open, true);
   assert.match(drawer.textContent, /Overall.*All Missed.*band reason/s);
   assert.doesNotMatch(drawer.textContent, /unused/);
-  assert.deepEqual(descendants(drawer).filter(el => el.className?.startsWith("pill ")).map(el => el.text), ["solved", "partial", "missed", "unscored"]);
+  assert.deepEqual(descendants(drawer).filter(el => el.className?.startsWith("pill ")).map(el => el.text), ["solved", "partial", "missed", "unscored", "not reported"]);
   assert.match(drawer.textContent, /<img src=x onerror=alert\(1\)>.*0.*<offline>/s);
   assert.equal(descendants(drawer).some(el => el.tagName === "img"), false);
   const button = name => buttons(drawer).find(b => b.text === name);
@@ -442,17 +458,19 @@ test("Scorecard cells expose a modal item drawer with sparse details and a Misse
   assert.match(drawer.textContent, /Block.*missed/);
   assert.doesNotMatch(drawer.textContent, /Guard|Pin|band|reason/);
   button("All").onclick();
-  assert.match(drawer.textContent, /Guard.*Pin/s);
+  assert.match(drawer.textContent, /Guard.*Pin.*King.*not reported/s);
   button("Close").onclick();
   assert.equal(drawer.open, false);
   cell("<attack>").onclick();
-  assert.doesNotMatch(drawer.textContent, /Guard|Block|Missed/);
+  assert.doesNotMatch(drawer.textContent, /Guard|Block|King|Missed/);
+  cell("endgame").onclick();
+  assert.match(drawer.textContent, /King.*not reported/);
 });
 
 test("Scorecard switches commit views, labels absent columns and supports a summary grid", () => {
   const d = scenarioPage();
   const earlier = renderPage(d, "#commit=earlier");
-  assert.match(earlier.text, /updates 20second.*1 unscored/);
+  assert.match(earlier.text, /updates 20.*1 unscored/);
   assert.doesNotMatch(earlier.text, /heuristic|<bad & broken>/);
 
   d.report.evals[1].item = null;
@@ -463,7 +481,7 @@ test("Scorecard switches commit views, labels absent columns and supports a summ
   d.absent = [{table: "tactics", column: "category"}];
   d.scorecards[0].views[0].matches = [];
   const failed = renderPage(d);
-  assert.match(failed.text, /category is not a column of tactics.*Failed · <bad & broken>/);
+  assert.match(failed.text, /category is not a column of tactics.*Failed · <bad & broken>/s);
 });
 
 test("scenario Curves show the scripted opponent and code baselines", () => {
@@ -483,6 +501,20 @@ test("scenario Curves show the scripted opponent and code baselines", () => {
   const [single] = renderPage(d, "#hide=large%7C~line%3Aoutside").plots;
   const reference = single.options.series.findIndex(s => s.label === "heuristic");
   assert.deepEqual(Array.from(single.values[reference]), [0.75, 0.75]);
+});
+
+test("scenario Curves can show anchors before any checkpoint score", () => {
+  const d = scenarioPage();
+  d.cells = d.cells.filter(c => !d.players[c.subject].placed);
+  const view = renderPage(d);
+  assert.match(view.text, /vs scripted/);
+  const [plot] = view.plots;
+  const heuristic = plot.options.series.findIndex(s => s.label === "heuristic");
+  assert.ok(plot.values[heuristic].length >= 2 && plot.values[heuristic].every(y => y === 0.75));
+  assert.ok(plot.values[1].every(y => y == null));
+  view.click("evals", "Off");
+  assert.match(view.controls("evals"), /Anchor lines/);
+  assert.match(view.text, /Nothing recorded/);
 });
 
 test("the index uses compact comparison cells for a Scorecard headline", () => {

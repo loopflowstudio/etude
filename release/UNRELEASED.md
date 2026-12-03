@@ -5,13 +5,15 @@ These notes help existing Etude users upgrade their experiments to the next rele
 ## Scenario scorecards
 
 Seat each checkpoint or code baseline against a scripted opponent in an
-`etude.Benchmark`. Your game's versioned starting positions supply the items
-and categories. Return one row per position for the policy in seat 0.
+`etude.Benchmark`. Attach an `etude.Scenarios` record to the environment
+with the versioned item names and categories. Etude validates first-seat
+rows against the record.
 [Scenarios](../docs/evaluation.md#scenarios)
 
 Add `etude.report.Scorecard(by="category", item="item", details=("reason",))`
-to compare policies by category and overall. Transpose the table or open a
-cell to see item scores and details, including unscored items.
+to rank jobs at their latest all-seed score alongside code baselines. Unfold
+a job for its checkpoint history, or open a cell for the expected items,
+scores and details.
 [Scenario scorecards](../docs/tracking.md#scenario-scorecards)
 
 ## Direct Lium launches, boot progress and one startup allowance
