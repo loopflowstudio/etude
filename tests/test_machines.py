@@ -213,7 +213,10 @@ def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) ->
 
     with psycopg.connect(postgres_database) as db:
         db.execute("INSERT INTO runs (uid, address, experiment) VALUES ('one','lab/train@0','lab')")
-    assert main(["server", "key", "add", encode_key(KEY.public), "--owner", "fixture"]) == 0
+    assert (
+        main(["server", "key", "add", "--public-key", encode_key(KEY.public), "--owner", "fixture"])
+        == 0
+    )
     assert main(["server", "upgrade"]) == 0
     with psycopg.connect(postgres_database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (

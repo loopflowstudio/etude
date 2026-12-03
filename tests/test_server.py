@@ -110,7 +110,8 @@ from tests.run.storage import CountedClient
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
-KEY = SigningKey.generate()
+# This fixture's encoded public key starts with a dash, which must be read as a value.
+KEY = SigningKey(bytes([41]) * 32)
 
 
 @pytest.fixture
@@ -168,7 +169,19 @@ def postgres_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
 def postgres(postgres_database: str) -> str:
     assert main(["server", "upgrade"]) == 0
     assert (
-        main(["server", "key", "add", encode_key(KEY.public), "--owner", "fixture", "--root", "*"])
+        main(
+            [
+                "server",
+                "key",
+                "add",
+                "--public-key",
+                encode_key(KEY.public),
+                "--owner",
+                "fixture",
+                "--root",
+                "*",
+            ]
+        )
         == 0
     )
     return postgres_database
@@ -2042,7 +2055,7 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
 
 def _enroll(owner: str, *roots: str) -> SigningKey:
     key = SigningKey.generate()
-    added = ["server", "key", "add", encode_key(key.public), "--owner", owner]
+    added = ["server", "key", "add", "--public-key", encode_key(key.public), "--owner", owner]
     assert main([*added, *(arg for root in roots for arg in ("--root", root))]) == 0
     return key
 

@@ -544,7 +544,7 @@ def key_generate() -> None:
     print(
         f"public key: {encode_key(key.public)}\n"
         "keep the private key in ETUDE_SERVER_KEY where you train or launch, and enroll the "
-        "public key with etude server key add",
+        "public key with etude server key add --public-key",
         file=sys.stderr,
     )
 
@@ -552,7 +552,9 @@ def key_generate() -> None:
 @key_app.command("add")
 @kind(Kind.wait)
 def key_add(
-    public: Annotated[str, typer.Argument(help="the public key etude server key generate printed")],
+    public_key: Annotated[
+        str, typer.Option(help="the public key etude server key generate printed")
+    ],
     owner: Annotated[str, typer.Option(help="the issuer; its runs stay its own across keys")],
     root: Annotated[
         list[str] | None,
@@ -564,7 +566,7 @@ def key_add(
     from etude.server.keys import add_key
 
     added = add_key(
-        _server_database_url(database_url), public, owner=owner, roots=tuple(root or ())
+        _server_database_url(database_url), public_key, owner=owner, roots=tuple(root or ())
     )
     print(f"enrolled {added.kid} for {added.owner}")
 

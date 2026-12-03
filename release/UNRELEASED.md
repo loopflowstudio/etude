@@ -589,7 +589,7 @@ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p
 # On the server host, install etude-sdk[server] (plus your project for custom reports)
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 uv run --extra server etude server upgrade
-uv run --extra server etude server key add PUBLIC_KEY --owner alice --root s3://runs/alice
+uv run --extra server etude server key add --public-key PUBLIC_KEY --owner alice --root s3://runs/alice
 uv run --extra server etude server run --experiments examples/prototype.py
 
 # Submitting terminal or SSH `etude controller` environment
