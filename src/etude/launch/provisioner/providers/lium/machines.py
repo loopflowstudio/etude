@@ -219,10 +219,6 @@ class LiumMachines:
             readiness = f"Lium pod {pod.status}"
             if pod.phase is not None:
                 readiness += f": {pod.phase}"
-            if pod.estimated_ready_seconds == 0:
-                readiness += " (Lium's readiness estimate has elapsed)"
-            elif pod.estimated_ready_seconds is not None:
-                readiness += f" (about {pod.estimated_ready_seconds} s by Lium's estimate)"
         # Retain the admitted tolerance until billing supplies actual charges.
         # Lowering the rate here would also lower downstream budget reservations.
         return Allocation(

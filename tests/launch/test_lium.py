@@ -614,7 +614,7 @@ def test_pending_phase_in_readiness_reuses_pod_detail(tmp_path: Path) -> None:
         key = f"test/sessions/{session.id}/receipt.json"
         retained = json.loads(storage.objects[key])
         del retained["pod"]["phase"]
-        del retained["pod"]["estimated_ready_seconds"]
+        retained["pod"]["estimated_ready_seconds"] = 240  # written by an earlier release
         storage.objects[key] = json.dumps(retained).encode()
 
         assert market.pod is not None
@@ -622,13 +622,14 @@ def test_pending_phase_in_readiness_reuses_pod_detail(tmp_path: Path) -> None:
         market.counts.clear()
         scheduler.tick()
         assert market.counts == {f"GET pods/{POD}": 2}  # detail and existing health check
-        assert any(
-            diagnostic.operation == "machine readiness"
-            and diagnostic.session == session.id
-            and diagnostic.message
-            == "Lium pod PENDING: pulling image (about 240 s by Lium's estimate)"
+        market.pod.update(estimated_ready_seconds=0)
+        scheduler.tick()
+        readiness = [
+            diagnostic.message
             for diagnostic in scheduler.diagnostics(machine=name)
-        )
+            if diagnostic.operation == "machine readiness" and diagnostic.session == session.id
+        ]
+        assert readiness == ["Lium pod PENDING", "Lium pod PENDING: pulling image"]
     finally:
         store.close()
 

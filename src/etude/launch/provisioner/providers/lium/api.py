@@ -155,7 +155,6 @@ class Pod(Record):
     ssh_connect_cmd: str
     removal_scheduled_at: _Timestamp | None
     phase: str | None = None
-    estimated_ready_seconds: int | None = Field(default=None, ge=0)
 
     @field_validator("phase")
     @classmethod

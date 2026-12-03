@@ -35,8 +35,8 @@ prototype/prototype@0  prototype@0  done: succeeded, updates 20, ~$0.05, machine
   `startup_seconds` to set the reserve and cutoff together. Run
   `etude database upgrade` on existing launcher databases to export the previous
   on-demand records and remove their retired `setup_seconds` fields.
-- **Lium boot progress.** `etude logs --run RUN` shows the phase and readiness
-  estimate from Lium when available.
+- **Lium boot progress.** `etude logs --run RUN` shows Lium's startup phase
+  when available, one line per phase.
 - **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
   connects with `StrictHostKeyChecking=accept-new` against a private
   per-session `known_hosts` file under the launcher's session directory.

@@ -193,9 +193,9 @@ in about seven minutes, trained, delivered its output and deleted the pod for
 about $0.06. During startup, `etude logs --run RUN` shows Lium's phase:
 
 ```text
-2026-12-03T01:35:53+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: connecting to node (about 32 s by Lium's estimate)
-2026-12-03T01:42:18+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: starting container (Lium's readiness estimate has elapsed)
-2026-12-03T01:42:32+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: configuring ssh (Lium's readiness estimate has elapsed)
+2026-12-03T01:35:53+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: connecting to node
+2026-12-03T01:42:18+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: starting container
+2026-12-03T01:42:32+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: configuring ssh
 ```
 
 #### A pod Etude made is always deletable
