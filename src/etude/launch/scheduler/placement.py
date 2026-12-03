@@ -25,7 +25,6 @@ from etude.launch.records import (
 from etude.launch.scheduler.costs import (
     Budget,
     Place,
-    attempt_limit,
     group_shares,
     rental_cost,
 )
@@ -85,39 +84,34 @@ def funded_group(
     window: float,
 ) -> tuple[PlannedRun, ...]:
     """Keep queue order, replacing the least funded place until every member fits."""
-    limits: dict[str, tuple[int, Limit]] = {}
 
-    def eligible() -> Iterator[RunRecord]:
+    def eligible() -> Iterator[PlannedRun]:
         for run in candidates:
             budget = budgets[run.id]
-            # With no requested duration, the run can use what it funds on its own.
+            # Fixed durations are priced with their peers below. A run without
+            # hours takes as much of the window as it could fund on its own.
             limit = (
-                attempt_limit(window, budget.usd, price)
+                budget.funded_limit(price, window=window)
                 if isinf(budget.seconds)
                 else (int(budget.seconds), "out_of_time")
             )
             if limit is not None:
-                limits[run.id] = limit
-                yield run
+                yield PlannedRun(run=run, seconds=limit[0], limit=limit[1], usd=Decimal(0))
 
     waiting = eligible()
     group = list(islice(waiting, free))
     while group:
-        durations = {r.id: limits[r.id][0] for r in group}
         shares = group_shares(
-            durations,
+            {p.run.id: p.seconds for p in group},
             price,
             now,
             peers,
             startup_reserve=startup_reserve,
             reservation_hours=reservation_hours,
         )
-        worst = max(group, key=lambda r: shares[r.id] - budgets[r.id].usd)
-        if shares[worst.id] <= budgets[worst.id].usd:
-            return tuple(
-                PlannedRun(run=r, seconds=durations[r.id], usd=shares[r.id], limit=limits[r.id][1])
-                for r in group
-            )
+        worst = max(group, key=lambda p: shares[p.run.id] - budgets[p.run.id].usd)
+        if shares[worst.run.id] <= budgets[worst.run.id].usd:
+            return tuple(p.model_copy(update={"usd": shares[p.run.id]}) for p in group)
         group.remove(worst)
         group.extend(islice(waiting, 1))
     return ()

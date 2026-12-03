@@ -285,8 +285,7 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
         print(f"{file}: ok, as a first launch sees it (no stored runs)")
     if checked.training:
         timed = [run.max_hours for run in checked.training if run.max_hours is not None]
-        dollars = sum((run.max_usd or Decimal(0) for run in checked.training), Decimal(0))
-        covered = sum(run.max_usd is not None for run in checked.training)
+        caps = [run.max_usd for run in checked.training if run.max_usd is not None]
         total = f"training  {_count(len(checked.training), 'run')}"
         if timed:
             hours = sum(timed)
@@ -294,10 +293,10 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
             total += f", up to {hours:g} {unit}"
             if len(timed) < len(checked.training):
                 total += f" across {_count(len(timed), 'run')} with max_hours"
-        if covered:
-            total += f", ${dollars:.2f}"
-            if covered < len(checked.training):
-                total += f" across {_count(covered, 'run')} with max_usd"
+        if caps:
+            total += f", ${sum(caps):.2f}"
+            if len(caps) < len(checked.training):
+                total += f" across {_count(len(caps), 'run')} with max_usd"
         print(total)
         for run in checked.training:
             print(f"  {run.address}  {_budget(run.max_hours, run.max_usd)}")

@@ -680,33 +680,20 @@ from decimal import Decimal
 import etude
 
 
-def training_jobs() -> tuple[etude.TrainingJob, ...]:
-    return (
-        etude.TrainingJob(
-            name="base",
-            train=train,
-            config=Config(),
-            seeds=(0, 1),
-            max_usd=Decimal("2.00"),
-        ),
-    )
+def training_jobs() -> etude.TrainingJob:
+    return etude.TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("2.00"))
 ```
 
-`TrainingJob` and `EvalJob` targeting Google Colab may omit `max_hours` when
-`max_usd` is set, and grouped evaluations stay hour-less if any job in the
-group omits it. `etude check` accepts those jobs as `no max_hours: Colab
-only`; owned pools and hourly-priced providers still refuse them with
-`needs max_hours`. A new Colab rental for hour-less jobs uses the storage grant
-window (up to 7 days on R2, 36 hours on S3), trimmed to what `max_usd` buys
-once CU/hour is observed at assignment. Live Colab VMs keep taking queued
-hour-less runs sequentially and retire once the queue drains. When a rental's
-window or Colab's lifetime ends under an hour-less run, the run is `lost`,
-spends one of its `max_attempts` and continues from its checkpoint on a new
-rental; with none left it is `done: lost`. On a $0/CU account `max_usd` is
-required but the CU balance and `max_attempts` are what stop it. When CU/hour is
-unobserved on a priced Colab account, `etude status` reports
-`CU rate unobserved: max_usd not enforced`. `etude ondemands` now lists
-`provider lifetime, launcher cleanup` for Colab. See
+`TrainingJob` and `EvalJob` on Colab may omit `max_hours` when they set
+`max_usd`. Grouped evaluations keep hours unset if any member omits them.
+`etude check` labels these jobs `no max_hours: Colab only` and shows how
+to quote them. They can use the remaining window on a live VM. If the window
+expires or Colab reclaims the VM, the run retries from its checkpoint while
+`max_attempts` remain.
+
+At a positive CU price, the observed rate bounds each attempt by its dollar
+cap. With an unknown rate, status reports `CU rate unobserved: max_usd not enforced`.
+At $0/CU the CU balance limits renting. See
 [Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers

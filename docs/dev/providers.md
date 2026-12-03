@@ -461,16 +461,11 @@ assignment count. At a positive conversion, quotes leave the dollar cost
 unknown until assignment.
 
 Etude estimates CU/hour from the change in account consumption when the
-assignment count increases by one. Concurrent assignments or a lagged read can
-leave the rate unobserved. With an observed rate, Etude checks the hourly
-ceiling before bootstrap and unassigns a runtime that exceeds it. A dollar
-budget bounds the rental and its watchdog. Status and machine listings show the
-estimated CU alongside the converted dollars; when the rate is unobserved on a
-priced account, `etude status` reports `CU rate unobserved: max_usd not enforced`.
-With an observed rate, Etude sets the first attempts' limits before sending
-work to the VM. When the worker reports a deadline stop for a job with
-`max_hours`, the scheduler records `over_budget` or `out_of_time` from the
-attempt's limit, including when provisioning consumed part of the rental.
+assignment count increases by one. Before sending work, Etude unassigns a
+runtime above the hourly ceiling and limits each attempt to the time it can
+fund. Status and machine listings show estimated CU and converted dollars.
+Concurrent assignments or a lagged read can leave CU/hour unknown. On a priced
+account, status then reports `CU rate unobserved: max_usd not enforced`.
 
 Jobs targeting Colab (`TrainingJob` and `EvalJob`) may omit `max_hours` as long
 as `max_usd` is set:
@@ -504,33 +499,31 @@ $ uv run etude status exp/base@0
 exp/base@0  base  running, steps 400, ~1.20 CU (~$0.12), machine colab-l4-41840a01c3b1 (L4), 1 of 3 attempts used
 ```
 
-Omitting `max_hours` removes the job's own time limit, not the rental's
-deadline. A new Colab rental for hour-less jobs is sized to the storage grant
-window (up to 7 days on R2, 36 hours on S3), and on a priced account is trimmed
-to what `max_usd` buys once CU/hour is observed at assignment. A live Colab VM
-keeps taking queued hour-less runs sequentially without refusing them for too
-little time left, and retires once the queue drains. An hour-less run has no
-time of its own to run out of: when the rental's window or Colab's lifecycle
-ends it, the run is `lost` and continues from its checkpoint on a new rental.
-Each such ending spends one of the job's `max_attempts` (default 3); when none
-remain the run is `done: lost`. Set `max_attempts` higher for a run expected to
-outlast about three Colab lifetimes (12–24 hours each). It ends `over_budget`
-when a priced account's `max_usd` runs out. On a $0/CU account `max_usd` is
-still required but does not stop the run: the CU balance and `max_attempts` do. Owned pools and hourly-priced providers (RunPod,
-Vast, EC2, Lambda, Lium) still require `max_hours`. Hand-rented Colab VMs
-(`etude rent colab-l4 --hours 24 --max-usd 2`) still take `--hours` and stay
-until their deadline or `etude terminate`; a queued hour-less run takes
-whatever window is left.
+A run without `max_hours` can use the time left on a live VM. A new rental
+can last up to the storage grant window (7 days on R2, 36 hours on S3).
+At a positive dollar rate, `max_usd` shortens that window to what the jobs
+can afford. Exhausting a run's funded time records `over_budget`. On a
+$0/CU account the dollar cap is required and the CU balance limits renting.
+
+If the rental window or Colab's lifetime ends a run without hours, it uses
+one of its `max_attempts` (default 3). It resumes from its checkpoint on a
+new rental if attempts remain. Otherwise it finishes `done: lost`. For a job with
+`max_hours`, a deadline stop records the attempt's binding limit
+(`out_of_time` or `over_budget`), including time consumed by provisioning.
+
+Automatic rentals retire when the queue drains. A hand-rented VM
+(`etude rent colab-l4 --hours 24 --max-usd 2`) stays until its deadline or
+`etude terminate`. Jobs without hours can use either. Owned pools and
+hourly-priced providers (RunPod, Vast, EC2, Lambda, Lium) require `max_hours`.
 
 A stable notebook hash lets Etude recover a lost assignment reply by session
 ID. A Jupyter cell starts the worker and watchdog in a child process group and
 stays busy while they run. To end the rental, the scheduler unassigns the
 endpoint and confirms it has disappeared from the account's assignments.
 `etude ondemands` lists `safeguards: provider lifetime, launcher cleanup` for
-Colab: the watchdog stops the worker at its deadline and Colab enforces its own
-runtime lifecycle (typically 12–24 hours), but the VM cannot call `unassign`,
-so an idle VM with no scheduling loop running stays assigned until Colab
-reclaims it or a loop resumes.
+Colab. The watchdog stops work at its deadline. Only the scheduler can
+unassign the endpoint, so an unattended VM stays assigned until a loop resumes
+or Colab reclaims it (typically within 12–24 hours).
 
 ### Spot
 

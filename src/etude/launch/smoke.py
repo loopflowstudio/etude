@@ -74,7 +74,8 @@ def tiny(job: Job) -> Job | None:
         return None
     # The form's own values, not a dump of them: model_copy does not validate.
     overrides = {name: value for name, value in job.smoke if value is not None}
-    return job.model_copy(update={**overrides, "smoke": None})
+    # Tiny training runs use this computer's owned pool and need a finite allowance.
+    return job.model_copy(update={"max_hours": job.max_hours or 1.0, **overrides, "smoke": None})
 
 
 @dataclass(frozen=True)
@@ -132,9 +133,6 @@ def _train(scheduler: Scheduler, key: str, run: RunRequest) -> Trained:
             job=key,
             step=SmokeStep(step="train", name=name, outcome="not_smoked", detail="no smoke form"),
         )
-    if job.max_hours is None:
-        # The temporary owned pool still needs a time allowance for the tiny run.
-        job = job.model_copy(update={"max_hours": 1.0})
     started = time.monotonic()
     (launched,) = scheduler.launch(
         RunRequest(job=job, seed=run.seed, params=dict(run.params)), "local"
