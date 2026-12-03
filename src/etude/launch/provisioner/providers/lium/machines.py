@@ -73,17 +73,21 @@ def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
     try:
         known_hosts.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         known_hosts.touch(mode=0o600)
-        argv = ssh_command(address, "python3.12 -c " + shlex.quote(_START), batch=True)
         # A fresh connection checks the session key without forwarding the agent.
-        argv[1:1] = [
-            "-a",
-            "-S",
-            "none",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            f'UserKnownHostsFile="{known_hosts}"',
-        ]
+        argv = ssh_command(
+            address,
+            "python3.12 -c " + shlex.quote(_START),
+            batch=True,
+            options=(
+                "-a",
+                "-S",
+                "none",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                f'UserKnownHostsFile="{known_hosts}"',
+            ),
+        )
         result = subprocess.run(
             argv,
             input=json.dumps(

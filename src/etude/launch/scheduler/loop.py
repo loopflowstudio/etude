@@ -608,7 +608,8 @@ class Scheduler:
             price = offer.usd_per_hour
             life = hours * 3600
             if price is not None and price > 0 and max_usd is not None:
-                life = min(life, self._affordable_seconds(supply, price, max_usd))
+                reservation = self._ondemand_service(ondemand).safeguards.reservation_hours
+                life = min(life, affordable_seconds(price, max_usd, reservation))
             if life < 1:
                 raise LauncherError("a rental needs hours, and dollars for at least a second")
             longest = self._longest_rental(supply)
@@ -716,7 +717,7 @@ class Scheduler:
 
     def safeguards(self, ondemand: str) -> tuple[str, ...]:
         """What ends an on-demand's machines if the launcher stops watching."""
-        declared = self._safeguards(ondemand)
+        declared = self._ondemand_service(ondemand).safeguards
         return tuple(
             name
             for enabled, name in (
@@ -1351,7 +1352,7 @@ class Scheduler:
         if pool is not None:
             place_owned(pool, allow_refused=False)
         if ondemand is not None and pending:
-            provider = self._rental_service(self._store.rental_supply(ondemand.name))
+            provider = self._ondemand_service(ondemand.name)
             wave = rental_wave(
                 ondemand,
                 pending,
@@ -2074,7 +2075,7 @@ class Scheduler:
                     return
                 now = self._clock()  # the rental's window starts after the upload
                 self._store.check_lock(supply.name)
-                provider = self._rental_service(self._store.rental_supply(supply.name))
+                provider = self._ondemand_service(supply.name)
                 life = self._life(
                     supply,
                     [planned.run for planned in batch],
@@ -2245,12 +2246,6 @@ class Scheduler:
         """The on-demand's machines renting or rented now."""
         return sum(s.supply == ondemand.name for s in self._store.unsettled_sessions())
 
-    def _safeguards(self, ondemand: str) -> Safeguards:
-        return self._rental_service(self._store.rental_supply(ondemand)).safeguards
-
-    def _affordable_seconds(self, supply: OnDemand, price: Decimal, cap: Decimal) -> float:
-        return affordable_seconds(price, cap, self._safeguards(supply.name).reservation_hours)
-
     def _make_rental(
         self,
         ondemand: OnDemand,
@@ -2265,7 +2260,7 @@ class Scheduler:
         id = _id()
         template = ondemand.template
         life = min(life, self._longest_rental(ondemand))
-        provider = self._rental_service(self._store.rental_supply(ondemand.name))
+        provider = self._ondemand_service(ondemand.name)
         image = template.image
         if image is None and provider.stock_image:
             image = STOCK_IMAGE
@@ -2483,7 +2478,7 @@ class Scheduler:
             # An unquoted rental first acquires a priced window at assignment.
             origin = session.claimed_at or now
             window = max(0.0, (deadline - origin).total_seconds())
-            reservation = self._safeguards(session.supply).reservation_hours
+            reservation = self._ondemand_service(session.supply).safeguards.reservation_hours
             if budget_cap is None:
                 budget_cap = rental.cap_usd or None
             if budget_cap is None:
@@ -3043,6 +3038,9 @@ class Scheduler:
             raise LauncherError(f"no provider named {supply.ondemand.template.provider!r}")
         return service
 
+    def _ondemand_service(self, ondemand: str) -> ProviderService:
+        return self._rental_service(self._store.rental_supply(ondemand))
+
     def _reach(self, held: Machine | OnDemand) -> Execution:
         key: tuple[str, str, str | None]
         if isinstance(held, Machine):
@@ -3054,7 +3052,7 @@ class Scheduler:
             service = (
                 self._services[held.kind]
                 if isinstance(held, Machine)
-                else self._rental_service(self._store.rental_supply(held.name))
+                else self._ondemand_service(held.name)
             )
             self._reached[key] = service(held)
         return self._reached[key]

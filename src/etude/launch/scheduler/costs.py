@@ -109,8 +109,8 @@ def group_shares(
     now: datetime,
     peers: Collection[Place],
     *,
-    startup_reserve: float = 0,
-    reservation_hours: int = 0,
+    startup_reserve: float,
+    reservation_hours: int,
 ) -> dict[str, Decimal]:
     """Price the requested limits together, including any earlier place held by a retry."""
     places = list(peers)
