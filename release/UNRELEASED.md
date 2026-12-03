@@ -699,7 +699,11 @@ only`; owned pools and hourly-priced providers still refuse them with
 `needs max_hours`. A new Colab rental for hour-less jobs uses the storage grant
 window (up to 7 days on R2, 36 hours on S3), trimmed to what `max_usd` buys
 once CU/hour is observed at assignment. Live Colab VMs keep taking queued
-hour-less runs sequentially and retire once the queue drains. When CU/hour is
+hour-less runs sequentially and retire once the queue drains. When a rental's
+window or Colab's lifetime ends under an hour-less run, the run is `lost`,
+spends one of its `max_attempts` and continues from its checkpoint on a new
+rental; with none left it is `done: lost`. On a $0/CU account `max_usd` is
+required but the CU balance and `max_attempts` are what stop it. When CU/hour is
 unobserved on a priced Colab account, `etude status` reports
 `CU rate unobserved: max_usd not enforced`. `etude ondemands` now lists
 `provider lifetime, launcher cleanup` for Colab. See

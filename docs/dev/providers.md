@@ -511,13 +511,16 @@ to what `max_usd` buys once CU/hour is observed at assignment. A live Colab VM
 keeps taking queued hour-less runs sequentially without refusing them for too
 little time left, and retires once the queue drains. An hour-less run has no
 time of its own to run out of: when the rental's window or Colab's lifecycle
-ends it, the run is `lost` and continues from its checkpoint on a new rental
-while attempts remain. It ends `over_budget` when a priced account's `max_usd`
-runs out. Owned pools and hourly-priced providers (RunPod,
+ends it, the run is `lost` and continues from its checkpoint on a new rental.
+Each such ending spends one of the job's `max_attempts` (default 3); when none
+remain the run is `done: lost`. Set `max_attempts` higher for a run expected to
+outlast about three Colab lifetimes (12–24 hours each). It ends `over_budget`
+when a priced account's `max_usd` runs out. On a $0/CU account `max_usd` is
+still required but does not stop the run: the CU balance and `max_attempts` do. Owned pools and hourly-priced providers (RunPod,
 Vast, EC2, Lambda, Lium) still require `max_hours`. Hand-rented Colab VMs
 (`etude rent colab-l4 --hours 24 --max-usd 2`) still take `--hours` and stay
-until their deadline or `etude terminate`, accepting queued hour-less runs that
-fit their window.
+until their deadline or `etude terminate`; a queued hour-less run takes
+whatever window is left.
 
 A stable notebook hash lets Etude recover a lost assignment reply by session
 ID. A Jupyter cell starts the worker and watchdog in a child process group and

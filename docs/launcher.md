@@ -124,7 +124,8 @@ rentals, and `max_usd` on every job that can rent. Jobs targeting
 [Google Colab](dev/providers.md#google-colab) may omit `max_hours` when
 `max_usd` is set: each run gets the time its dollars buy up to the rental's
 storage-grant window, and a live Colab VM keeps taking queued hour-less runs
-until the queue drains. `check`, `launch`, `queue`, `smoke` and launched `run`
+until the queue drains. Each rental window or Colab lifetime that ends under
+such a run spends one of its `max_attempts`. `check`, `launch`, `queue`, `smoke` and launched `run`
 refuse a job that omits both `max_hours` and `max_usd`. Training seeds make
 independent runs. Eval seeds are indices in the match generator's panel.
 
