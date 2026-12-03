@@ -78,7 +78,7 @@ import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -699,6 +699,8 @@ def _map_pool[T, R](
     except BaseException:
         for future in futures:
             future.cancel()
+        # File downloads already running still own paths in the caller's temporary directory.
+        wait(futures)
         raise
 
 
