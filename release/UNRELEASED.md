@@ -694,7 +694,7 @@ def training_jobs() -> tuple[etude.TrainingJob, ...]:
 
 `TrainingJob` and `EvalJob` targeting Google Colab may omit `max_hours` when
 `max_usd` is set, and grouped evaluations stay hour-less if any job in the
-group omits it. `etude check` accepts those jobs as `no max_hours: rentals
+group omits it. `etude check` accepts those jobs as `no max_hours: Colab
 only`; owned pools and hourly-priced providers still refuse them with
 `needs max_hours`. A new Colab rental for hour-less jobs uses the storage grant
 window (up to 7 days on R2, 36 hours on S3), trimmed to what `max_usd` buys

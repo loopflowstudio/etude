@@ -505,9 +505,11 @@ deadline. A new Colab rental for hour-less jobs is sized to the storage grant
 window (up to 7 days on R2, 36 hours on S3), and on a priced account is trimmed
 to what `max_usd` buys once CU/hour is observed at assignment. A live Colab VM
 keeps taking queued hour-less runs sequentially without refusing them for too
-little time left, and retires once the queue drains. An unfinished hour-less
-run ends `out_of_time` at the rental window or `over_budget` when a priced
-account's `max_usd` runs out. Owned pools and hourly-priced providers (RunPod,
+little time left, and retires once the queue drains. An hour-less run has no
+time of its own to run out of: when the rental's window or Colab's lifecycle
+ends it, the run is `lost` and continues from its checkpoint on a new rental
+while attempts remain. It ends `over_budget` when a priced account's `max_usd`
+runs out. Owned pools and hourly-priced providers (RunPod,
 Vast, EC2, Lambda, Lium) still require `max_hours`. Hand-rented Colab VMs
 (`etude rent colab-l4 --hours 24 --max-usd 2`) still take `--hours` and stay
 until their deadline or `etude terminate`, accepting queued hour-less runs that

@@ -201,7 +201,7 @@ file for `etude report FILE`.
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
   renting refuses them). Jobs without `max_hours` (with `max_usd` set) are
-  noted as `no max_hours: rentals only` and omitted from the machine-hours
+  noted as `no max_hours: Colab only` and omitted from the machine-hours
   total; local runs and [Google Colab](dev/providers.md#google-colab) rentals
   accept them, while owned pools and hourly-priced providers refuse them with
   `needs max_hours`.
