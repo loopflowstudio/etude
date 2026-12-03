@@ -39,10 +39,10 @@ $ uv run etude wait
   on-demand records and remove their retired `setup_seconds` fields.
 - **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
   connects with `StrictHostKeyChecking=accept-new` against a private
-  per-session `known_hosts` file under the launcher's session directory (never
-  `~/.ssh/known_hosts`), regardless of `~/.ssh/config`, and retains sanitized
-  `ssh` stderr on failure. Owned SSH hosts and `etude server` keep normal
-  host-key checking.
+  per-session `known_hosts` file under the launcher's session directory.
+  Bootstrap opens a fresh SSH connection with agent forwarding disabled and
+  retains sanitized `ssh` stderr on failure. Owned SSH hosts and `etude server`
+  keep their normal host-key checking.
 
 See [Lium](../docs/dev/providers.md#lium) and
 [Startup allowance](../docs/dev/launcher.md#startup-allowance).

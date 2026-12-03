@@ -476,13 +476,16 @@ def test_ssh_bootstrap_uses_private_host_trust_and_retains_sanitized_failure(
     user_hosts = tmp_path / "user_hosts"
     user_hosts.write_text("")
     config = tmp_path / "ssh_config"
-    config.write_text(f"StrictHostKeyChecking yes\nUserKnownHostsFile {user_hosts}\n")
+    config.write_text(
+        f"StrictHostKeyChecking yes\nUserKnownHostsFile {user_hosts}\n"
+        f"ForwardAgent yes\nControlMaster auto\nControlPath {tmp_path}/master\n"
+    )
     ssh = tmp_path / "ssh"
     ssh.write_text(
         "#!/bin/sh\n"
         f'if [ "$1" = -G ]; then exec {shlex.quote(real_ssh)} -F {shlex.quote(str(config))} "$@"; fi\n'
         f'{shlex.quote(real_ssh)} -F {shlex.quote(str(config))} -G "$@" </dev/null '
-        "| grep -E '^(stricthostkeychecking|userknownhostsfile) ' >&2\n"
+        "| grep -E '^(stricthostkeychecking|userknownhostsfile|forwardagent|controlpath) ' >&2\n"
         "echo 'Permission denied https://fixture/signed?secret=private-credential' >&2\n"
         "exit 255\n"
     )
@@ -499,6 +502,8 @@ def test_ssh_bootstrap_uses_private_host_trust_and_retains_sanitized_failure(
     detail = str(failed.value)
     assert "stricthostkeychecking accept-new" in detail
     assert f"userknownhostsfile {known_hosts}" in detail
+    assert "forwardagent no" in detail
+    assert "controlpath " not in detail
     assert "Permission denied [redacted URL]" in detail
     assert "private-credential" not in detail
     assert known_hosts.stat().st_mode & 0o777 == 0o600
