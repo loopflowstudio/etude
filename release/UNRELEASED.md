@@ -2,6 +2,52 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## End-to-end Lium rentals and one startup allowance
+
+```text
+$ uv run etude availability lium-4090 --timeout 30
+lium-4090  RTX 4090 with at least 16 vCPUs, 64 GB at $0.41/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-02 18:00:00 UTC
+$ uv run etude launch experiment.py --rent lium-4090 --quote
+experiment/base@0  rent RTX 4090 with at least 16 vCPUs, 64 GB at $0.41/hour  planned rental cost $0.41
+planned first-wave rental cost: $0.41; nothing rented
+job rental budget: $0.41
+Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+$ uv run etude launch experiment.py --rent lium-4090
+$ uv run etude wait
+```
+
+- **Lium quotes handle uncapped-disk nodes and name bad fields.** Nodes whose
+  allocation quote returns `null` for `local_volume_gb` and `storage_gb` are
+  now admitted when the node's free disk scaled by its allocation share meets
+  `--disk-gb`, instead of aborting availability. Lium quotes matching nodes
+  cheapest-first and stops at the first fit. Truly malformed replies raise
+  `ProviderUnavailable` naming the offending field paths (such as
+  `Lium reply is missing valid required fields: allocation.local_volume_gb`)
+  without echoing raw provider values.
+- **One startup allowance (`OnDemand.setup_seconds` removed).** Each provider
+  now owns its usual boot reserve: 30 minutes on Lium (so pods survive cold
+  image builds without manual `etude rent`) and 15 minutes on other providers.
+  `etude ondemand startup NAME --seconds SECONDS` (and
+  `OnDemand.startup_seconds`) is the one startup allowance: setting a longer
+  value extends both the paid startup reserve and the startup cutoff, while a
+  shorter value still cuts off an unstarted machine at `SECONDS` with the
+  provider's reserve. Because Lium reserves whole hours, its 30-minute startup
+  reserve means jobs over 30 minutes (`max_hours > 0.5`) reserve two hours of
+  `max_usd` headroom while billing stays per second. Python callers passing
+  `OnDemand(..., setup_seconds=...)` should remove `setup_seconds` (and set
+  `startup_seconds` if they need longer than the provider default). Run
+  `etude database upgrade` on existing launcher databases to strip retired
+  `setup_seconds` fields from stored on-demands.
+- **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
+  connects with `StrictHostKeyChecking=accept-new` against a private
+  per-session `known_hosts` file under the launcher's session directory (never
+  `~/.ssh/known_hosts`), regardless of `~/.ssh/config`, and retains sanitized
+  `ssh` stderr on failure. Owned SSH hosts and `etude server` keep normal
+  host-key checking.
+
+See [Lium](../docs/dev/providers.md#lium) and
+[Startup allowance](../docs/dev/launcher.md#startup-allowance).
+
 ## Settled RunPod bills and quieter provider polling
 
 ```text

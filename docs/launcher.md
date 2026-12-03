@@ -313,7 +313,7 @@ uv run etude run experiment.py --gpu L4
   is recorded on admission. A new on-demand has `max_machines=1` and is named
   `KIND-GPU[-spot]` (or `KIND-GPU[-spot]-STORAGE` when that name is taken).
   Reusable on-demands must match the default single-GPU template with one
-  slot per machine, default setup and polling allowances, and no hourly
+  slot per machine, default startup and polling allowances, and no hourly
   ceiling. The probe names a matching on-demand when all its machines are
   in use.
 
@@ -443,7 +443,7 @@ outputs, log, record and delivery.
 Runs placed together on a rental each fund only their share of it — split
 equally among the runs actually placed there, not the configured `--slots`. In
 the example above, three 1-hour seeds with `max_usd=Decimal("0.30")` each share
-one $0.72/hour machine (1.25 hours with the default 15-minute setup window,
+one $0.72/hour machine (1.25 hours with RunPod's 15-minute startup reserve,
 $0.90 total) and all three launch for their full hour. One seed alone on the
 same 3-slot on-demand would need all $0.90 and is refused by `launch` and
 `--quote` (`job dollars do not cover the hours`). When a full group fits and

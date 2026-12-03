@@ -113,8 +113,8 @@ declaration, writer and outcome, with the tournaments’ result directories
 beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
 and reports keep the original tournament and match identifiers. A group's
 `max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
-any job omits it); the scheduler adds the machine's setup window on top of the
-hours.
+any job omits it); the scheduler adds the machine's startup reserve on top of
+the hours.
 
 Tournaments in the same experiment and environment share matches. A queued or
 running worker records its own tournament. When another tournament covers the
