@@ -33,7 +33,7 @@ class Work(Record):
     attempt: str
     command: str
     limit_seconds: int
-    limit_kind: Limit
+    limit_kind: Limit  # Already running workers may still require this in newly delivered work.
     seed: int | None
     until: Until | None  # the job's target; crosses as "clock=value"
     config: str | None
@@ -180,8 +180,8 @@ class Fetch(Record):
     inputs: tuple[Download, ...] = ()
 
 
-# `bootstrap.json` and `inbox.json` are read only by the program version that
-# wrote them, so their shape may change with it.
+# Bootstrap starts the version that wrote it. An inbox can receive work from
+# a newer scheduler while that worker is still running.
 class Bootstrap(Record):
     packet: Packet
     out: Grant  # the session's own folder: its receipt, usage and end note

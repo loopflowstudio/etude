@@ -661,17 +661,12 @@ def _attempt(session: Path, packet: Packet, work: Work) -> None:
     if result.stopped == "cancelled" or stop.exists():
         outcome = "cancelled"
     elif result.stopped == "deadline":
-        outcome = (
-            "lost"
-            if packet.deadline is not None
-            and packet.deadline < started + timedelta(seconds=work.limit_seconds)
-            else work.limit_kind
-        )
+        outcome = "out_of_time"  # The scheduler classifies this stop using the stored attempt.
     elif result.stopped == "planned":
         outcome = "stopped"
     else:
         outcome = "succeeded" if result.code == 0 else "failed"
-    _finish(home, outcome, "machine_lost" if outcome == "lost" else None, code=result.code)
+    _finish(home, outcome, code=result.code)
 
 
 def _check_halt(stop: Path | None) -> None:

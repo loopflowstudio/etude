@@ -269,12 +269,12 @@ class FakeService:
                 free[slot] = busy
                 continue
             if end > now:
-                outcome: Outcome = "lost"
+                outcome: Outcome = "out_of_time"
                 end = now
             elif stop is not None and stop <= natural:
                 outcome = "cancelled"
             elif self.seconds > work.limit_seconds:
-                outcome = work.limit_kind
+                outcome = "out_of_time"
             else:
                 outcome = self.outcome(work)
             progress.append(self._finished(work, cursor, end, outcome))
@@ -289,7 +289,7 @@ class FakeService:
                 started_at=started,
                 finished_at=at,
                 outcome=outcome,
-                cause="machine_lost" if outcome == "lost" else None,
+                cause="setup_failed" if outcome == "lost" else None,
                 clocks={},
                 outputs=(),
                 exit_code=1,

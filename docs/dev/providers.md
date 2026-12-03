@@ -467,6 +467,10 @@ ceiling before bootstrap and unassigns a runtime that exceeds it. A dollar
 budget bounds the rental and its watchdog. Status and machine listings show the
 estimated CU alongside the converted dollars; when the rate is unobserved on a
 priced account, `etude status` reports `CU rate unobserved: max_usd not enforced`.
+With an observed rate, Etude sets the first attempts' limits before sending
+work to the VM. When the worker reports a deadline stop for a job with
+`max_hours`, the scheduler records `over_budget` or `out_of_time` from the
+attempt's limit, including when provisioning consumed part of the rental.
 
 Jobs targeting Colab (`TrainingJob` and `EvalJob`) may omit `max_hours` as long
 as `max_usd` is set:

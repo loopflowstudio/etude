@@ -57,7 +57,6 @@ from etude.launch.records import (
     STOCK_IMAGE,
     TRY_EXEMPT,
     Availability,
-    Cause,
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
@@ -1173,23 +1172,6 @@ class Scheduler:
                         else None
                     )
                     for index, planned in enumerate(placement.runs):
-                        if share_price is not None:
-                            limit = self._limit(
-                                planned.seconds,
-                                _limit_usd(planned.run.launch.spec),
-                                share_price,
-                            )
-                            if limit is None:
-                                raise LauncherError(
-                                    "job dollars do not cover a second at the observed rental rate"
-                                )
-                            planned = planned.model_copy(
-                                update={
-                                    "seconds": limit[0],
-                                    "limit": limit[1],
-                                    "usd": share_price * limit[0] / 3600,
-                                }
-                            )
                         attempts.append(
                             self._make_attempt(
                                 planned,
@@ -1197,6 +1179,7 @@ class Scheduler:
                                 held + index,
                                 now,
                                 added=session.provider_id is not None,
+                                share_price=share_price,
                             )
                         )
                     placed_ids = {planned.run.id for planned in placement.runs}
@@ -2033,6 +2016,7 @@ class Scheduler:
                         attempt=attempt.id,
                     )
         while waiting:
+            added = False
             if isinstance(supply, Pool):
                 owned = self._free_owned(supply, now)
                 if owned is None:
@@ -2060,6 +2044,9 @@ class Scheduler:
                 offer = self._rentable(supply, background=True)
                 if offer is None:
                     return
+                # Reserve the runs now, then hand them through the inbox after
+                # assignment provides the rate needed to set their limits.
+                added = offer.usd_per_hour is None
                 plan_price = offer.usd_per_hour or Decimal(0)
                 batch = self._batch(waiting, plan_price, now, supply.slots)
                 if not batch:
@@ -2091,7 +2078,7 @@ class Scheduler:
                     return
                 batch_cap = (
                     sum((self._remaining(planned.run, now).usd for planned in batch), Decimal(0))
-                    if offer.usd_per_hour is None
+                    if added
                     else None
                 )
                 session, rented, rental = self._make_rental(
@@ -2103,7 +2090,7 @@ class Scheduler:
                     cap_usd=batch_cap,
                 )
             attempts = tuple(
-                self._make_attempt(planned, session, position, now)
+                self._make_attempt(planned, session, position, now, added=added)
                 for position, planned in enumerate(batch)
             )
             try:
@@ -2297,8 +2284,9 @@ class Scheduler:
         now: datetime,
         *,
         added: bool = False,
+        share_price: Decimal | None = None,
     ) -> RunAttempt:
-        return RunAttempt(
+        attempt = RunAttempt(
             id=_id(),
             run=planned.run.id,
             session=session.id,
@@ -2318,6 +2306,13 @@ class Scheduler:
             planned_at=now,
             added=added,
         )
+        if share_price is None:
+            return attempt
+        cap = self._admission_budget(planned.run, now).usd
+        priced = self._price_attempt(attempt, cap, share_price, now)
+        if priced.outcome is not None:
+            raise LauncherError("job dollars do not cover a second at the observed rental rate")
+        return priced
 
     def _idle_sessions(self, supply: Supply, now: datetime) -> list[Session]:
         """Sessions of a pool or on-demand that are open and have nothing left to run."""
@@ -2377,6 +2372,15 @@ class Scheduler:
         if paid < 1:
             return None
         return (paid, "over_budget") if paid < seconds else (seconds, "out_of_time")
+
+    def _price_attempt(
+        self, attempt: RunAttempt, cap: Decimal, price: Decimal, now: datetime
+    ) -> RunAttempt:
+        """Apply an initially unquoted price before handing work to the worker."""
+        limit = self._limit(attempt.limit_seconds, cap, price)
+        if limit is None:
+            return attempt.model_copy(update={"finished_at": now, "outcome": "over_budget"})
+        return attempt.model_copy(update={"limit_seconds": limit[0], "limit_kind": limit[1]})
 
     def _create(
         self,
@@ -2522,7 +2526,22 @@ class Scheduler:
             if rental is not None:
                 priced = self._observed_rental(session, rental, allocation, now, budget_cap)
                 if priced != rental:
-                    self._store.record_price(session, priced)
+                    revised = []
+                    if rental.usd_per_hour == 0 and priced.usd_per_hour > 0:
+                        pending = [
+                            a
+                            for a in self._store.attempts(session=session.id)
+                            if a.started_at is None and a.outcome is None
+                        ]
+                        for attempt in pending:
+                            run = self._store.run(attempt.run)
+                            cap = self._remaining(run, now).usd
+                            revised.append(
+                                self._price_attempt(
+                                    attempt, cap, priced.usd_per_hour / len(pending), now
+                                )
+                            )
+                    self._store.record_price(session, priced, revised)
                     session = self._store.session(session.id)
         hardware = None if allocation is None else allocation.hardware
         if hardware is not None and hardware != session.hardware:
@@ -2772,6 +2791,17 @@ class Scheduler:
             self._end_session(session)
             return
         session = self._creation_facts(session, now)
+        if (
+            rental is not None
+            and rental.unit != "usd"
+            and rental.usd_per_hour == 0
+            and rental.usd_per_unit > 0
+        ):
+            # Recovering a create reply can update the window and its pending work.
+            priced = self._store.rental_for(session)
+            if priced is not None and priced != rental:
+                deadline = priced.deadline
+                attempts = self._store.attempts(session=session.id)
         if session.started_at is None:
             if rental is None and all(
                 self._store.run(a.run).launch.cancel_requested_at is not None
@@ -2954,14 +2984,20 @@ class Scheduler:
             and seen.outcome is not None
             and (seen.delivered or not alive)
         ):
-            outcome = seen.outcome
+            outcome, cause = seen.outcome, seen.cause
             if outcome == "cancelled" and run.launch.cancel_requested_at is None:
                 outcome = "over_budget"
+            elif outcome in ("out_of_time", "over_budget") or (
+                outcome == "lost" and cause == "machine_lost"
+            ):
+                # Older workers also used "machine_lost" for a received deadline stop.
+                # An actual machine loss has no finished record.
+                outcome, cause = attempt.limit_kind, None
             self._store.finish(
                 attempt,
                 seen.finished_at,
                 outcome,
-                cause=seen.cause,
+                cause=cause,
                 clocks=seen.clocks,
                 outputs=seen.outputs,
                 exit_code=seen.exit_code,
@@ -2979,7 +3015,6 @@ class Scheduler:
             )
         elif not alive:
             # Confirmed shutdown fences the old attempt before a replacement is allowed.
-            cause: Cause | None
             if run.launch.cancel_requested_at is not None:
                 outcome, cause = "cancelled", None
                 message = "attempt cancelled; session ended without final receipt"
