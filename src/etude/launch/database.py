@@ -988,7 +988,7 @@ class Database:
         return OnDemand.model_validate_json(row[0])
 
     def rental_supply(self, name: str) -> RentalSupply:
-        """Resolve the provider kind with the on-demand used for job admission."""
+        """The on-demand with its provider's kind: the one way the scheduler finds its service."""
         row = self._db.execute(
             """SELECT o.body, COALESCE(p.kind, json_extract(o.body, '$.template.provider'))
                FROM ondemands AS o

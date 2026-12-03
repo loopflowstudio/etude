@@ -42,7 +42,7 @@ from etude.errors import LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME, resume_conflicts, run_address
 from etude.launch import source
 from etude.launch.commands import ProviderKind
-from etude.launch.database import Database
+from etude.launch.database import Database, RentalSupply
 from etude.launch.errors import LaunchError, ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.executor import Execution, ProviderService
 from etude.launch.logging import bounded
@@ -371,8 +371,9 @@ class Scheduler:
         """Make a pool of machines you own available to launch on."""
         self._store.add_pool(pool)
 
-    def _validate_template(self, template: MachineTemplate) -> None:
-        service = self._provider_service(template.provider)
+    def _validate_template(self, supply: RentalSupply) -> None:
+        service = self._rental_service(supply)
+        template = supply.ondemand.template
         if service.validate is not None:
             problem = service.validate(template)
             if problem is not None:
@@ -380,8 +381,10 @@ class Scheduler:
 
     def add_ondemand(self, ondemand: OnDemand) -> None:
         """Make an on-demand available to rent from. Its provider's service must be held here."""
-        self._validate_template(ondemand.template)
         account = self._store.find_provider(ondemand.template.provider)
+        # Not yet stored, so its provider kind is resolved as `Database.rental_supply` would.
+        kind = account.kind if account else ondemand.template.provider
+        self._validate_template(RentalSupply(ondemand=ondemand, provider_kind=kind))
         # Fixed here, so changing the provider later cannot move a live rental's records.
         named = ondemand.storage or (account.storage if account else None)
         if named is not None:
@@ -514,10 +517,11 @@ class Scheduler:
 
     def set_ondemand_image(self, name: str, image: Image) -> None:
         """Change the image an on-demand's next machines boot. Running ones are untouched."""
-        ondemand = self._store.ondemand(name)
-        template = ondemand.template.model_copy(update={"image": image})
-        self._validate_template(template)
-        self._store.change_ondemand(ondemand.model_copy(update={"template": template}))
+        supply = self._store.rental_supply(name)
+        template = supply.ondemand.template.model_copy(update={"image": image})
+        changed = supply.ondemand.model_copy(update={"template": template})
+        self._validate_template(RentalSupply(ondemand=changed, provider_kind=supply.provider_kind))
+        self._store.change_ondemand(changed)
 
     def set_default(self, pool: str | None = None, *, rent: str | None = None) -> None:
         """Choose where runs go when a launch names neither a pool nor an on-demand."""
@@ -712,7 +716,7 @@ class Scheduler:
 
     def safeguards(self, ondemand: str) -> tuple[str, ...]:
         """What ends an on-demand's machines if the launcher stops watching."""
-        declared = self._safeguards(self._store.ondemand(ondemand))
+        declared = self._safeguards(ondemand)
         return tuple(
             name
             for enabled, name in (
@@ -1347,7 +1351,7 @@ class Scheduler:
         if pool is not None:
             place_owned(pool, allow_refused=False)
         if ondemand is not None and pending:
-            provider = self._provider_service(ondemand.template.provider)
+            provider = self._rental_service(self._store.rental_supply(ondemand.name))
             wave = rental_wave(
                 ondemand,
                 pending,
@@ -2070,7 +2074,7 @@ class Scheduler:
                     return
                 now = self._clock()  # the rental's window starts after the upload
                 self._store.check_lock(supply.name)
-                provider = self._provider_service(supply.template.provider)
+                provider = self._rental_service(self._store.rental_supply(supply.name))
                 life = self._life(
                     supply,
                     [planned.run for planned in batch],
@@ -2241,11 +2245,11 @@ class Scheduler:
         """The on-demand's machines renting or rented now."""
         return sum(s.supply == ondemand.name for s in self._store.unsettled_sessions())
 
-    def _safeguards(self, supply: OnDemand) -> Safeguards:
-        return self._provider_service(supply.template.provider).safeguards
+    def _safeguards(self, ondemand: str) -> Safeguards:
+        return self._rental_service(self._store.rental_supply(ondemand)).safeguards
 
     def _affordable_seconds(self, supply: OnDemand, price: Decimal, cap: Decimal) -> float:
-        return affordable_seconds(price, cap, self._safeguards(supply).reservation_hours)
+        return affordable_seconds(price, cap, self._safeguards(supply.name).reservation_hours)
 
     def _make_rental(
         self,
@@ -2261,7 +2265,7 @@ class Scheduler:
         id = _id()
         template = ondemand.template
         life = min(life, self._longest_rental(ondemand))
-        provider = self._provider_service(template.provider)
+        provider = self._rental_service(self._store.rental_supply(ondemand.name))
         image = template.image
         if image is None and provider.stock_image:
             image = STOCK_IMAGE
@@ -2479,7 +2483,7 @@ class Scheduler:
             # An unquoted rental first acquires a priced window at assignment.
             origin = session.claimed_at or now
             window = max(0.0, (deadline - origin).total_seconds())
-            reservation = self._safeguards(self._store.ondemand(session.supply)).reservation_hours
+            reservation = self._safeguards(session.supply).reservation_hours
             if budget_cap is None:
                 budget_cap = rental.cap_usd or None
             if budget_cap is None:
@@ -3032,12 +3036,11 @@ class Scheduler:
             ondemand = ondemand.model_copy(update={"template": template})
         return self._reach(ondemand)
 
-    def _provider_service(self, provider: str) -> ProviderService:
-        """The service a provider uses. A provider with no record is its own service's name."""
-        account = self._store.find_provider(provider)
-        service = self._services.get(account.kind if account else provider)
+    def _rental_service(self, supply: RentalSupply) -> ProviderService:
+        """The service that rents an on-demand's machines, chosen by its provider's kind."""
+        service = self._services.get(supply.provider_kind)
         if service is None:
-            raise LauncherError(f"no provider named {provider!r}")
+            raise LauncherError(f"no provider named {supply.ondemand.template.provider!r}")
         return service
 
     def _reach(self, held: Machine | OnDemand) -> Execution:
@@ -3051,7 +3054,7 @@ class Scheduler:
             service = (
                 self._services[held.kind]
                 if isinstance(held, Machine)
-                else self._provider_service(held.template.provider)
+                else self._rental_service(self._store.rental_supply(held.name))
             )
             self._reached[key] = service(held)
         return self._reached[key]
@@ -3073,9 +3076,7 @@ class Scheduler:
         else:
             supply = self._store.rental_supply(target.rent)
             ondemand = supply.ondemand
-            provider = self._services.get(supply.provider_kind)
-            if provider is None:
-                raise LauncherError(f"no provider named {ondemand.template.provider!r}")
+            provider = self._rental_service(supply)
             validate_rental_job(
                 job,
                 ondemand,
