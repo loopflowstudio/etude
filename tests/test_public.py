@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from etude.report import Scorecard
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Changing support is a deliberate API decision, separate from adding a definition.
@@ -133,6 +135,10 @@ for module, names in {SURFACE!r}.items():
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_scorecard_fields() -> None:
+    assert set(Scorecard.model_fields) == {"kind", "details", "title", "score", "matches"}
 
 
 def _authored_imports(source: str) -> list[ast.ImportFrom]:

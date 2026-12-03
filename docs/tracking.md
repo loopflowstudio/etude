@@ -116,8 +116,8 @@ Added, replaced and deleted records show up on the next build.
 The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
 Each curve or scorecard can pin its own score; panels without one use the report
-score. Curves draw training progress; `Scorecard(by=..., item=..., details=...)`
-breaks first-seat scores down by category and item; `Matrix(rows=..., columns=...)`
+score. Curves draw training progress. `Scorecard(details=...)` uses the
+scenario declaration for categories and items. `Matrix(rows=..., columns=...)`
 and `Ranking(by=...)` use your table columns. `Matches(tournament=..., seating=...)`
 selects a panel's matches; `tag=` selects tagged seatings. Omit seating to show
 scores for any player chosen in the report. A composed player remains a whole
@@ -199,8 +199,6 @@ def report() -> etude.Report:
             ),
             Scorecard(
                 title="Tactics competency",
-                by="category",
-                item="item",
                 details=("reason",),
                 score=tactics,
                 matches=matches,
@@ -212,28 +210,29 @@ def report() -> etude.Report:
 The scorecard ranks jobs and code baselines by Overall score. Category
 headers count items, and each theme uses a sequential colour scale.
 
-- **Policies.** Each job shows its latest checkpoint position with a score
-  from every seed. The rate averages seed rates and the fraction shows the
-  reported totals. Select **▸** to unfold its history, newest first, followed
-  by individual seeds at the ranked position. A partial position shows how
-  many seeds scored. Baselines are marked in the rankings. Job visibility
+- **Policies.** Each job shows its latest checkpoint that every seed scored.
+  The rate averages seed rates and the fraction shows the reported totals.
+  Select **▸** to unfold its history, newest first, followed
+  by individual seeds at the ranked checkpoint. A checkpoint scored by fewer
+  seeds shows “k of n seeds”. Baselines are marked in the rankings. Job visibility
   and `Report.labels` apply.
-- **Items.** With `item=`, click a cell or focus it and press Enter to see its
-  solved, partial, missed, unscored and not reported items. A
+- **Items.** Click a cell or focus it and press Enter to see its solved,
+  partial, missed, unscored and not reported items. The environment's
   `Scenarios` declaration supplies every expected item, including categories
   with no reported rows. **Missed** filters to scores of zero or less.
-  `details=` requires `item=` and shows columns with a value in the visible
-  items. Omit `item=` for a summary table.
+  `details=` shows extra columns with a value in the visible items.
 - **Missing results.** A policy with a failed match and no delivered results
   shows the first error line in its row. The full error is on hover and in
-  **Failed matches**. Missing tables or required columns appear on the panel.
+  **Failed matches**. If the selected matches have no scenario declaration for
+  the score's table, the panel names the missing declaration. Missing score
+  columns also appear on the panel.
   Each checkpoint uses its newest environment with a score, or its newest
   items if all are unscored. The report lists other environments in the
   “also played in” note.
 - **Curve.** The curve uses each checkpoint's Overall score against the
   scripted opponent. For a multi-seed job, it draws the mean once every seed
-  at that position has a score. Dashed baseline anchors remain visible when
-  checkpoint scores are still incomplete.
+  has a score for that checkpoint. Dashed baseline anchors remain visible
+  while the curve is waiting for checkpoint scores.
 
 ## Live view
 

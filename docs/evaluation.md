@@ -123,7 +123,6 @@ def play_scenarios(match: etude.Match) -> etude.Tables:
         outcome = evaluate_scenario(policy, opponent, position, seed=match.seed)
         rows.append(
             {
-                "seat": 0,
                 "item": position.name,
                 "solved": outcome.solved,
                 "trials": outcome.trials,
@@ -160,15 +159,15 @@ $ uv run etude eval tactics.py --source ./runs
 eval tactics-21ba8c1e: nothing to play
 ```
 
-Return one seat-0 row for each item the match reports. Etude fills in its
-declared category and refuses unknown items, duplicate rows and conflicting
-categories. A null score marks an unscored item. An omitted item appears as
-**not reported** in the scorecard.
+Return one row for each item the match reports. Etude fills in seat 0 and
+the declared category. It refuses other seats, unknown items, duplicate
+rows and conflicting categories. A null score marks an unscored item.
+An omitted item appears as **not reported** in the scorecard.
 
 The checkpoint seating fills the first seat from `state.checkpoints`. The
-example gives it two games per checkpoint position because the two training
-seeds share that count. This schedules one match per seed when both seeds have
-a checkpoint there. Each baseline plays once.
+example gives it two games per checkpoint because the two training seeds
+share that count. This schedules one match per seed when both seeds saved
+a checkpoint at the same step. Each baseline plays once.
 
 Add a [scorecard](tracking.md#scenario-scorecards) to see how each policy
 scored by category and open the outcomes behind each cell.

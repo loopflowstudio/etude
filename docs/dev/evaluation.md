@@ -383,7 +383,7 @@ stopped run's outcome intact.
   `Benchmark`. Code baselines use fixed seatings. The environment's
   `Scenarios` record stores the position revision, item names and categories
   and contributes to environment identity. The parent checks the declared
-  table's seat-0 rows before staging and adds the declared category. A
+  table's rows before staging and supplies seat 0 and the declared category. A
   `Scorecard` uses the declaration to show missing rows.
 - **CheckpointSlot for an experiment.** A tournament only decides which matches to
   play. `evaluating(..., experiment=...)` makes its eval run the experiment's, so

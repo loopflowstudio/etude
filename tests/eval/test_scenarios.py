@@ -46,6 +46,8 @@ def test_scenarios_version_and_items_identify_the_environment() -> None:
         ([{"seat": 0, "item": "fork", "category": "defense"}], "scenario_category_mismatch"),
         ([{"seat": 0, "item": "fork"}] * 2, "duplicate_scenario_row"),
         ([{"seat": 1, "item": "fork"}], "scenario_row_needs_first_seat"),
+        ([{"seat": None, "item": "fork"}], "scenario_row_needs_first_seat"),
+        ([{"seat": False, "item": "fork"}], "scenario_row_needs_first_seat"),
     ),
 )
 def test_bad_scenario_rows_fail_the_match_before_tables_are_stored(
@@ -108,9 +110,9 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
             else:
                 solved = 3 if player.name == "heuristic" else 0
             return {"tactics": [
-                {"seat": 0, "item": "fork", "solved": solved, "trials": 4, "band": "hard"},
-                {"seat": 0, "item": "pin", "solved": None, "trials": 1, "reason": "no position"},
-                {"seat": 0, "item": "guard", "solved": solved // 2, "trials": 2, "band": "easy"},
+                {"item": "fork", "solved": solved, "trials": 4, "band": "hard"},
+                {"item": "pin", "solved": None, "trials": 1, "reason": "no position"},
+                {"item": "guard", "solved": solved // 2, "trials": 2, "band": "easy"},
             ]}
 
         def eval_jobs(state: etude.ExperimentState) -> list[etude.EvalJob]:
@@ -156,8 +158,8 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
                 evals=(
                     Curve(title="Games", matches=Matches(tournament="paired")),
                     Curve(title="Solve rate", score=tactics, matches=scenarios),
-                    Scorecard(title="Tactics competency", by="category", item="item",
-                              details=("band", "reason"), score=tactics, matches=scenarios),
+                    Scorecard(title="Tactics competency", details=("band", "reason"),
+                              score=tactics, matches=scenarios),
                 ),
             )
         """)

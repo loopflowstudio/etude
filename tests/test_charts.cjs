@@ -353,7 +353,7 @@ function scenarioPage() {
     clocks: [{name: "updates"}, {name: "steps"}],
   });
   const score = {table: "tactics", value: "solved", per: "trials", range: [0, 1]};
-  const panel = {kind: "scorecard", title: "Tactics competency", by: "category", item: "item", details: ["band", "reason", "unused"]};
+  const panel = {kind: "scorecard", title: "Tactics competency", details: ["band", "reason", "unused"]};
   data.scores = [score];
   data.selections = [{tournament: "tactics"}];
   data.drawn = [{seated: false, tournaments: ["tactics"]}];
@@ -415,7 +415,7 @@ test("Scorecard ranks jobs and baselines at the latest position and unfolds hist
   assert.doesNotMatch(switched.text, /updates 50/);
 });
 
-test("Scorecard averages complete seed rates, with newer partial history and seed rows last", () => {
+test("Scorecard averages complete seed rates and marks checkpoints scored by fewer seeds", () => {
   const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards[0];
   job.runs.push("small@1");
   d.training.runs.push({name: "small@1"});
@@ -467,21 +467,28 @@ test("Scorecard cells expose a modal item drawer with sparse details and a Misse
   assert.match(drawer.textContent, /King.*not reported/);
 });
 
-test("Scorecard switches commit views, labels absent columns and supports a summary grid", () => {
+test("Scorecard switches commit views and labels absent score columns", () => {
   const d = scenarioPage();
   const earlier = renderPage(d, "#commit=earlier");
   assert.match(earlier.text, /updates 20.*1 unscored/);
   assert.doesNotMatch(earlier.text, /heuristic|<bad & broken>/);
 
-  d.report.evals[1].item = null;
-  const summary = renderPage(d);
-  assert.match(summary.text, /0\.50.*3 \/ 6/);
-  assert.ok(!buttons(summary.element("evals-body")).some(b => b.className === "score-value"));
-
-  d.absent = [{table: "tactics", column: "category"}];
+  d.absent = [{table: "tactics", column: "solved"}];
   d.scorecards[0].views[0].matches = [];
   const failed = renderPage(d);
-  assert.match(failed.text, /category is not a column of tactics.*Failed · <bad & broken>/s);
+  assert.match(failed.text, /solved is not a column of tactics.*Failed · <bad & broken>/s);
+});
+
+test("Scorecard names a table without a declaration in the selected matches", () => {
+  const d = scenarioPage();
+  d.scorecards[0].views.shift();
+  const missing = renderPage(d), body = missing.element("evals-body");
+  assert.match(body.textContent, /No scenarios declared for tactics in these matches/);
+  assert.ok(!descendants(body).some(e => e.className === "scroll score-grid"));
+
+  d.scores[0].table = "tactic";
+  d.scorecards = [];
+  assert.match(renderPage(d).text, /No scenarios declared for tactic in these matches/);
 });
 
 test("scenario Curves show the scripted opponent and code baselines", () => {

@@ -79,14 +79,14 @@ uv run etude run experiment.py --open
   and name. Seat the checkpoint or code baseline first and the scripted
   opponent second. Declare the versioned items with
   `etude.environment(..., scenarios=etude.Scenarios(...))` and return
-  seat-0 rows named by their items.
+  rows named by their items. Etude supplies seat 0 and the declared category.
   Use `etude.Benchmark(environment=...)` to set a custom paired environment.
   When expanding a short job, use `etude.environment(play)` and keep
   the tournament name, seating name, players and base seed to reuse completed
   matches. Set `etude.Seating(..., config=Rules())` if a short benchmark took its
   defaults from `Match[Rules]`, or pass the config the short job supplied.
   `vs=etude.CheckpointSlot()` creates a `self` seating. Show scenario outcomes with
-  `etude.report.Scorecard(by=..., item=..., details=...)` and `Curve` in
+  `etude.report.Scorecard(details=...)` and `Curve` in
   `report()` using `Matches(tournament=TACTICS.name)` for both. Ctrl-C during
   `etude eval` exits 75 and keeps completed matches. Eval workers are persistent spawned
   processes, so `play`, `play_batch` and player wrapper records must be

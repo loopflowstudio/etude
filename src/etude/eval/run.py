@@ -223,13 +223,18 @@ class EvalRun(Run):
         result = outcome if isinstance(outcome, Result) else Result(tables=outcome)
         try:
             execution = as_config(result.execution)
+            scenarios = self.environment.scenarios
             checked = {
-                table: _checked(scheduled, table, rows, self.rollups)
+                table: _checked(
+                    scheduled,
+                    table,
+                    _scenario_rows(scenarios, rows)
+                    if scenarios is not None and scenarios.table == table
+                    else rows,
+                    self.rollups,
+                )
                 for table, rows in result.tables.items()
             }
-            scenarios = self.environment.scenarios
-            if scenarios is not None and scenarios.table in checked:
-                checked[scenarios.table] = _scenario_rows(scenarios, checked[scenarios.table])
             types = {
                 table: _types(table, rows, self.columns.get(table, {}))
                 for table, rows in checked.items()
@@ -342,13 +347,14 @@ def _checked(
 
 
 def _scenario_rows(scenarios: Scenarios, rows: Sequence[Row]) -> list[Row]:
-    """Give each reported item its declared category and keep omissions as missing rows."""
+    """Give each reported item its seat and declared category."""
     categories = {item.name: item.category for item in scenarios.items}
     seen: set[str] = set()
     categorized: list[Row] = []
     for row in rows:
         item = row.get("item")
-        if row.get("seat") != 0:
+        seat = row.get("seat", 0)
+        if type(seat) is not int or seat != 0:
             raise EtudeError("scenario_row_needs_first_seat", 422, detail=scenarios.table)
         if not isinstance(item, str) or item not in categories:
             raise EtudeError("unknown_scenario_item", 422, detail=f"{scenarios.table}: {item!r}")
@@ -360,7 +366,7 @@ def _scenario_rows(scenarios: Scenarios, rows: Sequence[Row]) -> list[Row]:
                 "scenario_category_mismatch", 422, detail=f"{item!r}: expected {category!r}"
             )
         seen.add(item)
-        categorized.append({**row, "category": category})
+        categorized.append({**row, "seat": seat, "category": category})
     return categorized
 
 

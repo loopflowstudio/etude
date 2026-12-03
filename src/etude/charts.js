@@ -571,8 +571,8 @@ function scorecardPositions(rows, group, clock) {
   return positions.sort((a, b) => coordinate(b) - coordinate(a) || (a.environment ?? Infinity) - (b.environment ?? Infinity));
 }
 
-function scorecardRows(D, M, panel, card, view, clock, visible) {
-  const groups = new Map(), policies = new Map(), categories = new Map();
+function scorecardRows(D, M, card, view, clock, visible) {
+  const groups = new Map(), policies = new Map(), environments = new Set();
   function policy(subject, environment) {
     if (policies.has(subject)) return policies.get(subject);
     const player = D.players[subject], name = M.playerLabel(subject);
@@ -599,15 +599,11 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
     const item = {name, category, member: row.member, ...result};
     row.overall.add(item);
     if (!row.cells.has(category)) row.cells.set(category, new ScorecardCell());
-    const cell = row.cells.get(category);
-    cell.add(item);
-    if (!categories.has(category)) categories.set(category, {category, label: categoryName(category), names: new Set(), count: 0});
-    const column = categories.get(category);
-    if (name != null || panel.item) column.names.add(name);
-    column.count = column.names.size || Math.max(column.count, cell.items.length);
+    row.cells.get(category).add(item);
   }
   function addMissing(row, environment, reported) {
-    for (const id of card.expected?.[environment] ?? [])
+    environments.add(environment);
+    for (const id of card.expected[environment])
       if (!reported?.has(id)) add(row, id, {missing: true, details: {}});
   }
   for (const i of view.failures) {
@@ -631,7 +627,7 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
     const positions = scorecardPositions(group.rows, group, clock);
     const latest = positions.find(p => p.complete);
     const current = latest ?? (group.size === 1 && positions[0].overall.rate == null ? positions[0] : {
-      overall: new ScorecardCell(), cells: new Map(), position: "", seedNote: "No position scored across all seeds",
+      overall: new ScorecardCell(), cells: new Map(), position: "", seedNote: "No checkpoint scored across all seeds",
       failure: positions.find(p => p.failure)?.failure,
     });
     const history = positions.filter(p => p !== current);
@@ -640,7 +636,13 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
     return {...group, current, history};
   }).sort((a, b) => (b.current.overall.rate ?? -Infinity) - (a.current.overall.rate ?? -Infinity)
       || a.label.localeCompare(b.label));
-  const columns = [...categories.values()].sort((a, b) => a.label.localeCompare(b.label));
+  const counts = new Map();
+  for (const id of new Set([...environments].flatMap(env => card.expected[env]))) {
+    const {category} = card.items[id];
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  const columns = [...counts].map(([category, count]) => ({category, label: categoryName(category), count}))
+    .sort((a, b) => a.label.localeCompare(b.label));
   return {ranked, columns};
 }
 

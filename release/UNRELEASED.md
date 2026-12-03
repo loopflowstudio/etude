@@ -6,14 +6,14 @@ These notes help existing Etude users upgrade their experiments to the next rele
 
 Seat each checkpoint or code baseline against a scripted opponent in an
 `etude.Benchmark`. Attach an `etude.Scenarios` record to the environment
-with the versioned item names and categories. Etude validates first-seat
-rows against the record.
+with the versioned item names and categories. Etude validates rows against
+the record and supplies seat 0 and the declared category.
 [Scenarios](../docs/evaluation.md#scenarios)
 
-Add `etude.report.Scorecard(by="category", item="item", details=("reason",))`
-to rank jobs at their latest all-seed score alongside code baselines. Unfold
-a job for its checkpoint history, or open a cell for the expected items,
-scores and details.
+Add `etude.report.Scorecard(details=("reason",))` to rank jobs at their latest
+checkpoint that every seed scored, alongside code baselines. Unfold a job for
+its checkpoint history, or open a cell for the expected items, scores and
+details from the declared scenario table.
 [Scenario scorecards](../docs/tracking.md#scenario-scorecards)
 
 ## Direct Lium launches, boot progress and one startup allowance

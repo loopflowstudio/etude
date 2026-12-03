@@ -167,12 +167,12 @@ function showScorecardItems(panel, label, position, column, items) {
     const shown = selection === "missed" ? missed : outcomes;
     const details = [...new Set(panel.details)].filter(k => shown.some(({item}) => item.details[k]?.[item.index] != null));
     const headers = node("tr");
-    for (const label of [panel.item, ...(column.overall ? [panel.by] : []), ...(seeds ? ["Seed"] : []), "Result", ...details]) {
+    for (const label of ["Item", ...(column.overall ? ["Category"] : []), ...(seeds ? ["Seed"] : []), "Result", ...details]) {
       const th = node("th", null, label); th.scope = "col"; headers.appendChild(th);
     }
     thead.replaceChildren(headers); body.replaceChildren();
     for (const {item, status} of shown) {
-      const tr = node("tr"), name = node("th", null, item.name == null ? "—" : show(item.name));
+      const tr = node("tr"), name = node("th", null, item.name);
       name.scope = "row"; tr.appendChild(name);
       if (column.overall) tr.appendChild(node("td", null, categoryName(item.category)));
       if (seeds) tr.appendChild(node("td", null, item.member));
@@ -201,7 +201,7 @@ function renderScorecard(host, panel, number, ranked, categories, score) {
   const wrap = node("div", "scroll score-grid"), table = node("table"), head = node("thead"), top = node("tr");
   wrap.tabIndex = 0;
   wrap.setAttribute("role", "region");
-  wrap.setAttribute("aria-label", panel.title || `Scores by ${panel.by}`);
+  wrap.setAttribute("aria-label", panel.title || "Scenario scores");
   const header = (text, scope) => { const th = node("th", null, text); th.scope = scope; return th; };
   top.appendChild(header("Policy", "col"));
   for (const col of columns) {
@@ -214,8 +214,7 @@ function renderScorecard(host, panel, number, ranked, categories, score) {
   function cell(row, label, col) {
     const td = node("td", "score-td"), summary = col.overall ? row.overall : row.cells.get(col.category);
     if (!summary?.items.length) { td.textContent = "—"; return td; }
-    const button = !!panel.item;
-    const value = node(button ? "button" : "div", "score-value");
+    const value = node("button", "score-value");
     const rate = scoreFormat(summary.rate);
     const count = summary.rate == null ? "" :
       fraction(summary.value, summary.opportunities) + (row.split?.length > 1 ? " total" : "");
@@ -225,11 +224,9 @@ function renderScorecard(host, panel, number, ranked, categories, score) {
       const color = paint(summary.rate); value.style.background = color; value.style.color = inkOn(color);
     }
     value.append(node("b", null, rate), node("small", null, caption(count, unscored, missing)));
-    if (button) {
-      value.type = "button";
-      value.setAttribute("aria-label", caption(label, row.position, col.label, rate, count, unscored, missing));
-      value.onclick = () => showScorecardItems(panel, label, row.position, col, summary.items);
-    }
+    value.type = "button";
+    value.setAttribute("aria-label", caption(label, row.position, col.label, rate, count, unscored, missing));
+    value.onclick = () => showScorecardItems(panel, label, row.position, col, summary.items);
     td.appendChild(value); return td;
   }
 
@@ -379,16 +376,17 @@ function renderReport(hidden, vis) {
       const grid = node("div", "grid multiples"); c.appendChild(grid);
       for (const v of vals) { const m = node("div"), host = node("div"); m.append(node("div", "mini-title", `${panel.split} = ${show(v)}`), host); grid.appendChild(m); drawCurve(host, {[panel.split]: v}, {compact: true, height: 140}); }
     } else if (panel.kind === "scorecard") {
-      const c = card(body, panel.title || `Scores by ${panel.by}`, caption(where, scoreName), "full");
+      const c = card(body, panel.title || "Scenario scores", caption(where, scoreName), "full");
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const data = D.scorecards?.find(card => card.panel === k && card.score === number);
       const view = data?.views.find(v => v.selection === sel && inView(v));
-      const absent = absentNote(E, E.info?.value, E.info?.per, panel.by, panel.item);
-      if (!view || !(view.matches.length || view.failures.length)) {
-        c.appendChild(node("div", "na", absent ?? noResults)); continue;
+      if (!view) {
+        const table = E.info?.table;
+        c.appendChild(node("div", "na", table ? `No scenarios declared for ${table} in these matches` : noResults)); continue;
       }
+      const absent = absentNote(E, E.info?.value, E.info?.per);
       if (absent) c.appendChild(node("div", "na", absent));
-      const {ranked, columns} = scorecardRows(D, M, panel, data, view, S.eclock, new Set(vis.map(j => j.key)));
+      const {ranked, columns} = scorecardRows(D, M, data, view, S.eclock, new Set(vis.map(j => j.key)));
       if (ranked.length) renderScorecard(c, panel, k, ranked, columns, E.info);
       else c.appendChild(node("div", "na", "No scores for the visible jobs"));
     } else if (panel.kind === "matrix") {

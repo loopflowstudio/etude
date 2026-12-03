@@ -39,8 +39,9 @@ are computed by `compare` over those matches, once for each selection
 (`Matches`: each tournament, each of its tags, each seating or tag a panel names,
 over every tournament unless it names one, and panels' unions; and
 `OutsideTournaments`), each score and each combination of
-the columns panels name. Scorecards carry selected first-seat item rows
-so their cells and drawers summarize the same items. A value played in several
+the columns panels name. Scorecards carry declared scenario items and their
+selected first-seat results so cells and drawers summarize the same items.
+A value played in several
 environments shows the environment whose latest match is newest.
 Overlap notes count the values reachable eval panels can show.
 
@@ -86,7 +87,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import JsonValue, ValidationError
 
 from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
@@ -94,6 +95,7 @@ from etude.eval.records import (
     Benchmark,
     Environment,
     Gap,
+    Scenario,
     Scenarios,
     Scheduled,
     Tournament,
@@ -336,13 +338,6 @@ class Failure(Record):
     commit: str | None
 
 
-class ScorecardItem(Record):
-    """A category and item label, shared across policies and views."""
-
-    category: TableValue
-    name: TableValue
-
-
 class ScorecardMatch(Record):
     """One policy's outcome. Columns are aligned by row, including repeats of an item."""
 
@@ -368,12 +363,10 @@ class ScorecardData(Record):
 
     panel: int  # Report.evals
     score: int  # Page.scores
-    items: tuple[ScorecardItem, ...]
+    items: tuple[Scenario, ...]
     matches: tuple[ScorecardMatch, ...]
     views: tuple[ScorecardView, ...]
-    expected: dict[int, tuple[int, ...]] = Field(
-        default_factory=dict, exclude_if=lambda expected: not expected
-    )  # environment -> item indexes
+    expected: dict[int, tuple[int, ...]]  # environment -> item indexes
 
 
 class HeadlinePanel(Record):
@@ -2607,12 +2600,10 @@ def _score_evals(
         if teams
         else ()
     )
-    cards, card_absent, overlaps = _scorecards(
+    cards, overlaps = _scorecards(
         db, report, scores, selections, columns, selection_sets, held_idx, failures, kept, scenarios,
     )  # fmt: skip
-    return _ScoredEvals(
-        scores, kept, points, cards, tuple(dict.fromkeys((*absent, *card_absent))), notes, overlaps
-    )
+    return _ScoredEvals(scores, kept, points, cards, tuple(dict.fromkeys(absent)), notes, overlaps)
 
 
 def _scorecard_rows(
@@ -2658,23 +2649,27 @@ def _scorecard_selections(
     selection_sets: Mapping[_ViewSelection, set[_RunMatch]],
     held_idx: _HeldIndex,
     failures: Sequence[Failure],
+    declared: Mapping[int, Scenarios],
 ) -> list[_ScorecardSelection]:
     resolved = _panel_selection(wanted, selections)
     choices = set(resolved.choices(selections))
     views = []
-    for (commit, selected), pairs in selection_sets.items():
+    for (commit, selected), selected_pairs in selection_sets.items():
         if selected not in choices:
             continue
         selection = selections[selected]
+        pairs = {p for p in selected_pairs if held_idx.deliveries[p].environment in declared}
         played = {held_idx.deliveries[p].subject for p in pairs}
         failed, _ = _newest_environment(
             (f.players[0], f.environment, i)
             for i, f in enumerate(failures)
-            if held_idx.includes_failure(selection, f)
+            if f.environment in declared
+            and held_idx.includes_failure(selection, f)
             and f.players[0] not in played
             and (commit is None or commit == f.commit)
         )
-        views.append(_ScorecardSelection(selected, commit, pairs, failed))
+        if pairs or failed:
+            views.append(_ScorecardSelection(selected, commit, pairs, failed))
     return views
 
 
@@ -2689,81 +2684,73 @@ def _scorecards(
     failures: Sequence[Failure],
     cells: Sequence[Cell],
     scenarios: Mapping[int, Scenarios],
-) -> tuple[tuple[ScorecardData, ...], list[Absent], set[_Overlap]]:
+) -> tuple[tuple[ScorecardData, ...], set[_Overlap]]:
     """Read once per panel and table, then partition rows using the cells' match selections."""
     cards: list[ScorecardData] = []
-    absent: list[Absent] = []
     overlaps: set[_Overlap] = set()
     panels = [(i, panel) for i, panel in enumerate(report.evals) if isinstance(panel, Scorecard)]
-    if not panels:
-        return (), absent, overlaps
+    if not panels or not scenarios:
+        return (), overlaps
+    by_table: dict[str, dict[int, Scenarios]] = defaultdict(dict)
+    for env, definition in scenarios.items():
+        by_table[definition.table][env] = definition
     # A newer delivery without a value leaves the curve in the last scored environment.
     compared: dict[tuple[int, str | None, int, int], int] = {}
     for cell in cells:
-        if not cell.split:
+        if not cell.split and cell.environment in by_table.get(scores[cell.score].table, {}):
             key = _met(cell)
             compared[key] = min(cell.environment, compared.get(key, cell.environment))
     for panel_number, panel in panels:
-        views = _scorecard_selections(panel.matches, selections, selection_sets, held_idx, failures)
-        pairs = {pair for view in views for pair in view.matches}
         measures: dict[str, list[int]] = defaultdict(list)
         measure = panel.score or report.score
         for number, score in enumerate(scores):
-            if measure is None or score == measure:
+            if score.table in by_table and (measure is None or score == measure):
                 measures[score.table].append(number)
 
         for table, numbers in measures.items():
+            declared = by_table[table]
+            views = _scorecard_selections(
+                panel.matches, selections, selection_sets, held_idx, failures, declared
+            )
+            if not views:
+                continue
+            pairs = {pair for view in views for pair in view.matches}
             names = columns.get(table, {})
-            declared = {
-                env: definition
-                for env, definition in scenarios.items()
-                if definition.table == table
-                and panel.by == "category"
-                and panel.item in (None, "item")
-            }
-            projected: dict[str, None] = {}
-            available: set[int] = set()
+            projected = {"item": None}
             for number in numbers:
                 score = scores[number]
-                required = [
-                    c for c in (panel.by, panel.item, score.value, score.per) if c is not None
-                ]
-                if declared and panel.item is None:
-                    required.append("item")
-                if missing := [c for c in required if c not in names]:
-                    absent.extend(Absent(table=table, column=c) for c in missing)
-                if not missing or (
-                    declared and all(c in (score.value, score.per) for c in missing)
-                ):
-                    available.add(number)
-                    projected.update(dict.fromkeys(c for c in required if c in names))
+                projected.update(
+                    dict.fromkeys(
+                        c for c in (score.value, score.per) if c is not None and c in names
+                    )
+                )
             projected.update(dict.fromkeys(c for c in panel.details if c in names))
-            rows = _scorecard_rows(db, table, tuple(projected), pairs) if available else {}
+            rows = _scorecard_rows(db, table, tuple(projected), pairs) if "item" in names else {}
             for number in numbers:
                 card, hidden = _scorecard_data(
                     panel_number, panel, number, scores[number], views, held_idx.deliveries,
-                    rows if number in available else {}, compared, declared, failures,
+                    rows, compared, declared, failures,
                 )  # fmt: skip
                 cards.append(card)
                 overlaps.update(hidden)
-    return tuple(cards), absent, overlaps
+    return tuple(cards), overlaps
 
 
 def _scorecard_match(
     panel: Scorecard,
     score: Score,
     rows: Sequence[Row],
-    items: dict[tuple[TableValue, TableValue], int],
+    items: Mapping[str, int],
     match: _Delivery,
-    declared: bool,
 ) -> ScorecardMatch:
     item_ids: list[int] = []
     values: list[float | None] = []
     opportunities: list[float | None] = []
-    item_column = panel.item or ("item" if declared else None)
     for row in rows:
-        item = (row[panel.by], row[item_column] if item_column is not None else None)
-        item_ids.append(items.setdefault(item, len(items)))
+        item = row["item"]
+        if not isinstance(item, str) or item not in items:
+            raise ValueError(f"Undeclared item {item!r} in scenario table {score.table!r}")
+        item_ids.append(items[item])
         value = row.get(score.value)
         values.append(float(value) if value is not None else None)
         if score.per is not None:
@@ -2795,26 +2782,26 @@ def _scorecard_data(
     failures: Sequence[Failure],
 ) -> tuple[ScorecardData, set[_Overlap]]:
     """Assign final indexes as views select deliveries. Shared matches are encoded once."""
-    items: dict[tuple[TableValue, TableValue], int] = {}
+    items: dict[Scenario, int] = {}
     outcomes: list[ScorecardMatch] = []
     views: list[ScorecardView] = []
     overlaps: set[_Overlap] = set()
     expected: dict[int, tuple[int, ...]] = {}
 
-    def register(environment: int) -> None:
-        if environment in declared and environment not in expected:
-            expected[environment] = tuple(
-                items.setdefault((item.category, item.name), len(items))
-                for item in declared[environment].items
-            )
+    @cache
+    def expected_items(environment: int) -> dict[str, int]:
+        indexes = {
+            item.name: items.setdefault(item, len(items)) for item in declared[environment].items
+        }
+        expected[environment] = tuple(indexes.values())
+        return indexes
 
     @cache
     def delivery(pair: _RunMatch) -> int:
         match = deliveries[pair]
-        register(match.environment)
         outcomes.append(
             _scorecard_match(
-                panel, score, rows.get(pair, ()), items, match, match.environment in declared
+                panel, score, rows.get(pair, ()), expected_items(match.environment), match
             )
         )
         return len(outcomes) - 1
@@ -2823,14 +2810,12 @@ def _scorecard_data(
         ranked = []
         for pair in view.matches:
             match = deliveries[pair]
-            if pair not in rows and match.environment not in declared:
-                continue
             key = (view.selection, view.commit, score_number, match.subject)
             preferred = match.environment == compared.get(key)
             ranked.append((match.subject, -1 if preferred else match.environment, pair))
         kept, hidden = _newest_environment(ranked)
         for index in view.failures:
-            register(failures[index].environment)
+            expected_items(failures[index].environment)
         overlaps.update(
             _Overlap(
                 view.selection,
@@ -2854,7 +2839,7 @@ def _scorecard_data(
         score=score_number,
         views=tuple(views),
         matches=tuple(outcomes),
-        items=tuple(ScorecardItem(category=category, name=name) for category, name in items),
+        items=tuple(items),
         expected=expected,
     ), overlaps
 

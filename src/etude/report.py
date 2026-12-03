@@ -151,26 +151,17 @@ class Matrix(Record):
 
 
 class Scorecard(Record):
-    """First-seat scores by category, with optional item drill-down.
+    """Rank policies on the score table's declared scenarios.
 
-    `by`, `item` and `details` name columns in the score's table. Only seat 0
-    rows count. A scenario table uses `by="category"` and `item="item"` to
-    open the expected items, including those without rows.
+    Open a cell for its expected items, including those without rows.
+    `details` names extra columns to show there.
     """
 
     kind: Literal["scorecard"] = "scorecard"
-    by: TableIdentifier
-    item: TableIdentifier | None = None
     details: tuple[TableIdentifier, ...] = ()
     title: str | None = None
     score: Score | None = None
     matches: Matches | None = None
-
-    @model_validator(mode="after")
-    def details_need_items(self) -> Self:
-        if self.details and self.item is None:
-            raise ValueError("scorecard_details_need_item")
-        return self
 
 
 class Ranking(Record):
