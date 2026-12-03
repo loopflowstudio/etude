@@ -588,9 +588,14 @@ and drive it with `etude wait`; no pre-rent and no `ssh` shim. Boot time
 varies by node (7 minutes on 2026-12-03, a 30-minute miss on 2026-12-02):
 `etude logs --run RUN` and the `diagnostics` table show Lium's phase
 (`connecting to node`, `starting container`, `configuring ssh`). Executor
-`4b606116-…` (DE) stayed `PENDING / connecting to node` on two rentals; pin
-`--data-center US` or `GR` on the on-demand. Read the pod inventory with
-`LiumAPI(key).ask("GET", "pods")` inside `limit_time(30)`. A run that loses
+`4b606116-…` (DE) stayed `PENDING / connecting to node` on two rentals, and an
+unpinned `lium-4090` picks the cheapest node, `71e783bd-…` (SI), which sat in
+`connecting to node` for the whole 30-minute reserve on both 2026-12-02 and
+2026-12-03 (about $0.22 each); pin `--data-center US` or `GR` on the on-demand
+unless the unpinned path is what is under test. `etude status` shows only
+`setting_up` while booting; the phase is in `etude logs`. Read the pod inventory
+with `json.loads(LiumAPI(key).ask("GET", "pods"))` (it returns bytes) inside
+`limit_time(30)`; `executor_id` names the node. A run that loses
 its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 `etude cancel` before finishing, then confirm `GET pods` is `[]`.
 
