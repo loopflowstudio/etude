@@ -19,7 +19,8 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   `runpod/pytorch`. Typed jobs continue to install their dependencies from
   `pyproject.toml`/`uv.lock`; jobs that relied on preinstalled system PyTorch
   via `Runtime(python=...)` or shell commands must declare PyTorch in their
-  project or pin a PyTorch image with `etude ondemand image` / `--image`.
+  project or pin the previous image as shown above. It still meets the TLS
+  1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
 - **TLS 1.3 required across launcher, workers and guardians.** Their HTTPS
   and WSS clients and EC2/Lambda host `curl` calls require TLS 1.3; tracking
   and report reads through boto3 keep its defaults. Vast now

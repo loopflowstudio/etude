@@ -581,12 +581,10 @@ and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
 [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
 
-The launcher uses the rental deadline for signed startup links and scoped
-storage grants. S3 enforces a policy cutoff. R2 receives the remaining time
-in seconds as a credential lifetime. Signing and grant requests use a minimum
-lifetime of one second. The provider launch path still checks the startup and
-rental deadlines before acquiring a machine. EC2's host boot link uses the
-earlier of those deadlines. To expire old startup files through bucket
+Every link and storage grant a rented machine is handed stops working at the
+rental deadline. S3 grants enforce it with a session-policy cutoff; R2 grants
+receive the remaining time as their credential lifetime. EC2's host boot link
+ends at the earlier of the startup and rental deadlines. To expire old startup files through bucket
 lifecycle rules, use a dedicated bucket or a literal prefix whose entire
 contents can expire after your retention window, including any run outputs and
 session logs under it. On versioned S3 buckets, expire noncurrent versions as well.
