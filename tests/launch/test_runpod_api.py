@@ -553,7 +553,7 @@ def test_a_create_refusal_carries_bounded_sanitized_provider_words(
 def test_provider_transport_reads_only_a_bounded_error_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail(request: object, timeout: float | None) -> None:
+    def fail(request: object, timeout: float | None, context: object = None) -> None:
         raise urllib.error.HTTPError(
             "https://fixture", 400, "Bad Request", Message(), io.BytesIO(b"x" * 8192)
         )

@@ -1380,7 +1380,10 @@ class Database:
     def record_started(self, session: Session, at: datetime) -> None:
         self._change("sessions", session.id, session.version, started_at=at.isoformat())
 
-    def record_price(self, session: Session, rental: Rental) -> None:
+    def record_price(
+        self, session: Session, rental: Rental, attempts: Sequence[RunAttempt]
+    ) -> None:
+        """Record the window and any revised attempt limits together before delivery."""
         with self._together():
             self._change("sessions", session.id, session.version)
             self._write(
@@ -1393,6 +1396,16 @@ class Database:
                     session.machine,
                 ),
             )
+            for attempt in attempts:
+                self._change(
+                    "attempts",
+                    attempt.id,
+                    attempt.version,
+                    limit_seconds=attempt.limit_seconds,
+                    limit_kind=attempt.limit_kind,
+                    finished_at=_iso(attempt.finished_at),
+                    outcome=attempt.outcome,
+                )
 
     def record_bill(self, session: Session, usd: Decimal, through: datetime) -> None:
         with self._together():

@@ -461,16 +461,69 @@ assignment count. At a positive conversion, quotes leave the dollar cost
 unknown until assignment.
 
 Etude estimates CU/hour from the change in account consumption when the
-assignment count increases by one. Concurrent assignments can leave the rate
-unknown. With an observed rate, Etude checks the hourly ceiling before
-bootstrap and unassigns a runtime that exceeds it. A dollar budget bounds
-the rental and its watchdog. Status and machine listings show the estimated
-CU alongside the converted dollars.
+assignment count increases by one. Before sending work, Etude unassigns a
+runtime above the hourly ceiling and limits each attempt to the time it can
+fund. Status and machine listings show estimated CU and converted dollars.
+Concurrent assignments or a lagged read can leave CU/hour unknown. On a priced
+account, status then reports `CU rate unobserved: max_usd not enforced`.
+
+Jobs targeting Colab (`TrainingJob` and `EvalJob`) may omit `max_hours` as long
+as `max_usd` is set:
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> tuple[etude.TrainingJob, ...]:
+    return (
+        etude.TrainingJob(
+            name="base",
+            train=train,
+            config=Config(),
+            seeds=(0, 1),
+            max_usd=Decimal("2.00"),
+        ),
+    )
+```
+
+```text
+$ uv run etude ondemands
+colab-l4  L4 on colab; up to 1 at once under $0.30/hour; safeguards: provider lifetime, launcher cleanup; records in r2
+$ uv run etude launch exp.py --rent colab-l4
+exp: state from r2://YOUR_BUCKET/etude/launch: 0 training runs, 0 eval runs
+exp/base@0  new, running
+exp/base@1  new, queued
+$ uv run etude status exp/base@0
+exp/base@0  base  running, steps 400, ~1.20 CU (~$0.12), machine colab-l4-41840a01c3b1 (L4), 1 of 3 attempts used
+```
+
+A run without `max_hours` can use the time left on a live VM. A new rental
+can last up to the storage grant window (7 days on R2, 36 hours on S3).
+At a positive dollar rate, `max_usd` shortens that window to what the jobs
+can afford. Exhausting a run's funded time records `over_budget`. On a
+$0/CU account the dollar cap is required and the CU balance limits renting.
+
+If the rental window or Colab's lifetime ends a run without hours, it uses
+one of its `max_attempts` (default 3). It resumes from its checkpoint on a
+new rental if attempts remain. Otherwise it finishes `done: lost`. For a job with
+`max_hours`, a deadline stop records the attempt's binding limit
+(`out_of_time` or `over_budget`), including time consumed by provisioning.
+
+Automatic rentals retire when the queue drains. A hand-rented VM
+(`etude rent colab-l4 --hours 24 --max-usd 2`) stays until its deadline or
+`etude terminate`. Jobs without hours can use either. Owned pools and
+hourly-priced providers (RunPod, Vast, EC2, Lambda, Lium) require `max_hours`.
 
 A stable notebook hash lets Etude recover a lost assignment reply by session
 ID. A Jupyter cell starts the worker and watchdog in a child process group and
 stays busy while they run. To end the rental, the scheduler unassigns the
 endpoint and confirms it has disappeared from the account's assignments.
+`etude ondemands` lists `safeguards: provider lifetime, launcher cleanup` for
+Colab. The watchdog stops work at its deadline. Only the scheduler can
+unassign the endpoint, so an unattended VM stays assigned until a loop resumes
+or Colab reclaims it (typically within 12–24 hours).
 
 ### Spot
 

@@ -572,6 +572,23 @@ completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
 after settlement. The machine total includes idle time. Open the lab
 `launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
 
+## Etude: Colab without spending
+
+Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
+Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, add the `s3` extra (R2 needs boto3),
+and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
+
+```sh
+etude provider set colab --kind colab --storage r2          # $0/CU; add --usd-per-unit 0.10 for a priced account
+etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
+etude availability colab-l4 --timeout 30                    # CU balance and other sessions' active assignments
+etude launch experiment.py --rent colab-l4 --quote
+etude queue experiment.py --rent colab-l4 && etude cancel experiment/coin@0
+```
+
+The account carries other sessions' assignments: never unassign what you did not create.
+After a cancel, the next launch with that experiment label reads `failed`. Use `--experiment NAME` to get a fresh one.
+
 ## Etude: a live Lium check, when a Task authorizes spend
 
 Same clone and Doppler wrapper as RunPod, adding `--only-secrets LIUM_API_KEY`

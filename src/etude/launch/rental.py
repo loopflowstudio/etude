@@ -299,6 +299,7 @@ class AutomaticRental:
             ondemand,
             chosen.offer,
             datetime.now(UTC),
+            provider_kind=chosen.kind,
             longest=longest_grant(self.storage),
             startup_reserve=ondemand.startup_reserve(provider.startup_seconds),
             reservation_hours=provider.safeguards.reservation_hours,

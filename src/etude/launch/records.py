@@ -458,6 +458,12 @@ class Rental(HourlyRate):
     billed_through: datetime | None = None
     kept: bool = False  # stays when idle until its deadline or explicit termination
 
+    @property
+    def unobserved_unit(self) -> str | None:
+        if self.unit != "usd" and self.usd_per_unit > 0 and self.units_per_hour is None:
+            return self.unit
+        return None
+
     @field_validator("unit", mode="before")
     @classmethod
     def _default_unit(cls, value: object) -> object:
@@ -614,6 +620,7 @@ class Status(Spend):
     machine: str | None = None
     hardware: Hardware | None = None
     estimated: bool = False
+    unobserved_unit: str | None = None  # latest rental has a dollar valuation but no rate
     shared: int = 1  # most runs on the latest attempt's machine at once during it
     tally: Tally | None = None
 
@@ -638,6 +645,8 @@ class Status(Spend):
 
     @property
     def formatted_spend(self) -> str:
+        if self.unobserved_unit is not None:
+            return f"{self.unobserved_unit.upper()} rate unobserved: max_usd not enforced"
         return self.format_cost(estimated=self.estimated)
 
     def facts(self) -> list[str]:

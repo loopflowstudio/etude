@@ -74,7 +74,8 @@ def tiny(job: Job) -> Job | None:
         return None
     # The form's own values, not a dump of them: model_copy does not validate.
     overrides = {name: value for name, value in job.smoke if value is not None}
-    return job.model_copy(update={**overrides, "smoke": None})
+    # Tiny training runs use this computer's owned pool and need a finite allowance.
+    return job.model_copy(update={"max_hours": job.max_hours or 1.0, **overrides, "smoke": None})
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,7 @@ def smoke_train(runs: Sequence[RunRequest], folder: Path) -> list[Trained]:
     """
     distinct: dict[str, RunRequest] = {}
     for run in runs:
-        run.job.require_hours()
+        run.job.require_budget()
         distinct.setdefault(job_id(run.job), run)
     upgrade(folder, development=True)
     store = open_home(folder)

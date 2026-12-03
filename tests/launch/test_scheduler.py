@@ -949,6 +949,17 @@ def test_a_job_needs_dollars_only_where_money_can_be_spent(tmp_path: Path) -> No
         b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(0)), "mine")
 
 
+def test_a_job_needs_hours_on_owned_pools_and_runpod(tmp_path: Path) -> None:
+    b = bench(tmp_path)
+    b.scheduler.add_pool(Pool(name="mine"))
+    hourless = Job(command="train", max_usd=Decimal(1))
+    with pytest.raises(LauncherError, match="needs max_hours"):
+        b.scheduler.queue(hourless, pool="mine")
+    with pytest.raises(LauncherError, match="needs max_hours"):
+        b.scheduler.queue(hourless, rent="l4")
+    assert b.store.runs() == ()
+
+
 class Host(FakeService):
     """An owned machine with its own disk and no bucket: a run's folder lives only there."""
 

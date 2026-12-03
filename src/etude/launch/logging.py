@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import ssl
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -180,8 +181,12 @@ def publish(path: Path, url: str) -> None:
             return
         try:
             body = bounded(path.read_text()).encode()
+            tls = ssl.create_default_context()
+            tls.minimum_version = ssl.TLSVersion.TLSv1_3
             with urlopen(
-                Request(url, data=body, method="PUT"), timeout=remaining(socket_timeout(len(body)))
+                Request(url, data=body, method="PUT"),
+                timeout=remaining(socket_timeout(len(body))),
+                context=tls,
             ):
                 pass
         finally:

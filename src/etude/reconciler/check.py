@@ -50,7 +50,7 @@ from etude.storage import DirectoryStorage
 
 class PlannedRun(Record):
     address: str
-    max_hours: float
+    max_hours: float | None
     max_usd: Decimal | None
 
 
@@ -61,7 +61,7 @@ class PlannedTournament(Record):
     checkpoints: int | None = None
     matches: int
     games: int
-    max_hours: float
+    max_hours: float | None
     max_usd: Decimal | None
 
 
@@ -136,7 +136,7 @@ def check_file(
                 training.append(
                     PlannedRun(
                         address=request.id,
-                        max_hours=request.job.require_hours(),
+                        max_hours=request.job.max_hours,
                         max_usd=request.job.max_usd,
                     )
                 )
@@ -229,7 +229,7 @@ def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:
         checkpoints=None if robin else len({ref.key for ref in held.checkpoints}),
         matches=len(matches),
         games=sum(match.games for match in matches.values()),
-        max_hours=job.require_hours(),
+        max_hours=job.max_hours,
         max_usd=job.max_usd,
     )
 
@@ -284,14 +284,19 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
     else:
         print(f"{file}: ok, as a first launch sees it (no stored runs)")
     if checked.training:
-        hours = sum(run.max_hours for run in checked.training)
-        dollars = sum((run.max_usd or Decimal(0) for run in checked.training), Decimal(0))
-        covered = sum(run.max_usd is not None for run in checked.training)
-        total = f"training  {_count(len(checked.training), 'run')}, up to {hours:g} machine-hours"
-        if covered:
-            total += f", ${dollars:.2f}"
-            if covered < len(checked.training):
-                total += f" across {_count(covered, 'run')} with max_usd"
+        timed = [run.max_hours for run in checked.training if run.max_hours is not None]
+        caps = [run.max_usd for run in checked.training if run.max_usd is not None]
+        total = f"training  {_count(len(checked.training), 'run')}"
+        if timed:
+            hours = sum(timed)
+            unit = "machine-hour" if hours == 1 else "machine-hours"
+            total += f", up to {hours:g} {unit}"
+            if len(timed) < len(checked.training):
+                total += f" across {_count(len(timed), 'run')} with max_hours"
+        if caps:
+            total += f", ${sum(caps):.2f}"
+            if len(caps) < len(checked.training):
+                total += f" across {_count(len(caps), 'run')} with max_usd"
         print(total)
         for run in checked.training:
             print(f"  {run.address}  {_budget(run.max_hours, run.max_usd)}")
@@ -314,14 +319,19 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
             )
     if checked.training or any(tournament.matches for tournament in checked.evals):
         print(f"next: {command.format('run', source=checked.source)}")
-        print(f"GPU quote: {command.format('run', gpu='NAME', quote=True)}")
+        planned: tuple[PlannedRun | PlannedTournament, ...] = (*checked.training, *checked.evals)
+        if any(job.max_hours is None for job in planned):
+            print(f"Colab quote: {command.format('run', rent='NAME', quote=True)}")
+        else:
+            print(f"GPU quote: {command.format('run', gpu='NAME', quote=True)}")
     else:
         print("nothing to launch" if checked.source is None else "nothing left to launch")
 
 
-def _budget(hours: float, usd: Decimal | None) -> str:
+def _budget(hours: float | None, usd: Decimal | None) -> str:
+    time = f"max_hours {hours:g}" if hours is not None else "no max_hours: Colab only"
     cap = f"max_usd {usd:.2f}" if usd is not None else "no max_usd: owned pools only"
-    return f"max_hours {hours:g}  {cap}"
+    return f"{time}  {cap}"
 
 
 def _count(number: int, noun: str, *, plural: str | None = None) -> str:

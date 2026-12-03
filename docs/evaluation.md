@@ -70,9 +70,11 @@ An `EvalJob` declares the match generator and how to play: pass `play=` for a
 one-match function `def play(match) -> Tables`, or `play_batch=` for a
 vectorized engine `def play_batch(matches, emit) -> None`. Both are plain
 synchronous functions and mutually exclusive. Optional `workers=N` overrides the
-worker pool size. Local `etude eval` can run with `max_hours` omitted. Set a
-positive, finite `max_hours` for `etude check`, `etude launch`, `etude queue`
-and `etude smoke`. Compatible jobs share compute automatically; see
+worker pool size. Local `etude eval` and [Colab](dev/providers.md#google-colab)
+rentals (with `max_usd` set) can run with `max_hours` omitted. Set a positive,
+finite `max_hours` for owned pools and hourly-priced providers, and supply
+`max_hours` or `max_usd` for `etude check`, `etude launch`, `etude queue` and
+`etude smoke`. Compatible jobs share compute automatically; see
 [Grouping and shared matches](#grouping-and-shared-matches).
 
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
@@ -113,10 +115,10 @@ declaration, writer and outcome, with the tournaments’ result directories
 beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
 and reports keep the original tournament and match identifiers. A member's
 results remain visible while its retry is open. The report marks the member
-complete once that retry writes its outcome. A group's
-`max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
-any job omits it); the scheduler adds the machine's startup reserve on top of
-the hours.
+complete once that retry writes its outcome. A group's `max_hours` and
+`max_usd` each sum the jobs' values and stay unset if any job omits the
+corresponding bound. When `max_hours` is set, the scheduler adds the machine's
+startup reserve on top of the hours.
 
 If two attempts seal the same match in one run, Etude prefers a successful
 play and breaks ties by the greatest portable block name. Across runs, Etude
