@@ -794,7 +794,7 @@ def test_server_loop_backs_off_while_steady_and_resets_on_change(
     assert sleeps[5:10] == [1.0, 2.0, 4.0, 8.0, 10.0]
 
 
-def test_server_loop_bills_at_most_once_an_hour(
+def test_controller_loop_bills_at_most_once_an_hour(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
@@ -812,7 +812,7 @@ def test_server_loop_bills_at_most_once_an_hour(
             raise _Stop
         b.clock.advance(gap)
 
-    monkeypatch.setattr("etude.launch.server.time.sleep", sleep)
+    monkeypatch.setattr("etude.launch.remote_controller.time.sleep", sleep)
     with pytest.raises(_Stop):
         loop(b.scheduler)
     assert b.service.billing_requests == [start, start + timedelta(hours=1)]
