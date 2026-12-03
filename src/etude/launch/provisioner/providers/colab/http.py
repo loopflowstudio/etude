@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import ssl
 import threading
 import time
 import urllib.parse
@@ -24,6 +25,7 @@ from etude.errors import LauncherError
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_provider
 from etude.launch.storage.transport import HTTPReply, Send
+from etude.launch.tls import tls_context
 from etude.spec import Record
 
 COLAB_DOMAIN = "https://colab.research.google.com"
@@ -318,6 +320,7 @@ class KernelChannel:
                 url = _kernel_channel_url(base_url, token, kernel_id, ws_session)
                 with connect(
                     url,
+                    ssl=tls_context() if url.startswith("wss://") else None,
                     additional_headers=_proxy_headers(token),
                     open_timeout=20,
                     close_timeout=2,
@@ -369,6 +372,7 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
     try:
         with connect(
             url,
+            ssl=tls_context() if url.startswith("wss://") else None,
             additional_headers=_proxy_headers(proxy_token),
             open_timeout=remaining(),
             close_timeout=0,
@@ -395,5 +399,7 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
                     } if parent_id == msg_id:
                         return
         raise ProviderUnavailable("Colab kernel did not acknowledge bootstrap execution")
+    except ssl.SSLError:
+        raise ProviderUnavailable("Colab kernel TLS connection failed (TLS 1.3 required)") from None
     except (OSError, WebSocketException, ValueError):
         raise ProviderUnavailable("Colab kernel bootstrap reply unconfirmed") from None

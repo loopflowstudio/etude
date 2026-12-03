@@ -296,8 +296,8 @@ class Availability(Record):
 
 
 STOCK_IMAGE = Image(
-    requested="runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851",
-    resolved="runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851",
+    requested="runpod/base:2.1.1-ubuntu2604",
+    resolved="runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac",
 )
 
 

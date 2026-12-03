@@ -675,16 +675,15 @@ aws s3api put-bucket-lifecycle-configuration --bucket YOUR_BUCKET \
   bundle PyTorch or other ML frameworks. Typed jobs install their own
   dependencies from `pyproject.toml`/`uv.lock`; jobs that expect preinstalled
   PyTorch need a pinned image through `--image` or `etude ondemand image`.
-- **TLS 1.3 and hybrid key exchange.** Every outbound HTTPS and WSS connection
-  from the launcher, workers and rental guardians requires TLS 1.3 and refuses
-  TLS 1.2, including S3 and R2 storage, provider APIs (Vast uses
-  `https://cloud.vast.ai/`), log publication, Colab WebSockets and EC2/Lambda
-  host `curl` downloads. There is no option to fall back to TLS 1.2. Etude
-  guarantees TLS 1.3, not post-quantum key exchange: hybrid `X25519MLKEM768` is
-  negotiated automatically only when both ends run OpenSSL 3.5 or newer (the
-  launcher gets it from `uv`'s Python, default rentals from the stock image,
-  and custom images from whatever OpenSSL they ship; Python 3.12 can neither
-  require nor report the negotiated group).
+- **TLS 1.3 and hybrid key exchange.** Etude's HTTPS and WSS clients require
+  TLS 1.3 for S3 and R2 storage, provider APIs (Vast uses
+  `https://cloud.vast.ai/`), log publication and Colab WebSockets. EC2 and Lambda
+  host scripts also require TLS 1.3 for their `curl` calls. OpenSSL 3.5 offers
+  the hybrid group `X25519MLKEM768` by default. The TLS handshake selects the
+  group and depends on what both peers support and prefer. Etude uses the
+  OpenSSL shipped with its Python and enforces the protocol version. See
+  [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
+  and [RFC 10024](https://datatracker.ietf.org/doc/html/rfc10024).
 - **SSH.** RunPod pods generate and serve one Ed25519 host key
   (`ssh-keygen -t ed25519`). Lium refuses `ssh-rsa` public keys in
   `LIUM_SSH_PUBLIC_KEY` before writing session intent; use an `ssh-ed25519`

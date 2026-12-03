@@ -462,7 +462,7 @@ def test_worker_leaves_cleanup_to_parent_only_when_explicit(
         status = 200
         headers: dict[str, str] = {}
 
-    def read(request: Request, *, timeout: float) -> _Response:
+    def read(request: Request, *, timeout: float, context: object) -> _Response:
         return _Response(b"{}")  # malformed bootstrap fails before a receipt or user code
 
     def delete(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -638,7 +638,7 @@ def test_bootstrap_publication_is_one_bounded_request_and_keeps_local_evidence(
         allowances.append(timeout)
         raise OSError("storage unavailable")
 
-    monkeypatch.setattr(logging, "urlopen", denied)
+    monkeypatch.setattr(logging, "open_http", denied)
     logging.publish(path, "https://fixture/write-only")
     assert received == [b"install failed\n"]
     assert len(allowances) == 1 and 0 < allowances[0] <= 2
@@ -813,7 +813,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     )
     monkeypatch.setattr(bootstrap, "install", install)
     monkeypatch.setattr(pod.GuardianAPI, "delete_self", delete)
-    monkeypatch.setattr(logging, "urlopen", upload)
+    monkeypatch.setattr(logging, "open_http", upload)
     assert pod.main(["pod", "boot"]) == (23 if failure == "entry" else 1)
     assert len(allowances) == (1 if failure == "install" else 2)
     assert all(0 < allowance <= 2 for allowance in allowances)
@@ -1088,7 +1088,7 @@ signal.pause()
         if failure == "pid":
             raise OSError("cleanup reply unavailable")  # cannot replace the pid error
 
-    monkeypatch.setattr(logging, "urlopen", upload)
+    monkeypatch.setattr(logging, "open_http", upload)
     monkeypatch.setattr(courier_module, "read", read)
     monkeypatch.setattr(courier_module, "post", post)
     monkeypatch.setattr(courier_module, "write", persist)

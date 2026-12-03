@@ -579,14 +579,12 @@ Python 3.12 on `PATH`; when `uv` is absent, boot fetches `uv` 0.8.22 for Linux
 `741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf`
 before installing it. The guardian starts before either download.
 
-Every outbound launcher, worker and guardian HTTPS/WSS connection requires
-TLS 1.3 and refuses TLS 1.2 (including S3/R2 storage, provider APIs, log
-publication and Colab WebSockets). Host `curl` calls on EC2 and Lambda pass
-`--tlsv1.3`. Etude guarantees TLS 1.3, not hybrid post-quantum key exchange:
-hybrid `X25519MLKEM768` happens when both ends run OpenSSL 3.5 or newer (the
-launcher gets it from `uv`'s Python, default workers from the stock image, and
-custom images from whatever OpenSSL they ship; Python 3.12 can neither require
-nor report the group).
+Etude's HTTPS and WSS clients require TLS 1.3 for S3/R2 storage, provider
+APIs, log publication and Colab WebSockets. Host `curl` calls on EC2 and
+Lambda pass `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
+and the group that the handshake selects depends on both peers. Etude uses
+the OpenSSL linked to the launcher or worker's Python. See
+[Transport, images and session secrets](../launcher.md#transport-images-and-session-secrets).
 
 Session startup objects carrying scoped storage grants
 (`<prefix>/boot/<session>/bootstrap.json` and EC2's

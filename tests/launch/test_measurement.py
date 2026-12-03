@@ -224,10 +224,10 @@ def test_several_run_git_and_database_counts(
         # signer, the request every provider shares, the storage socket policy
         # it forwards to workers, and shared run-identity validation.
         # The layout adds provisioner/scheduler packages, two scheduler leaves, and shared openssh argv.
-        (["pools"], 74, ("numpy", "boto3", "etude.launch.worker")),
+        (["pools"], 75, ("numpy", "boto3", "etude.launch.worker")),
         (
             ["worker", "{directory}"],
-            36,  # includes the shared Etude home path and S3's AWS signer
+            37,  # includes the shared Etude home path, S3's AWS signer and TLS policy
             (
                 "numpy",
                 "boto3",

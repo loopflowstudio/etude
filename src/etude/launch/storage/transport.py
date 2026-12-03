@@ -18,12 +18,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http.client import HTTPResponse
 from uuid import uuid4
 
 from etude.deadline import call, remaining
 from etude.errors import sanitize
 from etude.launch.logging import write_log
-from etude.storage_timeout import socket_timeout
+from etude.launch.tls import TLSFailure, open_http
+from etude.storage_timeout import StorageUnavailable, socket_timeout
 
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("transfer_sink", default=None)
 _context: ContextVar[dict[str, str]] = ContextVar("transfer_context", default={})
@@ -39,8 +41,8 @@ class HTTPReply:
     headers: dict[str, str] = field(default_factory=dict)
 
 
-# Sends one request and returns its reply; raises OSError when no reply came.
-# Custom transports share the enclosing deadline, as the default ones do.
+# Sends one request within the enclosing deadline. Connection failures can
+# raise OSError or a provider or storage diagnostic.
 Send = Callable[[str, str, bytes | None, dict[str, str]], HTTPReply]
 
 
@@ -159,18 +161,21 @@ def request(
         outgoing = urllib.request.Request(
             url, data=body, headers={"User-Agent": "etude-sdk", **headers}, method=method
         )
+        reply: HTTPResponse | urllib.error.HTTPError
         try:
-            reply = urllib.request.urlopen(
-                outgoing, timeout=remaining(socket_timeout(len(body or b"")))
-            )  # noqa: S310
+            reply = open_http(outgoing, timeout=remaining(socket_timeout(len(body or b""))))
         except urllib.error.HTTPError as error:
             reply = error
+            status = error.code
+        except TLSFailure as error:
+            raise StorageUnavailable(str(error)) from None
         except urllib.error.URLError as error:
             if isinstance(error.reason, TimeoutError):
                 raise TimeoutError("storage socket timed out") from None
             raise
-        with reply:
+        else:
             status = reply.status
+        with reply:
             request_id = reply.headers.get("x-amz-request-id")
             if accept is not None:
                 accept(status, {k.lower(): v for k, v in reply.headers.items()})

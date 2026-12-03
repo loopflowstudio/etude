@@ -16,10 +16,11 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from etude.deadline import call, limit_time, remaining
 from etude.errors import sanitize
+from etude.launch.tls import open_http
 from etude.storage_timeout import socket_timeout
 
 LIMIT = 1024 * 1024
@@ -180,7 +181,7 @@ def publish(path: Path, url: str) -> None:
             return
         try:
             body = bounded(path.read_text()).encode()
-            with urlopen(
+            with open_http(
                 Request(url, data=body, method="PUT"), timeout=remaining(socket_timeout(len(body)))
             ):
                 pass

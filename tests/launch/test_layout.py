@@ -49,6 +49,21 @@ def test_folder_rules() -> None:
                     "etude.train",
                 )
             ), path
+            if module != "etude.launch.tls":
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module == "urllib.request":
+                        assert all(alias.name != "urlopen" for alias in node.names), path
+                    if isinstance(node, ast.Attribute):
+                        assert node.attr != "urlopen", path
+            if "websockets.sync.client" in imports:
+                assert module == "etude.launch.provisioner.providers.colab.http", path
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                        if node.func.id == "connect":
+                            assert any(
+                                kw.arg == "ssl" and "tls_context" in ast.unparse(kw.value)
+                                for kw in node.keywords
+                            ), path
         assert "etude" not in imports, path
         edges[module] = imports
         if path.name == "__init__.py":

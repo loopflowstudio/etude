@@ -20,14 +20,11 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   `pyproject.toml`/`uv.lock`; jobs that relied on preinstalled system PyTorch
   via `Runtime(python=...)` or shell commands must declare PyTorch in their
   project or pin a PyTorch image with `etude ondemand image` / `--image`.
-- **TLS 1.3 required across launcher, workers and guardians.** Every outbound
-  HTTPS and WSS connection now refuses TLS 1.2, including S3/R2 storage,
-  provider APIs, log publication, Colab WebSockets and EC2/Lambda host `curl`
-  calls (`--tlsv1.3`). Vast now connects to `https://cloud.vast.ai/` instead of
-  the TLS 1.2-only `console.vast.ai`. Etude guarantees TLS 1.3, not hybrid
-  post-quantum key exchange: hybrid `X25519MLKEM768` happens when both ends run
-  OpenSSL 3.5 or newer (from `uv`'s Python on the launcher and the stock image
-  on workers; custom images use whatever OpenSSL they ship).
+- **TLS 1.3 required across launcher, workers and guardians.** Etude's HTTPS
+  and WSS clients and EC2/Lambda host `curl` calls require TLS 1.3. Vast now
+  connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
+  the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
+  selects depends on what both peers support and prefer.
 - **SSH hardening.** RunPod pods now generate and serve one Ed25519 host key
   (`ssh-keygen -t ed25519`) instead of RSA/ECDSA/Ed25519 keys. Lium refuses
   `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY` before writing session intent. SSH

@@ -254,7 +254,10 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert market.counts == {"POST": 1, "PUT": 1, "GET": 1}
     assert len(storage.asked) == 5  # intent read, package read/write, intent and receipt writes
     created = market.created
-    assert created is not None and created.image == STOCK_IMAGE.resolved and created.disk == 40
+    assert created is not None and created.disk == 40
+    assert created.image == (
+        "runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac"
+    )
     assert created.cancel_unavail and created.runtype == "ssh_direct"
     assert len(created.onstart) < 4048
     assert "fixture-account-key" not in created.model_dump_json()
