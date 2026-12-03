@@ -33,12 +33,13 @@ def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> 
     assert len(rows) == len(commands.splitlines())
     assert len(rows) == len(dict(rows))
 
-    groups = {"": app}
-    for group in app.registered_groups:
-        assert isinstance(group.name, str) and group.typer_instance is not None
-        groups[f"{group.name} "] = group.typer_instance
+    groups = [("", app)]
     expected: dict[str, object] = {}
-    for prefix, group_app in groups.items():
+    while groups:
+        prefix, group_app = groups.pop()
+        for group in group_app.registered_groups:
+            assert isinstance(group.name, str) and group.typer_instance is not None
+            groups.append((f"{prefix}{group.name} ", group.typer_instance))
         for command in group_app.registered_commands:
             assert command.callback is not None
             if not command.hidden:
