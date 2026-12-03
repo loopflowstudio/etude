@@ -39,7 +39,6 @@ from etude.eval.pool import Terminated, play_pool
 from etude.eval.records import (
     ADDED,
     COLUMN_TYPES,
-    IDENTIFIER,
     NO_ROWS,
     ColumnType,
     Environment,
@@ -54,7 +53,7 @@ from etude.eval.result import Result as Result
 from etude.eval.result import Row
 from etude.eval.result import Tables as Tables
 from etude.eval.worker import Fault, Outcome, Play, PlayBatch, _match_type
-from etude.records import RunCounters, RunWriter, Tally
+from etude.records import TABLE_IDENTIFIER, RunCounters, RunWriter, Tally
 from etude.run import Declared, Run, StorageDestination, report_progress
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, Storage, run_prefix
@@ -318,7 +317,7 @@ def _checked(
 ) -> list[Row]:
     """Assign an implicit solo seat and check that each row names one seat or group."""
     if (
-        not IDENTIFIER.match(table)
+        not TABLE_IDENTIFIER.match(table)
         or table in ETUDE_TABLES
         or table in (rollup.name for rollup in rollups)
     ):
@@ -336,7 +335,7 @@ def _checked(
         if group is not None and group not in scheduled.groups:
             raise EtudeError("row_group_not_in_match", 422) from where
         for column in row:
-            if column in ADDED or column == OLD_SEAT or not IDENTIFIER.match(column):
+            if column in ADDED or column == OLD_SEAT or not TABLE_IDENTIFIER.match(column):
                 raise EtudeError("column_name_refused", 422) from where
         checked.append(row)
     return checked

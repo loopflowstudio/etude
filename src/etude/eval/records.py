@@ -68,7 +68,7 @@ from etude.checkpoints import (
 )
 from etude.errors import EtudeError, LauncherError
 from etude.eval.source import digest_files, source_commit
-from etude.records import BUILT_IN_NAMES, Digest, Name, Record
+from etude.records import BUILT_IN_NAMES, Digest, Name, Record, TableIdentifier
 
 __all__ = (
     "CheckpointPlayer",
@@ -106,8 +106,6 @@ COLUMN_TYPES: dict[type, ColumnType] = {
     str: "VARCHAR",
 }
 
-# Author table and column names: plain SQL identifiers. A leading underscore is Etude's.
-IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
 # Columns Etude adds to every row.
 ADDED = ("run", "match")
 # A rollup's count of the rows it summarizes.
@@ -674,11 +672,11 @@ class Rollup(Record):
     row again.
     """
 
-    name: str = Field(pattern=IDENTIFIER.pattern)
-    table: str = Field(pattern=IDENTIFIER.pattern)
-    join: tuple[Annotated[str, Field(pattern=IDENTIFIER.pattern)], ...] = ()
-    by: tuple[Annotated[str, Field(pattern=IDENTIFIER.pattern)], ...]
-    sums: dict[Annotated[str, Field(pattern=IDENTIFIER.pattern)], str] = {}
+    name: TableIdentifier
+    table: TableIdentifier
+    join: tuple[TableIdentifier, ...] = ()
+    by: tuple[TableIdentifier, ...]
+    sums: dict[TableIdentifier, str] = {}
     where: str | None = None
 
     @property

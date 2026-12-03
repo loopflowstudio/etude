@@ -103,7 +103,6 @@ from etude.eval.match import KIND
 from etude.eval.records import (
     ADDED,
     COLUMN_TYPES,
-    IDENTIFIER,
     ROLLUP_ROWS,
     TOURNAMENT_FILE,
     ColumnType,
@@ -120,7 +119,7 @@ from etude.eval.records import (
 from etude.eval.run import ETUDE_TABLES
 from etude.home import home
 from etude.identity import SAFE_NAME
-from etude.records import Digest, Record, RunOutcome
+from etude.records import TABLE_IDENTIFIER, Digest, Record, RunOutcome
 from etude.run import RunListing, as_storage
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
@@ -1947,7 +1946,7 @@ class _MatchScores:
 
 def _score_columns(table: str, value: str, per: str | None, by: Sequence[str] = ()) -> None:
     for name in (table, value, *([per] if per else []), *by):
-        if not IDENTIFIER.match(name):
+        if not TABLE_IDENTIFIER.match(name):
             raise EtudeError("column_name_refused", 422) from ValueError(name)
     if table in ETUDE_TABLES:
         raise EtudeError("compare_needs_an_author_table", 422)

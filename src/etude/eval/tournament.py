@@ -49,7 +49,6 @@ from etude.eval.match import KIND
 from etude.eval.pool import Terminated
 from etude.eval.query import estimate
 from etude.eval.records import (
-    IDENTIFIER,
     TOURNAMENT_FILE,
     Benchmark,
     Composition,
@@ -75,7 +74,7 @@ from etude.eval.records import (
 )
 from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
-from etude.records import Digest, Record
+from etude.records import TABLE_IDENTIFIER, Digest, Record
 from etude.run import RunListing, declare, destinations
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
@@ -784,7 +783,7 @@ def scores(
     `per` and `where` are as in `etude.eval.query.compare`.
     """
     for name in (table, value, *([per] if per else [])):
-        if not IDENTIFIER.match(name):
+        if not TABLE_IDENTIFIER.match(name):
             raise EtudeError("column_name_refused", 422) from ValueError(name)
     if table in ETUDE_TABLES:
         raise EtudeError("scores_need_an_author_table", 422)

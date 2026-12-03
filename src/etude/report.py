@@ -35,8 +35,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from etude.eval.records import IDENTIFIER
-from etude.records import Record
+from etude.records import Record, TableIdentifier
 
 __all__ = (
     "Report",
@@ -151,9 +150,6 @@ class Matrix(Record):
     matches: Matches | None = None
 
 
-type _Column = Annotated[str, Field(pattern=IDENTIFIER.pattern)]
-
-
 class Scorecard(Record):
     """Single-policy scores by category, with optional item drill-down.
 
@@ -162,9 +158,9 @@ class Scorecard(Record):
     """
 
     kind: Literal["scorecard"] = "scorecard"
-    by: _Column
-    item: _Column | None = None
-    details: tuple[_Column, ...] = ()
+    by: TableIdentifier
+    item: TableIdentifier | None = None
+    details: tuple[TableIdentifier, ...] = ()
     title: str | None = None
     score: Score | None = None
     matches: Matches | None = None

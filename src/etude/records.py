@@ -13,6 +13,7 @@ launcher database. Declarations omit it from run.json; providers are not represe
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, Literal, Self
@@ -30,6 +31,10 @@ Name = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"
 Writer = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0)]
+
+# Author table and column names. A leading underscore is Etude's.
+TABLE_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
+TableIdentifier = Annotated[str, Field(pattern=TABLE_IDENTIFIER.pattern)]
 
 
 class Record(BaseModel):
