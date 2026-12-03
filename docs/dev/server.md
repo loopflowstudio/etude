@@ -81,7 +81,7 @@ through the shared cache. These paths make zero bucket listing requests.
 | `run_objects` | Evaluation object locators and fingerprints |
 | `run_charts` | Projected training series |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
-| `machines` | Outbound-joined machine metadata, hardware summary, liveness state, heartbeat timestamps and reported active runs |
+| `machines` | Each joined machine's latest announcement (labels, hardware) with its join, heartbeat and end times |
 
 `http.py` owns the routes. `store.py` owns attempt ingest and snapshots,
 `machines.py` owns machine upsert, snapshots and `/machines` rendering,
