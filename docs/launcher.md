@@ -202,11 +202,10 @@ file for `etude report FILE`.
   quote a rental (`GPU quote: etude run FILE --gpu NAME --quote`).
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
-  renting refuses them). Jobs without `max_hours` (with `max_usd` set) are
-  noted as `no max_hours: rentals only` and omitted from the machine-hours
-  total; local runs and rental targets (`--gpu` or `--rent`) accept them,
-  while owned pools (`--pool`, including `--pool P --rent R`) refuse them with
-  `needs max_hours`.
+  renting refuses them). Dollar-only jobs are noted as
+  `no max_hours: rentals only` and omitted from the machine-hours total.
+  Local runs and rental targets (`--gpu` or `--rent`) accept them. Owned pools
+  (`--pool`, including `--pool P --rent R`) require `max_hours`.
 - **JSON and exit codes.** `--format json` prints one JSON object on stdout
   with `file`, `experiment`, `ok`, `issues`, `training`, `evals`, `source`,
   `kind` and `eval_skipped`. `file` keeps the supplied path. Each issue has
@@ -514,13 +513,14 @@ dollars after the rental time reserved for delivery:
   remain. It needs a fresh rental when the previous window ends, such as at a
   storage-grant limit.
 
-Every attempt that ends with dollars left spends one of `max_attempts`
-(default 3); raise `max_attempts` for a long dollar-only run that will span
-multiple rental windows, or for runs sharing a machine with others that join
-later, since a join lowers the share and restarts the earlier run's attempt in
-place. On a live rental, a dollar-only run can take a free slot for as much
-of the remaining window as its dollars cover, splitting the cost with other runs
-that hold places there. Automatic rentals retire once the queue drains.
+Every attempt that ends with dollars left uses one of `max_attempts`
+(default 3). A later join can lower an earlier run's share, so the earlier
+run can reach its original limit with dollars left and restart on the same
+machine. Raise `max_attempts` for runs that share machines with later joins or
+span multiple rental windows. On a live rental, a dollar-only run can take a
+free slot for as much of the remaining window as its dollars cover, splitting
+the cost with the other runs that hold places there. Automatic rentals retire
+once the queue drains.
 
 ### Sharing a machine
 
@@ -567,9 +567,9 @@ up to its planned share — including a short run with a loose `max_hours` (such
 as an eval beside training). When the last active attempt finishes, all places
 end. A later batch starts paying from its own placement.
 
-Use `etude launch` for timed seeds whose `max_usd` covers only their share. See
-[Several runs on one machine](dev/providers.md#several-runs-on-one-machine) for
-window sizing, provider rounding and retries.
+Use `etude launch` for seeds with `max_hours` whose `max_usd` covers only their
+share. See [Several runs on one machine](dev/providers.md#several-runs-on-one-machine)
+for window sizing, provider rounding and retries.
 
 ## Spending limits
 

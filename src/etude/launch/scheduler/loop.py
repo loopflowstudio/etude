@@ -2948,7 +2948,12 @@ class Scheduler:
                     outcome, cause = attempt.limit_kind, None
                 else:
                     outcome, cause = self._rental_limit(run, session, rental, seen.finished_at)
-                    stop_detail = "; rental deadline reached"
+                    if outcome == "lost":
+                        stop_detail = (
+                            "; rental deadline reached"
+                            if seen.finished_at >= rental.deadline
+                            else "; attempt reached its limit with dollars left to continue"
+                        )
             self._store.finish(
                 attempt,
                 seen.finished_at,
@@ -2998,7 +3003,9 @@ class Scheduler:
                 if rental is not None and now >= rental.deadline:
                     outcome, cause = self._rental_limit(run, session, rental, rental.deadline)
                     ending = f"{outcome} ({cause})" if cause else outcome
-                    message = f"attempt ended: {ending}; final exit status not received; rental deadline reached"
+                    message = f"attempt ended: {ending}; final exit status not received"
+                    if outcome == "lost":
+                        message += "; rental deadline reached"
             self._store.finish(
                 attempt,
                 now,

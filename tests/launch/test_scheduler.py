@@ -996,9 +996,19 @@ def test_runpod_job_dollars_fund_boot_and_execution(
     assert ended.outcome == status.outcome == "over_budget"
     assert status.usd == cap and status.rental_ended
     assert b.service.creates == 1
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=run)
+        if d.attempt == ended.id and d.operation == "execution"
+    )
+    assert "over_budget" in message
+    assert "rental deadline reached" not in message
 
 
-def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(tmp_path: Path) -> None:
+@pytest.mark.parametrize("receipt", [True, False], ids=["receipt", "no-receipt"])
+def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: bool
+) -> None:
     b = bench(tmp_path, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     b.service.seconds = 50 * 3600
@@ -1007,14 +1017,23 @@ def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(tmp_path: 
     (first,) = b.scheduler.attempts(run)
     assert first.limit_seconds == 36 * 3600
 
-    b.run(36 * 3600)
+    b.run(1)
+    with monkeypatch.context() as journal:
+        if not receipt:
+            journal.setattr(b.service, "_progress", lambda session, at=None: ())
+        b.run(36 * 3600 - 1)
     first, retry = b.scheduler.attempts(run)
     assert (first.outcome, first.cause) == ("lost", "machine_lost")
     assert retry.session != first.session and retry.limit_seconds == 4 * 3600
     rental = b.store.rental_for(b.store.session(retry.session))
     assert rental is not None and rental.cap_usd == 8
     assert rental.deadline == b.clock() + timedelta(hours=4)
-    assert any("rental deadline reached" in d.message for d in b.scheduler.diagnostics(run=run))
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=run)
+        if d.attempt == first.id and d.operation == "execution"
+    )
+    assert "rental deadline reached" in message
 
     b.run(4 * 3600)
     status = b.scheduler.read(run)

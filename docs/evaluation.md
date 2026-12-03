@@ -117,7 +117,7 @@ beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
 and reports keep the original tournament and match identifiers. A group's
 `max_hours` and `max_usd` are the sums of its jobs' limits. A group limit stays
 unset if any member omits it. For a group with `max_hours`, the scheduler adds
-the machine's startup reserve on top of the hours. An hourless group's
+the machine's startup reserve on top of the hours. A dollar-only group's
 `max_usd` pays for boot too.
 
 Tournaments in the same experiment and environment share matches. A queued or

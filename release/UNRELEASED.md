@@ -672,7 +672,7 @@ direct local execution and for any rental target (`--gpu` or `--rent`) when
 and the generated command list without touching a database or network. See
 [Checking an experiment](../docs/launcher.md#checking-an-experiment).
 
-## Rental jobs without `max_hours`
+## Dollar-only rental jobs
 
 ```python
 from decimal import Decimal
@@ -708,29 +708,33 @@ set and the target is any rental provider (`--gpu` or `--rent` across RunPod,
 Vast, Lium, EC2, Lambda and Colab). Owned pools (`--pool`, including combined
 `--pool P --rent R`) continue to require `max_hours` because owned machines
 have no rental deadline. Grouped evaluations keep hours unset if any member
-omits them. `etude check` labels hourless jobs `no max_hours: rentals only` and
+omits them. `etude check` labels dollar-only jobs `no max_hours: rentals only` and
 prints the normal `GPU quote: etude run FILE --gpu NAME --quote` line.
 
 Each rental window and attempt limit come from `max_usd`, the quoted hourly
 rate, any whole-hour reservation (such as Lium) and the storage grant window
 (36 hours on S3, 7 days on R2). Quotes show each run's funded attempt limit.
-Dollar-only runs placed together on a new rental fund it by their shares. An
-hourless job's `max_usd` pays for boot too. A timed job's `max_hours` start
-after boot. A new rental needs funding for at least one second or the required
-reservation increment. For example,
+Dollar-only runs placed together on a new rental fund it by their shares. A
+dollar-only job's `max_usd` pays for boot too. A job with `max_hours` gets its
+hours after boot. A new rental needs funding for at least one second or the
+required reservation increment. For example,
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
-Queued hourless runs can join live rentals for as much of the remaining window
-as their share covers. Automatic rentals retire once the queue drains.
+Queued dollar-only runs can join live rentals for as much of the remaining
+window as their share covers. A later join can lower an earlier run's share
+enough that it reaches its original attempt limit with dollars left. The run
+can then restart on the same machine. Raise `max_attempts` for dollar-only
+runs that share a machine with later joins. Automatic rentals retire once the
+queue drains.
 
-When an hourless attempt reaches its limit, the run ends `over_budget` if its
+When a dollar-only attempt reaches its limit, the run ends `over_budget` if its
 remaining dollars cannot fund one second or the required reservation increment.
-A run that can fund another attempt ends the attempt as `lost` and resumes
-from its checkpoint while attempts remain, using a fresh rental if its window
-ended. Every rental window
-end spends one of `max_attempts` (default 3). On Colab at a positive CU price,
-the observed rate bounds each attempt by its dollar cap. With an unknown rate,
-status reports `CU rate unobserved: max_usd not enforced`. At `$0/CU` the CU
-balance limits renting. See [Dollar-only jobs](../docs/launcher.md#dollar-only-jobs) and
+With enough dollars for another attempt, Etude records `lost` and resumes from
+the latest checkpoint while attempts remain, using a fresh rental if its window
+ended. An attempt that reaches its limit uses one of `max_attempts` (default 3).
+On Colab at a positive CU price, the observed rate bounds each attempt by its
+dollar cap. With an unknown rate, status reports `CU rate unobserved: max_usd not enforced`.
+At `$0/CU` the CU balance limits renting. See
+[Dollar-only jobs](../docs/launcher.md#dollar-only-jobs) and
 [Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers

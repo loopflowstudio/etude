@@ -170,6 +170,32 @@ def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Pa
     assert b.service.creates == 1
 
 
+def test_dollar_only_attempt_retries_in_place_after_a_later_join(tmp_path: Path) -> None:
+    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    b.service.seconds = 25 * 3600
+    machine = b.scheduler.rent("l4", hours=24)
+    job = Job(command="train", max_usd=Decimal(10))
+    (first,) = b.scheduler.queue(job.runs(1), rent="l4")
+    b.scheduler.tick()
+    b.run(3600)
+    (peer,) = b.scheduler.queue(job.runs(2), rent="l4")
+    b.scheduler.tick()
+
+    b.run(4 * 3600)
+    ended, retry = b.scheduler.attempts(first)
+    assert (ended.outcome, ended.limit_seconds) == ("lost", 5 * 3600)
+    assert retry.machine == ended.machine == machine
+    assert b.scheduler.read(peer).phase == "running"
+    assert b.service.creates == 1
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=first)
+        if d.attempt == ended.id and d.operation == "execution"
+    )
+    assert "attempt reached its limit with dollars left" in message
+    assert "rental deadline reached" not in message
+
+
 def test_waiting_timed_run_extends_a_dollar_only_rental_by_its_hours(tmp_path: Path) -> None:
     b = bench(tmp_path, max_machines=1, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
