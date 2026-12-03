@@ -280,34 +280,26 @@ Machine inventory and spending live on the controller (`etude machines` and
 `etude limits`); the server shows each attempt's assigned machine and reported
 hardware without reading `launcher.sqlite`.
 
-**Experiments.** Opening `/` shows one chart per experiment card on a single set
-of axes, tagged **Evaluation** or **Training** beside the experiment name, with
-the chart title, current value (for example `0.42–0.61`, `0.75` or `0.42 nats`),
-measured metric key (such as `plays.won`), unit, log scale and clock. Each job
-is one series: seeds of the same job share a colour and legend entry while
-hovering names each run (such as `small@1`), and a plain `etude train` run with
-no job is its own series. When an experiment has more than six jobs, every job
-plots and appears in hover tooltips while the legend shows the first five plus
-`+N more`. Experiments with no drawable metrics yet omit the chart and tag.
+**Experiments.** A card on `/` shows one metric, its current value or range
+(such as `0.42–0.61 nats`), its clock and any log scale. Its tag tells you
+where the chart came from.
 
-- **Evaluation cards** show the primary evaluation curve once the experiment's
-  report builds, including any declared reference line or range and dotted
-  baseline. One footer line pairs the latest push with the report build time
-  (`Last push 12 s ago · Evaluations as of 14:02 UTC`), with the date for
-  reports built on an earlier UTC day.
-- **Training cards** merge matching runs onto one chart before an evaluation
-  report has a drawable curve (or when a fresh report has tables only). Etude
-  picks the first drawable key of the first drawable ML `Series` panel in
-  `report()` order, or the ungrouped metric shared by the most runs when no
-  authored series has data. Among tied metrics, the run with the most recent
-  first push decides which one to show.
-- **Behind evaluations.** The footer adds **Update report** when the experiment
-  has an evaluation run and the report is missing or has yet to include newer
-  evaluation evidence, such as a new evaluation run or block. The cached chart
-  and its **Evaluations as of** time stay visible. The link opens
-  `/experiments/NAME#report`, where a successful build clears the notice on the
-  next poll. Training pushes leave the notice unchanged. The home page reads
-  cached report data.
+- **Evaluation** shows the report's first drawable evaluation curve, including
+  its score key, reference, range and dotted baseline when declared. The footer
+  shows the build time in UTC and includes the date for earlier days.
+- **Training** shows one line per matching run until the report has an evaluation
+  curve. Etude picks the first drawable ML series and key in report order, then
+  falls back to the ungrouped metric shared by the most runs. The newest first
+  push breaks a tie. Seeds share their job's colour and legend entry. Hover to
+  see each run's name. A plain `etude train` run gets its own entry.
+
+Above six jobs, the legend shows five and `+N more`. Every line still plots.
+Cards omit the chart and tag until a metric is drawable.
+
+**Update report** opens the Report tab when a report is missing evaluation
+evidence, including a first evaluation run. The cached chart and its
+**Evaluations as of** time stay visible until the report builds. A training
+push leaves this notice unchanged.
 
 Below each chart, run-state dots show push and progress ages. Open
 `/experiments/prototype?run=UID&tab=curves` to inspect a run's **Console**,

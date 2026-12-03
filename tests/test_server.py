@@ -1550,7 +1550,7 @@ def report() -> Report:
         assert "Last push" in observation and "application/json" not in observation
         assert "Evaluations as of" in observation and "Update report" not in observation
         assert sql.count(": SELECT") == 4
-        assert "SELECT experiment,built_at,NULL,card_chart IS NOT NULL" in sql
+        assert sql.count("card_chart") == sql.count("card_chart IS NOT NULL") == 1
         assert all(blob not in sql for blob in ("html", "run_charts", "run_files"))
         assert "NULL AS headline" in sql
         built = _card_versions(observation)

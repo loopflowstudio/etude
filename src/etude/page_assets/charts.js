@@ -105,10 +105,17 @@ function breakBeside(ys) {
 // only, | not evaluated. `lo`/`hi` are a band, or whiskers on a line of five points or fewer.
 // o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label}], range: [lo, hi], log, band, sync, dots, spark}.
 // Charts in one `sync` group share a cursor; dragging zooms, a double click zooms out.
-const charts = [];
-function destroyCharts() { for (const u of charts) u.destroy(); charts.length = 0; }
+// A page redraw releases every plot. A card refresh releases only its own host.
+const charts = new Map();
+function destroyChart(host) {
+  if (tipHost === host) hideTip();
+  charts.get(host)?.destroy();
+  charts.delete(host);
+}
+function destroyCharts() { for (const host of charts.keys()) destroyChart(host); }
 const plotWidth = host => Math.max(120, host.clientWidth || 600);
 function line(host, series, o = {}) {
+  destroyChart(host);
   host.replaceChildren();
   const width = plotWidth(host), height = o.height || 200;
   const leave = () => { if (tipHost === host) hideTip(); };
@@ -219,8 +226,8 @@ function line(host, series, o = {}) {
   };
   const u = new uPlot(opts, data, host);
   u.over.addEventListener("pointerleave", leave);
-  if (o.track !== false) charts.push(u);
-  return u;
+  charts.set(host, u);
+  return true;
 }
 
 // ---------------------------------------------------------------- an experiment's page data
@@ -593,25 +600,15 @@ function drawRunCurves(root) {
   }
 }
 
-// Home cards own their plots across observations and are resized in place.
-const cardPlots = new WeakMap();
 const cardHeight = 140;
 
-function discardExperimentChart(card) {
-  const figure = card.querySelector(".card-charts");
-  const mounted = cardPlots.get(figure);
-  if (!mounted) return;
-  if (tipHost === mounted.plot) hideTip();
-  mounted.chart.destroy();
-  cardPlots.delete(figure);
-}
-
-function drawExperimentCurves(root) {
+function drawCardCharts(root) {
   for (const figure of root.querySelectorAll(".card-charts")) {
-    const mounted = cardPlots.get(figure);
+    const host = figure.querySelector(".card-plot");
+    const mounted = charts.get(host);
     if (mounted) {
-      const width = plotWidth(mounted.plot);
-      if (width !== mounted.chart.width) mounted.chart.setSize({width, height: cardHeight});
+      const width = plotWidth(host);
+      if (width !== mounted.width) mounted.setSize({width, height: cardHeight});
       continue;
     }
     const data = figure.querySelector("script");
@@ -640,15 +637,14 @@ function drawExperimentCurves(root) {
       legend.appendChild(item);
     }
     if (shown.length > 6) legend.appendChild(node("span", null, `+${shown.length - 5} more`));
-    const plot = node("div");
+    const plot = node("div", "card-plot");
     plot.setAttribute("role", "img");
     plot.setAttribute("aria-label", `${card.metric} over ${card.clock}, current value ${card.value}`);
     figure.replaceChildren(data, caption, plot, legend);
-    const chart = line(plot, series, {
+    line(plot, series, {
       compact: true, height: cardHeight, xLabel: card.clock, log: card.log,
-      range: card.range, ref: card.reference, track: false, zoom: false,
+      range: card.range, ref: card.reference, zoom: false,
       yFormat: card.kind === "evaluation" ? scoreFormat : fmt,
     });
-    if (chart) cardPlots.set(figure, {chart, plot});
   }
 }

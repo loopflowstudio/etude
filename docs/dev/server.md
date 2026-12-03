@@ -74,14 +74,13 @@ receiving run after ingest and reconciles charts at startup. A custom report
 loads the trusted Python declarations under `--experiments` on the server.
 Report builds release the Postgres snapshot before fetching registered tables
 or opening DuckDB. A failed rebuild retains the last successful report.
-Experiment cards render a single `CardChart` from Postgres—either the report's
-cached evaluation chart or a merged training chart built from the experiment's
-run headlines—without reading DuckDB or object storage. `/?observe=1` runs four
-scalar queries with no blob columns, checks accepted revisions of evaluation
-runs in the report's dependencies, and emits a per-card version token
-shared with `/` and `/status`. When a poll changes the page version, the browser
-fetches `/status` and redraws only the cards whose version changed; timestamps
-and the **Update report** notice update in place without redrawing any chart.
+Experiment cards read the report's cached evaluation chart or merge training
+run headlines from Postgres. The four queries on `/?observe=1` skip blob
+columns. An evaluation card's version is its chart's build time. A training
+card's version fingerprints its panel and run revisions. The browser fetches
+`/status` when the page version changes and keeps plots with matching versions.
+The **Update report** notice tracks evaluation revisions across the report's
+dependencies independently of the plotted data.
 
 ## Deferred
 

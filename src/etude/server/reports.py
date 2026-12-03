@@ -28,10 +28,9 @@ class ServedReport(ReportSummary):
 
 @dataclass(frozen=True)
 class ReportCard:
-    built: datetime
+    evaluated_at: datetime | None
     chart: str | None
-    has_chart: bool
-    fresh: bool
+    evaluations_current: bool
 
 
 class ReportBuilds:

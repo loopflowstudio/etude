@@ -89,11 +89,6 @@ from etude.train.read import read_located
 from etude.train.records import RowTable
 
 _storage_lock = Lock()
-# The full report depends on all accepted evidence in the experiments it used.
-_REPORT_FRESH = """evidence=(
-    SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
-    FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
-)"""
 
 
 @lru_cache(maxsize=32)
@@ -988,7 +983,11 @@ class ServerStore:
         if not refresh:
             with self.pool.connection() as db:
                 saved = db.execute(
-                    f"SELECT html,{_REPORT_FRESH} FROM reports WHERE experiment=%s",
+                    """SELECT html,evidence=(
+                          SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
+                          FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
+                       )
+                       FROM reports WHERE experiment=%s""",
                     (experiment,),
                 ).fetchone()
             if saved and saved[1]:
@@ -1097,9 +1096,10 @@ class Snapshot:
         chart = "NULL" if observe else "card_chart"
         # Training pushes can change the full report while its evaluation curve stays current.
         return {
-            name: ReportCard(built=at, chart=data, has_chart=has_chart, fresh=fresh)
-            for name, at, data, has_chart, fresh in self.db.execute(
-                f"""SELECT experiment,built_at,{chart},card_chart IS NOT NULL,NOT EXISTS (
+            name: ReportCard(evaluated_at=at, chart=data, evaluations_current=current)
+            for name, at, data, current in self.db.execute(
+                f"""SELECT experiment,CASE WHEN card_chart IS NOT NULL THEN built_at END,{chart},
+                    NOT EXISTS (
                         SELECT 1 FROM runs
                         WHERE experiment=ANY(reports.dependencies)
                           AND kind='evaluation' AND accepted_rev>0

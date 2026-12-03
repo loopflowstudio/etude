@@ -1,12 +1,12 @@
 // Visible tabs refresh the rail and the page from one observation.
 (() => {
   const hasRail = Boolean(document.getElementById("experiment-rail"));
-  const {id, dataset: {refresh}} = document.querySelector("[data-refresh]:not(#experiment-rail)")
+  const {id, dataset: {refresh, version: initialVersion}} = document.querySelector("[data-refresh]:not(#experiment-rail)")
     || document.getElementById("experiment-rail");
-  let {version} = document.getElementById(id).dataset;
   const railOnly = id === "experiment-rail";
   const error = document.getElementById("status-error");
-  const path = railOnly || version ? location.pathname : location.pathname.replace(/\/$/, "") + "/status";
+  const statusPath = location.pathname.replace(/\/$/, "") + "/status";
+  const path = railOnly || initialVersion ? location.pathname : statusPath;
 
   function replace(current, next) {
     const focus = document.activeElement;
@@ -21,8 +21,8 @@
   }
 
   const experimentTabs = document.getElementById("experiment-tabs");
-  const charts = id === "experiment-status" && typeof drawExperimentCurves === "function";
-  const draw = () => (experimentTabs ? drawRunCurves : drawExperimentCurves)(document.getElementById(id));
+  const charts = id === "experiment-status" && typeof drawCardCharts === "function";
+  const draw = () => (experimentTabs ? drawRunCurves : drawCardCharts)(document.getElementById(id));
 
   function refreshCards(current, next) {
     const mounted = [...current.querySelectorAll(".experiment-card")];
@@ -40,11 +40,11 @@
         replace(old.querySelector(".card-status"), card.querySelector(".card-status"));
         if (!sameLayout) card.replaceWith(old);
       } else {
-        discardExperimentChart(old);
+        destroyChart(old.querySelector(".card-plot"));
         if (sameLayout) replace(old, card);
       }
     }
-    for (const card of byName.values()) discardExperimentChart(card);
+    for (const card of byName.values()) destroyChart(card.querySelector(".card-plot"));
     if (sameLayout) current.dataset.version = next.dataset.version;
     else replace(current, next);
   }
@@ -71,7 +71,6 @@
       showExperimentTab();
       if (location.hash !== "#report") draw();
     });
-
   }
 
   if (charts) {
@@ -97,6 +96,8 @@
     let navigating = false;
     try {
       if (document.hidden) return;
+      const current = document.getElementById(id);
+      const {version} = current.dataset;
       const params = new URLSearchParams(location.search);
       if (railOnly || version) params.set("observe", "1");
       const mounted = experimentTabs && document.querySelector(".run-curves");
@@ -104,9 +105,9 @@
       let next = await fragment(params.size ? path + "?" + params : path);
       if (!railOnly && (next?.id !== id || (version && !next.dataset.version))) throw new Error("Invalid observation");
       // Changed experiment cards are fetched whole and redrawn in place; other versioned pages reload.
-      const redraw = charts && version && next.dataset.version !== version;
-      if (redraw) {
-        next = await fragment(location.pathname.replace(/\/$/, "") + "/status");
+      const changed = version && next.dataset.version !== version;
+      if (changed && charts) {
+        next = await fragment(statusPath);
         if (next?.id !== id || !next.dataset.version) throw new Error("Invalid observation");
       }
       if (document.hidden) return;
@@ -116,18 +117,16 @@
         if (nav?.id !== "experiment-rail") throw new Error("Missing navigation");
         replace(document.getElementById("experiment-rail"), nav);
       }
-      const current = document.getElementById(id);
-      if (version && !redraw && next.dataset.version !== version) {
-        location.reload();
-        navigating = true;
-        return;
-      }
       if (version && !charts) {
+        if (changed) {
+          location.reload();
+          navigating = true;
+          return;
+        }
         current.textContent = next.textContent;
-      } else if (version && charts) {
+      } else if (version) {
         refreshCards(current, next);
-        if (redraw) draw();
-        version = next.dataset.version;
+        if (changed) draw();
       } else if (!railOnly) {
         const curves = next.querySelector(".run-curves");
         const keep = mounted && curves && curves.dataset.generation === mounted.dataset.generation;

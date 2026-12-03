@@ -59,6 +59,7 @@ function chartBrowser(hash = "", overview = null) {
         this.width = options.width;
         plots.push({options, values, instance: this});
       }
+      setSize({width}) { this.width = width; }
       destroy() { this.destroyed = true; }
     },
   });
@@ -87,7 +88,8 @@ function renderPage(data, hash = "", overview = null) {
 function cardFigure(document, chart) {
   const figure = document.createElement("figure"), data = document.createElement("script");
   data.textContent = JSON.stringify(chart);
-  figure.querySelector = () => data;
+  figure.querySelector = selector => selector === "script" ? data
+    : figure.children.find(el => el.className === "card-plot");
   return figure;
 }
 
@@ -102,7 +104,7 @@ test("training cards show one plot with a shared legend, measured key and Python
       ...Array.from({length: 6}, (_, i) => ({owner: "job-" + i, x: [598], mean: [0.25]})),
     ],
   });
-  browser.drawExperimentCurves({querySelectorAll: () => [figure]});
+  browser.drawCardCharts({querySelectorAll: () => [figure]});
   const [, caption, plot, legend] = figure.children;
   assert.match(caption.textContent, /Loss 0.25–300 nats/);
   assert.equal(caption.children[1].textContent, "loss · nats · log scale · updates");
@@ -121,9 +123,9 @@ test("training cards show one plot with a shared legend, measured key and Python
     kind: "training", title: "Cost", metric: "cost", clock: "updates", value: "5",
     series: [{owner: "plain", x: [598], mean: [5]}],
   });
-  browser.drawExperimentCurves({querySelectorAll: () => [figure, neighbor]});
+  browser.drawCardCharts({querySelectorAll: () => [figure, neighbor]});
   assert.equal(plots.length, 2);
-  browser.discardExperimentChart({querySelector: () => neighbor});
+  browser.destroyChart(neighbor.querySelector(".card-plot"));
   assert.equal(plots[1].instance.destroyed, true);
   assert.equal(document.body.children[0].style.display, "block");
   assert.match(document.body.textContent, /299 small@0/);
@@ -139,10 +141,12 @@ test("evaluation cards show the measured score, reference, range and dotted base
     })),
   });
   const root = {querySelectorAll: () => [figure]};
-  browser.drawExperimentCurves(root);
-  browser.drawExperimentCurves(root);
+  browser.drawCardCharts(root);
+  figure.querySelector(".card-plot").clientWidth = 340;
+  browser.drawCardCharts(root);
   assert.equal(plots.length, 1);
   const [{options, values, instance}] = plots;
+  assert.equal(instance.width, 340);
   assert.match(figure.children[1].textContent, /0.75–1.*plays.won · steps/);
   assert.deepEqual(Array.from(options.series.slice(1), series => series.label), ["Small model", "Large model", "reference"]);
   assert.deepEqual(Array.from(options.series[2].dash), [1, 4]);
@@ -151,7 +155,7 @@ test("evaluation cards show the measured score, reference, range and dotted base
   instance.cursor = {idx: 1, left: 0, top: 0};
   options.hooks.setCursor[0](instance);
   assert.match(document.body.textContent, /steps 2.*1.00 Large model.*0.75 Small model/);
-  browser.discardExperimentChart({querySelector: () => figure});
+  browser.destroyChart(figure.querySelector(".card-plot"));
   assert.equal(instance.destroyed, true);
   assert.equal(document.body.children[0].style.display, "none");
 });
@@ -933,7 +937,9 @@ test("card observations update freshness and replace only the chart whose versio
     const footer = {textContent, contains: () => false, scrollTo() {}, replaceWith(next) { this.textContent = next.textContent; }};
     return {
       dataset: {experiment, chartVersion}, footer, closest: () => ({id: "experiments-open"}),
-      querySelector: () => footer, contains: () => false, scrollTo() {},
+      plot: {},
+      querySelector(selector) { return selector === ".card-plot" ? this.plot : footer; },
+      contains: () => false, scrollTo() {},
       replaceWith(next) { visible.cards[visible.cards.indexOf(this)] = next; },
     };
   };
@@ -952,7 +958,7 @@ test("card observations update freshness and replace only the chart whose versio
   const fresh = makeCard("lab", "evaluation", "Evaluations as of 14:02 UTC");
   const built = status("report-built", [fresh, makeCard("other", "loss", "Last push 7 s ago")]);
   let visible = initial, tick, redraws = 0, reloads = 0, served = next;
-  const error = {}, requests = [], discarded = [];
+  const error = {}, requests = [];
   const document = {
     querySelector: () => visible,
     getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
@@ -961,8 +967,8 @@ test("card observations update freshness and replace only the chart whose versio
   const browser = vm.createContext({
     document, URLSearchParams, window: {addEventListener() {}},
     location: {pathname: "/", search: "", reload: () => reloads++},
-    drawExperimentCurves: () => redraws++,
-    discardExperimentChart: card => discarded.push(card),
+    drawCardCharts: () => redraws++,
+    destroyChart: plot => { plot.destroyed = true; },
     fetch: async path => {
       requests.push(path);
       served = path === "/status" ? built : next;
@@ -983,7 +989,8 @@ test("card observations update freshness and replace only the chart whose versio
   await tick();
   assert.deepEqual(requests.slice(1), ["/?observe=1", "/status"]);
   assert.deepEqual(visible.cards, [fresh, unchanged]);
-  assert.deepEqual(discarded, [lab]);
+  assert.equal(lab.plot.destroyed, true);
+  assert.equal(unchanged.plot.destroyed, undefined);
   assert.equal(unchanged.footer.textContent, "Last push 7 s ago");
   assert.equal(redraws, 2);
 

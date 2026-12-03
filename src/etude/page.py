@@ -400,13 +400,14 @@ class Page(Record):
                             if (value := trace.latest(log=panel.scale == "log")) is not None
                         ]
                         if values:
-                            return f"{key} {_value_range(values)} {panel.unit}".rstrip()
+                            return f"{key} {format_value_range(values, panel.unit)}"
         return self.ungrouped_metric
 
 
-def _value_range(values: Sequence[float]) -> str:
+def format_value_range(values: Sequence[float], unit: str = "") -> str:
     low, high = min(values), max(values)
-    return f"{low:.4g}" if low == high else f"{low:.4g}–{high:.4g}"
+    span = f"{low:.4g}" if low == high else f"{low:.4g}–{high:.4g}"
+    return f"{span} {unit}".rstrip()
 
 
 type _MarkKey = tuple[str, int] | tuple[str, tuple[tuple[str, float], ...]]
@@ -454,26 +455,31 @@ def _evaluation_chart(page: Page, panel: Curve, score: int, selection: int) -> C
     labels = page.report.labels
     baseline = page.report.baseline
     series: list[CardTrace] = []
-    dotted = []
+    dotted: list[int] = []
+
+    def add_series(
+        label: str, members: list[dict[float, _Evaluated | None]], baseline: bool
+    ) -> None:
+        trace = _evaluation_trace(label, members)
+        if trace is not None:
+            if baseline:
+                dotted.append(len(series))
+            series.append(trace)
+
     for job in page.training.jobs:
         label = labels.get(job.name)
         if label is None and job.launch in labels:
             label = labels[job.launch] + job.name[len(job.launch) :]
         if label is not None and job.label.startswith(job.name):
             label += job.label[len(job.name) :]
-        trace = _evaluation_trace(
-            job.label if label is None else label, [runs[name] for name in job.runs]
+        add_series(
+            job.label if label is None else label,
+            [runs[name] for name in job.runs],
+            baseline in (job.name, job.launch),
         )
-        if trace is not None:
-            if baseline in (job.name, job.launch):
-                dotted.append(len(series))
-            series.append(trace)
     for line, marks in sorted(lines.items(), key=lambda item: (not item[0], item[0])):
         name = line or "checkpoints with no job"
-        if (trace := _evaluation_trace(labels.get(name, name), [marks])) is not None:
-            if baseline == name:
-                dotted.append(len(series))
-            series.append(trace)
+        add_series(labels.get(name, name), [marks], baseline == name)
 
     if not series:
         return None
@@ -482,7 +488,7 @@ def _evaluation_chart(page: Page, panel: Curve, score: int, selection: int) -> C
         kind="evaluation",
         title=panel.title,
         metric=f"{measure.table}.{measure.value}",
-        value=_value_range([trace.last for trace in series if trace.last is not None]),
+        value=format_value_range([trace.last for trace in series if trace.last is not None]),
         clock=clock or "checkpoint",
         unit=measure.unit,
         range=measure.range,
@@ -1131,7 +1137,7 @@ def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
                         values.clear()
                     values.append(latest)
                     break
-    return f"{keys[-1]} {_value_range(values)}" if values else None
+    return f"{keys[-1]} {format_value_range(values)}" if values else None
 
 
 def _flames(report: Report) -> tuple[str, ...]:
