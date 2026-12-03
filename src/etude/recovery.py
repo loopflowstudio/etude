@@ -27,7 +27,6 @@ from etude.identity import run_address
 from etude.launch.database import Database, launcher_file
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import RunAttempt
-from etude.launch.records import Storage as Place
 from etude.launch.schemas import AttemptRecord, build_exit, describe_attempt
 from etude.publisher import LOCAL_ATTEMPT
 from etude.push import (
@@ -57,7 +56,8 @@ class _Allocation:
     uid: str
     attempt: RunAttempt
     context: AttemptContext
-    storage: Place | None
+    root: str | None
+    region: str | None
 
 
 def publish(
@@ -85,11 +85,19 @@ def _load_allocation(run: str) -> _Allocation:
         attempt = attempts[-1]
         session = db.session(attempt.session)
         name = db.session_storage(session)
+        root = region = None
+        if name is not None:
+            place = db.storage(name)
+            root, region = f"{place.uri}/{attempt.run}", place.region
+        elif db.machine(session.machine).kind == "local":
+            # The local pool's courier delivers beside its sessions, as the scheduler's grant says.
+            root = (home() / "track" / attempt.run).resolve().as_uri()
         return _Allocation(
             uid=declaration.uid,
             attempt=attempt,
             context=describe_attempt(session, declaration),
-            storage=db.storage(name) if name is not None else None,
+            root=root,
+            region=region,
         )
 
 
@@ -107,16 +115,17 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
     allocation = _load_allocation(run) if run is not None else None
     region = None
     if allocation is not None:
-        if allocation.storage is not None:
-            ledger_root = f"{allocation.storage.uri}/{allocation.attempt.run}"
-            if root is not None and root.rstrip("/") != ledger_root:
+        if allocation.root is not None:
+            if root is not None and _normalize_root(root) != _normalize_root(allocation.root):
                 raise LauncherError(
-                    f"the controller records {allocation.attempt.run} at {ledger_root}"
+                    f"the controller records {allocation.attempt.run} at {allocation.root}"
                 )
-            root = ledger_root
-            region = allocation.storage.region
+            root = allocation.root
+            region = allocation.region
         elif root is None or root.startswith(("s3://", "r2://")):
-            raise LauncherError("this attempt records to disk; supply its retained run directory")
+            raise LauncherError(
+                "this attempt records to its machine's disk; supply its retained run directory"
+            )
     if root is None:
         raise LauncherError("supply a run directory or bucket URI, or select a run with --run")
     root = _normalize_root(root)

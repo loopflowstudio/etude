@@ -397,10 +397,10 @@ protocols and roadmap.
 ### Recover a run after a server outage
 
 ```bash
-# On the controller, use the bucket root recorded for this run.
+# On the controller, use the bucket or local pool folder recorded for this run.
 etude server publish --run prototype/prototype@0
 
-# For a launched run that wrote to disk, supply its retained directory.
+# For a run that wrote to an SSH host's disk, supply its retained directory.
 etude server publish /path/to/run --run prototype/prototype@0
 
 # For a standalone local run, use the directory containing its run.json.
@@ -410,8 +410,9 @@ etude server publish ~/.etude/track/prototype
 Use the original owner's signing key or a newly enrolled key for that owner.
 Its roots must cover the bucket prefix for the server to read evaluation tables.
 For launched runs, `--run` uses the latest allocation in this controller's
-`launcher.sqlite`. Bucket-backed allocations use the configured bucket root.
-If you also supply a bucket URI, it must match that root.
+`launcher.sqlite`. Bucket-backed allocations use the configured bucket root,
+and local pool allocations use the controller's `track` folder. If you also
+supply a root, it must match.
 Publication checks the UID in any retained `run.json` before sending evidence.
 The controller's ledger supplies the exit after the attempt settles. Retained
 worker receipts can add a console tail and start time. A newer hosted attempt

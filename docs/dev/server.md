@@ -74,9 +74,9 @@ If registration has no storage root, the first accepted file with a rooted
 grant supplies it for the attempt's run page.
 
 `etude server publish --run RUN` is an explicit wait on the controller. It uses
-the latest allocation and its configured bucket root from `launcher.sqlite`.
-Any `ROOT` supplied for a bucket-backed allocation must match that root.
-For a disk-backed allocation, pass the retained directory as `ROOT`. The
+the latest allocation and its configured bucket root from `launcher.sqlite`,
+or the controller's own `track` folder for the local pool. Any `ROOT` supplied
+must match that root. For an SSH host's disk, pass the retained directory as `ROOT`. The
 command verifies the canonical `run.json` UID before replaying retained files
 through the regular ingest routes. The ledger supplies the exit when the
 attempt has settled. A worker receipt can supply a console tail and start time.

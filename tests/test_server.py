@@ -3287,8 +3287,10 @@ while not Path({str(finish)!r}).exists():
             ).fetchone() == (1,)
         with monkeypatch.context() as controller:
             controller.setenv("ETUDE_HOME", str(host))
-            assert main(["server", "publish", "--run", address]) == 1
+            # The local pool's folder is the controller's own, so the ledger names it.
+            assert main(["server", "publish", "--run", address]) == 0
             assert main(["server", "publish", str(source.root / address), "--run", address]) == 0
+            assert main(["server", "publish", str(tmp_path), "--run", address]) == 1
     expected = run_chart_data(source, read(source, "lab", "coin@0"), DEFAULT_REPORT, "steps")
     canonical = Page.model_validate_json(expected.payload, extra="ignore").training
     assert canonical.series["steps"]["loss"][0].mean == [7.0, 3.0]
