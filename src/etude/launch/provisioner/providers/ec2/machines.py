@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -90,16 +89,15 @@ class EC2Machines(Machines):
 
         image = self.template.image or STOCK_IMAGE
         env = self.program.prepare(request, image)
-        boot = container_boot(image.resolved, env).encode()
+        boot = container_boot(image.resolved, env, self.program.boot_source()).encode()
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
-        startup_seconds = math.ceil((cutoff - datetime.now(UTC)).total_seconds())
-        if startup_seconds <= 0:
+        if datetime.now(UTC) >= cutoff:
             raise Refused("EC2 create window expired")
         script = user_data(
             request.deadline,
             "systemctl --no-block poweroff",
-            fetch_boot(self.bucket.get_url(key, startup_seconds), sha),
+            fetch_boot(self.bucket.get_url(key, cutoff), sha),
         ).encode()
         if len(script) > 16 * 1024:
             raise Refused("EC2 user data exceeds 16 KiB")

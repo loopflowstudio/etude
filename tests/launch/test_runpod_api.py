@@ -12,6 +12,7 @@ from decimal import Decimal
 from email.message import Message
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -22,7 +23,6 @@ from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.listing import describe_machine
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
-from etude.launch.provisioner.providers.program import boot_source
 from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import STOCK_IMAGE, RunPodMachines
 from etude.launch.records import CPU, GPU, BootstrapLinks, MachineTemplate
@@ -368,8 +368,8 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
     machines = RunPodMachines(account, template, api, bucket, "test")
     request = MachineRequest(
         session="7f3a",
-        deadline=datetime.now(UTC) + timedelta(minutes=5),
-        cap_usd=Decimal(1),
+        deadline=datetime.now(UTC) + timedelta(hours=14),
+        cap_usd=Decimal(10),
         bootstrap=BootstrapLinks(
             url="https://fixture/bootstrap",
             log_url="https://fixture/bootstrap.log",
@@ -413,10 +413,16 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         assert payload["image"] == STOCK_IMAGE and payload["registry"] == ""
         assert payload["ports"] == ["22/tcp"] and payload["startSsh"] is True
         assert "PUBLIC_KEY" not in payload["env"]  # RunPod injects the account's keys.
-        boot = boot_source("runpod.pod")
-        assert payload["entrypoint"] == ["python3.12", "-c", boot]
+        python, option, boot = payload["entrypoint"]
+        assert (python, option) == ("python3.12", "-c")
+        assert "from etude.launch.provisioner.providers.runpod.pod import main" in boot
         assert len(boot.encode()) < 512  # below the previously accepted small bootstrap
         assert len(base64.b64decode(payload["env"]["ETUDE_PROGRAM"])) < 32_000
+        query = parse_qs(urlsplit(payload["env"]["ETUDE_PACKAGE_URL"]).query)
+        signed = datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        expires = signed + timedelta(seconds=int(query["X-Amz-Expires"][0]))
+        assert request.deadline is not None
+        assert expires == request.deadline.replace(microsecond=0)
 
 
 @pytest.mark.parametrize("recover_facts", [False, True])

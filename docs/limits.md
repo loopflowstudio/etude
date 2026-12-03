@@ -73,15 +73,15 @@ failure recovery requires.
   fall outside the limit. A limit spanning separate launcher databases, or one
   an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). The launcher, its workers and guardians require TLS 1.3;
-  tracking and report reads through boto3 keep its defaults. The TLS handshake
-  selects the key exchange group from those supported by both peers.
-  Rental startup files contain scoped storage grants and signed links that
-  stop working by the rental deadline. See
-  [rental startup](dev/providers.md#rental-startup) for bucket retention.
+  on S3).
   Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
+- The launcher, its workers and guardians require TLS 1.3. Tracking and report
+  reads through boto3 keep its defaults. The TLS handshake selects the key
+  exchange group from those supported by both peers. The launcher uses the
+  rental deadline to sign startup links and request scoped storage grants. See
+  [rental startup](dev/providers.md#rental-startup) for expiry and bucket retention.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
   `etude server run`), at most once an hour per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after

@@ -75,7 +75,7 @@ def test_job_uses_its_own_python_path(tmp_path: Path, monkeypatch: pytest.Monkey
     assert job_text(scheduler.logs(refresh=True, run=id)) == "job-python\n"
 
 
-@pytest.mark.parametrize("module", ["runpod.pod", "vast.instance"])
+@pytest.mark.parametrize("module", ["watchdog", "runpod.pod", "vast.instance"])
 def test_guardian_payload_runs_without_site_packages(
     tmp_path: Path, module: GuardianModule
 ) -> None:
@@ -95,11 +95,17 @@ from etude.launch.provisioner.providers import bootstrap
 from etude.launch.storage.transport import HTTPReply
 import etude.launch.provisioner.providers.{module} as provider
 
-calls = []
-api = provider.GuardianAPI("fixture", lambda method, *args:
-    (calls.append(method) or HTTPReply(200, b'{{"success":true}}')))
-provider.GuardianAPI = lambda key: api
 bootstrap.GUARDIAN_MARKER = Path("guardian-started")
+calls = []
+if {module!r} == "watchdog":
+    provider.GUARDIAN_MARKER = bootstrap.GUARDIAN_MARKER
+    provider.os.killpg = lambda group, signal: calls.append("SIGTERM")
+    expected = "SIGTERM"
+else:
+    api = provider.GuardianAPI("fixture", lambda method, *args:
+        (calls.append(method) or HTTPReply(200, b'{{"success":true}}')))
+    provider.GuardianAPI = lambda key: api
+    expected = "DELETE"
 os.environ.update(
     RUNPOD_POD_ID="12", RUNPOD_API_KEY="fixture",
     CONTAINER_ID="12", CONTAINER_API_KEY="fixture",
@@ -107,7 +113,7 @@ os.environ.update(
 )
 assert provider.main(["rental", "guard"]) == 0
 assert bootstrap.GUARDIAN_MARKER.exists()
-assert calls == ["DELETE"]
+assert calls == [expected]
 assert "pydantic" not in sys.modules and "typer" not in sys.modules
 """,
         ],

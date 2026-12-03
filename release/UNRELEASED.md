@@ -26,9 +26,10 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
   selects depends on what both peers support and prefer.
-- **Rental startup access expires with its window.** Storage grants and
-  download links are bounded by the rental deadline. The presigned link for
-  EC2's host boot script uses the earlier of the startup and rental deadlines.
+- **Deadline-based rental startup access.** The launcher uses the rental
+  deadline to sign download links and request scoped storage grants. The
+  presigned link for EC2's host boot script uses the earlier of the startup
+  and rental deadlines.
 - **SSH hardening.** RunPod pods now generate and serve one Ed25519 host key
   (`ssh-keygen -t ed25519`) instead of RSA/ECDSA/Ed25519 keys. Lium refuses
   `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY` before writing session intent. SSH

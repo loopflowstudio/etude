@@ -125,7 +125,8 @@ class LambdaMachines(Machines):
         ):
             raise Refused("Lambda rental exceeds the reserved budget")
         image = self.template.image or STOCK_IMAGE
-        boot = container_boot(image.resolved, self.program.prepare(request, image))
+        env = self.program.prepare(request, image)
+        boot = container_boot(image.resolved, env, self.program.boot_source())
         launch = Launch(
             name=f"etude-{request.session}",
             region_name=quote.region,

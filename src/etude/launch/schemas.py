@@ -63,6 +63,7 @@ class Work(Record):
 
 
 class Packet(Record):
+    access_deadline: datetime | None = None  # journal grants can outlast the work deadline
     delivery_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     startup_deadline: datetime | None = None

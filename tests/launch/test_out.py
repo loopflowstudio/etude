@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -104,7 +105,7 @@ def test_courier_hashes_mutable_out_and_restores_every_file_once(
         resumes=True,
     )
     before = len(storage.asked)
-    links = journal._restore([work], None)
+    links = journal._restore([work], datetime.now(UTC) + timedelta(hours=1))
     assert len(storage.asked) == before + 1  # one publication; links make no requests
     fresh, _, restored = machine(tmp_path / "fresh", storage)
     before = len(storage.asked)
@@ -202,7 +203,7 @@ def test_a_retry_on_the_same_machine_restores_out_only_when_its_folder_is_gone(
         resumes=True,
         here=True,
     )
-    links = journal._restore([work], None)
+    links = journal._restore([work], datetime.now(UTC) + timedelta(hours=1))
     (root / "out/state").write_bytes(b"update 13, not yet carried")
     before = len(storage.asked)
     courier.restore(links, [work])
@@ -244,12 +245,13 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     (root / "out/state").unlink()
     # Restart with no in-memory sent cache, after the recipe's ordinary unlink.
     bucket = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
+    until = datetime.now(UTC) + timedelta(hours=1)
     courier = Courier(
         courier._home,
-        bucket.grant("etude/sessions/r/out/", 3600, "r"),
+        bucket.grant("etude/sessions/r/out/", until, "r"),
         "unused",
         storage,
-        {"run1": bucket.grant("etude/run1/", 3600, "run1")},
+        {"run1": bucket.grant("etude/run1/", until, "run1")},
         courier._home / "worker.log",
     )
     courier.carry_out()
@@ -275,7 +277,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
         resumes=True,
     )
     before = len(storage.asked)
-    links = journal._restore([work], None)
+    links = journal._restore([work], datetime.now(UTC) + timedelta(hours=1))
     assert len(storage.asked) == before + 1
     fresh, _, restored = machine(tmp_path / "fresh", storage)
     (restored / "out").mkdir()
@@ -318,7 +320,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     assert OutFiles.model_validate_json(storage.objects[member]).files == (
         OutFile(key="out/state", sha256=sha256(b"saved").hexdigest(), size_bytes=5),
     )
-    fresh.restore(journal._restore([work], None), [work])
+    fresh.restore(journal._restore([work], datetime.now(UTC) + timedelta(hours=1)), [work])
     assert (restored / "out/state").read_bytes() == b"saved"
     assert not (restored / "out/final.pt").exists()
     assert storage.writes["etude/run1/out/state"] == 2
@@ -368,8 +370,9 @@ def test_continuation_initial_state_is_stored_before_its_first_claim(
         ),
     )
     bucket = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
-    courier._inbox_url = bucket.get_url("inbox", 3600)
-    access = bucket.grant("etude/run1/", 3600, "run1")
+    until = datetime.now(UTC) + timedelta(hours=1)
+    courier._inbox_url = bucket.get_url("inbox", until)
+    access = bucket.grant("etude/run1/", until, "run1")
     storage.objects["inbox"] = (
         Inbox(work=(Delivery(work=work, access=access),)).model_dump_json().encode()
     )

@@ -3,10 +3,8 @@
 import shlex
 from datetime import datetime
 
-from etude.launch.provisioner.providers.program import boot_source
 
-
-def container_boot(image: str, env: dict[str, str]) -> str:
+def container_boot(image: str, env: dict[str, str], code: str) -> str:
     """Pass capabilities through the environment. Docker argv contains only their names."""
     exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
     command = ["docker", "run", "--rm", "--init", "--gpus", "all"]
@@ -18,7 +16,7 @@ def container_boot(image: str, env: dict[str, str]) -> str:
             "python3.12",
             image,
             "-c",
-            boot_source(),
+            code,
         ]
     )
     return f"set -eu\n{exports}\nexec {shlex.join(command)}\n"

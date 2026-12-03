@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 
@@ -70,7 +71,7 @@ def test_fresh_host_restores_a_whole_save_at_its_run_address(tmp_path: Path, add
     stale.parent.mkdir(parents=True)
     stale.write_bytes(b"superseded local state")
     before = len(storage.asked)
-    links = _journal(storage)._restore([work], None)
+    links = _journal(storage)._restore([work], datetime.now(UTC) + timedelta(hours=1))
     assert Counter(method for method, _ in storage.asked[before:]) == {"GET": 1}
     before = len(storage.asked)
     fresh.restore(links, [work])
@@ -160,7 +161,7 @@ def test_interrupted_delivery_recovers_one_whole_save(
         resumes=True,
     )
     fresh, _, restored = machine(tmp_path / "fresh", storage)
-    links = _journal(storage)._restore([work], None)
+    links = _journal(storage)._restore([work], datetime.now(UTC) + timedelta(hours=1))
     fresh.restore(links, [work])
     assert (restored / f"out/state/{pointer}/optimizer").read_bytes() == str(expected).encode()
     assert not any(
@@ -384,7 +385,7 @@ def test_group_end_follows_both_members_and_a_fresh_machine_restores_them(
     )
     journal = _journal(storage)
     reads = len(storage.asked)
-    links = journal._restore([work], None)
+    links = journal._restore([work], datetime.now(UTC) + timedelta(hours=1))
     assert Counter(method for method, _ in storage.asked[reads:]) == {"GET": 2}
     fresh, _, restored = machine(tmp_path / "fresh", storage, run=address)
     fresh.restore(links, [work])

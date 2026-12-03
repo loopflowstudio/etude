@@ -587,14 +587,16 @@ and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
 [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
 
-Rental startup files contain scoped storage grants and signed links bounded
-by the rental deadline. EC2's host boot link uses the earlier of the startup
-and rental deadlines. To expire old startup files through bucket lifecycle
-rules, use a dedicated bucket or a literal prefix whose entire contents can
-expire after your retention window, including any run outputs and session
-logs under it. On versioned S3 buckets, expire noncurrent versions as well.
+The launcher uses the rental deadline for signed startup links and scoped
+storage grants. S3 enforces a policy cutoff. R2 receives the remaining time
+in seconds as a credential lifetime. EC2's host boot link uses the earlier of
+the startup and rental deadlines. To expire old startup files through bucket
+lifecycle rules, use a dedicated bucket or a literal prefix whose entire
+contents can expire after your retention window, including any run outputs and
+session logs under it. On versioned S3 buckets, expire noncurrent versions as well.
 [S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
-[R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+[R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/),
+[R2 temporary credentials](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/)
 
 The launcher stores its private package in the on-demand's storage under
 `PREFIX/programs/DIGEST.zip`, once per digest. Boot fetches it by a scoped link,

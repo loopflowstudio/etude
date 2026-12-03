@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
+import json
 import os
 import select
 import signal
@@ -12,7 +14,7 @@ import sys
 import time
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import IO
@@ -41,6 +43,7 @@ from etude.launch.schemas import (
     AttemptRecord,
     Bootstrap,
     Finished,
+    Inbox,
     Packet,
     Work,
     WorkerLog,
@@ -909,17 +912,9 @@ def test_failure_after_atomic_admission_does_not_relabel_it_as_failed_admission(
     assert b.service.creates == 1
 
 
-def test_log_capabilities_cover_final_delivery_but_not_extra_rental_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
     now = datetime(2026, 10, 17, tzinfo=UTC)
 
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> FrozenDateTime:
-            return cls(2026, 10, 17, tzinfo=tz)
-
-    monkeypatch.setattr("etude.launch.storage.bucket.datetime", FrozenDateTime)
     storage = MemoryStorage()
     bucket = Bucket(
         "fixture",
@@ -928,25 +923,43 @@ def test_log_capabilities_cover_final_delivery_but_not_extra_rental_time(
         storage,
         clock=lambda: now,
     )
-    journal = BucketJournal(
-        StorageRecord(
-            name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
-        ),
-        bucket,
+    place = StorageRecord(
+        name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
     )
+    journal = BucketJournal(place, bucket)
     packet = Packet(
         session="s",
         deadline=now + timedelta(seconds=180),
+        delivery_seconds=150,
         cap_usd=Decimal(1),
         work=(),
         kept=False,
         autorun=True,
     )
-    links = journal.prepare(packet, expires_at=now + timedelta(seconds=300))
+    until = now + timedelta(seconds=300)
+    links = journal.prepare(packet, expires_at=until)
     for url in (links.log_url, links.worker_log_url):
         assert parse_qs(url.split("?", 1)[1])["X-Amz-Expires"] == ["300"]
     # The session folder's grant, packet, inbox and bootstrap; signing makes no requests.
     assert len(storage.asked) == 4
+    work = Work(
+        attempt="a",
+        run="r",
+        command="true",
+        limit_seconds=60,
+        limit_kind="out_of_time",
+        seed=None,
+        until=None,
+        config=None,
+        repo=None,
+        commit=None,
+    )
+    BucketJournal(place, bucket).add("s", work)
+    inbox = Inbox.model_validate_json(storage.objects["p/sessions/s/inbox.json"])
+    (added,) = inbox.work
+    assert added.access.form is not None
+    policy = json.loads(base64.b64decode(added.access.form.fields["policy"]))
+    assert datetime.fromisoformat(policy["expiration"]) == until
 
 
 @pytest.mark.parametrize("failure", ["pid", "loop", "console", "none"])

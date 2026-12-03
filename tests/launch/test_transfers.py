@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email import policy
 from email.parser import BytesParser
@@ -905,7 +905,7 @@ class _Bucket:
     def link(self, key: str) -> Download:
         body = self.client.client.get_object(Bucket="lab", Key=key)["Body"].read()
         return Download(
-            url=self.bucket.get_url(key, 60),
+            url=self.bucket.get_url(key, datetime.now(UTC) + timedelta(minutes=1)),
             sha256=hashlib.sha256(body).hexdigest(),
             size_bytes=len(body),
         )

@@ -1028,7 +1028,8 @@ time.sleep(30)
 def machine(tmp_path: Path, storage: Storage, *, run: str = "run1") -> tuple[Courier, Path, Path]:
     """A courier on a rented machine with one running attempt, and that run's tracking folder."""
     held = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
-    access = held.grant(f"etude/{run}/", 3600, run)
+    until = datetime.now(UTC) + timedelta(hours=1)
+    access = held.grant(f"etude/{run}/", until, run)
     home = tmp_path / "pod/sessions/r"
     attempt = home / "attempts/a1"
     (attempt / "outputs").mkdir(parents=True)
@@ -1036,7 +1037,7 @@ def machine(tmp_path: Path, storage: Storage, *, run: str = "run1") -> tuple[Cou
     tracked = tmp_path / "pod/track" / run
     (tracked / "metrics").mkdir(parents=True)
     session = Grant(
-        prefix="etude/sessions/r/out/", form=held.post_form("etude/sessions/r/out/", 3600)
+        prefix="etude/sessions/r/out/", form=held.post_form("etude/sessions/r/out/", until)
     )
     courier = Courier(home, session, "unused", storage, {run: access}, home / "worker.log")
     return courier, attempt, tracked

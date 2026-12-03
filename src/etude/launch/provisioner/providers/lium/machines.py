@@ -28,7 +28,7 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.program import Program
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
@@ -64,7 +64,7 @@ exec(payload['code'])
 """
 
 
-def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
+def _start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
     address = pod.address
     if address is None:
         raise ProviderUnavailable("running Lium pod has no SSH address")
@@ -90,7 +90,7 @@ def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
         )
         result = subprocess.run(
             argv,
-            input=json.dumps({"env": env, "code": boot_source()}).encode(),
+            input=json.dumps({"env": env, "code": code}).encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=remaining(),
@@ -211,6 +211,7 @@ class LiumMachines:
                         request.session,
                         pod,
                         self._program.prepare(request, self._template.image or STOCK_IMAGE),
+                        self._program.boot_source(),
                     )
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)

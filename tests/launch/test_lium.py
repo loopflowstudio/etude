@@ -465,7 +465,7 @@ def test_ssh_bootstrap_starts_once_after_running(monkeypatch: pytest.MonkeyPatch
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh root@192.0.2.1 -p 2200")
     environments: list[dict[str, str]] = []
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
         environments.append(env)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
@@ -760,7 +760,7 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
     scheduler = _scheduler(store, market, storage)
     environments: list[dict[str, str]] = []
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
         environments.append(env)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
@@ -854,7 +854,7 @@ def test_failed_ssh_reply_can_recover_without_renting_again(
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh -p 2200 root@192.0.2.1")
     attempts = [0]
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
         attempts[0] += 1
         if attempts[0] == 1:
             raise ProviderUnavailable("fixture lost SSH reply")
@@ -1030,7 +1030,7 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
     clock = [datetime.now(UTC)]
     starts: list[str] = []
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
         starts.append(str(pod.id))
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)

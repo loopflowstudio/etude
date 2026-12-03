@@ -245,7 +245,11 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     assert len(region.boot.encode()) < 16384
     curl = next(line for line in region.boot.splitlines() if line.startswith("curl "))
     url = urlsplit(shlex.split(curl)[-1])
-    assert 0 < int(parse_qs(url.query)["X-Amz-Expires"][0]) <= 600
+    query = parse_qs(url.query)
+    signed = datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    expires = signed + timedelta(seconds=int(query["X-Amz-Expires"][0]))
+    assert request.startup_deadline is not None
+    assert expires == request.startup_deadline.replace(microsecond=0)
     boot = storage.objects[url.path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
     package = next(
