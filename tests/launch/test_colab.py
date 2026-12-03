@@ -957,7 +957,7 @@ def test_colab_recovers_the_rate_before_giving_its_free_slot_to_a_queued_job(
     (added,) = scheduler.attempts(second)
     assert added.session == reserved.session
     assert (reserved.limit_seconds, reserved.limit_kind) == (9000, "over_budget")
-    assert (added.limit_seconds, added.limit_kind) == (1800, "over_budget")
+    assert (added.limit_seconds, added.limit_kind) == (3600, "over_budget")
     assert colab.counts["POST /tun/m/assign"] == 1
 
 

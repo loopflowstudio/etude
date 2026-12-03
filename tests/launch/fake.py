@@ -21,7 +21,7 @@ from etude.launch.database import Database, launcher_file, upgrade
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
-from etude.launch.provisioner.machines import Allocation, Bill
+from etude.launch.provisioner.machines import Allocation, Bill, Safeguards
 from etude.launch.records import (
     GPU,
     Image,
@@ -325,7 +325,13 @@ class Bench:
 
 
 def bench(
-    tmp_path: Path, *, max_machines: int = 4, usd_per_hour: str = "0.59", slots: int = 1
+    tmp_path: Path,
+    *,
+    max_machines: int = 4,
+    usd_per_hour: str = "0.59",
+    slots: int = 1,
+    startup_seconds: int = 0,
+    reservation_hours: int = 0,
 ) -> Bench:
     clock = Clock()
     service = FakeService(clock, usd_per_hour)
@@ -334,7 +340,11 @@ def bench(
     scheduler = Scheduler(
         store,
         {
-            "runpod": ProviderService(lambda held: service, startup_seconds=0),
+            "runpod": ProviderService(
+                lambda held: service,
+                Safeguards(reservation_hours=reservation_hours),
+                startup_seconds=startup_seconds,
+            ),
             "ssh": lambda held: free,
         },
         clock=clock,

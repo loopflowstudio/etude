@@ -576,6 +576,17 @@ here. Other sessions' `etude-*` pods may be present; touch only your own.
 zsh does not word-split a `$W` wrapper variable: put the Doppler chain, `ETUDE_HOME`
 and `cd repo` in a small `scratch/qa/e` bash script ending `exec … etude "$@"`.
 
+Dollar-only (`max_usd`, no `max_hours`) checks need a declared `TrainingJob`;
+the prototype is a plain `train()` file. On cpu3c ($0.06/hour) `max_usd=0.006`
+funds a six-minute window: a job sleeping 3 s per update for 400 updates ends
+`over_budget` after ~6 minutes, and two seeds at $0.003 on a two-slot on-demand
+pool one six-minute rental. `etude rent cpu2 --hours 0.1 --max-usd 0.01` then
+`launch --rent cpu2` shows a live join (`up to` the remaining window). Quotes
+print dollars to cents, so sub-cent shares read `$0.00`. `--gpu` takes
+generic names only (T4, L4, A10, 3090, 4090, …); `4090` is usually in stock.
+`launch --pool local --rent R` needs `--source STORAGE` when the pool and the
+on-demand keep records in different storages.
+
 Shared slots cost cents on CPU: `ondemand add cpu3 … --slots 3`, then copy the prototype
 with `seeds=(0, 1, 2)` and `max_usd=Decimal("0.006")` (a share of 0.26 h at $0.06 is
 $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in the clone.

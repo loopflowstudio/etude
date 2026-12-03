@@ -770,7 +770,7 @@ def test_run_reports_an_underfunded_eval_after_training_cleanup(
     file.write_text(text)
     assert main(["run", *args, "--timeout", "90"]) == 1
     output = capsys.readouterr()
-    assert "job dollars do not cover the hours" in output.err
+    assert "max_usd 0.00001 does not cover the requested rental at $0.59/hour" in output.err
     rows = b.scheduler.standing("attached")
     assert rows[0].status.rental_ended
     assert b.service.creates == 1
@@ -1357,6 +1357,36 @@ def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
     assert automatic.service.creates == 0
 
 
+@pytest.mark.parametrize(
+    ("declaration", "address_prefix"),
+    [(TRAINING, "automatic/base@0  "), (EVAL_ONLY, "automatic/evals-")],
+    ids=["training", "evaluation"],
+)
+def test_gpu_quote_funds_dollar_only_jobs_including_startup(
+    automatic: _Automatic,
+    capsys: pytest.CaptureFixture[str],
+    declaration: str,
+    address_prefix: str,
+) -> None:
+    file = Path(automatic.args[1])
+    # The cap buys less than the default 15-minute startup reserve at $0.39/hour.
+    file.write_text(
+        declaration.replace("max_hours=1, max_usd=Decimal(1)", 'max_usd=Decimal("0.08")')
+    )
+
+    assert main([*automatic.args, "--quote"]) == 0
+    output = capsys.readouterr().out
+    assert any(
+        line.startswith(address_prefix)
+        and line.endswith("  rent L4 at $0.39/hour  planned rental cost $0.08, up to 0.205 hours")
+        for line in output.splitlines()
+    )
+    assert "planned first-wave rental cost: $0.08; nothing rented" in output
+    assert "job rental budget: $0.08" in output
+    assert not launcher_file(automatic.home).exists()
+    assert automatic.service.creates == 0
+
+
 @pytest.mark.parametrize("selection", [("--job", "base"), ("--seed", "0")])
 @pytest.mark.parametrize("quote", [False, True], ids=["run", "quote"])
 def test_gpu_run_selection_requires_resume_before_probing(
@@ -1764,12 +1794,12 @@ def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
     file.write_text(TRAINING.replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")'))
     args = ["run", str(file), "--gpu", "L4"]
     assert main([*args, "--quote"]) == 1
-    assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err
+    assert "cannot rent a GPU: max_usd 0.10 does not cover" in capsys.readouterr().err
     assert not launcher_file(automatic.home).exists()
     automatic.offers.clear()
     _set_limit("underfunded")
     assert main(args) == 1
-    assert "cannot rent a GPU: job dollars do not cover the hours" in capsys.readouterr().err
+    assert "cannot rent a GPU: max_usd 0.10 does not cover" in capsys.readouterr().err
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert automatic.service.creates == 0
     scheduler = client.default()

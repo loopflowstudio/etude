@@ -193,6 +193,7 @@ def test_launch_refuses_without_recording(tmp_path: Path, reason: str) -> None:
         rent = "cheap"
     elif reason == "job":
         selected = Job(command="train", max_hours=1, max_usd=Decimal(".01"))
+        expected = r"max_usd 0\.01 does not cover the requested rental at \$0\.59/hour"
     elif reason == "provider":
 
         def unavailable() -> Offer:

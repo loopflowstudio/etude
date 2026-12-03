@@ -829,7 +829,7 @@ def test_check_summarizes_a_first_launch_with_job_flags(
     assert f"GPU quote: etude run {file} --gpu NAME --quote --hours 1.5 --experiment lab" in output
 
 
-def test_check_reports_colab_only_budgets_and_suggests_a_configured_rental(
+def test_check_reports_dollar_only_budgets_and_suggests_a_gpu_quote(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = _planned_experiment(tmp_path)
@@ -850,10 +850,12 @@ def test_check_reports_colab_only_budgets_and_suggests_a_configured_rental(
     assert main(args) == 0
     output = capsys.readouterr().out
     assert "up to 1 machine-hour across 1 run with max_hours" in output
-    assert "plan/base@1  no max_hours: Colab only  max_usd 5.00" in output
-    assert "ladder  round robin  3 entrants  6 matches  6 games  no max_hours: Colab only" in output
-    assert f"Colab quote: etude run {file} --rent NAME --quote" in output
-    assert "--gpu" not in output
+    assert "plan/base@1  no max_hours: rentals only  max_usd 5.00" in output
+    assert (
+        "ladder  round robin  3 entrants  6 matches  6 games  no max_hours: rentals only  max_usd 2.00"
+        in output
+    )
+    assert f"GPU quote: etude run {file} --gpu NAME --quote" in output
 
 
 def test_check_and_launch_name_the_job_missing_max_hours(

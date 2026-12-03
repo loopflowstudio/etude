@@ -31,7 +31,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from itertools import chain, islice
 from pathlib import Path
 from typing import get_args
 from uuid import uuid4
@@ -57,6 +56,7 @@ from etude.launch.records import (
     STOCK_IMAGE,
     TRY_EXEMPT,
     Availability,
+    Cause,
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
@@ -106,6 +106,7 @@ from etude.launch.scheduler.costs import (
 from etude.launch.scheduler.placement import (
     Placement,
     PlannedRun,
+    WaitingRun,
     funded_group,
     quote_placements,
     quote_record,
@@ -1006,39 +1007,6 @@ class Scheduler:
         for name in names:
             self._store.check_lock(name)
 
-    def _life(
-        self,
-        ondemand: OnDemand,
-        placed: Sequence[RunRecord],
-        records: Sequence[RunRecord],
-        price: Decimal,
-        *,
-        startup_reserve: float,
-        reservation_hours: int,
-    ) -> float:
-        """Seconds a first-wave rental is held: its share of the hours, within the dollars.
-
-        The target covers the longest placed run; the available dollars may shorten it.
-        """
-        machines = max(
-            1,
-            min(
-                ondemand.max_machines - self._in_use(ondemand),
-                (len(records) + ondemand.slots - 1) // ondemand.slots,
-            ),
-        )
-        now = self._clock()
-        budgets = {r.id: self._admission_budget(r, now) for r in records}
-        seconds = max(
-            sum(b.seconds for b in budgets.values()) / (machines * ondemand.slots),
-            max(budgets[r.id].seconds for r in placed),
-        )
-        cap = sum((b.usd for b in budgets.values()), Decimal(0)) / machines
-        return min(
-            seconds + startup_reserve,
-            affordable_seconds(price, cap, reservation_hours),
-        )
-
     def _stage(
         self, ondemand: OnDemand, runs: Sequence[RunRecord], *, launch: str | None = None
     ) -> None:
@@ -1236,10 +1204,12 @@ class Scheduler:
         ondemand = None if target.rent is None else self._store.ondemand(target.rent)
         label = " or ".join(name for name in (target.pool, target.rent) if name is not None)
         now = self._clock()
-        pending = {r.id: r for r in records}
-        budgets = {r.id: self._admission_budget(r, now, committed=True) for r in records}
+        pending = {
+            r.id: WaitingRun(run=r, budget=self._admission_budget(r, now, committed=True))
+            for r in records
+        }
         reason = "no free machine"
-        underfunded = False
+        funding_reason: str | None = None
         if pool is not None and pool.off:
             raise LauncherError(f"pool {pool.name!r} is turned off")
 
@@ -1249,40 +1219,34 @@ class Scheduler:
             machine: Machine,
             session: Session | None = None,
         ) -> None:
-            nonlocal reason, underfunded
+            nonlocal reason, funding_reason
             rental = self._store.rental_for(session) if session is not None else None
-            available = budgets
-            peers: Collection[Place] = ()
-            if session and rental:
-                peers = self._places(session, rental, now, project=True).values()
-                available = {
-                    r.id: self._remaining(r, now, committed=True, joining=session.id)
-                    if r.launch.resume_after
-                    else budgets[r.id]
-                    for r in pending.values()
-                }
-            left = (rental.deadline - now).total_seconds() if rental else float("inf")
-            eligible = (
-                r for r in pending.values() if 1 <= available[r.id].requested_seconds(left) <= left
+            peers = (
+                self._places(session, rental, now, project=True).values()
+                if session and rental
+                else ()
             )
-            first = next(eligible, None)
-            if first is None:
-                reason = "rented machine has too little time remaining"
-                return
+
+            def joining(candidate: WaitingRun) -> WaitingRun:
+                if session and rental and candidate.run.launch.resume_after:
+                    budget = self._remaining(candidate.run, now, committed=True, joining=session.id)
+                    return WaitingRun(run=candidate.run, budget=budget)
+                return candidate
+
             rate = rental or HourlyRate(usd_per_hour=Decimal(0))
             planned = funded_group(
-                chain([first], eligible),
+                (joining(candidate) for candidate in pending.values()),
                 free,
-                available,
                 rate.usd_per_hour or Decimal(0),
                 now,
-                peers,
-                startup_reserve=0,
-                reservation_hours=0,
-                window=left,
+                peers=peers,
+                window=(rental.deadline - now).total_seconds() if rental else math.inf,
             )
-            if not planned:
-                underfunded = True
+            if isinstance(planned, PlacementWait):
+                if planned.blocked:
+                    funding_reason = planned.message
+                else:
+                    reason = planned.message
                 return
             placements.append(
                 Placement(
@@ -1331,7 +1295,6 @@ class Scheduler:
             wave = rental_wave(
                 ondemand,
                 pending,
-                budgets,
                 now,
                 startup_reserve=ondemand.startup_reserve(provider.startup_seconds),
                 offer=lambda additional: self._rentable(
@@ -1342,17 +1305,16 @@ class Scheduler:
                 reservation_hours=provider.safeguards.reservation_hours,
             )
             placements.extend(wave.placements)
-            underfunded = underfunded or wave.failure == "unfunded"
-            if wave.failure == "unavailable":
-                reason = self._trouble[ondemand.name].message
-            if wave.failure == "out of time":
-                reason = "rented machine has too little time remaining"
+            if wave.wait is not None and wave.wait.blocked:
+                funding_reason = wave.wait.message
+            elif wait := wave.wait or self._trouble.get(ondemand.name):
+                reason = wait.message
         if pool is not None and not placements:
             place_owned(pool, allow_refused=True)
         if not placements:
-            if underfunded:
-                reason = "job dollars do not cover the hours"
-            raise LauncherError(f"cannot launch on {label}: {reason}; etude queue would wait")
+            raise LauncherError(
+                f"cannot launch on {label}: {funding_reason or reason}; etude queue would wait"
+            )
         return placements
 
     def status(self, run: str) -> Status:
@@ -1983,18 +1945,38 @@ class Scheduler:
             rental = self._store.rental_for(held)
             left = (rental.deadline - now).total_seconds() if rental else math.inf
             price = Decimal(0) if rental is None else rental.usd_per_hour
-            # Placement removes runs from the queue while the iterator advances.
-            candidates = self._funded_runs(tuple(waiting), price, now, window=left)
-            for planned in islice(candidates, free):
-                placed = len(self._store.attempts(session=held.id))
-                attempt = self._make_attempt(planned, held, placed, now, added=True)
-                try:
-                    self._store.place(held, (attempt,))
-                except Stale:
-                    return  # another process placed this run
+            places = (
+                self._places(held, rental, now, project=True)
+                if rental is not None and any(r.launch.spec.max_hours is None for r in waiting)
+                else None
+            )
+            batch = funded_group(
+                (WaitingRun(run=run, budget=self._remaining(run, now)) for run in waiting),
+                free,
+                price,
+                now,
+                peers=places.values() if places is not None else (),
+                window=left,
+                full_rate_for_timed=True,
+            )
+            if isinstance(batch, PlacementWait):
+                continue
+            placed = (
+                len(places) if places is not None else len(self._store.attempts(session=held.id))
+            )
+            attempts = tuple(
+                self._make_attempt(planned, held, position, now, added=True)
+                for position, planned in enumerate(batch, start=placed)
+            )
+            try:
+                # Reserve every place used to price the group before sending work.
+                self._store.place(held, attempts)
+            except Stale:
+                return  # another process placed a run in this batch
+            held = self._store.session(held.id)
+            for planned, attempt in zip(batch, attempts, strict=True):
                 self._store.check_lock(supply.name)
                 waiting.remove(planned.run)
-                held = self._store.session(held.id)
                 try:
                     self._hand(held, attempt)
                 except (OSError, LauncherError, StorageUnavailable, Refused) as error:
@@ -2005,93 +1987,97 @@ class Scheduler:
                         session=held.id,
                         attempt=attempt.id,
                     )
+        if isinstance(supply, OnDemand):
+            if waiting:
+                self._plan_rentals(supply, waiting, now)
+            return
         while waiting:
-            added = False
-            if isinstance(supply, Pool):
-                owned = self._free_owned(supply, now)
-                if owned is None:
-                    return
-                batch = list(islice(self._funded_runs(waiting, Decimal(0), now), supply.slots))
-                if not batch:
-                    return
-                session = _new_session(_id(), supply, owned, now)
-                rented, rental = None, None
-            else:
-                recent = self._store.recent_refusals(
-                    supply.name, now - timedelta(minutes=15), limit=1
-                )
-                refused = recent[0] if recent else None
-                if refused is not None and refused.refused_at is not None:
-                    # Post-assign ceiling refusals allocate and tear down a real VM; back off longer.
-                    pause = (
-                        timedelta(minutes=15)
-                        if refused.refusal is not None and "exceeds ceiling" in refused.refusal
-                        else timedelta(seconds=60)
-                    )
-                    if now - refused.refused_at < pause:
-                        self._trouble[supply.name] = PlacementWait(_refused(refused))
-                        return
-                offer = self._rentable(supply, background=True)
-                if offer is None:
-                    return
-                # Reserve the runs now, then hand them through the inbox after
-                # assignment provides the rate needed to set their limits.
-                added = offer.usd_per_hour is None
-                plan_price = offer.usd_per_hour or Decimal(0)
-                candidates = self._funded_runs(
-                    waiting, plan_price, now, window=self._longest_rental(supply)
-                )
-                batch = list(islice(candidates, supply.slots))
-                if not batch:
-                    self._trouble[supply.name] = PlacementWait(
-                        "job dollars do not cover the hours", blocked=True
-                    )
-                    return
-                try:
-                    self._stage(supply, [planned.run for planned in batch])
-                except (OSError, LauncherError, StorageUnavailable) as error:
-                    self._diagnose("source upload", "upload failed; nothing rented", error)
-                    self._trouble[supply.name] = PlacementWait("source upload failed")
-                    return
-                now = self._clock()  # the rental's window starts after the upload
-                self._store.check_lock(supply.name)
-                provider = self._ondemand_service(supply.name)
-                life = self._life(
-                    supply,
-                    [planned.run for planned in batch],
-                    waiting,
-                    plan_price,
-                    startup_reserve=supply.startup_reserve(provider.startup_seconds),
-                    reservation_hours=provider.safeguards.reservation_hours,
-                )
-                if life < 1:
-                    self._trouble[supply.name] = PlacementWait(
-                        "budget cannot cover the provider fallback timer", blocked=True
-                    )
-                    return
-                batch_cap = (
-                    sum((self._remaining(planned.run, now).usd for planned in batch), Decimal(0))
-                    if added
-                    else None
-                )
-                session, rented, rental = self._make_rental(
-                    supply,
-                    offer,
-                    life,
-                    now,
-                    kept=False,
-                    cap_usd=batch_cap,
-                )
+            owned = self._free_owned(supply, now)
+            if owned is None:
+                return
+            batch = funded_group(
+                (WaitingRun(run=run, budget=self._remaining(run, now)) for run in waiting),
+                supply.slots,
+                Decimal(0),
+                now,
+                full_rate_for_timed=True,
+            )
+            if isinstance(batch, PlacementWait):
+                return
+            session = _new_session(_id(), supply, owned, now)
+            attempts = tuple(
+                self._make_attempt(planned, session, position, now)
+                for position, planned in enumerate(batch)
+            )
+            try:
+                self._store.plan(session, attempts, None, None)
+            except Stale:
+                return  # another process planned this run
+            for planned in batch:
+                waiting.remove(planned.run)
+
+    def _plan_rentals(self, supply: OnDemand, waiting: Sequence[RunRecord], now: datetime) -> None:
+        recent = self._store.recent_refusals(supply.name, now - timedelta(minutes=15), limit=1)
+        if recent and (refused := recent[0]).refused_at is not None:
+            # Post-assign ceiling refusals allocate and tear down a real VM; back off longer.
+            pause = (
+                timedelta(minutes=15)
+                if refused.refusal is not None and "exceeds ceiling" in refused.refusal
+                else timedelta(seconds=60)
+            )
+            if now - refused.refused_at < pause:
+                self._trouble[supply.name] = PlacementWait(_refused(refused))
+                return
+        offer = self._rentable(supply, background=True)
+        if offer is None:
+            return
+        provider = self._ondemand_service(supply.name)
+        candidates = {
+            run.id: WaitingRun(run=run, budget=self._remaining(run, now)) for run in waiting
+        }
+        wave = rental_wave(
+            supply,
+            candidates,
+            now,
+            startup_reserve=supply.startup_reserve(provider.startup_seconds),
+            offer=lambda additional: (
+                self._rentable(supply, additional=additional, offer=offer) if additional else offer
+            ),
+            in_use=lambda: self._in_use(supply),
+            longest=self._longest_rental(supply),
+            reservation_hours=provider.safeguards.reservation_hours,
+            full_rate_for_timed=True,
+        )
+        if wave.wait is not None:
+            self._trouble[supply.name] = wave.wait
+        for placement in wave.placements:
+            try:
+                self._stage(supply, [planned.run for planned in placement.runs])
+            except (OSError, LauncherError, StorageUnavailable) as error:
+                self._diagnose("source upload", "upload failed; nothing rented", error)
+                self._trouble[supply.name] = PlacementWait("source upload failed")
+                return
+            now = self._clock()  # the rental's window starts after the upload
+            self._store.check_lock(supply.name)
+            # An unquoted rental takes its work through the inbox after repricing.
+            added = placement.rate.usd_per_hour is None
+            cap = (
+                sum((candidates[p.run.id].budget.usd for p in placement.runs), Decimal(0))
+                if added
+                else None
+            )
+            assert placement.seconds is not None
+            session, rented, rental = self._make_rental(
+                supply, placement.rate, placement.seconds, now, kept=False, cap_usd=cap
+            )
             attempts = tuple(
                 self._make_attempt(planned, session, position, now, added=added)
-                for position, planned in enumerate(batch)
+                for position, planned in enumerate(placement.runs)
             )
             try:
                 self._store.plan(session, attempts, rented, rental)
             except Stale:
                 return  # another process planned this run
-            for planned in batch:
-                waiting.remove(planned.run)
 
     def _free_owned(
         self,
@@ -2315,27 +2301,11 @@ class Scheduler:
                 opened.append((session, supply.slots - held))
         return opened
 
-    def _funded_runs(
-        self,
-        waiting: Sequence[RunRecord],
-        price: Decimal,
-        now: datetime,
-        *,
-        window: float = math.inf,
-    ) -> Iterator[PlannedRun]:
-        """Queued runs in order, each funding its attempt at the full machine rate."""
-        for run in waiting:
-            budget = self._remaining(run, now)
-            limit = budget.funded_limit(price, window=window)
-            if limit is not None:
-                seconds, kind = limit
-                yield PlannedRun(run=run, usd=price * seconds / 3600, seconds=seconds, limit=kind)
-
     def _price_attempt(
         self, attempt: RunAttempt, cap: Decimal, price: Decimal, now: datetime
     ) -> RunAttempt:
         """Apply an initially unquoted price before handing work to the worker."""
-        limit = Budget(seconds=attempt.limit_seconds, usd=cap).funded_limit(price)
+        limit = Budget(seconds=attempt.limit_seconds, usd=cap).timed_limit(price)
         if limit is None:
             return attempt.model_copy(update={"finished_at": now, "outcome": "over_budget"})
         return attempt.model_copy(update={"limit_seconds": limit[0], "limit_kind": limit[1]})
@@ -2904,6 +2874,22 @@ class Scheduler:
         if refused is not None:
             self._store.record_refusal(self._store.session(session.id), self._clock(), refused)
 
+    def _rental_limit(
+        self, run: RunRecord, session: Session, rental: Rental, at: datetime
+    ) -> tuple[Outcome, Cause | None]:
+        """A dollar-only attempt can retry if its share leaves another funded window."""
+        supply = self._store.rental_supply(session.supply)
+        # Work can stop before the paid deadline to leave time for delivery.
+        # That allowance is part of the same window and shares its bill.
+        delivery = timedelta(seconds=supply.ondemand.delivery_seconds or 0)
+        if at + delivery >= rental.deadline:
+            at = rental.deadline
+        dollars = self._remaining(run, at).usd
+        reservation = self._rental_service(supply).safeguards.reservation_hours
+        if dollars <= 0 or affordable_seconds(rental.usd_per_hour, dollars, reservation) < 1:
+            return "over_budget", None
+        return "lost", "machine_lost"
+
     def _record(
         self,
         session: Session,
@@ -2937,10 +2923,19 @@ class Scheduler:
             ):
                 # Older workers also used "machine_lost" for a received deadline stop.
                 # An actual machine loss has no finished record.
-                outcome, cause = attempt.limit_kind, None
-                if outcome == "out_of_time" and run.launch.spec.max_hours is None:
-                    outcome, cause = "lost", "machine_lost"
-                    stop_detail = "; rental deadline reached"
+                rental = (
+                    self._store.rental_for(session) if run.launch.spec.max_hours is None else None
+                )
+                if rental is None:
+                    outcome, cause = attempt.limit_kind, None
+                else:
+                    outcome, cause = self._rental_limit(run, session, rental, seen.finished_at)
+                    if outcome == "lost":
+                        stop_detail = (
+                            "; rental deadline reached"
+                            if seen.finished_at >= rental.deadline
+                            else "; attempt reached its limit with dollars left to continue"
+                        )
             self._store.finish(
                 attempt,
                 seen.finished_at,
@@ -2970,6 +2965,16 @@ class Scheduler:
             elif refused and attempt.started_at is None:
                 outcome, cause = "lost", CAPACITY_REFUSED
                 message = "attempt lost (capacity_refused); host refused work delivery"
+            elif (
+                run.launch.spec.max_hours is None
+                and (rental := self._store.rental_for(session)) is not None
+                and now >= rental.deadline
+            ):
+                outcome, cause = self._rental_limit(run, session, rental, rental.deadline)
+                ending = f"{outcome} ({cause})" if cause else outcome
+                message = f"attempt ended: {ending}; final exit status not received"
+                if outcome == "lost":
+                    message += "; rental deadline reached"
             else:
                 outcome = "lost"
                 cause = (
@@ -3064,7 +3069,6 @@ class Scheduler:
                 ondemand,
                 self._longest_rental(ondemand),
                 ondemand.startup_reserve(provider.startup_seconds),
-                provider_kind=supply.provider_kind,
             )
 
     def _resumed(self, request: RunRequest) -> RunRecord:
@@ -3167,11 +3171,16 @@ class Scheduler:
         return Budget.from_job(run.launch.spec)
 
     def _remaining(
-        self, run: RunRecord, now: datetime, *, committed: bool = False, joining: str | None = None
+        self,
+        run: RunRecord,
+        now: datetime,
+        *,
+        committed: bool = False,
+        joining: str | None = None,
     ) -> Budget:
-        attempts = _paid(self._store.attempts(run=run.id))
-        dollars = self._run_spend(run.id, attempts, now, committed=committed, joining=joining).usd
-        return _remaining_budget(run.launch.spec, attempts, dollars, now)
+        paid = _paid(self._store.attempts(run=run.id))
+        dollars = self._run_spend(run.id, paid, now, committed=committed, joining=joining).usd
+        return _remaining_budget(run.launch.spec, paid, dollars, now)
 
     def _places(
         self, session: Session, rental: Rental | None, now: datetime, *, project: bool = False

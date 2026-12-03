@@ -949,15 +949,108 @@ def test_a_job_needs_dollars_only_where_money_can_be_spent(tmp_path: Path) -> No
         b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(0)), "mine")
 
 
-def test_a_job_needs_hours_on_owned_pools_and_runpod(tmp_path: Path) -> None:
+def test_a_job_needs_hours_on_owned_pools_even_with_rental_fallback(tmp_path: Path) -> None:
     b = bench(tmp_path)
     b.scheduler.add_pool(Pool(name="mine"))
     hourless = Job(command="train", max_usd=Decimal(1))
     with pytest.raises(LauncherError, match="needs max_hours"):
         b.scheduler.queue(hourless, pool="mine")
     with pytest.raises(LauncherError, match="needs max_hours"):
-        b.scheduler.queue(hourless, rent="l4")
+        b.scheduler.queue(hourless, pool="mine", rent="l4")
+    with pytest.raises(LauncherError, match="needs max_usd"):
+        b.scheduler.queue(Job(command="train"), rent="l4")
     assert b.store.runs() == ()
+
+
+@pytest.mark.parametrize(
+    ("queued", "receipt"),
+    [(False, True), (True, True), (True, False)],
+    ids=["launch", "queue", "queue-without-final-receipt"],
+)
+def test_runpod_job_dollars_fund_boot_and_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, receipt: bool
+) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    b.scheduler.set_startup("l4", 900)
+    b.service.seconds = 3600
+    cap = Decimal("0.40")
+    request = job(max_hours=None, max_usd=cap)
+    quote = b.scheduler.quote(request.runs(), rent="l4")
+    assert quote.max_usd == cap and b.service.creates == 0
+
+    submit = b.scheduler.queue if queued else b.scheduler.launch
+    (run,) = submit(request, rent="l4")
+    b.scheduler.tick()
+    (attempt,) = b.scheduler.attempts(run)
+    (rental,) = b.store.rentals()
+    assert attempt.limit_seconds == 720
+    assert rental.deadline == b.clock() + timedelta(seconds=720)
+    assert rental.cap_usd == cap
+
+    b.run(1)
+    if not receipt:
+        monkeypatch.setattr(b.service, "_progress", lambda session, at=None: ())
+    b.run(719)
+    (ended,) = b.scheduler.attempts(run)
+    status = b.scheduler.read(run)
+    assert ended.outcome == status.outcome == "over_budget"
+    assert status.usd == cap and status.rental_ended
+    assert b.service.creates == 1
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=run)
+        if d.attempt == ended.id and d.operation == "execution"
+    )
+    assert "over_budget" in message
+    assert "rental deadline reached" not in message
+
+
+@pytest.mark.parametrize("receipt", [True, False], ids=["receipt", "no-receipt"])
+def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: bool
+) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    b.scheduler.set_startup("l4", 900)
+    b.service.seconds = 50 * 3600
+    (run,) = b.scheduler.queue(job(max_hours=None, max_usd=Decimal(80)), rent="l4")
+    b.scheduler.tick()
+    (first,) = b.scheduler.attempts(run)
+    assert first.limit_seconds == 36 * 3600
+
+    b.run(1)
+    with monkeypatch.context() as journal:
+        if not receipt:
+            journal.setattr(b.service, "_progress", lambda session, at=None: ())
+        b.run(36 * 3600 - 1)
+    first, retry = b.scheduler.attempts(run)
+    assert (first.outcome, first.cause) == ("lost", "machine_lost")
+    assert retry.session != first.session and retry.limit_seconds == 4 * 3600
+    rental = b.store.rental_for(b.store.session(retry.session))
+    assert rental is not None and rental.cap_usd == 8
+    assert rental.deadline == b.clock() + timedelta(hours=4)
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=run)
+        if d.attempt == first.id and d.operation == "execution"
+    )
+    assert "rental deadline reached" in message
+
+    b.run(4 * 3600)
+    status = b.scheduler.read(run)
+    assert (status.outcome, status.usd, status.attempts) == ("over_budget", Decimal(80), 2)
+
+
+def test_dollar_only_queue_reuses_a_live_rental_for_its_remaining_window(tmp_path: Path) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    machine = b.scheduler.rent("l4", hours=2)
+    b.run(3600)
+    (run,) = b.scheduler.queue(job(max_hours=None, max_usd=Decimal(10)), rent="l4")
+    b.scheduler.tick()
+    (attempt,) = b.scheduler.attempts(run)
+    assert attempt.machine == machine and attempt.limit_seconds == 3600
+    b.run(601)
+    assert b.scheduler.read(run).outcome == "succeeded"
+    assert b.service.creates == 1
 
 
 class Host(FakeService):

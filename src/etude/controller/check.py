@@ -319,17 +319,13 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
             )
     if checked.training or any(tournament.matches for tournament in checked.evals):
         print(f"next: {command.format('run', source=checked.source)}")
-        planned: tuple[PlannedRun | PlannedTournament, ...] = (*checked.training, *checked.evals)
-        if any(job.max_hours is None for job in planned):
-            print(f"Colab quote: {command.format('run', rent='NAME', quote=True)}")
-        else:
-            print(f"GPU quote: {command.format('run', gpu='NAME', quote=True)}")
+        print(f"GPU quote: {command.format('run', gpu='NAME', quote=True)}")
     else:
         print("nothing to launch" if checked.source is None else "nothing left to launch")
 
 
 def _budget(hours: float | None, usd: Decimal | None) -> str:
-    time = f"max_hours {hours:g}" if hours is not None else "no max_hours: Colab only"
+    time = f"max_hours {hours:g}" if hours is not None else "no max_hours: rentals only"
     cap = f"max_usd {usd:.2f}" if usd is not None else "no max_usd: owned pools only"
     return f"{time}  {cap}"
 
