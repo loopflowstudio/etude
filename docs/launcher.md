@@ -677,7 +677,7 @@ controller, a bucket URI or a path on this computer). To rent on the controller,
 configure an on-demand and use `--rent NAME`.
 
 The controller holds the provider credentials and spending limits. Jobs receive
-only scoped grants. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` in the
+only scoped grants. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` in the
 controller's environment so launched workers push live curves, attempt status,
 console tails and evaluation blocks to the shared
 [Etude Server](tracking.md#etude-server). `run`, `launch`, `queue`, `continue`

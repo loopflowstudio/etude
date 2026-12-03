@@ -189,14 +189,19 @@ $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude 
 
 # On the server host, install etude-sdk[server] (plus your project for custom report() panels)
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
-$ export ETUDE_SERVER_SECRET=...
 $ uv run --extra server etude server upgrade
+
+# Wherever you train or launch: make a signing key and enroll its public half
+$ uv run etude server key generate > etude-server-key   # keep it in your secret store
+public key: q3Vd...
+$ uv run --extra server etude server key add q3Vd... --owner alice --root s3://runs/alice
+enrolled 4a057bd2f577a659 for alice
 $ uv run --extra server etude server run --experiments examples/prototype.py
 http://127.0.0.1:8765/
 
 # In another terminal, or in a remote `etude controller` environment
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_SECRET=...
+$ export ETUDE_SERVER_KEY=...   # the private key, injected from your secret store
 $ uv run etude run examples/prototype.py
 ...
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
@@ -220,16 +225,28 @@ evaluation results, supply read-only bucket credentials in the server's
 environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
 
-Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` together wherever you run or
-launch experiments, injecting the secret from your secret store. Everyone who publishes shares
-this one secret, so removing a person means rotating it everywhere. For remote
-workers, set `ETUDE_SERVER_URL` to the reachable HTTPS origin. Set it on a shared
-server as well to restrict grants to that origin. Each attempt receives a private
-signed token scoped to its run and attempt. Job child processes never receive
-`ETUDE_SERVER_*`, and publishers refuse HTTP redirects. Protect the UI with an
-authentication proxy or private network when sharing it beyond loopback.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
+launch experiments, injecting the private key from your secret store. Each
+issuer, such as a person or a controller, has its own Ed25519 key; the server
+holds only public keys. An enrolled key belongs to an **owner**: a run belongs to
+the owner whose key created it, and only that owner's keys can push to it, so
+rotating a key keeps its runs. `--root` limits the storage roots its grants may
+name (literal bucket-key prefixes, or `*` for any); a key without roots pushes
+only inline evidence. `etude server key revoke KID` refuses a key's grants from
+the next request on, on every server process. `etude server key list` shows
+enrolled keys. Enrollment commands use the database's own credentials; a new
+key is accepted within five seconds.
 
-With `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` set, every CLI run publishes
+Each attempt receives a private grant scoped to its run, attempt and server
+origin, for at most 30 days. A server bound beyond loopback needs
+`ETUDE_SERVER_URL` set to its public HTTPS origin, including behind a reverse
+proxy, and then accepts only grants for that origin; an unpinned loopback server
+accepts only loopback origins. Grants for an HTTPS origin cannot name local file
+roots. Job child processes never receive `ETUDE_SERVER_*`, and publishers refuse
+HTTP redirects. Protect the UI with an authentication proxy or private network
+when sharing it beyond loopback.
+
+With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run publishes
 and prints a `server:` link:
 
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
@@ -331,18 +348,20 @@ launched there attach to the same row:
 ```text
 $ uv run etude machine add mini me@mini.local --pool lab   # on the controller
 $ export ETUDE_SERVER_URL=https://etude.example.com          # on mini
-$ export ETUDE_SERVER_SECRET=...
+$ export ETUDE_SERVER_KEY=...                                # on mini, from your secret store
 $ uv run etude machine join --name mini --label apple-silicon
 server: https://etude.example.com/machines
 ```
 
-`join` signs with `ETUDE_SERVER_SECRET`, which also signs every run's push
-grant, so run it only on machines you control. Rented machines need no `join`:
-they appear on `/machines` through the runs they push.
+`join` signs with `ETUDE_SERVER_KEY`. Generate a key for each owned machine
+with `etude server key generate` and enroll its public key with
+`etude server key add PUBLIC_KEY --owner mini`. A key used only for joining
+needs no storage roots. Revoking the key stops its announcements. Rented
+machines receive only attempt grants and appear through the runs they push.
 
 `etude machine join` probes local hardware (CPUs, host memory, CUDA GPUs or
 Apple Silicon Metal), announces it outbound over HTTPS (or loopback HTTP) with
-per-request grants signed from `ETUDE_SERVER_SECRET`, and heartbeats every 30
+per-request grants and heartbeats every 30
 seconds (`--heartbeat-seconds SECONDS`). Pass `--name NAME` (defaults to the
 host name, which shows as a second row when it differs from the controller's
 name) and repeatable `--label TAG`. On `SIGINT` or `SIGTERM`, the process has
@@ -351,6 +370,8 @@ and records the end time. If the server is unreachable, the last
 heartbeat ages into `stale`. During an outage, `join` logs one sanitized error
 per failure streak and retries with exponential backoff up to 30 seconds. The
 next successful heartbeat registers the machine again if its row is gone.
+Any enrolled issuer can announce a name, and hosts using the same name share
+one row.
 
 Open `/machines` (or **Machines** in the left rail) to inspect every joined
 machine: liveness (`busy` while a run pushes from its name, even if `join` has
@@ -360,9 +381,8 @@ example `1× Apple M4 Max (Metal) · 16 CPUs · 128 GB`), labels, heartbeat age,
 and clickable links to active runs (`/runs/UID`) and their experiments
 (`/experiments/NAME`). Hosts that push runs without joining, such as rented
 machines, appear in the same table as `busy`, with `—` for hardware and labels
-and **seen through its runs** in Last seen. Joining reports
-machine inventory and liveness only; the server does not dispatch jobs to
-joined machines, and two hosts joining with the same name share one row.
+and **seen through its runs** in Last seen. Joining reports machine inventory
+and liveness.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. A run page reloads when its details or chart inputs

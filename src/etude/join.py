@@ -76,7 +76,8 @@ def _probe_hardware() -> MachineHardware:
 
 
 def _announce(signer: ServerSigner, grant: MachineGrant, route: str, body: bytes) -> None:
-    signed = grant.model_copy(update={"exp": int(time.time()) + 60}).sign(signer.secret)
+    now = int(time.time())
+    signed = grant.model_copy(update={"iat": now, "exp": now + 60}).sign(signer.key)
     with send_push(
         "PUT",
         origin=grant.origin,
@@ -86,7 +87,9 @@ def _announce(signer: ServerSigner, grant: MachineGrant, route: str, body: bytes
         headers={"Content-Type": "application/json"},
     ) as response:
         if response.status == 401:
-            raise LauncherError("HTTP 401. Check that ETUDE_SERVER_SECRET matches the server's")
+            raise LauncherError(
+                "HTTP 401. Check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
+            )
         if response.status != 200:
             raise LauncherError(f"HTTP {response.status} while announcing this machine")
 
@@ -97,10 +100,10 @@ def join_machine(*, name: str | None, labels: tuple[str, ...], heartbeat_seconds
         raise LauncherError("--heartbeat-seconds must be positive and finite")
     signer = ServerSigner.configured()
     if signer is None:
-        raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET to join a machine")
+        raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to join a machine")
     name = socket.gethostname() if name is None else name
     try:
-        grant = MachineGrant(origin=signer.origin, name=name, exp=0)
+        grant = MachineGrant(kid=signer.key.kid, origin=signer.origin, name=name, exp=0)
     except ValueError:
         raise LauncherError("--name must be 1-255 characters without '/' or controls") from None
     route = "/api/machines/" + quote(name, safe="")

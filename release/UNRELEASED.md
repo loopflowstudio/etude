@@ -588,24 +588,27 @@ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p
 
 # On the server host, install etude-sdk[server] (plus your project for custom reports)
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
-export ETUDE_SERVER_SECRET=...
 uv run --extra server etude server upgrade
+uv run --extra server etude server key add PUBLIC_KEY --owner alice --root s3://runs/alice
 uv run --extra server etude server run --experiments examples/prototype.py
 
 # Submitting terminal or SSH `etude controller` environment
 export ETUDE_SERVER_URL=http://127.0.0.1:8765
-export ETUDE_SERVER_SECRET=...
+export ETUDE_SERVER_KEY=...  # from `etude server key generate`, kept in your secret store
 uv run etude run examples/prototype.py
 ```
 
 `etude server run [--experiments PATH]` serves one Postgres-backed Etude Server
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
-block registrations over HTTP with attempt-scoped tokens signed by
-`ETUDE_SERVER_SECRET`. Run `etude server upgrade` to apply its Alembic
-migrations before starting a release. Setting `ETUDE_SERVER_URL` on the server
-host restricts grants to that origin; setting `ETUDE_SERVER_URL` and
-`ETUDE_SERVER_SECRET` where you train or launch makes both local CLI runs
+block registrations over HTTP with attempt-scoped Ed25519 grants. Each issuer
+signs with its own private key (`ETUDE_SERVER_KEY`); the server enrolls only
+public keys (`etude server key generate`, `add`, `revoke`, `list`), each bound to
+an owner and the storage roots its grants may name. A run belongs to the owner
+that created it. Run `etude server upgrade` to apply its Alembic migrations
+before starting a release. A server bound beyond loopback requires
+`ETUDE_SERVER_URL`, its public HTTPS origin, and accepts only grants for it;
+setting `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch makes both local CLI runs
 (`etude run`, `etude train`, `etude eval`) and launched workers push live runs
 and print `server:` links.
 
@@ -637,9 +640,10 @@ and print `server:` links.
   server or were missed during an outage. Controller rental management and
   spending totals stay in `etude machines` and `etude limits`.
 - **Server machine inventory.** Run `etude server upgrade` to add the machine
-  registry, then run `etude machine join --name NAME` on a host you own to
-  announce it over HTTPS. The server's **Machines** page shows detected hardware, heartbeat
-  age and links to active runs. Hosts that push runs without joining, such as
+  registry, then run `etude machine join --name NAME` with an enrolled signing
+  key on a host you own to announce it over HTTPS. The server's **Machines**
+  page shows detected hardware, heartbeat age and links to active runs. Hosts
+  that push runs without joining, such as
   rented machines, appear as **seen through its runs**. See [Machines](../docs/tracking.md#etude-server).
 - **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
   `blobs.zip` stay in the run's bucket or, when both the server URL and bind
@@ -688,7 +692,7 @@ and print `server:` links.
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
 | `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run [--experiments PATH]`, `etude server upgrade` (or `etude report` for offline/stored runs) |
-| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_SECRET`, `ETUDE_SERVER_URL` |
+| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (an enrolled Ed25519 key; no shared secret), `ETUDE_SERVER_URL` |
 
 Existing launchers need `etude controller upgrade` for run identities, machine
 inventory indexes and experiment spending limits. See the

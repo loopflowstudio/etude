@@ -5,7 +5,8 @@ uv run --extra server etude server upgrade
 uv run --extra server etude server run --experiments examples/prototype.py
 ```
 
-Set the Postgres URL and signing secret before starting the server. The
+Set the Postgres URL and enroll each issuer's public key
+(`etude server key add`) before starting the server. The
 [tracking guide](../tracking.md#etude-server) covers deployment settings and
 the live pages.
 
@@ -22,9 +23,15 @@ the live pages.
   console tails, reports and live machine inventory (`/machines`). Shared
   deployments put the UI behind an authentication proxy or on a private network.
 
-The controller signs a grant for one origin, run UID, attempt and expiration,
-with an optional storage root. Local CLI runs sign their own grants in the
-parent process. Controller grants carry the allocation's attempt number.
+The controller signs an Ed25519 grant (`ServerGrant`) for one origin, run UID,
+attempt, issue time and expiration, with an optional storage root, using the
+private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their own grants in the
+parent process. The grant names its key by fingerprint (`kid`). The server
+caches enrolled public keys and rereads `signing_keys` for an unknown `kid` at
+most every five seconds, so unauthenticated requests cannot hold Postgres
+connections. Run writes check revocation, the key's allowed storage roots and
+the run's `owner` in the accepting transaction. Controller grants carry the
+allocation's attempt number.
 Postgres assigns local attempts a number on their first accepted push. The run row lock
 fences writes to the highest accepted number. A superseded publisher stops on
 `409 superseded_attempt`. Registering a new attempt clears the preceding
@@ -35,7 +42,8 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
 publisher, `etude machine join` and the server. All four routes require a bearer
-grant. Local file roots require a loopback grant origin and listener.
+grant. Local file roots require a loopback grant origin and listener. A server
+bound beyond loopback must pin its public HTTPS origin with `ETUDE_SERVER_URL`.
 
 | Route | Body |
 | --- | --- |
@@ -45,9 +53,10 @@ grant. Local file roots require a loopback grant origin and listener.
 | `PUT /api/machines/{name}` | `MachineAnnouncement` JSON (up to 64 KiB) with labels, `MachineHardware` (from `etude.hardware`) and `ended`, set only by the final announcement of a clean shutdown. |
 
 Attempt routes accept `ServerGrant`. `PUT /api/machines/{name}` requires
-a `MachineGrant` (`scope="machine"`, `{origin, name, exp}`, HMAC
-domain-separated with `b"machine\0"` and signed per request from
-`ETUDE_SERVER_SECRET`). The name is the machine's key. Every announcement is
+a `MachineGrant` signed per request with the machine's enrolled Ed25519 key.
+The grant names the machine and uses a distinct signing domain from attempt
+grants. The upsert checks key revocation in its transaction. The name is the
+machine's key. Every announcement is
 an idempotent upsert of `machines(name, labels, hardware, joined_at, seen_at,
 ended_at)` that sets `seen_at`, sets `ended_at` only when `ended` is true, and
 restarts `joined_at` after an end, so a server restart or

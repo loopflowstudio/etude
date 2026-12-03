@@ -1,4 +1,4 @@
-"""Freeze merged SQL and released compatibility records against origin/main."""
+"""Freeze merged migrations and released compatibility records against origin/main."""
 
 from __future__ import annotations
 
@@ -26,15 +26,19 @@ def main() -> int:
         recorded = json.loads(_git("show", f"{ref}:{RELEASED}")) if listed else []
         if current[: len(recorded)] != recorded:
             problems.append(f"{RELEASED} no longer begins with what {ref} recorded")
-    folder = "src/etude/launch/migrations/"
-    for file in (
-        _git("ls-tree", "-r", "--name-only", "origin/main", "--", folder).decode().splitlines()
+    # The launcher's SQL files and the Etude Server's Alembic revisions.
+    for folder, suffix in (
+        ("src/etude/launch/migrations/", ".sql"),
+        ("src/etude/server/migrations/versions/", ".py"),
     ):
-        if file.endswith(".sql") and (
-            not Path(file).exists()
-            or Path(file).read_bytes() != _git("show", f"origin/main:{file}")
+        for file in (
+            _git("ls-tree", "-r", "--name-only", "origin/main", "--", folder).decode().splitlines()
         ):
-            problems.append(f"merged migration {file} changed; add a forward migration")
+            if file.endswith(suffix) and (
+                not Path(file).exists()
+                or Path(file).read_bytes() != _git("show", f"origin/main:{file}")
+            ):
+                problems.append(f"merged migration {file} changed; add a forward migration")
     try:
         migrations()
     except LauncherError as error:

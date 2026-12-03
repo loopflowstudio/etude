@@ -272,7 +272,7 @@ def test_cli_continue_waits_without_capacity(
     argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
     monkeypatch.setenv("ETUDE_CONTROLLER_LOCAL", "1")  # A forwarded command.
     monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", "fixture")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     b.scheduler.set_limit("capacity", Decimal(1))
     assert main(argv) == 1
     assert "limited to $1.00" in capsys.readouterr().err

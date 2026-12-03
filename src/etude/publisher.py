@@ -440,7 +440,7 @@ class AttemptPublisher:
             if response.status == 401:
                 raise HTTPException(
                     "Etude Server rejected this attempt's grant (HTTP 401); "
-                    "check that ETUDE_SERVER_SECRET matches the server's"
+                    "check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
                 )
             raise HTTPException(f"Etude Server returned HTTP {response.status}")
 

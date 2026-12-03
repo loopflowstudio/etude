@@ -37,11 +37,11 @@ uv run etude run experiment.py --open
   local or rented compute with the base install.
 - `etude server upgrade` and `etude server run [--experiments PATH]` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
-  reports and `/machines`. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET`
-  where you train or launch so runs publish to it. On a machine you own, run
-  `etude machine join --name NAME` with the name from `etude machine add` to
-  show it on `/machines` while idle; never put the secret on a rented
-  machine, which appears through its runs.
+  reports and `/machines`. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`
+  where you train or launch so runs publish to it. On a machine you own, use
+  an enrolled signing key and run `etude machine join --name NAME` with the
+  name from `etude machine add` to show it on `/machines` while idle. Rented
+  machines appear through their runs and receive only attempt grants.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).
 - Every command is one of three kinds: **read** (answers locally, never waits

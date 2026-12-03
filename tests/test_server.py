@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import hmac
 import json
 import os
 import secrets
@@ -65,6 +63,7 @@ from etude.launch.worker.courier import run as run_in_pod
 from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
 from etude.push import (
     MAX_FILE_BYTES,
+    MAX_GRANT_SECONDS,
     MAX_OBSERVATION_BYTES,
     AttemptContext,
     AttemptObservation,
@@ -73,6 +72,8 @@ from etude.push import (
     SealedBlock,
     ServerGrant,
     ServerGrantTarget,
+    SigningKey,
+    encode_key,
     run_file,
 )
 from etude.records import (
@@ -108,6 +109,8 @@ from tests.launch.test_worker_attempts import local
 from tests.run.storage import CountedClient
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
+
+KEY = SigningKey.generate()
 
 
 @pytest.fixture
@@ -164,6 +167,10 @@ def postgres_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
 @pytest.fixture
 def postgres(postgres_database: str) -> str:
     assert main(["server", "upgrade"]) == 0
+    assert (
+        main(["server", "key", "add", encode_key(KEY.public), "--owner", "fixture", "--root", "*"])
+        == 0
+    )
     return postgres_database
 
 
@@ -309,11 +316,12 @@ def _receipt(origin: str, token: str, seal: SealedBlock | BlockObject) -> tuple[
 
 @contextmanager
 def _live_server(
-    postgres: str, file: Path | None, secret: bytes, *, origin: str | None = None, port: int = 0
+    postgres: str, file: Path | None, *, audience: str | None = None, port: int = 0
 ) -> Iterator[str]:
+    """A loopback server accepting grants from enrolled keys, such as `KEY`."""
     store = ServerStore(postgres, file)
     try:
-        with EtudeServer(("127.0.0.1", port), store, secret, origin) as server:
+        with EtudeServer(("127.0.0.1", port), store, audience) as server:
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             worker.start()
             try:
@@ -374,9 +382,10 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
 
     monkeypatch.setattr(ServerStore, "accept_observation", observe)
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "")
-    secret = secrets.token_bytes()
-    with _live_server(postgres, None, secret) as origin:
+    secret = KEY
+    with _live_server(postgres, None) as origin:
         first = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=address,
             run_uid="fixture",
@@ -586,10 +595,11 @@ def report() -> Report:
             send,
             {address: Grant(prefix=prefix, form=form)},
         )
-        secret = secrets.token_bytes()
-        with _live_server(postgres, file, secret) as origin, ExitStack() as lifecycle:
+        secret = KEY
+        with _live_server(postgres, file) as origin, ExitStack() as lifecycle:
             lifecycle.callback(courier.close_publishers)
             grant = ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=address,
                 run_uid="fixture",
@@ -890,15 +900,16 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
 
     monkeypatch.setattr(ServerStore, "accept_observation", receive)
     monkeypatch.setattr(ServerStore, "accept_file", receive_file)
-    secret = secrets.token_bytes()
+    secret = KEY
     uid = secrets.token_hex(16)
-    with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
 
         def target(run: str, attempt: str, number: int = 1) -> ServerGrantTarget:
             return ServerGrantTarget(
                 origin=origin,
                 token=ServerGrant(
+                    kid=KEY.kid,
                     origin=origin,
                     run=run,
                     run_uid=uid if run == address else "second-fixture",
@@ -1033,7 +1044,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
         send,
         {address: Grant(prefix=prefix, form=form)},
     )
-    secret = secrets.token_bytes()
+    secret = KEY
     post = _ServerHandler.do_POST
     elapsed = 0.0
 
@@ -1054,10 +1065,11 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             post(handler)
 
     monkeypatch.setattr(_ServerHandler, "do_POST", receive)
-    with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
         storage_root = f"s3://journals/{prefix.rstrip('/')}"
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=address,
             run_uid="fixture",
@@ -1165,7 +1177,7 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
     source = tmp_path / "tracked"
     declarations = tmp_path / "recipes"
     declarations.mkdir()
-    secret = secrets.token_bytes()
+    secret = KEY
     sql_log = tmp_path / "sql.log"
     mark: int | None = None
     projections: list[str] = []
@@ -1176,7 +1188,7 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
         return run_chart_data(storage, data, report, clock)
 
     monkeypatch.setattr(postgres_store, "run_chart_data", chart)
-    with _live_server(postgres, declarations, secret) as origin:
+    with _live_server(postgres, declarations) as origin:
 
         def push(experiment: str, job: str, seed: int, loss: float) -> None:
             nonlocal mark
@@ -1193,6 +1205,7 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
             address = f"{experiment}/{name}"
             root = source / address
             grant = ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=address,
                 run_uid=_run_uid(root),
@@ -1268,9 +1281,10 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
     writer = "0123456789ab"
     rows = Builder(("steps",))
     rows.add(1, {"steps": 1}, {"plays": digest})
-    secret = secrets.token_bytes()
-    with _live_server(postgres, None, secret) as origin:
+    secret = KEY
+    with _live_server(postgres, None) as origin:
         token = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=record.id,
             run_uid="fixture",
@@ -1304,9 +1318,9 @@ def report() -> Report:
     return Report(ml=(Series(title=%r, keys=("loss",)),))
 """
     recipe.write_text(declaration % "Original loss")
-    secret = secrets.token_bytes()
+    secret = KEY
     source = tmp_path / "tracking"
-    with _live_server(postgres, recipe, secret) as origin:
+    with _live_server(postgres, recipe) as origin:
 
         def push(seed: int, clock: str = "steps") -> None:
             name = f"coin@{seed}"
@@ -1317,6 +1331,7 @@ def report() -> Report:
             address = f"lab/{name}"
             root = source / address
             token = ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=address,
                 run_uid=_run_uid(root),
@@ -1384,13 +1399,14 @@ def report() -> Report:
     )
 """)
     root = tmp_path.resolve() / "runs"
-    secret = secrets.token_bytes()
+    secret = KEY
     matches: list[tuple[Match, int]] = []
     heuristic = pair(tmp_path)[1].model_copy(update={"name": "heuristic"})
-    with _live_server(postgres, recipe, secret) as origin:
+    with _live_server(postgres, recipe) as origin:
 
         def token(address: str, uid: str, folder: Path | None = None) -> str:
             return ServerGrant(
+                kid=KEY.kid,
                 origin=origin, run=address, run_uid=uid, attempt="a", attempt_number=1,
                 exp=int(time.time()) + 60, storage_root=folder.as_uri() if folder else None,
             ).sign(secret)  # fmt: skip
@@ -1499,7 +1515,7 @@ def test_server_serves_health_while_startup_reconciles(
         refresh(view, experiment)
 
     monkeypatch.setattr(ServerStore, "_refresh_projections", reconcile)
-    with _live_server(postgres, None, secrets.token_bytes()) as origin:
+    with _live_server(postgres, None) as origin:
         try:
             assert entered.wait(5)
             assert _get(origin + "/healthz") == "ok"
@@ -1511,7 +1527,7 @@ def test_server_serves_health_while_startup_reconciles(
 def test_courier_inbox_retry_closes_only_with_its_own_outcome(
     postgres: str, tmp_path: Path, restored_writer: str | None
 ) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/new"
     journal = session / "attempts/retry"
@@ -1534,9 +1550,10 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
         session, Grant(prefix="sessions/new/out/", form=form), f"{bucket}/{inbox}", transport
     )
     work = _work(run, "retry", "true").model_copy(update={"resumes": True, "run_uid": "fixture"})
-    with _live_server(postgres, None, secret) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=run,
             run_uid="fixture",
@@ -1590,7 +1607,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
 def test_refused_optional_files_leave_the_result_complete(
     postgres: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     run = "lab/coin@0"
     session = tmp_path / "host/sessions/s"
     journal = session / "attempts/a"
@@ -1619,8 +1636,9 @@ def test_refused_optional_files_leave_the_result_complete(
             writers=(),
         ).model_dump_json()
     )
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=run,
             run_uid="fixture",
@@ -1713,9 +1731,10 @@ def test_committing_an_eval_block_refreshes_files_independently_of_charts(
 ) -> None:
     address = "lab/games@0"
     root = tmp_path.resolve() / address
-    secret = secrets.token_bytes()
-    with _live_server(postgres, None, secret) as origin:
+    secret = KEY
+    with _live_server(postgres, None) as origin:
         token = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=address,
             run_uid="fixture",
@@ -1774,7 +1793,7 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
 ) -> None:
     address = "lab/games@0"
     root = tmp_path.resolve() / address
-    secret = secrets.token_bytes()
+    secret = KEY
     uid = secrets.token_hex(16)
     record = (
         RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
@@ -1786,10 +1805,11 @@ def test_a_clean_retry_leaves_no_trace_of_the_storage_its_first_attempt_could_no
     def outage(storage: Storage, key: str) -> bool:
         raise OSError(problem)
 
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
 
         def token(number: int, run_uid: str = uid) -> str:
             return ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=address,
                 run_uid=run_uid,
@@ -1882,9 +1902,10 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(server_reports, "Future", JoinedReport)
     monkeypatch.setattr(ServerStore, "_build_report", build_after_both_arrive)
-    secret = secrets.token_bytes()
-    with _live_server(postgres, None, secret) as origin, ThreadPoolExecutor(2) as readers:
+    secret = KEY
+    with _live_server(postgres, None) as origin, ThreadPoolExecutor(2) as readers:
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run="lab/job@0",
             run_uid="fixture",
@@ -1913,8 +1934,8 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
 ) -> None:
     file = tmp_path / "lab.py"
     file.write_text("raise ValueError('broken report declaration')\n")
-    secret = secrets.token_bytes()
-    with _live_server(postgres, file, secret) as origin:
+    secret = KEY
+    with _live_server(postgres, file) as origin:
         refresh = Request(origin + "/experiments/lab/report", data=b"")
         with pytest.raises(HTTPError) as waiting:
             urlopen(refresh, timeout=5)
@@ -1922,6 +1943,7 @@ def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declaration
             assert response.code == 404 and b"Waiting for run files." in response.read()
 
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
@@ -1951,7 +1973,7 @@ def test_server_suppresses_aborted_client_tracebacks(
         reply(self, code, message)
 
     monkeypatch.setattr(_ServerHandler, "send_response", send)
-    with _live_server(postgres, None, secrets.token_bytes()) as origin:
+    with _live_server(postgres, None) as origin:
         for _ in range(2):
             with pytest.raises(RemoteDisconnected):
                 _get(origin + "/status")
@@ -1968,7 +1990,7 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
         raise fault
 
     monkeypatch.setattr(Pages, "experiments", cards)
-    with _live_server(postgres, None, secrets.token_bytes()) as origin:
+    with _live_server(postgres, None) as origin:
         for fault, code in (
             (ValueError("invalid card"), 500),
             (StorageUnavailable("offline"), 503),
@@ -1986,7 +2008,7 @@ def test_server_rejects_an_invalid_origin_before_connecting(
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     monkeypatch.setenv("ETUDE_SERVER_URL", "http://example.invalid/path")
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", "test")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
     assert main(["server", "run", "--database-url", "postgresql://example.invalid/db"]) == 1
     assert (
         "ETUDE_SERVER_URL must be an HTTPS origin or loopback HTTP origin"
@@ -1997,13 +2019,14 @@ def test_server_rejects_an_invalid_origin_before_connecting(
 def test_server_cli_accepts_only_grants_for_its_configured_origin(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    secret = secrets.token_hex()
+    secret = KEY
     configured = "https://etude.example"
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+    monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
     monkeypatch.setenv("ETUDE_SERVER_URL", configured)
 
     with _server(tmp_path) as origin:
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
@@ -2012,43 +2035,149 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
             exp=int(time.time()) + 3600,
         )
         run = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
-        assert _post(origin, grant.sign(secret.encode()), "run.json", run) == 403
+        assert _post(origin, grant.sign(secret), "run.json", run) == 403
         granted = grant.model_copy(update={"origin": configured})
-        assert _post(origin, granted.sign(secret.encode()), "run.json", run) == 200
+        assert _post(origin, granted.sign(secret), "run.json", run) == 200
 
 
-def test_server_on_all_interfaces_refuses_a_signed_local_root(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    secret = secrets.token_hex()
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
-    with _server(tmp_path, host="0.0.0.0") as origin:
-        grant = ServerGrant(
-            origin=origin,
-            run="lab/coin@0",
-            run_uid="fixture",
-            attempt_number=1,
-            attempt="first",
-            exp=int(time.time()) + 60,
-            storage_root=tmp_path.resolve().as_uri(),
+def _enroll(owner: str, *roots: str) -> SigningKey:
+    key = SigningKey.generate()
+    added = ["server", "key", "add", encode_key(key.public), "--owner", owner]
+    assert main([*added, *(arg for root in roots for arg in ("--root", root))]) == 0
+    return key
+
+
+def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
+    now = int(time.time())
+    grant = ServerGrant(
+        kid=key.kid,
+        origin=origin,
+        iat=now,
+        exp=now + 600,
+        run="lab/coin@0",
+        run_uid="fixture",
+        attempt="first",
+        attempt_number=1,
+    )
+    return grant.model_copy(update=update)
+
+
+_DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
+
+
+def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> None:
+    rotated, other = _enroll("fixture", "*"), _enroll("other", "*")
+    with _live_server(postgres, None) as origin:
+        declaration = _DECLARATION.encode()
+        assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", declaration) == 200
+        # A valid issuer cannot take over another owner's run, even as a newer attempt.
+        hijack = _claims(other, origin, attempt="hijack", attempt_number=9)
+        assert _post(origin, hijack.sign(other), "run.json", declaration) == 403
+        # A rotated key of the same owner continues the run.
+        second = _claims(rotated, origin, attempt="second", attempt_number=2)
+        assert _post(origin, second.sign(rotated), "run.json", declaration) == 200
+        # The other owner's own runs are unaffected.
+        own = _claims(other, origin, run="lab/coin@1", run_uid="other")
+        record = RunRecord(id="lab/coin@1", experiment="lab", kind="training")
+        assert _post(origin, own.sign(other), "run.json", record.model_dump_json().encode()) == 200
+    with psycopg.connect(postgres) as db:
+        owners: dict[str, str] = dict(db.execute("SELECT uid,owner FROM runs").fetchall())
+        attempts = db.execute("SELECT run_uid,attempt_id FROM attempts ORDER BY 1,2").fetchall()
+    assert owners == {"fixture": "fixture", "other": "other"}
+    assert attempts == [("fixture", "first"), ("fixture", "second"), ("other", "first")]
+
+
+def test_server_refuses_storage_roots_outside_the_key(postgres: str, tmp_path: Path) -> None:
+    key = _enroll("lab", "s3://runs/lab", tmp_path.resolve().as_uri())
+    rootless = _enroll("lab")
+    declaration = _DECLARATION.encode()
+    with _live_server(postgres, None) as origin:
+        for root, status in (
+            ("s3://runs/lab/coin@0", 200),
+            ("s3://runs/lab", 200),
+            ("s3://runs/labs/coin@0", 403),
+            ("s3://other/lab/coin@0", 403),
+            ((tmp_path / "coin").resolve().as_uri(), 200),
+        ):
+            grant = _claims(key, origin, storage_root=root)
+            assert _post(origin, grant.sign(key), "run.json", declaration) == status, root
+        # A key without roots may still push inline evidence.
+        assert _post(origin, _claims(rootless, origin).sign(rootless), "run.json", declaration) == (
+            200
         )
-        record = RunRecord(id=grant.run, experiment="lab", kind="training").model_dump_json()
-        assert _post(origin, grant.sign(secret.encode()), "run.json", record.encode()) == 403
-        bucket = grant.model_copy(update={"storage_root": "s3://test-runs/lab/coin@0"})
-        assert _post(origin, bucket.sign(secret.encode()), "run.json", record.encode()) == 200
+        grant = _claims(rootless, origin, storage_root="s3://runs/lab/coin@0")
+        assert _post(origin, grant.sign(rootless), "run.json", declaration) == 403
+
+
+def test_server_checks_grant_audience_and_lifetime(postgres: str, tmp_path: Path) -> None:
+    declaration = _DECLARATION.encode()
+    public = "https://etude.example"
+    # Behind a loopback reverse proxy, the pinned public origin is the only audience,
+    # and that origin's grants cannot name local files.
+    with _live_server(postgres, None, audience=public) as origin:
+        assert _post(origin, _claims(KEY, origin).sign(KEY), "run.json", declaration) == 403
+        assert _post(origin, _claims(KEY, public).sign(KEY), "run.json", declaration) == 200
+        local = _claims(KEY, public, storage_root=tmp_path.resolve().as_uri())
+        assert _post(origin, local.sign(KEY), "run.json", declaration) == 403
+    now = int(time.time())
+    with _live_server(postgres, None) as origin:
+        # An unpinned loopback server accepts only loopback audiences.
+        assert _post(origin, _claims(KEY, public).sign(KEY), "run.json", declaration) == 403
+        for refused in (
+            {"exp": now - 1},
+            {"iat": now - 60, "exp": now - 60 + MAX_GRANT_SECONDS + 1},
+            {"iat": now + 3600, "exp": now + 7200},
+        ):
+            grant = _claims(KEY, origin, **refused)
+            assert _post(origin, grant.sign(KEY), "run.json", declaration) == 403, refused
+        forged = _claims(KEY, origin, run_uid="forged").sign(KEY).split(".")[0]
+        valid = _claims(KEY, origin).sign(KEY)
+        assert _post(origin, forged + "." + valid.split(".")[1], "run.json", declaration) == 401
+        unknown = SigningKey.generate()
+        assert _post(origin, _claims(unknown, origin).sign(unknown), "run.json", declaration) == 401
+        assert _post(origin, valid, "run.json", declaration) == 200
+    with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
+        with closing(ServerStore(postgres, None)) as store:
+            EtudeServer(("0.0.0.0", 0), store, None)
+
+
+def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Path) -> None:
+    key = _enroll("lab", "*")
+    declaration = _DECLARATION.encode()
+    with _live_server(postgres, None) as first, _live_server(postgres, None) as second:
+        token = _claims(key, first).sign(key)
+        assert _post(first, token, "run.json", declaration) == 200
+        assert _post(second, _claims(key, second).sign(key), "run.json", declaration) == 200
+        assert main(["server", "key", "revoke", key.kid]) == 0
+        assert _post(first, token, "run.json", declaration) == 401
+        assert _post(second, _claims(key, second).sign(key), "run.json", declaration) == 401
+
+
+def test_unknown_keys_reread_enrollment_once_per_interval(postgres: str, tmp_path: Path) -> None:
+    log = tmp_path / "sql.log"
+    with closing(ServerStore(postgres, None)) as store:
+        mark = log.stat().st_size
+        assert store.public_key(KEY.kid) == KEY.public
+        assert all(store.public_key(SigningKey.generate().kid) is None for _ in range(20))
+        late = _enroll("late")
+        # Enrollment is seen after the interval, not by flooding the database.
+        assert store.public_key(late.kid) is None
+        reads = log.read_bytes()[mark:].decode().count("FROM signing_keys WHERE revoked_at")
+        assert reads == 1
 
 
 @pytest.mark.parametrize("numbered", [True, False], ids=["controller", "local"])
 def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, numbered: bool
 ) -> None:
-    secret = secrets.token_hex()
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
-    with _server(tmp_path, host="0.0.0.0") as origin:
+    secret = KEY
+    monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
+    with _server(tmp_path) as origin:
         run = origin + "/runs/fixture"
         charts = run + "?tab=charts"
         table = origin + "/experiments/lab/status"
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run="lab/coin@0",
             run_uid="fixture",
@@ -2056,12 +2185,12 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
             attempt="first",
             exp=int(time.time()) + 3600,
         )
-        token = grant.sign(secret.encode())
+        token = grant.sign(secret)
         early = grant.model_copy(
             update={"run": "other/job@0", "run_uid": "early", "attempt": "early"}
         )
         ended = b'{"state":"finished","counters":{}}'
-        assert _post(origin, early.sign(secret.encode()), "outcome.json", ended) == 200
+        assert _post(origin, early.sign(secret), "outcome.json", ended) == 200
         assert '<span class="pill">finished</span>' in _get(origin + "/runs/early")
         record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
         assert _post(origin, token, "run.json", record) == 200
@@ -2097,10 +2226,11 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         mark = sql_log.stat().st_size
         setup_body = observation.model_dump_json().encode()
         assert _post(origin, token, None, setup_body) == 200
-        # The ordinary push locks the run, writes its observation and updates its summary.
+        # The ordinary push checks its key, locks the run, writes its observation and
+        # updates its summary.
         statements = sql_log.read_bytes()[mark:].decode()
         assert statements.count(": INSERT INTO") == 1
-        assert statements.count(": SELECT") == 2
+        assert statements.count(": SELECT") == 3
         assert statements.count(": UPDATE") == 2
         assert "1 setting up" in _get(origin + "/status")
         assert '<span class="pill">setting up</span>' in _get(table)
@@ -2178,7 +2308,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         assert '<span class="pill">finished</span>' in _get(charts)
         assert _post(origin, token, "outcome.json", ended) == 200
         assert '<span class="pill">finished</span>' in _get(charts)
-        assert _post(origin, early.sign(secret.encode()), None, completed) == 200
+        assert _post(origin, early.sign(secret), None, completed) == 200
         assert '<span class="pill">finished</span>' in _get(origin + "/runs/early")
         assert '<span class="pill">finished</span>' in _get(table)
         cards = _get(origin + "/status")
@@ -2192,9 +2322,9 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         replacement = grant.model_copy(
             update={"attempt": "second", "attempt_number": 2 if numbered else None}
         )
-        token = replacement.sign(secret.encode())
+        token = replacement.sign(secret)
         assert _post(origin, token, "run.json", record) == 200
-        assert _post(origin, grant.sign(secret.encode()), "outcome.json", ended) == 409
+        assert _post(origin, grant.sign(secret), "outcome.json", ended) == 409
         page = _get(charts)
         assert '<span class="pill">running</span> · Attempt 2' in page
         assert "Last progress" not in page
@@ -2232,7 +2362,7 @@ def test_run_pages_follow_the_active_attempt_and_its_stored_outcome(
         third = grant.model_copy(
             update={"attempt": "third", "attempt_number": 3 if numbered else None}
         )
-        token = third.sign(secret.encode())
+        token = third.sign(secret)
         assert _post(origin, token, None, setup_body) == 200
         assert _post(origin, token, "outcome.json", b'{"state":"failed","counters":{}}') == 200
         assert '<span class="pill">setting up</span>' in _get(charts)
@@ -2242,7 +2372,7 @@ def test_a_projection_in_flight_cannot_restore_the_previous_attempt_outcome(
     postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started, release = threading.Event(), threading.Event()
-    secret = secrets.token_bytes()
+    secret = KEY
     record = b'{"id":"lab/coin@0","experiment":"lab","kind":"training"}'
     panels = ServerStore._panels
 
@@ -2251,8 +2381,9 @@ def test_a_projection_in_flight_cannot_restore_the_previous_attempt_outcome(
         assert release.wait(5)
         return panels(store, experiment)
 
-    with _live_server(postgres, None, secret) as origin, ThreadPoolExecutor(1) as pushes:
+    with _live_server(postgres, None) as origin, ThreadPoolExecutor(1) as pushes:
         first = ServerGrant(
+            kid=KEY.kid,
             origin=origin, run="lab/coin@0", run_uid="coin", attempt="first", attempt_number=1,
             exp=int(time.time()) + 60,
         )  # fmt: skip
@@ -2272,7 +2403,7 @@ def test_a_projection_in_flight_cannot_restore_the_previous_attempt_outcome(
 
 
 def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_path: Path) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     source = tmp_path / "tracking"
     address = "lab/coin@0"
     # Two clocks; the run's first declared clock, updates, is its position clock.
@@ -2311,6 +2442,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
 
     def grant(origin: str, attempt: int) -> str:
         return ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=address,
             run_uid=_run_uid(root),
@@ -2325,7 +2457,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
             return int((row.fetchone() or (0,))[0])
 
     sql_log = tmp_path / "sql.log"
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         first = grant(origin, 1)
         live = observe(None, {"steps": 3200, "updates": 50})
         assert _post(origin, first, None, live.model_dump_json().encode()) == 200
@@ -2365,7 +2497,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
 def test_training_results_follow_writer_time(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str
 ) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     source = tmp_path / "runs"
     uid, address = "training", "lab/train@0"
     roots: dict[int, Path] = {}
@@ -2404,8 +2536,9 @@ def test_training_results_follow_writer_time(
             and key != writer_key and key.startswith(("checkpoints/", "metrics/"))
         )]  # fmt: skip
 
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin, run=address, run_uid=uid, attempt="a2", attempt_number=2,
             exp=int(time.time()) + 60,
         )  # fmt: skip
@@ -2458,9 +2591,10 @@ def test_server_keeps_the_current_declaration_bytes(postgres: str) -> None:
     address, uid = "lab/train@0", "training"
     old = b'{"id":"lab/train@0","experiment":"lab","clocks":[{"name":"steps","kind":"step","meaning":"steps"}]}'
     current = b'{ "id": "lab/train@0", "experiment": "lab" }'
-    secret = secrets.token_bytes()
-    with _live_server(postgres, None, secret) as origin, psycopg.connect(postgres) as db:
+    secret = KEY
+    with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin, run=address, run_uid=uid, attempt="one", attempt_number=1,
             exp=int(time.time()) + 60,
         )  # fmt: skip
@@ -2477,7 +2611,7 @@ def test_server_keeps_the_current_declaration_bytes(postgres: str) -> None:
 def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
     postgres: str,
 ) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     uid = "resumed"
     record = RunRecord(
         id="lab@0",
@@ -2495,8 +2629,9 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
     resumed = Builder(("updates",))
     resumed.add(wall_ms - 10_000, {"updates": 11}, {"loss": 1.2})
     resumed.add(wall_ms, {"updates": 20}, {"loss": 1})
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         token = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=record.id,
             run_uid=uid,
@@ -2514,7 +2649,7 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
 def test_overview_updates_a_continuation_link_and_estimates_its_end(
     postgres: str, tmp_path: Path, parent_first: bool
 ) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     parent = RunRecord(id="lab@0", uid="parent", experiment="lab", kind="training", job_name="fit")
     child = RunRecord(
         id="lab/child@0",
@@ -2535,8 +2670,9 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
     rows.add(wall_ms - 60_000, {"steps": 1000, "updates": 10}, {"loss": 2})
     rows.add(wall_ms, {"steps": 1400, "updates": 20}, {"loss": 1})
     writer = "0123456789ab"
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         grant = ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=child.id,
             run_uid="fixture",
@@ -2631,8 +2767,8 @@ def test_worker_publishes_live_curve(
 ) -> None:
     address = "lab/coin@0"
     route = "/runs/missing?tab=charts"
-    secret = secrets.token_hex()
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+    secret = KEY
+    monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
     view_home = tmp_path / "view-home"
     monkeypatch.setenv("ETUDE_HOME", str(view_home))
     view_home.mkdir()
@@ -2726,7 +2862,7 @@ while not Path({str(finish)!r}).exists():
             token = target.token
             assert stat.S_IMODE(handoff.stat().st_mode) == 0o600
             assert token not in (session / "packet.json").read_text()
-            grant = ServerGrant.verify(token, secret.encode(), origin)
+            grant = ServerGrant.verify(token, {KEY.kid: KEY.public}.get, origin)
             route = f"/runs/{grant.run_uid}?tab=charts"
             assert (grant.run, grant.attempt, grant.attempt_number) == (
                 address,
@@ -2737,7 +2873,7 @@ while not Path({str(finish)!r}).exists():
             assert _post(origin, "invalid", None, b"{}") == 401
             assert _post(origin, token, None, b"{}", length=MAX_OBSERVATION_BYTES + 1) == 413
             assert _post(origin, token, None, b"{}") == 422
-            expired = grant.model_copy(update={"exp": 0}).sign(secret.encode())
+            expired = grant.model_copy(update={"exp": 0}).sign(secret)
             assert _post(origin, expired, "run.json", b"{}") == 403
             assert _post(origin, token, "run.json", b"", length=MAX_FILE_BYTES + 1) == 413
             assert _post(origin, token, "out/weights", b"abc") == 422
@@ -2923,12 +3059,12 @@ def test_bucket_delivery_finishes_with_view_offline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
 ) -> None:
     account = cloud(tmp_path)
-    secret = secrets.token_hex()
+    secret = KEY
     with socket.socket() as offline:
         offline.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{offline.getsockname()[1]}"
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
         job = Job(
             command='echo canonical > "$ETUDE_OUTPUT_DIR/artifact"; echo done',
             max_hours=0.01,
@@ -2943,7 +3079,7 @@ def test_bucket_delivery_finishes_with_view_offline(
         private = session / ".server" / f"{attempt.id}.json"
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
         grant = ServerGrantTarget.model_validate_json(private.read_bytes())
-        assert ServerGrant.verify(grant.token, secret.encode(), origin).run == run
+        assert ServerGrant.verify(grant.token, {KEY.kid: KEY.public}.get, origin).run == run
         packet = Packet.model_validate_json((session / "packet.json").read_bytes())
         assert bool(packet.work) == queued
         assert all(
@@ -2960,14 +3096,15 @@ def test_bucket_delivery_finishes_with_view_offline(
 def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
     postgres: str, tmp_path: Path
 ) -> None:
-    secret = secrets.token_bytes()
+    secret = KEY
     session = tmp_path / "sessions" / "bench"
     session.mkdir(parents=True)
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         for attempt in ("initial", "kept"):
             run = f"lab/{attempt}@0"
             work = _work(run, attempt, "true")
             grant = ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=run,
                 run_uid=attempt,
@@ -3014,8 +3151,8 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
 def test_group_results_and_edited_report_survive_restart(
     postgres: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    secret = secrets.token_hex()
-    monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+    secret = KEY
+    monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
     probe = tmp_path / "offline"
     probe.mkdir()
     (probe / "sitecustomize.py").write_text("""
@@ -3062,7 +3199,7 @@ if __name__ == "__main__":
         private = host / "sessions" / attempt.session / ".server" / (attempt.id + ".json")
         target = ServerGrantTarget.model_validate_json(private.read_bytes())
         token = target.token
-        grant = ServerGrant.verify(token, secret.encode(), origin)
+        grant = ServerGrant.verify(token, {KEY.kid: KEY.public}.get, origin)
         assert address in _get(origin + "/experiments/grouped")
         for suffix in ("", "?tab=charts"):
             evaluation = _get(origin + "/runs/" + grant.run_uid + suffix)
@@ -3110,17 +3247,15 @@ if __name__ == "__main__":
             for path in index.parent.iterdir()
             if path != index
         }
-        no_root = grant.model_copy(update={"storage_root": None}).sign(secret.encode())
+        no_root = grant.model_copy(update={"storage_root": None}).sign(secret)
         assert _post_block(origin, no_root, index_key, body, objects) == (
             422,
             "server_objects_need_storage",
         )
-        remote = grant.model_copy(update={"origin": "https://example.invalid"}).sign(
-            secret.encode()
-        )
+        remote = grant.model_copy(update={"origin": "https://example.invalid"}).sign(secret)
         assert _post_block(origin, remote, index_key, body, objects) == (
             403,
-            "server_file_root_refused",
+            "server_grant_refused",
         )
         assert _post_block(origin, token, index_key, body, {}) == (
             422,
@@ -3190,13 +3325,14 @@ def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machin
     postgres: str, tmp_path: Path
 ) -> None:
     address = "lab/games@0"
-    secret = secrets.token_bytes()
+    secret = KEY
     record = RunRecord(id=address, experiment="lab", kind="evaluation")
     notice = "No shared storage is configured for this attempt"
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
 
         def attempt(number: int, storage_root: str | None) -> None:
             token = ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=address,
                 run_uid="fixture",
@@ -3245,7 +3381,7 @@ def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(
         return experiment_files(directory, known=known)
 
     monkeypatch.setattr(postgres_store, "experiment_files", counted)
-    with _live_server(postgres, folder, secrets.token_bytes()) as origin:
+    with _live_server(postgres, folder) as origin:
         assert "exp1" in _get(f"{origin}/experiments/exp1")
         (folder / "exp2.py").write_text(declaration)
         started = walks
@@ -3271,7 +3407,7 @@ def test_local_cli_publishes_to_postgres(
     source.mkdir()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ETUDE_TRACK_DIR", str(source))
-    secret = secrets.token_hex()
+    secret = KEY
     recipe = tmp_path / f"{experiment}.py"
     recipe.write_text(
         """
@@ -3306,9 +3442,9 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
     )
 """
     )
-    with _live_server(postgres, recipe, secret.encode()) as origin:
+    with _live_server(postgres, recipe) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
         args = [command, str(recipe), "--source", str(source)]
         if command == "train":
             args.append("--json")
@@ -3392,16 +3528,16 @@ def train(config: Config) -> None:
     other.mkdir()
     clone = other / recipe.name
     clone.write_bytes(recipe.read_bytes())
-    secret = secrets.token_hex()
+    secret = KEY
 
     def train_at(home: Path, file: Path, *options: str) -> RunRecord:
         monkeypatch.setenv("ETUDE_HOME", str(home))
         assert main(["train", str(file), *options]) == 0
         return RunRecord.model_validate_json((home / "track" / address / "run.json").read_bytes())
 
-    with _live_server(postgres, None, secret.encode()) as origin:
+    with _live_server(postgres, None) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
         first_home = tmp_path / "first"
         first = train_at(first_home, recipe)
         assert first.uid
@@ -3484,11 +3620,11 @@ def train(config: Config) -> None:
 
 def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_path: Path) -> None:
     address = "lab/games@0"
-    secret = secrets.token_bytes()
+    secret = KEY
     players = pair(tmp_path)
     started = datetime.now(UTC)
 
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         report = f"{origin}/experiments/lab/report"
         runs: tuple[tuple[str, str, Literal["finished", "failed"]], ...] = (
             ("first", "east machine", "finished"),
@@ -3508,6 +3644,7 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
             member = folder.relative_to(root).as_posix()
             key = index.relative_to(root).as_posix()
             grant = ServerGrant(
+                kid=KEY.kid,
                 origin=origin,
                 run=address,
                 run_uid=uid,
@@ -3593,9 +3730,10 @@ def test_replayed_evaluation_block_keeps_its_first_location(
     old_root, new_root = (tmp_path.resolve() / name for name in ("old", "new"))
     block = _block(old_root, 1)
     unreadable = _block(new_root, 2)
-    secret = secrets.token_bytes()
-    with _live_server(postgres, None, secret) as origin:
+    secret = KEY
+    with _live_server(postgres, None) as origin:
         first = ServerGrant(
+            kid=KEY.kid,
             origin=origin, run="lab/games@0", run_uid="eval", attempt="one", attempt_number=1 if numbered else None,
             exp=int(time.time()) + 60, storage_root=old_root.as_uri(),
         )  # fmt: skip
@@ -3653,7 +3791,7 @@ def test_eval_projections_take_the_same_winning_block(
     postgres: str, tmp_path: Path, replacement_first: bool
 ) -> None:
     uid, address = "eval", "lab/eval@0"
-    secret = secrets.token_bytes()
+    secret = KEY
     env = Environment(name="duel", files="0" * 64)
     duplicate, late, retried = deals(pair(tmp_path), 3)
     scores = Rollup(name="totals", table="plays", by=(), sums={"score": "score"})
@@ -3705,7 +3843,7 @@ def test_eval_projections_take_the_same_winning_block(
         )  # fmt: skip
 
     with (
-        _live_server(postgres, None, secret) as origin,
+        _live_server(postgres, None) as origin,
         ConnectionPool(postgres, open=False) as connections,
     ):
 
@@ -3741,6 +3879,7 @@ def test_eval_projections_take_the_same_winning_block(
         first: dict[str, list[tuple[object, ...]]] | None = None
         for number in order:
             token = ServerGrant(
+                kid=KEY.kid,
                 origin=origin, run=address, run_uid=uid, attempt="a1",
                 attempt_number=1, exp=int(time.time()) + 60, storage_root=roots[number].as_uri(),
             ).sign(secret)  # fmt: skip
@@ -3759,6 +3898,7 @@ def test_eval_projections_take_the_same_winning_block(
             matches=tuple(record for record in old.matches if record.state == "failed"),
         )  # fmt: skip
         old_token = ServerGrant(
+            kid=KEY.kid,
             origin=origin, run=address, run_uid=uid, attempt="a1", attempt_number=1,
             exp=int(time.time()) + 60, storage_root=roots[1].as_uri(),
         ).sign(secret)  # fmt: skip
@@ -3833,15 +3973,16 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
     new_match = match.model_copy(update={"players": (checkpoint_player(replacement.ref), match.players[1])})  # fmt: skip
     assert new_match.key == match.key
     new_seal = _seal_lab_match(source.root, new_eval, env, new_match, time_ms=20, score=18)
-    secret = secrets.token_bytes()
+    secret = KEY
     with (
-        _live_server(postgres, None, secret) as origin,
+        _live_server(postgres, None) as origin,
         ConnectionPool(postgres, open=False) as connections,
     ):
 
         def publish(run: RunRecord, number: int, *, root: Path | None = None) -> str:
             assert run.uid
             token = ServerGrant(
+                kid=KEY.kid,
                 origin=origin, run=run.id, run_uid=run.uid, attempt=f"a{number}", attempt_number=number,
                 exp=int(time.time()) + 120, storage_root=root.as_uri() if root else None,
             ).sign(secret)  # fmt: skip
@@ -3929,9 +4070,9 @@ def test_coverage_credits_the_same_seal_as_the_score(
     if reverse:
         order.reverse()
     offline = DirectoryStorage(tmp_path / "offline")
-    secret = secrets.token_bytes()
+    secret = KEY
     with (
-        _live_server(postgres, None, secret) as origin,
+        _live_server(postgres, None) as origin,
         ConnectionPool(postgres, open=False) as connections,
     ):
         for index, (run, time_ms, score) in enumerate(order):
@@ -3940,6 +4081,7 @@ def test_coverage_credits_the_same_seal_as_the_score(
             base = offline.root / str(index)
             sealed = _seal_lab_match(base, run, env, match, time_ms=time_ms, score=score)
             token = ServerGrant(
+                kid=KEY.kid,
                 origin=origin, run=run.id, run_uid=run.uid, attempt=f"attempt-{index + 1}",
                 attempt_number=index + 1, exp=int(time.time()) + 120,
                 storage_root=(base / run.id).as_uri(),
@@ -3975,7 +4117,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
     )
     c.scheduler.add_machine("mini", "mini.lan", storage="east")
-    secret = secrets.token_hex()
+    secret = KEY
     job = Job(
         experiment="capacity",
         command=shlex.join([sys.executable, "train.py"]),
@@ -3989,7 +4131,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
 
     def receive(handler: _ServerHandler) -> None:
         token = handler.headers["Authorization"].removeprefix("Bearer ")
-        grant = ServerGrant.verify(token, secret.encode(), None)
+        grant = ServerGrant.verify(token, {KEY.kid: KEY.public}.get, None)
         if grant.attempt_number == 1 and not replaying:
             if not delayed:
                 delayed.append(grant)
@@ -3999,9 +4141,9 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
 
     replaying = False
     monkeypatch.setattr(_ServerHandler, "do_POST", receive)
-    with _live_server(postgres, None, secret.encode()) as origin:
+    with _live_server(postgres, None) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
         (address,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
         assert released(c.scheduler, address).outcome == "succeeded"
         assert c.provider.pods == {}
@@ -4032,7 +4174,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         assert resumed.uid == prior.uid
         assert (root / "checkpoints/steps-7.pt").read_text() == "trained to 3\ntrained to 7\n"
         replaying = True
-        old_token = old.sign(secret.encode())
+        old_token = old.sign(secret)
         assert _post(origin, old_token, "run.json", c.storage.objects[key]) == 409
         table = RowTable(rows=({"late": True},)).model_dump_json().encode()
         artifact = f"artifacts/{sha256(table).hexdigest()}.json"
@@ -4071,12 +4213,12 @@ def train(config: Config) -> None:
     with track(config=config) as run:
         run.log({{'loss': 2.0}}, steps=1)
 """)
-    secret = secrets.token_hex()
+    secret = KEY
     root = tmp_path / "home" / "track" / recipe.stem
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    with _live_server(postgres, None, secret.encode()) as origin:
+    with _live_server(postgres, None) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
         assert main(["run", str(recipe)]) == 1
         failed_link = _printed_link(capsys.readouterr().out)
         with pytest.raises(HTTPError) as missing:
@@ -4126,11 +4268,11 @@ def train(config: Config) -> None:
     with track(config=config) as run:
         run.log({{'loss': 2.0}}, steps=1)
 """)
-    secret = secrets.token_hex()
+    secret = KEY
     args = ["train", str(recipe)]
-    with _live_server(postgres, None, secret.encode()) as origin:
+    with _live_server(postgres, None) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_SECRET", secret)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", secret.text())
         with subprocess.Popen(
             [sys.executable, "-c", "from etude.cli import main; raise SystemExit(main())", *args],
             stdin=subprocess.PIPE,
@@ -4169,7 +4311,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
     old_block = _block(old_root, 1)
     new_block = _block(new_root, 2)
     late_block = _block(old_root, 3)
-    secret = secrets.token_bytes()
+    secret = KEY
     outcome = RunOutcome(state="finished", counters=RunCounters()).model_dump_json().encode()
     failed = RunOutcome(state="failed", counters=RunCounters()).model_dump_json().encode()
     record = RunRecord(id=address, uid=uid, experiment="lab", kind="evaluation")
@@ -4179,6 +4321,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
 
     def grant(origin: str, number: int, root: Path) -> ServerGrant:
         return ServerGrant(
+            kid=KEY.kid,
             origin=origin,
             run=address,
             run_uid=uid,
@@ -4217,11 +4360,11 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
             .encode()
         )
 
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         newer = grant(origin, 2, new_root)
         token = newer.sign(secret)
-        payload = base64.urlsafe_b64encode(newer.model_dump_json(exclude={"run_uid"}).encode())
-        invalid = payload.decode() + "." + hmac.digest(secret, payload, "sha256").hex()
+        payload = encode_key(newer.model_dump_json(exclude={"run_uid"}).encode()).encode()
+        invalid = payload.decode() + "." + encode_key(secret.sign(payload))
         assert _post(origin, invalid, None, heartbeat("wrong", 2)) == 401
         if first_push == "observation":
             assert _post(origin, token, None, heartbeat("newer host", 2)) == 200
@@ -4247,7 +4390,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
         assert _post(origin, token, "outcome.json", outcome) == 200
         assert _post(origin, token, None, heartbeat("newer host", 2, done=True)) == 200
 
-    with _live_server(postgres, None, secret) as origin:
+    with _live_server(postgres, None) as origin:
         old = grant(origin, 1, old_root).sign(secret)
         assert _post_block(origin, old, *old_block) == (409, "superseded_attempt")
         assert _post_block(origin, old, *late_block) == (409, "superseded_attempt")

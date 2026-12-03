@@ -33,14 +33,15 @@ from etude.push import (
     MachineGrant,
     MachineHardware,
     ServerGrant,
+    SigningKey,
+    encode_key,
 )
 from etude.server.schema import _migrations
-from tests.test_server import _get, _live_server, _post, _wait_for
+from tests.test_server import KEY, _get, _live_server, _post, _wait_for
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
 _ORIGIN = "https://etude.example"
-_SECRET = b"fixture"
 
 
 def _put(
@@ -98,19 +99,24 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
         ),
         console=None,
     )
-    with _live_server(postgres, None, _SECRET, origin=_ORIGIN) as url:
+    with _live_server(postgres, None, audience=_ORIGIN) as url:
         page = url + "/machines"
         assert "No machines yet." in _get(page)
         assert '<a href="/machines">Machines</a>' in _get(url + "/")
 
         def announce(record: MachineAnnouncement, machine: str = name) -> None:
-            token = MachineGrant(origin=_ORIGIN, name=machine, exp=expiry).sign(_SECRET)
+            token = MachineGrant(kid=KEY.kid, origin=_ORIGIN, name=machine, exp=expiry).sign(KEY)
             body = record.model_dump_json().encode()
             assert _put(url, machine, token, body, length=str(len(body))) == (200, "")
 
         def push(uid: str, host: str, *, done: bool = False) -> None:
             grant = ServerGrant(
-                origin=_ORIGIN, run="lab/train@0", run_uid=uid, attempt="one", exp=expiry
+                kid=KEY.kid,
+                origin=_ORIGIN,
+                run="lab/train@0",
+                run_uid=uid,
+                attempt="one",
+                exp=expiry,
             )
             update = observation.model_copy(
                 update={"context": observation.context.model_copy(update={"machine": host})}
@@ -123,7 +129,7 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
                         "outcome": "succeeded",
                     }
                 )
-            assert _post(url, grant.sign(_SECRET), None, update.model_dump_json().encode()) == 200
+            assert _post(url, grant.sign(KEY), None, update.model_dump_json().encode()) == 200
 
         announce(announcement)
         assert ">online</span>" in _machine_row(_get(page), name)
@@ -209,18 +215,20 @@ def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) ->
         with engine.begin() as connection:
             cfg = _migrations()
             cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "observation_store")
+            command.upgrade(cfg, "signing_keys")
     finally:
         engine.dispose()
 
     with psycopg.connect(postgres_database) as db:
         db.execute("INSERT INTO runs (uid, address, experiment) VALUES ('one','lab/train@0','lab')")
+    assert main(["server", "key", "add", encode_key(KEY.public), "--owner", "fixture"]) == 0
     assert main(["server", "upgrade"]) == 0
     with psycopg.connect(postgres_database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "machine_registry",
         )
         assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
+        assert db.execute("SELECT key_id FROM signing_keys").fetchall() == [(KEY.kid,)]
         assert db.execute("SELECT name FROM machines").fetchall() == []
 
 
@@ -228,7 +236,9 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
     postgres: str, tmp_path: Path
 ) -> None:
     name = "mini at home"
-    token = MachineGrant(origin=_ORIGIN, name=name, exp=int(time.time()) + 60).sign(_SECRET)
+    token = MachineGrant(kid=KEY.kid, origin=_ORIGIN, name=name, exp=int(time.time()) + 60).sign(
+        KEY
+    )
     announcement = MachineAnnouncement(
         labels=("apple", "owned"),
         hardware=MachineHardware(
@@ -247,7 +257,7 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
         return rows.fetchall()
 
     first = datetime(2000, 1, 1, tzinfo=UTC)
-    with _live_server(postgres, None, _SECRET, origin=_ORIGIN) as url:
+    with _live_server(postgres, None, audience=_ORIGIN) as url:
         send(url, announcement)
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT name,labels,hardware,ended_at FROM machines").fetchall() == [
@@ -272,27 +282,32 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
 
 
 def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
-    grant = MachineGrant(origin=_ORIGIN, name="mini", exp=int(time.time()) + 60)
+    grant = MachineGrant(kid=KEY.kid, origin=_ORIGIN, name="mini", exp=int(time.time()) + 60)
     attempt = ServerGrant(
-        origin=_ORIGIN, run="lab/train@0", run_uid="abc", attempt="one", exp=grant.exp
+        kid=KEY.kid, origin=_ORIGIN, run="lab/train@0", run_uid="abc", attempt="one", exp=grant.exp
     )
     body = MachineAnnouncement(hardware=MachineHardware()).model_dump_json().encode()
     size = str(len(body))
-    token = grant.sign(_SECRET)
-    with _live_server(postgres, None, _SECRET, origin=_ORIGIN) as url:
+    token = grant.sign(KEY)
+    unknown = SigningKey.generate()
+    with _live_server(postgres, None, audience=_ORIGIN) as url:
         for signed, machine, expected in (
             (None, "mini", (401, "missing_server_grant")),
-            (grant.sign(b"wrong"), "mini", (401, "invalid_server_grant")),
+            (
+                grant.model_copy(update={"kid": unknown.kid}).sign(unknown),
+                "mini",
+                (401, "invalid_server_grant"),
+            ),
             (token.partition(".")[0] + ".é", "mini", (401, "invalid_server_grant")),
-            (attempt.sign(_SECRET), "mini", (401, "invalid_server_grant")),
+            (attempt.sign(KEY), "mini", (401, "invalid_server_grant")),
             (token, "another", (403, "server_grant_refused")),
             (
-                grant.model_copy(update={"exp": 0}).sign(_SECRET),
+                grant.model_copy(update={"exp": 0}).sign(KEY),
                 "mini",
                 (403, "server_grant_refused"),
             ),
             (
-                grant.model_copy(update={"origin": "https://wrong.example"}).sign(_SECRET),
+                grant.model_copy(update={"origin": "https://wrong.example"}).sign(KEY),
                 "mini",
                 (403, "server_grant_refused"),
             ),
@@ -309,6 +324,10 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
             "expected_json",
         )
         assert _put(url, "mini", token, b"{}", length="2") == (422, "invalid_server_machine")
+        assert _post(url, token, None, body) == 401
+        # Verify revocation after the server has cached the signing key.
+        assert main(["server", "key", "revoke", KEY.kid]) == 0
+        assert _put(url, "mini", token, body, length=size) == (401, "server_key_revoked")
     with psycopg.connect(postgres) as db:
         assert db.execute("SELECT name FROM machines").fetchall() == []
 
@@ -331,7 +350,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
                 FOR EACH ROW EXECUTE FUNCTION record_machine_change();
             """)
         server = scope.enter_context(ExitStack())
-        url = server.enter_context(_live_server(postgres, None, _SECRET))
+        url = server.enter_context(_live_server(postgres, None))
         process = scope.enter_context(
             subprocess.Popen(
                 [
@@ -350,7 +369,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
                 env={
                     **os.environ,
                     "ETUDE_SERVER_URL": url,
-                    "ETUDE_SERVER_SECRET": _SECRET.decode(),
+                    "ETUDE_SERVER_KEY": KEY.text(),
                 },
                 stdout=subprocess.PIPE,
                 stderr=scope.enter_context(errors.open("w")),
@@ -385,7 +404,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
         db.execute("DELETE FROM machines")
         port = urlsplit(url).port
         assert port is not None
-        with _live_server(postgres, None, _SECRET, port=port) as restarted:
+        with _live_server(postgres, None, port=port) as restarted:
             assert restarted == url
 
             def recovered() -> bool:
@@ -407,9 +426,9 @@ def test_machine_join_requires_server_configuration(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-    monkeypatch.delenv("ETUDE_SERVER_SECRET", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     assert main(["machine", "join"]) == 1
-    assert "set ETUDE_SERVER_URL and ETUDE_SERVER_SECRET" in capsys.readouterr().err
+    assert "set ETUDE_SERVER_URL and ETUDE_SERVER_KEY" in capsys.readouterr().err
 
 
 def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
