@@ -330,17 +330,19 @@ a clock or smoothing preserves the choice in the URL across refreshes.
 the experiment report. The first visit and visits after new evidence arrives
 build from a Postgres snapshot, including baselines named by
 `Report(include=...)`. Evaluation tables are fetched from Postgres as needed
-for DuckDB. Publish an edited report for a finished experiment with `etude push`.
+for DuckDB. Publish an edited report for a finished experiment from its Python file.
 
 ```bash
-etude push --experiment prototype.py
+etude push experiment prototype.py
 ```
 
 Use `--name` if the experiment was run under a different name, and `--source`
 if `eval_jobs(state)` needs runs from an explicit directory or bucket. The
-command captures the current checkout. With an issuer key here it waits for the
-server to accept the declaration. With an SSH controller holding the key, it
-records the declaration there for the controller loop to send.
+command captures the current checkout and waits for the server to acknowledge
+the declaration. If the issuer key lives on an SSH controller, keep
+`etude controller run` running there to deliver it. Use `--timeout SECONDS`
+to bound the wait. The controller can still deliver a recorded declaration
+after the wait expires.
 
 Local `etude run`, `etude train` and `etude eval` try once from the parent before
 starting work and continue if delivery fails. `etude launch` and `etude queue`
@@ -381,7 +383,7 @@ same attempt can refine the process exit.
   including compacted blocks. The bucket courier retries its closing push for
   up to 5 seconds within its remaining delivery allowance. When the controller
   settles an attempt, it sends the recorded exit, even if the machine was lost.
-  If a machine exits before a push succeeds, use `etude push` to
+  If a machine exits before a push succeeds, use `etude push run` to
   catch up from the retained run. Read that record offline with `etude report`.
   Projection errors keep the last complete chart visible beside the error.
 
@@ -392,27 +394,27 @@ protocols and roadmap.
 
 ```bash
 # On the controller, use the bucket or local pool folder recorded for this run.
-etude push --run prototype/prototype@0
+etude push run prototype/prototype@0
 
 # For a run that wrote to an SSH host's disk, supply its retained directory.
-etude push /path/to/run --run prototype/prototype@0
+etude push run prototype/prototype@0 --root /path/to/run
 
 # For a standalone local run, use the directory containing its run.json.
-etude push ~/.etude/track/prototype
+etude push run --root ~/.etude/track/prototype
 ```
 
 Use an issuer key for the original owner.
-For launched runs, `--run` uses the latest allocation in this controller's
-`launcher.sqlite`. Bucket-backed allocations use the configured bucket root,
-and local pool allocations use the controller's `track` folder. If you also
-supply a root, it must match.
+For launched runs, the run address selects the latest allocation in this
+controller's `launcher.sqlite`. Bucket-backed allocations use the configured
+bucket root, and local pool allocations use the controller's `track` folder.
+If you also supply `--root`, it must match the recorded location.
 Publication checks the UID in any retained `run.json` before sending evidence.
 The controller's ledger supplies the exit after the attempt settles. Retained
 worker receipts can add a console tail and start time. A newer hosted attempt
 fences the repair. You can repeat the command as more files arrive.
-If the job exited before writing `run.json`, `etude push` can still send the
-controller's retained exit. Use `etude push --experiment FILE` to restore the
-report declaration from your current checkout.
+If the job exited before writing `run.json`, `etude push run` can still send
+the controller's retained exit. Use `etude push experiment FILE` to restore
+the experiment declaration from your current checkout.
 
 Standalone publication uses the attempt identity saved by the local CLI, or
 imports a previously unpublished run with a UID. Its tracking files describe

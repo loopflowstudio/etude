@@ -532,31 +532,35 @@ def server_upgrade(
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
 
 
-@app.command("push")
-@kind(Kind.wait)
-def push(
-    root: Annotated[str | None, typer.Argument(help="one run's directory or bucket URI")] = None,
-    run: Annotated[
-        str | None, typer.Option(help="run address in this controller's database")
-    ] = None,
-    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
-    experiment: Annotated[
-        Path | None, typer.Option(help="capture the experiment declaration from this Python file")
-    ] = None,
-    name: Annotated[str | None, typer.Option(help="override the experiment file's stem")] = None,
-    source: SourceOption = None,
-) -> None:
-    """Send an experiment declaration or recover one run's retained evidence."""
-    if experiment is not None:
-        if root is not None or run is not None:
-            raise typer.BadParameter("--experiment cannot be combined with ROOT or --run")
-        # Entry points load only the command being run.
-        from etude.reconciler.declarations import push_experiment
+push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
+app.add_typer(push_app, name="push")
 
-        push_experiment(experiment, name=name, source=source, timeout=timeout)
-        return
-    if name is not None or source is not None:
-        raise typer.BadParameter("--name and --source require --experiment")
+
+@push_app.command("experiment")
+@kind(Kind.wait)
+def push_experiment(
+    file: Annotated[Path, typer.Argument(help="the experiment's Python file")],
+    name: ExperimentOption = None,
+    source: SourceOption = None,
+    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+) -> None:
+    """Capture and send an experiment declaration from this checkout."""
+    # Entry points load only the command being run.
+    from etude.reconciler.declarations import push_experiment as send
+
+    send(file, name=name, source=source, timeout=timeout)
+
+
+@push_app.command("run")
+@kind(Kind.wait)
+def push_run(
+    run: Annotated[
+        str | None, typer.Argument(help="run address in this controller's database")
+    ] = None,
+    root: Annotated[str | None, typer.Option(help="one run's directory or bucket URI")] = None,
+    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+) -> None:
+    """Recover one run's retained evidence from this controller or storage."""
     # Entry points load only the command being run.
     from etude.push import configured_origin, print_server
     from etude.recovery import publish
@@ -905,13 +909,10 @@ _HERE = (
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        experiment_push = argv[:1] == ["push"] and any(
-            arg.partition("=")[0] == "--experiment" for arg in argv[1:]
-        )
         if (
             argv
             and argv[0] not in _HERE
-            and not experiment_push
+            and argv[:2] != ["push", "experiment"]
             and not {"--help", "-h"} & set(argv)
         ):
             # Entry points import only the command being run (AGENTS.md).

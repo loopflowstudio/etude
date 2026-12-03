@@ -138,8 +138,9 @@ class ServerURLRequest(Record):
 
 
 class ExperimentRequest(Record):
-    operation: Literal["queue_experiment"] = "queue_experiment"
+    operation: Literal["push_experiment"] = "push_experiment"
     declaration: ExperimentCapture
+    timeout: float | None = None
 
 
 class StandingRequest(Record):
@@ -498,10 +499,15 @@ class PythonClient:
             LaunchInput(runs=tuple(expand_runs(runs)), pool=pool, rent=rent), declaration
         )
 
-    def queue_experiment(self, declaration: ExperimentCapture) -> str:
-        return TypeAdapter(str).validate_json(
-            self._request(ExperimentRequest(declaration=declaration))
-        )
+    def push_experiment(self, declaration: ExperimentCapture) -> str:
+        try:
+            reply = self._request(ExperimentRequest(declaration=declaration, timeout=remaining()))
+        except (subprocess.TimeoutExpired, TimeoutError):
+            raise LauncherError(
+                f"time limit reached waiting for {declaration.experiment} to be pushed. "
+                f"Delivery on controller {self.address!r} is unconfirmed"
+            ) from None
+        return TypeAdapter(str).validate_json(reply)
 
     def quote(
         self,
@@ -630,7 +636,7 @@ def _answer(scheduler: Scheduler, request: Request) -> Response:
                 declaration=request.declaration,
             )
         case ExperimentRequest():
-            response = scheduler.queue_experiment(request.declaration)
+            response = scheduler.push_experiment(request.declaration, timeout=request.timeout)
         case SubmissionRequest(operation="quote", submission=submission, refresh=refresh):
             response = scheduler.quote(
                 submission.runs,

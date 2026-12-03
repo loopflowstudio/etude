@@ -40,8 +40,9 @@ uv run etude run experiment.py --open
   and reports. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
   `etude server key create` there to create an issuer key. Set `ETUDE_SERVER_URL`
   and that `ETUDE_SERVER_KEY` where you train or launch. Jobs push experiment
-  report declarations and run evidence. The server shows run and report
-  owners. Use `etude push --run RUN` to replay a run after an outage.
+  declarations and run evidence. The server shows run and report owners.
+  Use `etude push experiment FILE` to update a declaration and
+  `etude push run RUN` to replay a run after an outage.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).
 - Every command is one of three kinds: **read** (answers locally, never waits

@@ -427,12 +427,28 @@ class Scheduler:
             launch.id, launch.addressed(runs), queued=queued, declaration=declaration
         )
 
-    def queue_experiment(self, declaration: ExperimentCapture) -> str:
-        """Record an experiment declaration for delivery by the controller loop."""
+    def push_experiment(self, declaration: ExperimentCapture, *, timeout: float | None) -> str:
+        """Record a capture and wait for the standing loop to acknowledge it."""
         if ServerSigner.configured() is None:
             raise LauncherError("configure ETUDE_SERVER_URL and ETUDE_SERVER_KEY on the controller")
-        self._store.retain_experiment(declaration)
-        return declaration.experiment
+        experiment = declaration.experiment
+        with limit_time(timeout):
+            remaining()
+            if not self._store.retain_experiment(declaration):
+                raise LauncherError(
+                    f"the controller has a declaration for {experiment} with the same or a later capture time"
+                )
+            try:
+                while True:
+                    remaining()
+                    if self._store.experiment_pushed(declaration):
+                        return experiment
+                    self._sleep(remaining(_PACE_MIN) or 0.0)
+            except TimeoutError:
+                raise LauncherError(
+                    f"time limit reached waiting for {experiment} to be pushed. "
+                    "The controller can still deliver the recorded declaration"
+                ) from None
 
     def rental_counts(self) -> Counter[str]:
         """Unsettled rentals by supply, for choosing among automatic targets."""

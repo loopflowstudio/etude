@@ -1171,8 +1171,9 @@ class Database:
                 self.retain_experiment(declaration)
             self._save_launch(evidence.model_copy(update={"state": "admitted"}))
 
-    def retain_experiment(self, declaration: ExperimentCapture) -> None:
-        self._write(
+    def retain_experiment(self, declaration: ExperimentCapture) -> bool:
+        """Keep the newest capture, returning whether this one was written."""
+        changed = self._write(
             """INSERT INTO experiment_declarations (experiment, declared_at, body)
                VALUES (?, ?, ?)
                ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
@@ -1184,6 +1185,18 @@ class Database:
                 declaration.body,
             ),
         )
+        return changed.rowcount == 1
+
+    def experiment_pushed(self, declaration: ExperimentCapture) -> bool:
+        row = self._db.execute(
+            "SELECT declared_at, pushed_at FROM experiment_declarations WHERE experiment=?",
+            (declaration.experiment,),
+        ).fetchone()
+        if row is None or datetime.fromisoformat(row["declared_at"]) != declaration.declared_at:
+            raise LauncherError(
+                f"the controller's declaration for {declaration.experiment} changed while waiting"
+            )
+        return row["pushed_at"] is not None
 
     def pending_experiment(self, *, after: str) -> ExperimentCapture | None:
         row = self._db.execute(

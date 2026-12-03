@@ -96,11 +96,13 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
     return remote
 
 
-def test_experiment_push_records_one_request_on_the_ssh_controller(
+@pytest.mark.parametrize("outcome", ["pushed", "timed out", "superseded"])
+def test_experiment_push_waits_for_its_capture_on_the_ssh_controller(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     remote_launcher: RemoteLauncher,
+    outcome: str,
 ) -> None:
     monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
@@ -111,15 +113,51 @@ def test_experiment_push_records_one_request_on_the_ssh_controller(
     recipe.write_text(
         'from etude.report import Report\n\ndef report() -> Report:\n    return Report(baseline="edited")\n'
     )
-    assert main(["push", "--experiment", str(recipe), "--name", "project"]) == 0
-    assert capsys.readouterr().out == "project  queued for server push\n"
-    assert remote_launcher.operations == ["queue_experiment"]
+    backend = remote_launcher.backend
+    elapsed = 0.0
+    sent: list[ExperimentDeclaration] = []
+
+    def receive(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+        sent.append(ExperimentDeclaration.model_validate_json(body))
+
+    def controller_pass(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+        pending = backend.store.pending_experiment(after="")
+        assert pending is not None
+        if outcome == "timed out":
+            return
+        if outcome == "superseded":
+            declaration = ExperimentDeclaration.model_validate_json(pending.body)
+            replacement = declaration.model_copy(
+                update={"declared_at": declaration.declared_at + timedelta(seconds=1)}
+            )
+            backend.store.retain_experiment(replacement.capture())
+        backend.scheduler.tick()
+
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(backend.scheduler, "_sleep", controller_pass)
+    monkeypatch.setattr("etude.push._exchange", receive)
+    result = main(["push", "experiment", str(recipe), "--name", "project", "--timeout", "2"])
+    output = capsys.readouterr()
+    assert len(remote_launcher.operations) == 1
     assert not launcher_file(remote_launcher.local).exists()
-    pending = remote_launcher.backend.store.pending_experiment(after="")
-    assert pending is not None and pending.experiment == "project"
-    declaration = ExperimentDeclaration.model_validate_json(pending.body)
+    assert backend.scheduler.runs() == ()
+    pending = backend.store.pending_experiment(after="")
+    if outcome == "timed out":
+        assert result == 1 and not output.out and "time limit reached" in output.err
+        assert elapsed == 2 and pending is not None and not sent
+        declaration = ExperimentDeclaration.model_validate_json(pending.body)
+    else:
+        assert pending is None
+        (declaration,) = sent
+        if outcome == "pushed":
+            assert result == 0 and output.out == "project  pushed\n"
+        else:
+            assert result == 1 and not output.out
+            assert "declaration for project changed while waiting" in output.err
+    assert declaration.experiment == "project"
     assert declaration.report is not None and declaration.report.baseline == "edited"
-    assert remote_launcher.backend.scheduler.runs() == ()
 
 
 def test_remote_commands_use_one_exchange_without_local_database(

@@ -667,7 +667,7 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
             with psycopg.connect(postgres) as db:
                 db.execute("DELETE FROM runs WHERE uid=%s", (grant.run_uid,))
                 db.execute("DELETE FROM reports WHERE experiment=%s", ("grouped",))
-            assert main(["push", bucket.uri("").rstrip("/")]) == 0
+            assert main(["push", "run", "--root", bucket.uri("").rstrip("/")]) == 0
             assert counted.list_pages == 1
             assert {
                 key: size for key, size in counted.read.items() if key.endswith(".parquet")
@@ -2986,9 +2986,9 @@ while not Path({str(finish)!r}).exists():
         with monkeypatch.context() as controller:
             controller.setenv("ETUDE_HOME", str(host))
             # The local pool's folder is the controller's own, so the ledger names it.
-            assert main(["push", "--run", address]) == 0
-            assert main(["push", str(source.root / address), "--run", address]) == 0
-            assert main(["push", str(tmp_path), "--run", address]) == 1
+            assert main(["push", "run", address]) == 0
+            assert main(["push", "run", address, "--root", str(source.root / address)]) == 0
+            assert main(["push", "run", address, "--root", str(tmp_path)]) == 1
     expected = run_chart_data(source, read(source, "lab", "coin@0"), DEFAULT_REPORT, "steps")
     canonical = Page.model_validate_json(expected.payload, extra="ignore").training
     assert canonical.series["steps"]["loss"][0].mean == [7.0, 3.0]
@@ -3247,7 +3247,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
             if key.startswith(prefix):
                 source.put(key.removeprefix(prefix), data)
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        command = ["push", "--run", run, "--timeout", "10"]
+        command = ["push", "run", run, "--timeout", "10"]
 
         original = RunRecord.model_validate_json(c.storage.objects[prefix + "run.json"])
         source.put(
@@ -3315,11 +3315,11 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
         assert facts[1] == 0
         requests = counted.requests
         capsys.readouterr()
-        assert main(["push", "s3://other-bucket/other-run", *command[1:]]) == 1
+        assert main([*command, "--root", "s3://other-bucket/other-run"]) == 1
         assert uri in capsys.readouterr().err
         assert (counted.list_pages, counted.requests) == (2, requests)
         assert db.execute(result).fetchone() == facts
-        assert main(["push", uri + "/", *command[1:]]) == 0
+        assert main([*command, "--root", uri + "/"]) == 0
         assert db.execute(result).fetchone() == facts
         assert counted.list_pages == 3
         assert not any("/checkpoints/" in key and key.endswith(".pt") for key in counted.read)
@@ -3743,7 +3743,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                     if command == "eval":
                         db.execute("DELETE FROM runs WHERE uid=%s", (uid,))
                         db.commit()
-                        assert main(["push", str(source / address)]) == 0
+                        assert main(["push", "run", "--root", str(source / address)]) == 0
                         _wait_projection(postgres, uid)
                         assert db.execute(
                             """SELECT state,number,producer_seq FROM runs
@@ -3798,7 +3798,7 @@ def report() -> Report:
             assert _training(_get(url)).report.ml == (Series(title=title, keys=("loss",)),)
         mark = (tmp_path / "sql.log").stat().st_size
         recipe.write_text(declaration % (command, "Edited after completion"))
-        assert main(["push", "--experiment", str(recipe)]) == 0
+        assert main(["push", "experiment", str(recipe), "--timeout", "10"]) == 0
         assert _training(_get(url)).report.ml == (
             Series(title="Edited after completion", keys=("loss",)),
         )
@@ -3807,7 +3807,7 @@ def report() -> Report:
                 2,
             )
             assert db.execute("SELECT count(*) FROM attempts").fetchone() == (2,)
-        assert main(["push", "--run", "queued/base@1"]) == 0
+        assert main(["push", "run", "queued/base@1"]) == 0
         assert _training(_get(url)).report.ml == (
             Series(title="Edited after completion", keys=("loss",)),
         )
@@ -3912,7 +3912,7 @@ def report() -> Report:
         for line in output.err.splitlines()
         if "could not publish experiment declaration" in line
     ]
-    assert f"etude push --experiment {recipe}" in warning
+    assert f"etude push experiment {recipe}" in warning
     assert (source / "offline_train" / "outcome.json").is_file()
 
 

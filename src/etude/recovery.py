@@ -117,7 +117,7 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
                 "this attempt records to its machine's disk; supply its retained run directory"
             )
     if root is None:
-        raise LauncherError("supply a run directory or bucket URI, or select a run with --run")
+        raise LauncherError("give a run address or use --root with a run directory or bucket URI")
     root = _normalize_root(root)
     source = storage_from_uri(root, region=region)
     body: bytes | None

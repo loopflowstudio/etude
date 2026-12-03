@@ -379,7 +379,7 @@ def publish_local_experiment(
 def push_experiment(
     path: Path, *, name: str | None, source: str | None, timeout: float | None
 ) -> None:
-    """Capture from this checkout, then push here or record the SSH controller's ask."""
+    """Capture from this checkout and wait for delivery by its issuer."""
     controller = selected()
     signer = (
         ServerSigner.configured()
@@ -396,17 +396,17 @@ def push_experiment(
         body = capture_experiment(definition, state, experiment=definition.name)
         if signer is not None:
             post_experiment(signer, body, seconds=None)
-            print(f"{body.experiment}  pushed")
+            experiment = body.experiment
         else:
             assert controller is not None
-            accepted = PythonClient(controller).queue_experiment(body)
-            print(f"{accepted}  queued for server push")
+            experiment = PythonClient(controller).push_experiment(body)
+        print(f"{experiment}  pushed")
 
 
 def _declaration_failed(
     definition: ExperimentFile, error: BaseException, *, experiment: str | None = None
 ) -> None:
-    args = ["etude", "push", "--experiment", str(definition.file or "FILE")]
+    args = ["etude", "push", "experiment", str(definition.file or "FILE")]
     label = experiment or definition.name
     if definition.file is not None and label != definition.file.stem:
         args += ["--name", label]

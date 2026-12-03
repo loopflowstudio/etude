@@ -116,21 +116,23 @@ The scheduler posts the ledger exit once after settling an attempt. It gives
 the request up to one second and records failures in the run's diagnostics.
 The exit can be recorded before the worker has published any tracking data.
 
-`etude push --run RUN` is an explicit wait on the controller. It uses
+`etude push run RUN` is an explicit wait on the controller. It uses
 the latest allocation and its configured bucket root from `launcher.sqlite`,
-or the controller's own `track` folder for the local pool. Any `ROOT` supplied
-must match that root. For an SSH host's disk, pass the retained directory as `ROOT`. The
-command verifies the canonical `run.json` UID before replaying retained files
-through the regular ingest routes. The ledger supplies the exit when the
-attempt has settled.
+or the controller's own `track` folder for the local pool. Any `--root` supplied
+must match the recorded location. For an SSH host's disk, pass the retained
+directory with `--root`. The command verifies the canonical `run.json` UID before
+replaying retained files through the regular ingest routes. The ledger supplies
+the exit when the attempt has settled.
 A worker receipt can supply a console tail and start time.
 When the run never wrote `run.json`, the command can still send the ledger
-exit. `etude push --experiment FILE` sends a fresh capture from the current
-checkout. An SSH controller holding the issuer key records that capture for
-its scheduler to send.
+exit. `etude push experiment FILE` sends a fresh capture from the current
+checkout and waits for delivery. An SSH controller holding the issuer key
+records the capture and waits for its standing loop to set `pushed_at` on that
+capture. A timeout bounds the caller's wait. The recorded capture stays eligible
+for delivery.
 The exit endpoint preserves the worker sequence and console cursors.
 Ownership and attempt fencing apply to run evidence. Only the explicit
-`etude push` command lists storage, from the client.
+`etude push run` command lists storage for replay.
 
 ## Storage and reads
 
@@ -156,8 +158,8 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 renders the live UI, and `schema.py` applies Alembic revisions from
 `migrations/`. For a database created before the first server release, create
 a fresh database, run `etude server upgrade` and create issuer keys for each
-owner. Replay retained run evidence with `etude push` and capture the current
-experiment declaration with `etude push --experiment FILE`.
+owner. Replay retained run evidence with `etude push run` and capture the current
+experiment declaration with `etude push experiment FILE`.
 The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. A single background projector coalesces
 pending chart rebuilds by run UID and experiment. A new declaration triggers
