@@ -829,6 +829,33 @@ def test_check_summarizes_a_first_launch_with_job_flags(
     assert f"GPU quote: etude run {file} --gpu NAME --quote --hours 1.5 --experiment lab" in output
 
 
+def test_check_reports_colab_only_budgets_and_suggests_a_configured_rental(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = _planned_experiment(tmp_path)
+    file.write_text(
+        file.read_text()
+        .replace('max_hours=hours, max_usd=Decimal("5.00")', 'max_usd=Decimal("5.00")')
+        .replace(
+            "play=play, max_hours=1, repo=None", 'play=play, max_usd=Decimal("2.00"), repo=None'
+        )
+    )
+    args = ["check", str(file)]
+    assert main([*args, "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [run["max_hours"] for run in result["training"]] == [None, None, 1.0]
+    assert [item["max_hours"] for item in result["evals"]] == [None, 1.0]
+    assert result["evals"][0]["max_usd"] == "2.00"
+
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert "up to 1 machine-hour across 1 run with max_hours" in output
+    assert "plan/base@1  no max_hours: Colab only  max_usd 5.00" in output
+    assert "ladder  round robin  3 entrants  6 matches  6 games  no max_hours: Colab only" in output
+    assert f"Colab quote: etude run {file} --rent NAME --quote" in output
+    assert "--gpu" not in output
+
+
 def test_check_and_launch_name_the_job_missing_max_hours(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

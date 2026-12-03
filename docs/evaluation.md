@@ -74,9 +74,11 @@ An `EvalJob` declares the match generator and how to play: pass `play=` for a
 one-match function `def play(match) -> Tables`, or `play_batch=` for a
 vectorized engine `def play_batch(matches, emit) -> None`. Both are plain
 synchronous functions and mutually exclusive. Optional `workers=N` overrides the
-worker pool size. Local `etude eval` can run with `max_hours` omitted. Set a
-positive, finite `max_hours` for `etude check`, `etude launch`, `etude queue`
-and `etude smoke`. Compatible jobs share compute automatically; see
+worker pool size. Local `etude eval` and [Colab](dev/providers.md#google-colab)
+rentals (with `max_usd` set) can run with `max_hours` omitted. Set a positive,
+finite `max_hours` for owned pools and hourly-priced providers, and supply
+`max_hours` or `max_usd` for `etude check`, `etude launch`, `etude queue` and
+`etude smoke`. Compatible jobs share compute automatically; see
 [Grouping and shared matches](#grouping-and-shared-matches).
 
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
@@ -194,9 +196,9 @@ launcher prints one run address for the group. Its directory holds the launch
 declaration, writer and outcome, with the tournaments’ result directories
 beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
 and reports keep the original tournament and match identifiers. A group's
-`max_hours` and `max_usd` are the sums of its jobs' (`max_usd` stays unset if
-any job omits it); the scheduler adds the machine's startup reserve on top of
-the hours.
+`max_hours` and `max_usd` are the sums of its jobs' (either stays unset if
+any job omits it); when `max_hours` is set, the scheduler adds the machine's
+startup reserve on top of the hours.
 
 Tournaments in the same experiment and environment share matches. A queued or
 running worker records its own tournament. When another tournament covers the

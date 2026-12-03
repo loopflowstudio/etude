@@ -4,18 +4,51 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
+from math import inf, isinf
 
 from pydantic import Field
 
-from etude.launch.records import Machine, Rental, RentalCost, RunAttempt, Session, Spend
-from etude.spec import Record
+from etude.launch.records import (
+    Limit,
+    Machine,
+    Rental,
+    RentalCost,
+    RunAttempt,
+    Session,
+    Spend,
+    affordable_seconds,
+)
+from etude.spec import Job, Record
 
 
 class Budget(Record):
     """What a run has left across all its attempts."""
 
-    seconds: float  # execution time
+    seconds: float = Field(allow_inf_nan=True)  # unlimited without max_hours
     usd: Decimal = Field(allow_inf_nan=True)  # attributed dollars; unlimited without max_usd
+
+    @classmethod
+    def from_job(cls, job: Job, *, elapsed: float = 0, spent: Decimal = Decimal(0)) -> "Budget":
+        hours, dollars = job.max_hours, job.max_usd
+        return cls(
+            seconds=inf if hours is None else max(0, hours * 3600 - elapsed),
+            usd=Decimal("Infinity") if dollars is None else max(Decimal(0), dollars - spent),
+        )
+
+    def requested_seconds(self, window: float) -> float:
+        """A run without its own duration can use the remaining rental window."""
+        return window if isinf(self.seconds) else self.seconds
+
+    def funded_limit(self, price: Decimal, *, window: float = inf) -> tuple[int, Limit] | None:
+        """A funded attempt must fit on its machine and last at least a whole second."""
+        seconds = int(self.requested_seconds(window))
+        kind: Limit = "out_of_time"
+        if self.usd <= 0:
+            return None
+        paid = affordable_seconds(price, self.usd)
+        if paid < seconds:
+            seconds, kind = int(paid), "over_budget"
+        return (seconds, kind) if 1 <= seconds <= window else None
 
 
 class Place(Record):
