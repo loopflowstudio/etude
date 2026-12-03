@@ -174,7 +174,7 @@ function showScorecardItems(panel, label, position, column, items) {
     for (const {item, status} of shown) {
       const tr = node("tr"), name = node("th", null, item.name);
       name.scope = "row"; tr.appendChild(name);
-      if (column.overall) tr.appendChild(node("td", null, categoryName(item.category)));
+      if (column.overall) tr.appendChild(node("td", null, item.category));
       if (seeds) tr.appendChild(node("td", null, item.member));
       const result = node("td"); result.appendChild(node("span", `pill ${status === "not reported" ? "missing" : status}`, status));
       if (item.value != null) result.append(` ${fraction(item.value, item.per)}`);
@@ -212,7 +212,7 @@ function renderScorecard(host, panel, number, ranked, categories, score) {
   head.appendChild(top); table.appendChild(head);
 
   function cell(row, label, col) {
-    const td = node("td", "score-td"), summary = col.overall ? row.overall : row.cells.get(col.category);
+    const td = node("td", "score-td"), summary = col.overall ? row.overall : row.cells.get(col.label);
     if (!summary?.items.length) { td.textContent = "—"; return td; }
     const value = node("button", "score-value");
     const rate = scoreFormat(summary.rate);
@@ -357,11 +357,9 @@ function renderReport(hidden, vis) {
     const score = [scoreName, versus].filter(Boolean).join(" ");
     function drawCurve(host, extra, options) {
       const refs = M.references(E.score, sel, opp, {...F, ...extra});
-      later(() => {
-        line(host, series(vis, j => curveOf(j, sel, extra, opp)),
-          {...eOpts, ...options, refs: S.lines === "on" ? refs : []});
-        if (refs.length) hasAnchors = true;
-      });
+      if (refs.length) hasAnchors = true;
+      later(() => line(host, series(vis, j => curveOf(j, sel, extra, opp)),
+        {...eOpts, ...options, refs: S.lines === "on" ? refs : []}));
     }
     if (panel.kind === "curve" && !panel.split) {
       const c = card(body, panel.title, caption(where, score, BAND, GAPS), "full");
@@ -378,15 +376,14 @@ function renderReport(hidden, vis) {
     } else if (panel.kind === "scorecard") {
       const c = card(body, panel.title || "Scenario scores", caption(where, scoreName), "full");
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
-      const data = D.scorecards?.find(card => card.panel === k && card.score === number);
-      const view = data?.views.find(v => v.selection === sel && inView(v));
+      const view = D.scorecards.views.find(v => v.panel === k && v.score === number && v.selection === sel && inView(v));
       if (!view) {
         const table = E.info?.table;
         c.appendChild(node("div", "na", table ? `No scenarios declared for ${table} in these matches` : noResults)); continue;
       }
       const absent = absentNote(E, E.info?.value, E.info?.per);
       if (absent) c.appendChild(node("div", "na", absent));
-      const {ranked, columns} = scorecardRows(D, M, data, view, S.eclock, new Set(vis.map(j => j.key)));
+      const {ranked, columns} = scorecardRows(D, M, E.info, view, S.eclock, new Set(vis.map(j => j.key)));
       if (ranked.length) renderScorecard(c, panel, k, ranked, columns, E.info);
       else c.appendChild(node("div", "na", "No scores for the visible jobs"));
     } else if (panel.kind === "matrix") {
@@ -523,10 +520,8 @@ function renderReport(hidden, vis) {
       rampLegend(c, ref, found, `· ${met.length} anchor${met.length > 1 ? "s" : ""}: code, or checkpoints with no position`);
     } else card(body, `Unknown panel kind ${JSON.stringify(panel.kind)}`, "not drawn");
   }
-  later(() => {
-    if (hasAnchors) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
-    control(ec, "X axis", CLOCKS, "eclock");
-  });
+  if (hasAnchors) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
+  control(ec, "X axis", CLOCKS, "eclock");
   function absentNote(E, ...cols) {
     const gone = [...new Set(cols)].filter(col => D.absent.some(a => a.table === E.info?.table && a.column === col));
     return gone.length ? `${gone.join(", ")} ${gone.length > 1 ? "are not columns" : "is not a column"} of ${E.info.table}` : null;

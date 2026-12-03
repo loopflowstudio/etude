@@ -361,25 +361,30 @@ function scenarioPage() {
   data.panel_selections = [{selection: 0}, {selection: 0}];
   data.commits = [{commit: "earlier", matches: 1}];
   data.failures = [{tournament: "tactics", players: [5, 7], environment: 0, error: "<bad & broken>\nFull failure details"}];
-  const outcome = (subject, values, opportunities) => ({subject, environment: 0, items: values.map((_, i) => i), values, opportunities, details: {}});
-  data.scorecards = [{
-    panel: 1, score: 0,
-    items: [
+  const outcome = (subject, solved, trials) => ({
+    subject, environment: 0, items: solved.map((_, i) => i), columns: {solved, trials},
+  });
+  data.scorecards = {
+    items: {0: [
       {category: "<attack>", name: "<img src=x onerror=alert(1)>"},
       {category: "defense", name: "Guard"},
       {category: "defense", name: "Block"},
       {category: "<attack>", name: "Pin"},
       {category: "endgame", name: "King"},
-    ],
-    expected: {0: [0, 1, 2, 3, 4]},
+    ]},
     matches: [
-      {...outcome(0, [2, 1, 0, null], [2, 3, 1, null]), details: {band: [0, null, null, null], reason: [null, null, null, "<offline>"]}},
+      outcome(0, [2, 1, 0, null], [2, 3, 1, 50]),
       outcome(1, [0], [2]), outcome(2, [1], [4]), outcome(3, [2], [2]), outcome(4, [3], [4]),
-      outcome(6, [1], [5]),
-      outcome(0, [null], [null]),
+      outcome(6, [1], [5]), outcome(0, [null], [null]),
     ],
-    views: [{selection: 0, commit: null, matches: [0, 1, 2, 3, 4, 5], failures: [0]}, {selection: 0, commit: "earlier", matches: [6], failures: []}],
-  }];
+    views: [
+      {panel: 1, score: 0, selection: 0, commit: null, matches: [0, 1, 2, 3, 4, 5], failures: [0]},
+      {panel: 1, score: 0, selection: 0, commit: "earlier", matches: [6], failures: []},
+    ],
+  };
+  const columns = data.scorecards.matches[0].columns;
+  columns.band = [0, null, null, null];
+  columns.reason = [null, null, null, "<offline>"];
   return data;
 }
 
@@ -416,7 +421,7 @@ test("Scorecard ranks jobs and baselines at the latest position and unfolds hist
 });
 
 test("Scorecard averages complete seed rates and marks checkpoints scored by fewer seeds", () => {
-  const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards[0];
+  const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards;
   job.runs.push("small@1");
   d.training.runs.push({name: "small@1"});
   const second = player("first", "small@1", 10, "small@1", 1);
@@ -424,7 +429,7 @@ test("Scorecard averages complete seed rates and marks checkpoints scored by few
   d.training.checkpoints.push({run: second.run, ordinal: 1, at: second.at, align: 10});
   d.cells.push({...d.cells.find(c => c.subject === 3), subject, value: 0.2});
   card.views[0].matches.push(card.matches.push({
-    ...card.matches[3], subject, values: [2], opportunities: [10],
+    ...card.matches[3], subject, columns: {solved: [2], trials: [10]},
   }) - 1);
   const view = renderPage(d), body = view.element("evals-body");
   const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 seeds · updates 10 · Overall"));
@@ -467,6 +472,30 @@ test("Scorecard cells expose a modal item drawer with sparse details and a Misse
   assert.match(drawer.textContent, /King.*not reported/);
 });
 
+test("Scorecard views read their own score and each match's versioned item order", () => {
+  const d = scenarioPage(), cards = d.scorecards;
+  // The baseline played a shorter revision with the same item names in a different order.
+  cards.items[1] = [cards.items[0][1], cards.items[0][0]];
+  const baseline = cards.matches[4];
+  baseline.environment = 1;
+  baseline.columns.checked = ["1_0"];
+  const score = {table: "tactics", value: "checked"};
+  d.scores.push(score);
+  d.report.evals.push({kind: "scorecard", score, details: ["checked", "trials"]});
+  d.panel_selections.push({selection: 0});
+  cards.views.push({panel: 2, score: 1, selection: 0, commit: null, matches: [4], failures: []});
+
+  const view = renderPage(d);
+  const [all, checked] = descendants(view.element("evals-body")).filter(e => e.className === "scroll score-grid");
+  assert.match(all.textContent, /defense2 items/);
+  assert.match(checked.textContent, /defense1 item/);
+  const cell = grid => buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("heuristic · defense"));
+  assert.match(cell(all).textContent, /3 \/ 4/);
+  assert.match(cell(checked).textContent, /10 \/ 1/);
+  cell(checked).onclick();
+  assert.match(view.element("scorecard-items").textContent, /checked trials.*Guard.*solved.*1_0.*4/s);
+});
+
 test("Scorecard switches commit views and labels absent score columns", () => {
   const d = scenarioPage();
   const earlier = renderPage(d, "#commit=earlier");
@@ -474,20 +503,20 @@ test("Scorecard switches commit views and labels absent score columns", () => {
   assert.doesNotMatch(earlier.text, /heuristic|<bad & broken>/);
 
   d.absent = [{table: "tactics", column: "solved"}];
-  d.scorecards[0].views[0].matches = [];
+  d.scorecards.views[0].matches = [];
   const failed = renderPage(d);
   assert.match(failed.text, /solved is not a column of tactics.*Failed · <bad & broken>/s);
 });
 
 test("Scorecard names a table without a declaration in the selected matches", () => {
   const d = scenarioPage();
-  d.scorecards[0].views.shift();
+  d.scorecards.views.shift();
   const missing = renderPage(d), body = missing.element("evals-body");
   assert.match(body.textContent, /No scenarios declared for tactics in these matches/);
   assert.ok(!descendants(body).some(e => e.className === "scroll score-grid"));
 
   d.scores[0].table = "tactic";
-  d.scorecards = [];
+  d.scorecards = {views: [], matches: [], items: {}};
   assert.match(renderPage(d).text, /No scenarios declared for tactic in these matches/);
 });
 
@@ -528,7 +557,7 @@ test("the index uses compact comparison cells for a Scorecard headline", () => {
   const d = scenarioPage();
   d.report.evals = [d.report.evals[1]];
   d.panel_selections.pop();
-  d.scorecards = [];
+  d.scorecards = {views: [], matches: [], items: {}};
   const headlines = [{selection: 0, score: 0, subjects: [0, 3]}];
   const [small, large] = context.headline(d, context.model(d), headlines);
   assert.equal(small.latest.y, 0.5);

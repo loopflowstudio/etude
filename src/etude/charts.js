@@ -28,7 +28,6 @@ const when = ms => new Date(ms).toLocaleString([], {month: "short", day: "numeri
 const ago = (ms, now) => { const s = Math.max(0, (now - ms) / 1000); return s < 120 ? Math.round(s) + " s before" : s < 7200 ? Math.round(s / 60) + " min before" : s < 172800 ? Math.round(s / 3600) + " h before" : Math.round(s / 86400) + " d before"; };
 const splitKey = o => JSON.stringify(Object.keys(o).sort().map(k => [k, o[k]]));
 const show = v => typeof v === "boolean" ? (v ? "yes" : "no") : String(v);
-const categoryName = category => category == null ? "Uncategorized" : show(category);
 const mixHex = (a, b, t) => { const h = x => x.replace("#", "").match(/../g).map(v => parseInt(v, 16)); const pa = h(a), pb = h(b); return `rgb(${pa.map((c, i) => Math.round(c + (pb[i] - c) * t)).join(",")})`; };
 function inkOn(color) {
   const [r, g, b] = color.match(/\d+/g).map(v => {
@@ -120,7 +119,7 @@ function line(host, series, o = {}) {
       return [...reasons].map(reason => `${s.label}: ${reason}`);
     });
     for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", "na chart-empty", text));
-    if (!o.refs?.length) return false;
+    if (!o.refs?.length) return;
   }
   const positions = new Set(series.flatMap(s => s.points.filter(p => p.x != null).map(p => p.x)));
   if (o.checkpoint != null) positions.add(o.checkpoint);
@@ -225,7 +224,6 @@ function line(host, series, o = {}) {
   const u = new uPlot(opts, data, host);
   u.over.addEventListener("pointerleave", hideTip);
   charts.push(u);
-  return true;
 }
 
 // ---------------------------------------------------------------- an experiment's page data
@@ -558,12 +556,12 @@ function scorecardPositions(rows, group, clock) {
     const seedNote = group.size === 1 ? "" : complete ? `mean of ${count} seeds` : `${count} of ${group.size} seeds`;
     const split = [...seeds].sort((a, b) => a.member.localeCompare(b.member) || a.name.localeCompare(b.name));
     if (seeds.length === 1) return {...first, position, seedNote, complete, split};
-    const categories = new Set(seeds.flatMap(s => [...s.cells.keys()]));
+    // Every seed at this position played the same declared inventory.
     return {
-      ...first, name: group.label, at: at.length ? mean(at) : undefined, position, seedNote, complete, split,
+      ...first, name: group.label, position, seedNote, complete, split,
       overall: meanScorecardCell(seeds.map(s => s.overall)),
-      cells: new Map([...categories].map(category => [category,
-        meanScorecardCell(seeds.flatMap(s => s.cells.has(category) ? [s.cells.get(category)] : []))])),
+      cells: new Map([...first.cells.keys()].map(category => [category,
+        meanScorecardCell(seeds.map(s => s.cells.get(category)))])),
       failure: seeds.find(s => s.failure)?.failure,
     };
   });
@@ -571,7 +569,7 @@ function scorecardPositions(rows, group, clock) {
   return positions.sort((a, b) => coordinate(b) - coordinate(a) || (a.environment ?? Infinity) - (b.environment ?? Infinity));
 }
 
-function scorecardRows(D, M, card, view, clock, visible) {
+function scorecardRows(D, M, score, view, clock, visible) {
   const groups = new Map(), policies = new Map(), environments = new Set();
   function policy(subject, environment) {
     if (policies.has(subject)) return policies.get(subject);
@@ -595,35 +593,40 @@ function scorecardRows(D, M, card, view, clock, visible) {
     return row;
   }
   function add(row, id, result) {
-    const {category, name} = card.items[id];
+    const {category, name} = D.scorecards.items[row.environment][id];
     const item = {name, category, member: row.member, ...result};
     row.overall.add(item);
     if (!row.cells.has(category)) row.cells.set(category, new ScorecardCell());
     row.cells.get(category).add(item);
   }
-  function addMissing(row, environment, reported) {
-    environments.add(environment);
-    for (const id of card.expected[environment])
+  function addMissing(row, reported) {
+    environments.add(row.environment);
+    for (const id of D.scorecards.items[row.environment].keys())
       if (!reported?.has(id)) add(row, id, {missing: true, details: {}});
   }
   for (const i of view.failures) {
     const failure = D.failures[i], row = policy(failure.players[0], failure.environment);
     if (row) {
       row.failure ??= failure;
-      addMissing(row, failure.environment);
+      addMissing(row);
     }
   }
   for (const i of view.matches) {
-    const match = card.matches[i], row = policy(match.subject, match.environment);
+    const match = D.scorecards.matches[i], row = policy(match.subject, match.environment);
     if (!row) continue;
+    const number = (column, index) => {
+      const value = match.columns[column]?.[index];
+      if (value == null) return null;
+      // DuckDB accepts digit separators in numeric text. Keep the original text for the drawer.
+      return Number(typeof value === "string" ? value.replaceAll("_", "") : value);
+    };
     match.items.forEach((id, i) => add(row, id, {
-      value: match.values[i], per: match.opportunities == null ? 1 : match.opportunities[i], details: match.details, index: i,
+      value: number(score.value, i), per: score.per == null ? 1 : number(score.per, i),
+      details: match.columns, index: i,
     }));
-    addMissing(row, match.environment, new Set(match.items));
+    addMissing(row, new Set(match.items));
   }
   const ranked = [...groups.values()].map(group => {
-    if (!group.rows[0].position && group.rows.length === 1 && group.baseline)
-      return {...group, current: group.rows[0], history: []};
     const positions = scorecardPositions(group.rows, group, clock);
     const latest = positions.find(p => p.complete);
     const current = latest ?? (group.size === 1 && positions[0].overall.rate == null ? positions[0] : {
@@ -636,12 +639,14 @@ function scorecardRows(D, M, card, view, clock, visible) {
     return {...group, current, history};
   }).sort((a, b) => (b.current.overall.rate ?? -Infinity) - (a.current.overall.rate ?? -Infinity)
       || a.label.localeCompare(b.label));
-  const counts = new Map();
-  for (const id of new Set([...environments].flatMap(env => card.expected[env]))) {
-    const {category} = card.items[id];
-    counts.set(category, (counts.get(category) ?? 0) + 1);
+  const categories = new Map();
+  for (const env of environments) {
+    for (const {category, name} of D.scorecards.items[env]) {
+      if (!categories.has(category)) categories.set(category, new Set());
+      categories.get(category).add(name);
+    }
   }
-  const columns = [...counts].map(([category, count]) => ({category, label: categoryName(category), count}))
+  const columns = [...categories].map(([category, names]) => ({label: category, count: names.size}))
     .sort((a, b) => a.label.localeCompare(b.label));
   return {ranked, columns};
 }

@@ -223,16 +223,8 @@ class EvalRun(Run):
         result = outcome if isinstance(outcome, Result) else Result(tables=outcome)
         try:
             execution = as_config(result.execution)
-            scenarios = self.environment.scenarios
             checked = {
-                table: _checked(
-                    scheduled,
-                    table,
-                    _scenario_rows(scenarios, rows)
-                    if scenarios is not None and scenarios.table == table
-                    else rows,
-                    self.rollups,
-                )
+                table: _checked(scheduled, table, rows, self.rollups, self.environment.scenarios)
                 for table, rows in result.tables.items()
             }
             types = {
@@ -322,16 +314,23 @@ def _now_ms() -> int:
 
 
 def _checked(
-    scheduled: Match, table: str, rows: Sequence[Row], rollups: Sequence[Rollup]
+    scheduled: Match,
+    table: str,
+    rows: Sequence[Row],
+    rollups: Sequence[Rollup],
+    scenarios: Scenarios | None,
 ) -> list[Row]:
     """The rows, refused unless each names exactly one seat or group of this match."""
+    checked = (
+        _scenario_rows(scenarios, rows) if scenarios and table == scenarios.table else list(rows)
+    )
     if (
         not TABLE_IDENTIFIER.match(table)
         or table in ETUDE_TABLES
         or table in (rollup.name for rollup in rollups)
     ):
         raise EtudeError("table_name_refused", 422) from ValueError(table)
-    for row in rows:
+    for row in checked:
         seat, group = row.get("seat"), row.get("group")
         where = ValueError(f"table {table!r}: {dict(row)!r}")
         if (seat is None) == (group is None):
@@ -343,7 +342,7 @@ def _checked(
         for column in row:
             if column in ADDED or column == OLD_SEAT or not TABLE_IDENTIFIER.match(column):
                 raise EtudeError("column_name_refused", 422) from where
-    return list(rows)
+    return checked
 
 
 def _scenario_rows(scenarios: Scenarios, rows: Sequence[Row]) -> list[Row]:

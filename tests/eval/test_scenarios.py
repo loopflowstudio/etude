@@ -216,18 +216,21 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
     page = Page.model_validate_json(payload, extra="ignore")
     assert tuple(p.kind for p in page.report.evals) == ("curve", "curve", "scorecard")
     assert 'id="scorecard-items"' in html
-    (scorecard,) = page.scorecards
-    assert (scorecard.panel, scorecard.score) == (2, 1)
-    (view,) = scorecard.views
+    cards = page.scorecards
+    (view,) = cards.views
+    assert (view.panel, view.score) == (2, 1)
     assert len(view.matches) == 6
-    (baseline,) = (m for m in scorecard.matches if page.players[m.subject].name == "heuristic")
+    (baseline,) = (m for m in cards.matches if page.players[m.subject].name == "heuristic")
+    items = cards.items[baseline.environment]
+    assert {(item.name, item.category) for item in items} == {
+        ("fork", "attack"),
+        ("pin", "attack"),
+        ("guard", "defense"),
+        ("bishop", "endgame"),
+    }
     assert {
-        (scorecard.items[item].name, scorecard.items[item].category)
-        for item in scorecard.expected[baseline.environment]
-    } == {("fork", "attack"), ("pin", "attack"), ("guard", "defense"), ("bishop", "endgame")}
-    assert {
-        scorecard.items[item].name: value
-        for item, value in zip(baseline.items, baseline.values, strict=True)
+        items[item].name: value
+        for item, value in zip(baseline.items, baseline.columns["solved"], strict=True)
     } == {"fork": 3, "pin": None, "guard": 1}
 
     for variable, value, message in (

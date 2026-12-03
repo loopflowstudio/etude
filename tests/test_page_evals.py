@@ -1300,9 +1300,11 @@ def report():
         evals=(
             Curve(matches=Matches(tournament="paired")),
             Curve(score=tactics, matches=scenarios),
-            Scorecard(details=("reason", "band", "nulls"),
+            Scorecard(details=("reason", "nulls"),
                       score=tactics, matches=scenarios),
             Scorecard(score=tactics, matches=Matches(tournament="paired")),
+            Scorecard(score=Score(table="tactics", value="band"),
+                      matches=Matches(tournament="tactics", seating="expert")),
         ),
     )
 """,
@@ -1356,32 +1358,17 @@ def report():
                 match,
                 {
                     "tactics": [
+                        {"item": "<fork>", "solved": 1, "trials": 3, "band": 2},
                         {
-                            "seat": 0,
-                            "item": "<fork>",
-                            "category": "attack",
-                            "solved": 1,
-                            "trials": 3,
-                            "band": 2,
-                        },
-                        {
-                            "seat": 0,
                             "item": "pin",
-                            "category": "attack",
                             "solved": None,
                             "trials": 50,
                             "reason": "position unavailable",
                             "nulls": None,
                         },
-                        {
-                            "seat": 0,
-                            "item": "guard",
-                            "category": "defense",
-                            "solved": 1,
-                            "trials": 1,
-                        },
+                        {"item": "guard", "solved": 1, "trials": 1},
                     ]
-                },  # fmt: skip
+                },
             )
     paired = Benchmark(
         name="paired",
@@ -1419,11 +1406,16 @@ def report():
     assert Absent(table="tactics", column="nulls") not in page.absent
     assert {page.scores[c.score].table for c in page.cells} == {"games", "tactics"}
 
-    (card,) = page.scorecards
-    assert (card.panel, card.score) == (2, 1)
-    (view,) = card.views
+    cards = page.scorecards
+    view, expert_view = cards.views
+    assert (view.panel, view.score) == (2, 1)
+    assert (expert_view.panel, expert_view.score) == (4, 2)
+    (expert_index,) = expert_view.matches
+    assert expert_index in view.matches
+    assert page.players[cards.matches[expert_index].subject].name == "expert"
+    assert len(cards.matches) == len(view.matches)
     assert view.commit is None
-    policies = [card.matches[i] for i in view.matches]
+    policies = [cards.matches[i] for i in view.matches]
     placed = [page.players[m.subject] for m in policies if page.players[m.subject].placed]
     assert {(p.run, int(p.at["updates"])) for p in placed} == {
         ("small", 100),
@@ -1438,36 +1430,37 @@ def report():
     assert page.players[failure.players[0]].name == "broken"
     assert failure.error == "ValueError: no moves returned"
 
-    assert {(i.category, i.name) for i in card.items} == {
+    (items,) = cards.items.values()
+    assert {(i.category, i.name) for i in items} == {
         ("attack", "<fork>"),
         ("attack", "pin"),
         ("defense", "guard"),
     }
     for policy in policies:
-        item_rows = {card.items[i].name: j for j, i in enumerate(policy.items)}
+        item_rows = {items[i].name: j for j, i in enumerate(policy.items)}
         pin = item_rows["pin"]
-        assert policy.values[pin] is None
-        assert policy.details["reason"][pin] == "position unavailable"
-        assert policy.details["band"][item_rows["<fork>"]] == 2
-        assert "nulls" not in policy.details
-        assert policy.opportunities is not None
+        assert policy.columns["reason"][pin] == "position unavailable"
+        if policy.subject == cards.matches[expert_index].subject:
+            assert policy.columns["band"][item_rows["<fork>"]] == 2
+        else:
+            assert "band" not in policy.columns
+        assert "nulls" not in policy.columns
         (cell,) = [
             c
             for c in page.cells
             if c.subject == policy.subject
             and c.selection == view.selection
-            and c.score == card.score
+            and c.score == view.score
             and c.opponent is not None
         ]
         assert cell.opponent is not None and page.players[cell.opponent].name == "scripted"
-        assert (
-            cell.value
-            == sum(v for v in policy.values if v is not None)
-            / sum(p for p in policy.opportunities if p is not None)
-            == 0.5
-        )
+        assert cell.value == 0.5
+        assert {
+            item: (policy.columns["solved"][i], policy.columns["trials"][i])
+            for item, i in item_rows.items()
+        } == {"<fork>": (1, 3), "guard": (1, 1), "pin": (None, 50)}
     (indexed,) = reports.index(runs, {file: page}).entries
-    assert indexed.page is not None and indexed.page.scorecards == ()
+    assert indexed.page is not None and not indexed.page.scorecards.matches
 
 
 def test_scorecard_keeps_scenarios_without_a_scored_value(
@@ -1504,16 +1497,16 @@ def report():
             active.fail(failed, ValueError("unable to load position"))
 
     page = build(runs, file)
-    (card,) = page.scorecards
-    (view,) = card.views
+    cards = page.scorecards
+    (view,) = cards.views
     assert {
-        page.players[card.matches[i].subject].name: card.matches[i].values for i in view.matches
+        page.players[cards.matches[i].subject].name: cards.matches[i].items for i in view.matches
     } == {
         "blank": (),
-        "unscored": (None,),
+        "unscored": (0,),
     }
-    assert card.expected == {0: (0,)}
-    assert card.items[0].name == "fork"
+    assert cards.items == {0: scenarios.items}
+    assert all("solved" not in match.columns for match in cards.matches)
     assert [page.players[page.failures[i].players[0]].name for i in view.failures] == ["failed"]
 
 
@@ -1550,7 +1543,7 @@ def report():
         active.store(match, {"tactics": [row]})
 
     page = build(runs, file)
-    assert {card.panel for card in page.scorecards} == ({0} if declare else set())
+    assert {card.panel for card in page.scorecards.views} == ({0} if declare else set())
     assert Absent(table="tactic", column="solved") in page.absent
 
 
@@ -1588,43 +1581,34 @@ def report():
             directory=runs, run=version,
         ) as active:  # fmt: skip
             (match,) = active.matches
-            active.store(
-                match,
-                {
-                    "tactics": [
-                        {
-                            "seat": 0,
-                            "category": "attack",
-                            "item": version,
-                            "solved": value,
-                            "trials": 4,
-                        }
-                    ]
-                },
-            )
+            active.store(match, {"tactics": [{"item": version, "solved": value, "trials": 4}]})
     page = build(runs, file)
-    (card,) = page.scorecards
-    assert len(card.matches) == 3
-    assert {item.name for item in card.items} == {"first", "latest", "unscored"}
+    cards = page.scorecards
+    assert len(cards.matches) == 3
+    assert {item.name for items in cards.items.values() for item in items} == {
+        "first",
+        "latest",
+        "unscored",
+    }
     assert {
         view.commit: [
             (
-                page.environments[card.matches[i].environment].name.split(" · ")[0],
-                card.matches[i].values,
+                page.environments[cards.matches[i].environment].name.split(" · ")[0],
+                cards.matches[i].columns.get("solved"),
             )
             for i in view.matches
         ]
-        for view in card.views
+        for view in cards.views
     } == {
         None: [("latest", (3,))],
         "a" * 40: [("first", (1,))],
         "b" * 40: [("latest", (3,))],
-        "c" * 40: [("unscored", (None,))],
+        "c" * 40: [("unscored", None)],
     }
     assert any("1 value was also played in first" in note for note in page.notes)
     assert page.headline() == "tactics.solved 0.75"
     (entry,) = reports.index(runs, {file: page}).entries
-    assert entry.page is not None and entry.page.scorecards == ()
+    assert entry.page is not None and not entry.page.scorecards.matches
     (cell,) = entry.page.cells
     (headline,) = entry.headlines
     assert headline.subjects == frozenset({cell.subject}) and headline.score == cell.score
