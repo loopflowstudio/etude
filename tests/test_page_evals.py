@@ -32,7 +32,6 @@ from etude.eval.records import (
     Match,
     Player,
     Seating,
-    Suite,
     checkpoint_player,
 )
 from etude.eval.result import Result
@@ -1286,29 +1285,29 @@ def test_scorecard_validates_item_columns_without_adding_comparison_splits() -> 
     assert report.columns() == ()
 
 
-def test_scorecard_embeds_suite_items_and_failed_policies_beside_games(
+def test_scorecard_embeds_scenario_items_and_failed_policies_beside_games(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runs = tmp_path / "runs"
     file = experiment_file(
         tmp_path,
-        "scorecard_suite",
+        "scorecard_scenarios",
         """
 from etude.report import Curve, Matches, Report, Score, Scorecard
 
 def report():
     tactics = Score(table="tactics", value="solved", per="trials", range=(0, 1))
-    suite = Matches(tournament="tactics")
+    scenarios = Matches(tournament="tactics", tag="scenarios")
     return Report(
         clock="updates",
         labels={"small": "Small net"},
         score=Score(table="games", value="won"),
         evals=(
             Curve(matches=Matches(tournament="paired")),
-            Curve(score=tactics, matches=suite),
+            Curve(score=tactics, matches=scenarios),
             Scorecard(by="category", item="item", details=("reason", "band", "nulls"),
-                      score=tactics, matches=suite),
-            Scorecard(by="category", item="missing", score=tactics, matches=suite),
+                      score=tactics, matches=scenarios),
+            Scorecard(by="category", item="missing", score=tactics, matches=scenarios),
         ),
     )
 """,
@@ -1321,13 +1320,25 @@ def report():
     trained = tuple(c.ref for c in observe(runs, file.stem, retained=()).checkpoints)
     expert, broken = Code(name="expert"), Code(name="broken")
     external = outside("u300", {"updates": 300}, "external")
-    suite = Suite(name="tactics", environment=environment("probes"))
+    opponent = Code(name="scripted")
+    tactics = Benchmark(
+        name="tactics",
+        environment=environment("probes"),
+        seatings=tuple(
+            Seating(name=name, players=(policy, opponent), games=1, tags=("scenarios",))
+            for name, policy in (
+                ("checkpoints", CheckpointSlot()),
+                ("expert", expert),
+                ("broken", broken),
+            )
+        ),
+    )
     with evaluating(
-        suite, experiment=file.stem, checkpoints=(*trained, external.checkpoint),
-        enter=(expert, broken), directory=runs,
+        tactics, experiment=file.stem, checkpoints=(*trained, external.checkpoint),
+        directory=runs,
     ) as active:  # fmt: skip
         for match in active.matches:
-            if match.players == (broken,):
+            if match.players == (broken, opponent):
                 with pytest.raises(EtudeError, match="match_failed"):
                     active.fail(match, ValueError("no moves returned"))
                 continue
@@ -1336,6 +1347,7 @@ def report():
                 {
                     "tactics": [
                         {
+                            "seat": 0,
                             "item": "<fork>",
                             "category": "attack",
                             "solved": 1,
@@ -1343,6 +1355,7 @@ def report():
                             "band": 2,
                         },
                         {
+                            "seat": 0,
                             "item": "pin",
                             "category": "attack",
                             "solved": None,
@@ -1350,7 +1363,20 @@ def report():
                             "reason": "position unavailable",
                             "nulls": None,
                         },
-                        {"item": "guard", "category": "defense", "solved": 1, "trials": 1},
+                        {
+                            "seat": 0,
+                            "item": "guard",
+                            "category": "defense",
+                            "solved": 1,
+                            "trials": 1,
+                        },
+                        {
+                            "seat": 1,
+                            "item": "opponent",
+                            "category": "excluded",
+                            "solved": 1,
+                            "trials": 1,
+                        },
                     ]
                 },  # fmt: skip
             )
@@ -1394,7 +1420,7 @@ def report():
     card, missing = page.scorecards
     assert (card.panel, card.score) == (2, 1)
     (view,) = card.views
-    assert page.drawn[view.selection].suite and view.commit is None
+    assert view.commit is None
     policies = [card.matches[i] for i in view.matches]
     placed = [page.players[m.subject] for m in policies if page.players[m.subject].placed]
     assert {(p.run, int(p.at["updates"])) for p in placed} == {
@@ -1432,8 +1458,9 @@ def report():
             if c.subject == policy.subject
             and c.selection == view.selection
             and c.score == card.score
+            and c.opponent is not None
         ]
-        assert cell.fixed == (page.players[policy.subject].name == "expert")
+        assert cell.opponent is not None and page.players[cell.opponent].name == "scripted"
         assert (
             cell.value
             == sum(v for v in policy.values if v is not None)
@@ -1480,7 +1507,13 @@ def report():
                 match,
                 {
                     "tactics": [
-                        {"category": "attack", "item": version, "solved": value, "trials": 4}
+                        {
+                            "seat": 0,
+                            "category": "attack",
+                            "item": version,
+                            "solved": value,
+                            "trials": 4,
+                        }
                     ]
                 },
             )

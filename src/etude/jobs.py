@@ -68,7 +68,6 @@ from etude.eval.records import (
     RoundRobin,
     Seat,
     Seating,
-    Suite,
     TournamentDefinition,
     TournamentRun,
     as_opponents,
@@ -482,7 +481,7 @@ class Evaluation(Record):
             return value
         # Released queued payloads named a generator and checkpoint/entrants.
         # Normalize those at the JSON boundary, retaining original match keys.
-        tournament = TypeAdapter(Benchmark | RoundRobin).validate_python(definition)
+        tournament = TypeAdapter(TournamentDefinition).validate_python(definition)
         experiment = value.get("experiment")
         checkpoints = TypeAdapter(tuple[CheckpointRecord, ...]).validate_python(
             value.get("checkpoints", ())
@@ -640,7 +639,7 @@ class TrainingJob[C: BaseModel](Job):
 
 
 class EvalJob(Job):
-    """Declare a tournament, or build a benchmark with vs= or a suite without it."""
+    """Declare a tournament or a benchmark with vs= and games=."""
 
     model_config = {"arbitrary_types_allowed": True, "frozen": True, "extra": "forbid"}
     play: Play | None = Field(default=None, exclude=True)
@@ -652,8 +651,9 @@ class EvalJob(Job):
     enter: Sequence[Player] = Field(default=(), exclude=True)
     extras: tuple[str, ...] = Field(default=(), exclude=True)
     command: str = ""
-    # A short job keeps its definition until the experiment supplies any missing name.
-    _short_tournament: Benchmark | Suite | None = PrivateAttr(default=None)
+    _uses_short_form: bool = PrivateAttr(default=False)
+    # An unnamed short job has seatings before its experiment supplies a name.
+    _seatings: tuple[Seating, ...] = PrivateAttr(default=())
 
     if TYPE_CHECKING:
 
@@ -702,8 +702,8 @@ class EvalJob(Job):
         if isinstance(value.get("environment"), Environment):
             raise LauncherError(
                 "EvalJob environment= sets process variables",
-                fix="set the game environment on Benchmark(environment=...), "
-                "RoundRobin(environment=...) or Suite(environment=...) and pass it as tournament=",
+                fix="set the game environment on Benchmark(environment=...) or "
+                "RoundRobin(environment=...) and pass it as tournament=",
             )
         if value.get("tournament") is not None:
             if short & value.keys():
@@ -711,49 +711,34 @@ class EvalJob(Job):
                     "tournament= already sets the name and seatings",
                     fix="put the name and seating options on the tournament",
                 )
-            job = validate(value)._validate_evaluation()
-            _match_type(job._game(), batch=job.play_batch is not None)
-            return job
+            return validate(value)._validate_evaluation()
         opponents = value.get("vs")
         games = value.get("games")
-        if opponents is None and games is not None:
+        if not opponents or games is None:
             raise LauncherError(
-                "games= needs vs=",
-                fix="set vs= for a benchmark or remove games= for a suite",
+                "an EvalJob needs an opponent and a game count",
+                fix="set vs= and games=, or supply tournament=",
             )
         game = _game_function(value.get("play"), value.get("play_batch"))
         kind = _match_type(game, batch=value.get("play_batch") is not None).kind
-        config = game_config(
-            kind,
-            TypeAdapter(BaseModel | Mapping[str, object] | None).validate_python(
-                value.get("config")
-            ),
+        config = TypeAdapter(BaseModel | Mapping[str, object] | None).validate_python(
+            value.get("config")
         )
         world = environment(game)
         name = value.get("name")
-        label = world.name.rsplit(".", 1)[-1] if name is None else name
-        base_seed = value.get("base_seed", 0)
-        tournament: Benchmark | Suite
-        if opponents is None:
-            tournament = Suite(name=label, environment=world, config=config, base_seed=base_seed)
-        else:
-            if not opponents or games is None:
-                raise LauncherError(
-                    "a benchmark needs an opponent and a game count",
-                    fix="give a player in vs= and a count in games=",
-                )
-            tournament = Benchmark(
-                name=label,
-                environment=world,
-                seatings=_seatings(
-                    as_opponents(opponents), config=config, games=games, base_seed=base_seed
-                ),
-            )
+        seatings = _seatings(
+            as_opponents(opponents),
+            config=game_config(kind, config),
+            games=games,
+            base_seed=value.get("base_seed", 0),
+        )
         options = {key: item for key, item in value.items() if key not in short}
         if name is not None:
-            options["tournament"] = tournament
+            options["tournament"] = Benchmark(name=name, environment=world, seatings=seatings)
         job = validate(options)
-        job._short_tournament = tournament
+        job._uses_short_form = True
+        if name is None:
+            job._seatings = seatings
         return job._validate_evaluation()
 
     @field_validator("tournament", mode="before")
@@ -761,7 +746,7 @@ class EvalJob(Job):
     def _ready_tournament(cls, value: object) -> object:
         if callable(value):
             raise LauncherError(
-                "tournament must be a Benchmark, RoundRobin or Suite; call the function first",
+                "tournament must be a Benchmark or RoundRobin; call the function first",
                 fix="tournament=make_tournament()",
             )
         return value
@@ -775,7 +760,7 @@ class EvalJob(Job):
         if self.tournament is not None:
             object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
-        if isinstance(self.tournament or self._short_tournament, Benchmark) and self.enter:
+        if not isinstance(self.tournament, RoundRobin) and self.enter:
             raise LauncherError(
                 "a benchmark takes checkpoints",
                 fix="replace enter= with checkpoints=",
@@ -792,6 +777,7 @@ class EvalJob(Job):
                 f"{self.tournament.name} is a round robin: give it entrants, no checkpoint",
                 fix="enter=(player_a, player_b)",
             )
+        _match_type(self._game(), batch=self.play_batch is not None)
         return self
 
     def _game(self) -> Play | PlayBatch:
@@ -806,12 +792,12 @@ class EvalJob(Job):
             refs = (_input_checkpoint(self.checkpoint),)
         tournament = self.tournament
         if tournament is None:
-            assert self._short_tournament is not None
-            tournament = self._short_tournament
-            if experiment:
-                tournament = type(tournament).model_validate(
-                    {**dict(tournament), "name": experiment}
-                )
+            world = environment(self._game())
+            tournament = Benchmark(
+                name=experiment or world.name.rsplit(".", 1)[-1],
+                environment=world,
+                seatings=self._seatings,
+            )
         return TournamentRun(tournament=tournament, checkpoints=refs, entrants=tuple(self.enter))
 
     def resolved(self, state: ExperimentState, lines: Sequence[Line]) -> TournamentRun:

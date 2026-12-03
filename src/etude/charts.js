@@ -106,7 +106,7 @@ function breakBeside(ys) {
 // never bridged. A skipped point is no point of the line (undefined, which uPlot joins over).
 // A point with a `gap` is marked along the bottom: ○ not yet played, × failed or some seeds
 // only, | not evaluated. `lo`/`hi` are a band, or whiskers on a line of five points or fewer.
-// o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label, role}], range: [lo, hi], log, band, sync, dots, spark}.
+// o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label}], range: [lo, hi], log, band, sync, dots, spark}.
 // Charts in one `sync` group share a cursor; dragging zooms, a double click zooms out.
 const charts = [];
 function destroyCharts() { for (const u of charts) u.destroy(); charts.length = 0; }
@@ -213,7 +213,7 @@ function line(host, series, o = {}) {
           const meta = pointMeta(p, yf);
           return [{color: s.color, dotted: s.dotted, label: s.label + (meta ? " · " + meta : ""), value: !drawn(p) ? "—" : pointText(p, yf), y: drawn(p) ? p.y : -Infinity}];
         })
-          .concat((o.refs || []).map(r => ({value: yf(r.y), label: `${r.label} (${r.role})`, y: r.y})))
+          .concat((o.refs || []).map(r => ({value: yf(r.y), label: `${r.label} (anchor)`, y: r.y})))
           .sort((a, b) => b.y - a.y);
         showTip({clientX: box.left + u.cursor.left, clientY: box.top + u.cursor.top}, rows.length ? rows : [{value: "no point here", label: ""}], (o.xLabel || "x") + " " + xf(xv));
       }],
@@ -414,8 +414,9 @@ function model(D) {
   };
   const usesSelection = (D.panel_selections || []).some(p => p.control);
   // Offer the unplaced players checkpoints met, in name order.
-  function opponents(score, sel) {
-    const seen = new Set(D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed && placed(c.subject)).map(c => c.opponent));
+  function opponents(score, sel, allowed = null) {
+    const seen = new Set(D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed && placed(c.subject)
+      && (allowed == null || allowed.has(c.subject))).map(c => c.opponent));
     // Use the same name order as the served headline, independent of browser locale.
     const names = i => D.players[i].name.toLowerCase();
     const unplaced = [...seen].filter(o => o != null && !placed(o)).sort((a, b) =>
@@ -444,13 +445,11 @@ function model(D) {
     else scored.set(`${p.selection}|${p.score}|${splitKey(p.split)}|${where(p)}`, p);
   }
   const seated = sel => sel != null && !!D.drawn[sel]?.seated;
-  const suite = sel => sel != null && !!D.drawn[sel]?.suite;
   function references(score, sel, opp, split) {
-    if (sel == null || seated(sel) || (!suite(sel) && opp === "")) return [];
-    const solo = suite(sel);
-    return unplacedPlayers.map(i => cellOf(sel, score, i, solo ? null : +opp, solo, split))
-      .filter(c => c && (solo || isAnchorCell(c)))
-      .map(c => ({y: c.value, label: D.players[c.subject].name, role: solo ? "entrant" : "anchor"}));
+    if (sel == null || seated(sel) || opp === "") return [];
+    return unplacedPlayers.map(i => cellOf(sel, score, i, +opp, false, split))
+      .filter(c => c && isAnchorCell(c))
+      .map(c => ({y: c.value, label: D.players[c.subject].name}));
   }
   function seatedValue(score, sel, split) {
     return m => {
@@ -483,7 +482,7 @@ function model(D) {
     const o = opponent === "" ? null : +opponent;
     const lookup = i => {
       const cell = cellOf(sel, score, i, o, false, split);
-      return allowed == null || (allowed.has(i) && cell?.opponent == null) ? cell : undefined;
+      return allowed == null || allowed.has(i) ? cell : undefined;
     };
     return m => {
       const subject = subjectAt(m, i => !!lookup(i));
@@ -496,7 +495,7 @@ function model(D) {
     };
   };
   const evaluated = pts => pts.filter(p => !p.missing && !p.skip);
-  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, suite, references, coverage, memberJobs, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
+  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, references, coverage, memberJobs, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
 }
 
 function panelScore(D, panel, selected) {
@@ -530,14 +529,14 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
   const grouped = new Map(), policies = new Map(), categories = new Map();
   for (const i of view.matches) {
     const match = card.matches[i], player = D.players[match.subject];
-    const key = player.run != null ? runMember(player.run).key : player.placed ? lineMember(player.line ?? "").key : "entrants";
+    const key = player.run != null ? runMember(player.run).key : player.placed ? lineMember(player.line ?? "").key : "baselines";
     const job = M.memberJobs.get(key);
     if (job && !visible.has(job.key)) continue;
     if (!grouped.has(key)) {
       const label = player.run != null
         ? job && job.runs.length > 1 ? `${job.label} · ${player.run}` : job?.label ?? player.run
-        : player.placed ? job?.label ?? "External checkpoints" : "Entrants";
-      const rank = key === "entrants" ? -1 : job?.index ?? Infinity;
+        : player.placed ? job?.label ?? "External checkpoints" : "Baselines";
+      const rank = key === "baselines" ? -1 : job?.index ?? Infinity;
       grouped.set(key, {label, rank, rows: []});
     }
     if (!policies.has(match.subject)) {
@@ -577,15 +576,15 @@ function scorecardRows(D, M, panel, card, view, clock, visible) {
 function headline(D, M, panels) {
   for (const {score, selection: sel, subjects} of panels) {
     if (sel == null || subjects?.length === 0) continue;
-    const info = D.scores[score], solo = subjects != null || M.suite(sel), seated = M.seated(sel);
-    const opp = solo || seated ? "" : (M.opponents(score, sel)[0] || [""])[0];
-    const clock = M.alignClock || "hours_since_start";
+    const info = D.scores[score], seated = M.seated(sel);
     const allowed = subjects == null ? null : new Set(subjects);
+    const opp = seated ? "" : (M.opponents(score, sel, allowed)[0] || [""])[0];
+    const clock = M.alignClock || "hours_since_start";
     const value = M.evalValue(score, sel, {}, opp, allowed);
     const heads = M.JOBS.map(j => {
       const pts = M.jobPoints(j, clock, value);
       const latest = M.evaluated(pts).at(-1) ?? null;
-      return {job: j, points: pts, latest, info, against: solo ? null : seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
+      return {job: j, points: pts, latest, info, against: subjects != null ? null : seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
     });
     if (heads.some(h => h.latest)) return heads;
   }

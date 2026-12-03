@@ -14,7 +14,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
         "Code Composition Emit Environment Estimate EvalJob Experiment ExperimentState "
         "Match MatchScore Record Report Result RetryRequested RoundRobin "
-        "Score Seat Seating Stopped Suite Tables TrainingJob TrainingRunSummary "
+        "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
         "Until checkpoint_player compare compose continue_from environment restore statsdb track".split()
     ),
     "etude.controller.inline": ("Experiment", "Arena", "MatchScore"),
@@ -35,7 +35,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Suite Seating Seat Earlier "
+        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
         "Fraction At Final Aligned Match Environment Player Rollup".split()
     ),
     "etude.eval.match": ("environment",),

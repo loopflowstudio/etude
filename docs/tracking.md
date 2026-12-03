@@ -117,7 +117,7 @@ The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
 Each curve or scorecard can pin its own score; panels without one use the report
 score. Curves draw training progress; `Scorecard(by=..., item=..., details=...)`
-breaks a single-policy suite down by category and item; `Matrix(rows=..., columns=...)`
+breaks first-seat scores down by category and item; `Matrix(rows=..., columns=...)`
 and `Ranking(by=...)` use your table columns. `Matches(tournament=..., seating=...)`
 selects a panel's matches; `tag=` selects tagged seatings. Omit seating to show
 scores for any player chosen in the report. A composed player remains a whole
@@ -168,10 +168,10 @@ measurements. See the [report declarations](../src/etude/report.py) for the
 supported panel fields and [record semantics](dev/tracking.md) when developing
 Etude itself.
 
-### Single-policy suites and scorecards
+### Scenario scorecards
 
 In the experiment file that declares `TACTICS`, use `TACTICS.name` to select
-the current [single-policy suite](evaluation.md#single-policy-suites) for both
+the current [scenario benchmark](evaluation.md#scenarios) for both
 `Curve` and `Scorecard`.
 
 ```python
@@ -209,11 +209,11 @@ def report() -> etude.Report:
     )
 ```
 
-The scorecard shows the rate and fraction for each policy, overall and by
+The scorecard shows the rate and fraction from seat 0's rows, overall and by
 category. Each theme uses a sequential colour scale. Category headers count
 items. Use **Categories × Policies** to transpose the table.
 
-- **Policies.** Entrants appear first, ordered by overall score. Checkpoints
+- **Policies.** Code baselines appear first, ordered by overall score. Checkpoints
   follow in training-run groups ordered by the selected Evals clock. Job
   visibility and `Report.labels` apply. External checkpoints appear on their
   own lines.
@@ -226,9 +226,9 @@ items. Use **Categories × Policies** to transpose the table.
   the panel. Each policy shows its newest environment with a score, or its
   newest items if all are unscored. The report lists other environments in the
   “also played in” note.
-- **Curve.** A checkpoint's point matches its scorecard Overall. Entrants
-  appear as dashed horizontal reference lines. Suite curves omit the opponent
-  caption.
+- **Curve.** A checkpoint's point against the scripted opponent matches its
+  scorecard Overall. Baselines appear as dashed anchor lines against the same
+  opponent.
 
 ## Live view
 

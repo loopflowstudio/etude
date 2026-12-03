@@ -7,7 +7,7 @@ Etude's record of each match (`MatchRecord`). Older eval runs kept a file per
 fact (`matches/KEY.json`, `tables/TABLE_FILE`); `etude convert-eval` makes
 blocks of them.
 
-An eval run held for a tournament (`Benchmark`, `RoundRobin` or `Suite`) also stores
+An eval run held for a tournament (`Benchmark` or `RoundRobin`) also stores
 `tournament.json` (`TournamentRun`): the definition it was held with and what
 it added. A tournament is nothing more than the eval runs naming it;
 `assemble` makes one from them, and `Tournament.schedule` derives its matches.
@@ -80,7 +80,6 @@ __all__ = (
     "restore",
     "Benchmark",
     "RoundRobin",
-    "Suite",
     "Seating",
     "Seat",
     "Earlier",
@@ -1594,29 +1593,8 @@ class RoundRobin(Record, Generic[_SeatingConfig]):
         ]
 
 
-class Suite(Record, Generic[_SeatingConfig]):
-    """One match per checkpoint or entrant in a single-policy environment."""
-
-    kind: Literal["suite"] = "suite"
-    name: str = Field(min_length=1, max_length=200)
-    environment: Environment
-    config: SerializeAsAny[_SeatingConfig] = Field(default_factory=dict, validate_default=True)
-    seat: Seat = CheckpointSlot()
-    base_seed: int = 0
-    rollups: tuple[Rollup, ...] = ()
-
-    @model_validator(mode="after")
-    def _held_seat(self) -> Self:
-        leaves = seat_leaves(self.seat)
-        if not any(isinstance(leaf, CheckpointSlot) for leaf in leaves):
-            raise ValueError("suite_seat_needs_a_checkpoint_slot")
-        if any(isinstance(leaf, _RELATIVE) for leaf in leaves):
-            raise ValueError("suite_seat_cannot_be_relative")
-        return self
-
-
-type TournamentDefinition = Benchmark | RoundRobin | Suite
-type TournamentKind = Literal["benchmark", "round_robin", "suite"]
+type TournamentDefinition = Benchmark | RoundRobin
+type TournamentKind = Literal["benchmark", "round_robin"]
 
 
 class Share(Record):
@@ -1716,8 +1694,6 @@ class TournamentRun(Record):
                     )
                 }
             )
-        elif isinstance(tournament, Suite):
-            tournament = tournament.model_copy(update={"seat": player(tournament.seat)})
         return self.model_copy(
             update={
                 "tournament": tournament,
@@ -1771,30 +1747,13 @@ class Tournament(Record):
     seated: tuple[Seated, ...] = ()
 
     def schedule(self) -> list[Scheduled]:
-        """Schedule the policies, pairs or seatings this tournament calls for.
+        """Schedule the pairs or seatings this tournament calls for.
 
         A relative seating waits for recorded pairings. Other seatings play
         every game in one pairing until then.
         """
         if isinstance(self.definition, RoundRobin):
             return [Scheduled(match=match) for match in self.definition.matches(self.entrants)]
-        if isinstance(self.definition, Suite):
-            config = as_config(self.definition.config)
-            policies: dict[str, tuple[Player, CheckpointId | None]] = {
-                player.key: (player, None) for player in self.entrants
-            }
-            for checkpoint in self.checkpoints:
-                player = _seat(self.definition.seat, checkpoint, None)
-                policies[player.key] = (player, checkpoint.key)
-            return [
-                Scheduled(
-                    match=Match(
-                        players=(player,), config=config, base_seed=self.definition.base_seed
-                    ),
-                    checkpoint=checkpoint,
-                )
-                for _, (player, checkpoint) in sorted(policies.items())
-            ]
         found = {(each.seating, str(each.checkpoint)): each for each in self.seated}
         scheduled = [
             Scheduled(match=match, seating=seating.name, tags=seating.tags)
@@ -1898,8 +1857,6 @@ def _checkpoint_refs(run: TournamentRun) -> Iterable[CheckpointRef]:
     players: list[Seat] = list(run.entrants)
     if isinstance(run.tournament, Benchmark):
         players.extend(p for seating in run.tournament.seatings for p in seating.players)
-    elif isinstance(run.tournament, Suite):
-        players.append(run.tournament.seat)
     yield from (c for p in players for c in player_checkpoints(p))
 
 
@@ -1909,16 +1866,11 @@ def _tournament_differences(first: TournamentDefinition, given: TournamentDefini
         changed.append("kind")
     if first.environment.identity != given.environment.identity:
         changed.append("environment")
-    excluded = {"environment"}
-    if isinstance(first, RoundRobin) and isinstance(given, RoundRobin):
-        if first.config is not None and given.config is not None:
-            excluded.add("games")  # Indexed round robins can extend their seed panel.
-    elif isinstance(first, Suite) and isinstance(given, Suite):
-        excluded.add("seat")
-        if _seat_definition(first.seat) != _seat_definition(given.seat):
-            changed.append("seat")
-    else:
+    if not isinstance(first, RoundRobin) or not isinstance(given, RoundRobin):
         return changed
+    excluded = {"environment"}
+    if first.config is not None and given.config is not None:
+        excluded.add("games")  # Indexed round robins can extend their seed panel.
     before = first.model_dump(mode="json", exclude=excluded)
     after = given.model_dump(mode="json", exclude=excluded)
     changed.extend(
@@ -1933,9 +1885,8 @@ def assemble(held: Iterable[TournamentRun]) -> Tournament:
     """The tournament its eval runs make together, from the first of them on.
 
     Raises `EtudeError("tournament_conflict")` when they disagree on its
-    format or environment (its setup aside), a round robin's config and seed
-    panel, or a suite's definition, and
-    `EtudeError("seating_conflict")` when they define one seating name two ways.
+    format, environment (its setup aside), or a round robin's config and seed
+    panel. Defining one seating name two ways raises `EtudeError("seating_conflict")`.
     Different contents under one checkpoint key raise `checkpoint_key_conflict`.
     Versions are not definitions: a later run's seating, checkpoint or entrant
     with the same key replaces an earlier one, so what is played next records
@@ -1950,17 +1901,14 @@ def assemble(held: Iterable[TournamentRun]) -> Tournament:
     for run in runs:
         given = run.tournament
         if changed := _tournament_differences(first, given):
-            subject = "suite" if "suite" in (first.kind, given.kind) else "tournament"
             raise EtudeError(
                 "tournament_conflict",
                 409,
                 detail=f"tournament {first.name!r} differs in {', '.join(changed)}",
-                fix=f"give the changed {subject} a new name",
+                fix="give the changed tournament a new name",
             )
         if isinstance(given, RoundRobin) and isinstance(first, RoundRobin):
             first = first.model_copy(update={"games": max(first.games, given.games)})
-        if isinstance(given, Suite) and isinstance(first, Suite):
-            first = first.model_copy(update={"seat": given.seat})
         if isinstance(given, Benchmark):
             for each in given.seatings:
                 prior = seatings.setdefault(each.name, each)

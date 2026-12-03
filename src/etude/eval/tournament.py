@@ -1,8 +1,7 @@
 """Tournaments: structures that arrange eval runs to produce a set of matches.
 
 A `Benchmark` (`etude.eval.records`) is named seatings a training run's
-checkpoints are held for; a `RoundRobin` pairs entrants; a `Suite` plays each
-checkpoint and entrant alone.
+checkpoints are held for; a `RoundRobin` pairs entrants.
 `evaluating` opens one EvalRun for the matches a tournament adds; its
 `play` executes them. `scores` follows each seating over training, reading an
 experiment's database (`etude.eval.query.statsdb`).
@@ -60,7 +59,6 @@ from etude.eval.records import (
     Rollup,
     RoundRobin,
     Seated,
-    Suite,
     TournamentDefinition,
     TournamentRun,
     _map_fields,
@@ -109,7 +107,7 @@ def evaluating(
     """Open one tournament's eval run, or an environment's explicit matches.
 
     A checkpoint fills benchmark held seats; entrants fill a round robin.
-    Suites add checkpoints and entrants and plan every missing match. Relative
+    A batch hold plans every missing match. Relative
     seats use the supplied experiment lines. Explicit matches must belong to
     the tournament.
     Outside a launched attempt, resume must be explicit. Environment, rollups
@@ -160,7 +158,7 @@ def evaluating(
             raise EtudeError("match_not_scheduled", 422)
         pending = list(matches)
     else:
-        on_the_go = not isinstance(tournament, Suite) and (checkpoint is not None or bool(enter))
+        on_the_go = checkpoint is not None or bool(enter)
         # On the go, nothing is read: a seating of fixed players is left to batch.
         runs = (
             None if on_the_go else stored_runs(experiment, directory=directory, storages=storages)
@@ -751,12 +749,12 @@ class ScorePoint(Record):
 
 
 class Scores(Record):
-    """A benchmark seating or suite over one run's held checkpoints, in training order.
+    """A benchmark seating over one run's held checkpoints, in training order.
 
     Checkpoints no training run recorded follow, by name with numbers in order.
     """
 
-    seating: str | None
+    seating: str
     # The training run and its experiment; None for checkpoints no run recorded.
     run: str | None
     experiment: str | None
@@ -778,8 +776,8 @@ def scores(
     matches count, so a seating of a checkpoint against itself reads alike,
     and a relative seat's checkpoint is no point of its own. A seating whose
     seat found several checkpoints for one held, such as each line of a
-    job, counts all of their matches in that point. Suite checkpoints have
-    no seating name. Use `compare` for scores of any player, including entrants.
+    job, counts all of their matches in that point. Use `compare` for scores
+    of any player, including code baselines.
     `per` and `where` are as in `etude.eval.query.compare`.
     """
     for name in (table, value, *([per] if per else [])):
@@ -818,7 +816,7 @@ def scores(
         point = _Point(seating, run, experiment, checkpoint, name, ordinal, at)
         total, per_total, rows = sums
         units.setdefault(point, {})[match] = (float(total), float(per_total), int(rows))
-    curves: dict[tuple[str | None, str | None, str | None], list[ScorePoint]] = {}
+    curves: dict[tuple[str, str | None, str | None], list[ScorePoint]] = {}
     for point, totals in units.items():
         [estimated] = estimate(
             list(totals),
@@ -856,7 +854,7 @@ def scores(
 class _Point:
     """A score point's identity: its seating and checkpoint, and where that checkpoint stood."""
 
-    seating: str | None
+    seating: str
     run: str | None
     experiment: str | None
     checkpoint: str

@@ -291,14 +291,13 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
                     at=function,
                 )
             name = each.tournament.name if each.tournament is not None else state.experiment
-            short = each._short_tournament is not None
-            if name in names and (names[name] or short):
+            if name in names and (names[name] or each._uses_short_form):
                 raise LauncherError(
                     f"{path.name}: eval_jobs() declares tournament {name!r} more than once",
                     fix="give each short EvalJob a distinct name= or use distinct tournament names",
                     at=function,
                 )
-            names[name] = short
+            names[name] = each._uses_short_form
             if not local:
                 each.require_budget()
             jobs.append(each)

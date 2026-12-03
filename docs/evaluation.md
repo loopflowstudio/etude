@@ -31,10 +31,8 @@ seats the same checkpoint on both sides and names the seating `self`.
 order. Give each short job a distinct `name=` when one declaration returns
 several tournaments. One job can take the experiment's name by default.
 
-Use an explicit `Benchmark`, `RoundRobin` or `Suite` with `tournament=` when you
-need a custom game environment, seat orders, seating names or tags, a round
-robin, or a versioned single-policy suite. Omitting `vs=` on `EvalJob` builds a
-single-policy `Suite`; see [Single-policy suites](#single-policy-suites).
+Use an explicit `Benchmark` or `RoundRobin` with `tournament=` for a
+custom environment, seating names, seat order, or tags.
 This example expands a short benchmark named `prediction` with `games=100`,
 `base_seed=42` and the `fair` baseline as its opponent. Its `play` takes `Match[Rules]`.
 
@@ -63,10 +61,9 @@ mapping. If the short job supplied a config, pass that config to the seating.
 
 `Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
 checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
-(pass `enter=(a, b, c)` instead of `checkpoints=`). `Suite` generates one 1-seat
-match per checkpoint and per player in `enter=`. Neither `Benchmark` nor
-`RoundRobin` designates a player as the subject: both sides contribute results,
-and your report chooses whose score to show. With `tournament=`, set the game
+(pass `enter=(a, b, c)` instead of `checkpoints=`). Both seats can
+contribute results. A scorecard reads seat 0, and other panels can show both
+sides. With `tournament=`, set the game
 environment and seating options on the tournament. On every job, `environment=`
 sets process variables.
 
@@ -84,32 +81,42 @@ finite `max_hours` for owned pools and hourly-priced providers, and supply
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
 Re-run the same command to play the remaining matches.
 
-## Single-policy suites
+## Scenarios
 
-Use `etude.Suite` to benchmark each policy on a deterministic set of positions,
-puzzles or probes.
+Benchmark policies against a scripted opponent from versioned, categorized
+starting positions. Seat the policy first, including each code baseline.
 
 ```python
 import etude
-from tactics_game import evaluate_item, load_suite
+from tactics_game import evaluate_scenario, load_scenarios
 
-SUITE = load_suite()
-TACTICS = etude.Suite(
-    name=f"tactics-{SUITE.identity[:8]}",
-    environment=etude.environment("tactics", config={"suite": SUITE.identity}),
+SCENARIOS = load_scenarios()
+OPPONENT = etude.Code(name="scripted-search")
+TACTICS = etude.Benchmark(
+    name=f"tactics-{SCENARIOS.identity[:8]}",
+    environment=etude.environment("tactics", config={"scenarios": SCENARIOS.identity}),
+    seatings=tuple(
+        etude.Seating(name=name, players=(policy, OPPONENT), games=1)
+        for name, policy in (
+            ("checkpoints", etude.CheckpointSlot()),
+            ("random", etude.Code(name="random")),
+            ("heuristic", etude.Code(name="heuristic")),
+        )
+    ),
 )
 
 
-def score_tactics(match: etude.Match) -> etude.Tables:
-    (player,) = match.players
+def play_scenarios(match: etude.Match) -> etude.Tables:
+    policy, opponent = match.players
     rows = []
-    for item in SUITE.items:
-        outcome = evaluate_item(player, item, seed=match.seed)
+    for scenario in SCENARIOS.items:
+        outcome = evaluate_scenario(policy, opponent, scenario, seed=match.seed)
         rows.append(
             {
-                "item": item.name,
-                "category": item.category,
-                "solved": outcome.solved,  # None when unscored
+                "seat": 0,
+                "item": scenario.name,
+                "category": scenario.category,
+                "solved": outcome.solved,
                 "trials": outcome.trials,
                 "reason": outcome.reason,
             }
@@ -120,47 +127,38 @@ def score_tactics(match: etude.Match) -> etude.Tables:
 def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     return etude.EvalJob(
         tournament=TACTICS,
-        play=score_tactics,
+        play=play_scenarios,
         checkpoints=state.checkpoints,
-        enter=(etude.Code(name="random"), etude.Code(name="heuristic")),
         max_hours=0.5,
     )
 ```
 
-Your `load_suite()` supplies both the items and their stable content identity.
-When the content changes, the environment separates the new results and the
-tournament name follows the new identity. Reusing a name with a different
-environment raises `tournament_conflict` in both `check` and `eval`.
+Your game owns the starting positions, their categories and their stable
+content identity. Use the same loaded scenarios in the environment
+declaration and in `play_scenarios`. A content change gives the matches a
+new environment and the benchmark a new name. Reusing a tournament name
+with a different environment raises `tournament_conflict`.
 
 ```text
 $ uv run etude check tactics.py --source ./runs
 tactics.py: ok, from local runs in ./runs
 eval
-  tactics-21ba8c1e  suite  2 checkpoints, 2 entrants  4 matches  max_hours 0.5  no max_usd: owned pools only
+  tactics-21ba8c1e  benchmark  2 checkpoints  4 matches  4 games  max_hours 0.5  no max_usd: owned pools only
 $ uv run etude eval tactics.py --source ./runs
 eval tactics-21ba8c1e: 4 new, 0 running, 0 failed, 4 played
 $ uv run etude eval tactics.py --source ./runs
 eval tactics-21ba8c1e: nothing to play
 ```
 
-- **Policies.** Each checkpoint fills `Suite.seat`, which defaults to
-  `CheckpointSlot()` and can be a frozen wrapper containing a slot and no
-  relative seats. Entrants play as given. Each distinct policy gets one match
-  at index 0 in the suite's environment, with the suite's config and base seed.
-  `play_batch` uses the same matches. In `check --format json`, `games` is null.
-- **Short form.** Omit `vs=`, `games=` and `tournament=` for a suite named after
-  the experiment (`name=` overrides). Its defaults are `etude.environment(play)`,
-  the config from `Match[Rules]` (or `{}`), and `base_seed=0`. Only paired
-  benchmarks accept `games=` in the short form. To reuse matches in an explicit
-  suite, keep the same name, environment, config and base seed.
-- **Items.** Return one row per item in your table. On a single-seat match,
-  omitting both `seat` and `group` assigns seat 0. Set the score to `None` to
-  exclude an unscored item from the rate. A detail column can explain why.
-- **Reuse.** Re-running `etude eval` plays only missing matches. Suites and
-  paired benchmarks can share an `eval_jobs(state)` declaration, worker pools,
-  compatible machines and a `statsdb`. Use `Matches(tournament=TACTICS.name)`
-  to select the suite for both report panels.
-  [Single-policy suites and scorecards](tracking.md#single-policy-suites-and-scorecards)
+Each match runs the positions and records one row per scenario. A null score
+marks an unscored scenario. Baseline seatings play once, and the checkpoint
+seating fills the first seat from `state.checkpoints`. As with any benchmark,
+`games=` on the checkpoint seating is shared across training seeds at each
+checkpoint position. Set the count to the number of seeds when each point
+has that many seeds and you want one match per seed.
+
+Add a [scorecard](tracking.md#scenario-scorecards) to see how each policy
+scored by category and open the outcomes behind each cell.
 
 ## Grouping and shared matches
 

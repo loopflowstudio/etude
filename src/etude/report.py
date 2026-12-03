@@ -94,7 +94,7 @@ class Score(Record):
 class Matches(Record):
     """Which matches a panel counts: a tournament's, or one seating or tag of it.
 
-    `tournament` names a benchmark, round robin or suite; `seating` names one seating
+    `tournament` names a benchmark or round robin; `seating` names one seating
     of a benchmark, and `tag` the seatings tagged with it (`Seating.tags`). With
     no `tournament`, a seating or tag covers every tournament holding it, each
     match counted once, and otherwise the section's control picks one. Give the names the experiment's
@@ -151,10 +151,10 @@ class Matrix(Record):
 
 
 class Scorecard(Record):
-    """Single-policy scores by category, with optional item drill-down.
+    """First-seat scores by category, with optional item drill-down.
 
-    `by`, `item` and `details` name columns in the score's table. Null values
-    are unscored. Details are shown in the drawer enabled by `item`.
+    `by`, `item` and `details` name columns in the score's table. Only seat 0
+    rows count. Null values are unscored. Details are shown in the drawer enabled by `item`.
     """
 
     kind: Literal["scorecard"] = "scorecard"

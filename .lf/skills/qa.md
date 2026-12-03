@@ -104,7 +104,7 @@ no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
 Headless route: `uv run --with playwright python SCRIPT.py file://…/experiment.html` with
 `p.chromium.launch(channel="chrome", headless=True)` and `color_scheme="dark"` for the dark theme.
-For a suite, open a scorecard cell with `.score-grid button.score-value` (its `aria-label`
+When a report includes a scorecard, open a cell with `.score-grid button.score-value` (its `aria-label`
 names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`

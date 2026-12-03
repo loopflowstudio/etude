@@ -5,9 +5,9 @@
 
 1. Train: each distinct job `training_jobs()` returns, run once with its declared tiny
    form on a throwaway local launcher (`etude.launch.smoke.smoke_train`).
-2. Eval: the file's `eval_jobs(state)` on what training stored. Play one game per
-   paired match and each suite in full, through `etude.jobs.hold_group` as
-   `etude eval` holds it.
+2. Eval: the file's `eval_jobs(state)` on what training stored, each tournament it
+   returns cut to one game per match, every condition kept, and held here, through
+   `etude.jobs.hold_group` as `etude eval` holds it.
 3. Report: `report()`, or the default, drawn from those results by `etude.page`.
 
 Everything goes to a temporary ETUDE_HOME (`smoke_home`). Without the train
@@ -32,7 +32,7 @@ from etude.controller.declarations import asked, read_training_jobs, require_tra
 from etude.controller.diagnostics import causes, declaration
 from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError
-from etude.eval.records import Benchmark, RoundRobin, Suite, TournamentDefinition
+from etude.eval.records import Benchmark, RoundRobin, TournamentDefinition
 from etude.eval.tournament import played
 from etude.experiment import observe, read_tournament_lines
 from etude.jobs import (
@@ -201,32 +201,26 @@ def _evaluate(
                 ),
             )
         for spec, result in zip(tiny_specs, held, strict=True):
-            suite = isinstance(spec.definition, Suite)
-            detail = "no checkpoints or entrants" if suite else "no checkpoints"
-            if result.played:
-                detail = f"{result.played} match{'' if result.played == 1 else 'es'}"
-                if not suite:
-                    detail += ", 1 game each"
             steps.append(
                 SmokeStep(
                     step="eval",
-                    name=spec.definition.name if result.played or suite else "eval",
+                    name=spec.definition.name if result.played else "eval",
                     outcome="passed" if result.played else "not_smoked",
                     seconds=time.monotonic() - started,
-                    detail=detail,
+                    detail=f"{result.played} match{'' if result.played == 1 else 'es'}, 1 game each"
+                    if result.played
+                    else "no checkpoints",
                 )
             )
     return steps
 
 
 def _tiny_tournament(tournament: TournamentDefinition) -> TournamentDefinition:
-    """Play a full suite per policy, or one game per paired match.
+    """The tournament with each of its seatings, or itself, at one game per match.
 
     Every condition is kept: a game that breaks under one deal or seating is
     the failure a rented evaluation would otherwise find after training paid.
     """
-    if isinstance(tournament, Suite):
-        return tournament
     if isinstance(tournament, RoundRobin):
         return tournament.model_copy(update={"games": 1})
     seatings = tuple(each.model_copy(update={"games": 1}) for each in tournament.seatings)

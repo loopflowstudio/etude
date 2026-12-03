@@ -335,7 +335,7 @@ test("the index headline uses the primary curve and its first named anchor", () 
   assert.equal(context.headline(data, context.model(data), [])[0].latest, null);
 });
 
-function suitePage() {
+function scenarioPage() {
   const unplaced = name => ({name, placed: false, config: "{}", at: {}});
   const small1 = player("first", "small", 10, "small@0", 1);
   const small2 = player("second", "small", 20, "small@0", 2);
@@ -343,8 +343,8 @@ function suitePage() {
   const large = player("other", "large", 50, "large@0", 1);
   const data = page([
     small2, unplaced("random"), large, small1, unplaced("heuristic"),
-    unplaced("broken"), player("saved", "outside", 30),
-  ], [[0, null, 0.5], [1, null, 0], [2, null, 0.25], [3, null, 1], [4, null, 0.75], [6, null, 0.2]], {
+    unplaced("broken"), player("saved", "outside", 30), unplaced("scripted"),
+  ], [[0, 7, 0.5], [1, 7, 0], [2, 7, 0.25], [3, 7, 1], [4, 7, 0.75], [6, 7, 0.2]], {
     jobs: [
       {name: "small", launch: "small", label: "small", runs: ["small@0"]},
       {name: "large", launch: "large", label: "large", runs: ["large@0"]},
@@ -353,16 +353,15 @@ function suitePage() {
     checkpoints: [small1, small2, large].map(p => ({run: p.run, ordinal: p.ordinal, at: p.at, align: p.at.updates})),
     clocks: [{name: "updates"}, {name: "steps"}],
   });
-  data.cells.forEach(c => { c.fixed = !data.players[c.subject].placed; });
   const score = {table: "tactics", value: "solved", per: "trials", range: [0, 1]};
   const panel = {kind: "scorecard", title: "Tactics competency", by: "category", item: "item", details: ["band", "reason", "unused"]};
   data.scores = [score];
   data.selections = [{tournament: "tactics"}];
-  data.drawn = [{seated: false, suite: true, tournaments: ["tactics"]}];
+  data.drawn = [{seated: false, tournaments: ["tactics"]}];
   data.report = {clock: "updates", labels: {small: "Small net", outside: "External policy"}, evals: [{kind: "curve", title: "Tactics curve"}, panel]};
   data.panel_selections = [{selection: 0}, {selection: 0}];
   data.commits = [{commit: "earlier", matches: 1}];
-  data.failures = [{tournament: "tactics", players: [5], error: "<bad & broken>"}];
+  data.failures = [{tournament: "tactics", players: [5, 7], error: "<bad & broken>"}];
   const outcome = (subject, values, opportunities) => ({subject, items: values.map((_, i) => i), values, opportunities, details: {}});
   data.scorecards = [{
     panel: 1, score: 0,
@@ -383,14 +382,14 @@ function suitePage() {
   return data;
 }
 
-test("Scorecard ranks entrants, groups checkpoint runs and transposes the same cells", () => {
-  const d = suitePage(), view = renderPage(d);
+test("Scorecard ranks baselines, groups checkpoint runs and transposes the same cells", () => {
+  const d = scenarioPage(), view = renderPage(d);
   const grid = () => descendants(view.element("evals-body")).find(e => e.className === "scroll score-grid").children[0];
   const headers = grid().children[0].children[0].children.map(th => th.textContent);
   assert.deepEqual(headers, ["Policy", "Overall", "<attack>2 items", "defense2 items"]);
   const groups = grid().children.slice(1).map(tbody => tbody.children.map(tr => tr.children[0].textContent));
   assert.deepEqual(groups, [
-    ["Entrants", "heuristic", "random", "brokenFailed · <bad & broken>"],
+    ["Baselines", "heuristic", "random", "brokenFailed · <bad & broken>"],
     ["Small net · 1 seed", "updates 10first", "updates 20second"],
     ["large", "updates 50other"], ["External policy", "updates 30saved"],
   ]);
@@ -402,7 +401,7 @@ test("Scorecard ranks entrants, groups checkpoint runs and transposes the same c
   transpose.onclick();
   assert.equal(transpose.attributes["aria-pressed"], "true");
   assert.equal(view.location.hash, "#transpose=1");
-  assert.equal(grid().children[0].children[0].children[1].textContent, "Entrants");
+  assert.equal(grid().children[0].children[0].children[1].textContent, "Baselines");
   assert.equal(grid().children[1].children[0].children[0].textContent, "Overall");
   const transposed = buttons(grid()).find(b => b.attributes["aria-label"] === cell.attributes["aria-label"]);
   assert.equal(transposed.textContent, cell.textContent);
@@ -412,7 +411,7 @@ test("Scorecard ranks entrants, groups checkpoint runs and transposes the same c
 });
 
 test("transposing one Scorecard preserves the layout of the other", () => {
-  const data = suitePage();
+  const data = scenarioPage();
   data.report.evals.push(data.report.evals[1]);
   data.panel_selections.push(data.panel_selections[1]);
   data.scorecards.push({...data.scorecards[0], panel: 2});
@@ -427,7 +426,7 @@ test("transposing one Scorecard preserves the layout of the other", () => {
 });
 
 test("Scorecard cells expose a modal item drawer with sparse details and a Missed filter", () => {
-  const view = renderPage(suitePage());
+  const view = renderPage(scenarioPage());
   const grid = view.element("evals-body"), drawer = view.element("scorecard-items");
   const cell = name => buttons(grid).find(b => b.attributes?.["aria-label"]?.includes(`second · ${name}`));
   assert.equal(cell("Overall").type, "button");
@@ -451,7 +450,7 @@ test("Scorecard cells expose a modal item drawer with sparse details and a Misse
 });
 
 test("Scorecard switches commit views, labels absent columns and supports a summary grid", () => {
-  const d = suitePage();
+  const d = scenarioPage();
   const earlier = renderPage(d, "#commit=earlier");
   assert.match(earlier.text, /updates 20second.*1 unscored/);
   assert.doesNotMatch(earlier.text, /heuristic|<bad & broken>/);
@@ -467,16 +466,16 @@ test("Scorecard switches commit views, labels absent columns and supports a summ
   assert.match(failed.text, /category is not a column of tactics.*Failed · <bad & broken>/);
 });
 
-test("suite Curves name entrants as dashed references and omit opponent language", () => {
-  const d = suitePage(), view = renderPage(d);
-  assert.doesNotMatch(view.text, /vs all opponents/);
+test("scenario Curves show the scripted opponent and code baselines", () => {
+  const d = scenarioPage(), view = renderPage(d);
+  assert.match(view.text, /vs scripted/);
   const plot = view.plots[0];
   for (const [name, rate] of [["heuristic", 0.75], ["random", 0]]) {
     const at = plot.options.series.findIndex(s => s.label === name);
     assert.deepEqual(Array.from(plot.options.series[at].dash), [6, 3]);
     assert.ok(plot.values[at].every(y => y === rate));
   }
-  assert.match(view.controls("evals"), /Reference lines/);
+  assert.match(view.controls("evals"), /Anchor lines/);
   view.click("evals", "Off");
   assert.ok(view.plots.at(-1).options.series.every(s => s.label !== "heuristic"));
 
@@ -487,7 +486,7 @@ test("suite Curves name entrants as dashed references and omit opponent language
 });
 
 test("the index uses compact comparison cells for a Scorecard headline", () => {
-  const d = suitePage();
+  const d = scenarioPage();
   d.report.evals = [d.report.evals[1]];
   d.panel_selections.pop();
   d.scorecards = [];

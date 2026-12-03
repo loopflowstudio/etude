@@ -2,21 +2,17 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
-## Single-policy evaluation suites
+## Scenario scorecards
 
-Declare `TACTICS = etude.Suite(...)` with `name=f"tactics-{SUITE.identity[:8]}"`
-and `environment=etude.environment("tactics", config={"suite": SUITE.identity})`,
-then score the items from that same `SUITE` in `play`. `etude.EvalJob` without
-`vs=` also runs one match per policy. Rows that omit both `seat` and `group` in
-a one-player match belong to seat 0.
-[Single-policy suites](../docs/evaluation.md#single-policy-suites)
+Seat each checkpoint or code baseline against a scripted opponent in an
+`etude.Benchmark`. Your game's versioned starting positions supply the items
+and categories. Return one row per position for the policy in seat 0.
+[Scenarios](../docs/evaluation.md#scenarios)
 
 Add `etude.report.Scorecard(by="category", item="item", details=("reason",))`
-to compare checkpoints and suite entrants by category and overall. Use
-`Matches(tournament=TACTICS.name)` for the scorecard and suite `Curve`. The
-report can transpose the table and open its cells to show each item, including
-unscored items and their details. A suite `Curve` draws entrant scores as dashed
-reference lines. [Single-policy suites and scorecards](../docs/tracking.md#single-policy-suites-and-scorecards)
+to compare policies by category and overall. Transpose the table or open a
+cell to see item scores and details, including unscored items.
+[Scenario scorecards](../docs/tracking.md#scenario-scorecards)
 
 ## Direct Lium launches, boot progress and one startup allowance
 

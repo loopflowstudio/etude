@@ -68,7 +68,7 @@ function evalState() {
 const opponents = (E, sel) => M.opponents(E.score, sel);
 const oppFor = (E, sel) => { const o = opponents(E, sel); return (o.find(([v]) => v === S.opp) || o[0] || [""])[0]; };
 // A selection of seatings is drawn as seated: each held checkpoint against its seating's second seat.
-const versusOf = (sel, opp) => M.suite(sel) ? "" : M.seated(sel) ? "first seat against the second, as seated" : opp === "" ? "vs all opponents" : `vs ${D.players[+opp].name}`;
+const versusOf = (sel, opp) => M.seated(sel) ? "first seat against the second, as seated" : opp === "" ? "vs all opponents" : `vs ${D.players[+opp].name}`;
 let F = {}; try { F = JSON.parse(S.filter) || {}; } catch { F = {}; }
 const evalValue = (E, sel, extra, opponent) => M.evalValue(E.score, sel, {...F, ...extra}, opponent);
 // The values of `column` among scores split by it, the filters and `other`, under the
@@ -331,7 +331,7 @@ function renderReport(hidden, vis) {
   defaults.opp = opponents(section, section.sel)[0]?.[0] ?? "";
   S.opp = oppFor(section, section.sel);
   control(ec, "Opponent", opponents(section, section.sel), "opp");
-  const referenceRoles = new Set();
+  let hasAnchors = false;
   const body = document.getElementById("evals-body"); body.replaceChildren();
   const nameOf = info => info ? `${info.table}.${info.value}${info.per ? " per " + info.per : ""}` : "";
   document.getElementById("evals-sub").textContent = !M.usesSelection ? "" : section.sel == null ? "no eval run yet" : caption(selName(D.selections[section.sel]), nameOf(section.info));
@@ -355,7 +355,7 @@ function renderReport(hidden, vis) {
       later(() => {
         const plotted = line(host, series(vis, j => curveOf(j, sel, extra, opp)),
           {...eOpts, ...options, refs: S.lines === "on" ? refs : []});
-        if (plotted) for (const ref of refs) referenceRoles.add(ref.role);
+        if (plotted && refs.length) hasAnchors = true;
       });
     }
     if (panel.kind === "curve" && !panel.split) {
@@ -516,7 +516,7 @@ function renderReport(hidden, vis) {
     } else card(body, `Unknown panel kind ${JSON.stringify(panel.kind)}`, "not drawn");
   }
   later(() => {
-    if (referenceRoles.size) control(ec, referenceRoles.has("entrant") ? "Reference lines" : "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
+    if (hasAnchors) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
     control(ec, "X axis", CLOCKS, "eclock");
   });
   function absentNote(E, ...cols) {
