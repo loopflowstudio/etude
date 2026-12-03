@@ -6,6 +6,7 @@ only reads `signing_keys`. Private keys never reach the server.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 
 import psycopg
@@ -23,8 +24,14 @@ class EnrolledKey(Record):
     revoked_at: datetime | None
 
 
-def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> EnrolledKey:
-    """Enroll a public key for `owner`. `roots` are storage-root prefixes, or `*` for any."""
+@dataclass(frozen=True)
+class KeyEnrollment:
+    key: EnrolledKey
+    previous_roots: tuple[str, ...] | None = None
+
+
+def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> KeyEnrollment:
+    """Enroll a public key or replace the roots of an active key for the same owner."""
     try:
         key = decode_public_key(public)
     except ValueError as error:
@@ -37,16 +44,34 @@ def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> Enr
         raise LauncherError("pass storage roots such as s3://bucket/prefix, or *") from None
     if not owner:
         raise LauncherError("name the key's owner")
+    kid = key_id(key)
     with psycopg.connect(url) as db:
         row = db.execute(
             """INSERT INTO signing_keys(key_id,owner,public_key,allowed_roots)
-               VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING
+               VALUES (%s,%s,%s,%s) ON CONFLICT (key_id) DO NOTHING
                RETURNING key_id,owner,allowed_roots,created_at,revoked_at""",
-            (key_id(key), owner, key, list(roots)),
+            (kid, owner, key, list(roots)),
         ).fetchone()
-    if row is None:
-        raise LauncherError(f"key {key_id(key)} is already enrolled")
-    return _enrolled(row)
+        if row is not None:
+            return KeyEnrollment(key=_enrolled(row))
+        # Lock the previous roots so the reported change also holds for concurrent edits.
+        changed = db.execute(
+            """WITH previous AS (
+                   SELECT key_id,allowed_roots FROM signing_keys
+                   WHERE key_id=%s AND owner=%s AND public_key=%s AND revoked_at IS NULL
+                   FOR UPDATE
+               )
+               UPDATE signing_keys AS key SET allowed_roots=%s
+               FROM previous WHERE key.key_id=previous.key_id
+               RETURNING key.key_id,key.owner,key.allowed_roots,key.created_at,key.revoked_at,
+                   previous.allowed_roots""",
+            (kid, owner, key, list(roots)),
+        ).fetchone()
+    if changed is None:
+        raise LauncherError(
+            f"key {kid} is revoked or enrolled with a different owner or public key"
+        )
+    return KeyEnrollment(key=_enrolled(changed[:5]), previous_roots=tuple(changed[5]))
 
 
 def revoke_key(url: str, kid: str) -> EnrolledKey:

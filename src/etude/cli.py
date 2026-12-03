@@ -587,13 +587,19 @@ def key_add(
     ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Enroll an issuer's public key."""
+    """Enroll an issuer's public key or replace its storage roots for the same owner."""
     from etude.server.keys import add_key
 
-    added = add_key(
+    enrollment = add_key(
         _server_database_url(database_url), public, owner=owner, roots=tuple(root or ())
     )
-    print(f"enrolled {added.kid} for {added.owner}")
+    key = enrollment.key
+    if enrollment.previous_roots is None:
+        print(f"enrolled {key.kid} for {key.owner}")
+    else:
+        before = " ".join(enrollment.previous_roots) or "(no storage)"
+        after = " ".join(key.allowed_roots) or "(no storage)"
+        print(f"{key.kid} for {key.owner}: roots {before} -> {after}")
 
 
 @key_app.command("revoke")
@@ -614,7 +620,7 @@ def key_revoke(
 def key_list(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Show enrolled keys, their owners and the storage roots they may name."""
+    """Show enrolled keys, their owners and the evaluation storage the server may read."""
     from etude.server.keys import list_keys
 
     for key in list_keys(_server_database_url(database_url)):

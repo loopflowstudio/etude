@@ -956,9 +956,10 @@ class ServerStore:
             db.execute(
                 """UPDATE runs SET accepted_rev=accepted_rev+1,
                        projection_rev=projection_rev+%s,last_push_at=now(),
+                       storage_root=coalesce(storage_root,%s),
                        block_error=CASE WHEN %s THEN NULL ELSE block_error END
                    WHERE uid=%s""",
-                (int(projects), bool(objects), uid),
+                (int(projects), grant.storage_root, bool(objects), uid),
             )
         if projects:
             self._queue_projection(uid)

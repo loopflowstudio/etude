@@ -639,7 +639,7 @@ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p
 # On the server host, install etude-sdk[server] (plus your project for custom reports)
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 uv run --extra server etude server upgrade
-uv run --extra server etude server key add etudepub_... --owner alice --root s3://runs/alice
+uv run --extra server etude server key add etudepub_... --owner alice --root '*'
 uv run --extra server etude server run --experiments examples/prototype.py
 
 # Submitting terminal or SSH `etude controller` environment
@@ -655,6 +655,7 @@ block registrations over HTTP with attempt-scoped Ed25519 grants. Each issuer
 signs with its `etudekey_` private key in `ETUDE_SERVER_KEY`. Enroll its
 `etudepub_` public key with `etude server key add`. The run belongs to the key's
 owner. A key's `--root` prefixes govern server reads of evaluation objects.
+Repeat `etude server key add` with the same public key and owner to replace its prefixes.
 The run page names an out-of-scope block refusal while inline evidence continues.
 Run `etude server upgrade` to apply its Alembic migrations
 before starting a release. A server bound beyond loopback requires

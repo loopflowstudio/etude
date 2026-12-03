@@ -2213,6 +2213,34 @@ def _claims(key: SigningKey, origin: str, **update: object) -> ServerGrant:
     return grant.model_copy(update=update)
 
 
+def test_server_key_add_replaces_roots_only_for_the_active_owner(
+    postgres: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prefix = "s3://runs/alice"
+    key = _enroll("alice", prefix)
+    capsys.readouterr()
+    enroll = ["server", "key", "add", key.public_text()]
+    owner = ["--owner", "alice"]
+
+    assert main([*enroll, "--owner", "bob", "--root", "*"]) == 1
+    assert "different owner" in capsys.readouterr().err
+    assert main(["server", "key", "list"]) == 0
+    assert f"{key.kid}  alice  active  {prefix}" in capsys.readouterr().out
+    assert main([*enroll, *owner, "--root", "*"]) == 0
+    assert capsys.readouterr().out.strip() == f"{key.kid} for alice: roots {prefix} -> *"
+    assert main([*enroll, *owner]) == 0
+    assert capsys.readouterr().out.strip() == f"{key.kid} for alice: roots * -> (no storage)"
+
+    assert main(["server", "key", "revoke", key.kid]) == 0
+    assert main([*enroll, *owner, "--root", prefix]) == 1
+    assert "revoked" in capsys.readouterr().err
+    with psycopg.connect(postgres) as db:
+        assert db.execute(
+            "SELECT owner,allowed_roots,revoked_at IS NOT NULL FROM signing_keys WHERE key_id=%s",
+            (key.kid,),
+        ).fetchone() == ("alice", [], True)
+
+
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
 
 
@@ -2293,15 +2321,30 @@ def test_server_checks_storage_scope_before_probing_evaluation_objects(
         assert _post_block(
             origin, token, file_key(empty.name, "block.json"), empty.model_dump_json().encode(), {}
         ) == (200, "")
-        for denied in (token, _claims(rootless, origin, storage_root=root.as_uri()).sign(rootless)):
+        rooted = _claims(rootless, origin, storage_root=root.as_uri()).sign(rootless)
+        for denied in (token, rooted):
             assert _post_block(origin, denied, *block) == (403, "server_storage_root_refused")
         assert not probes
         assert "server_storage_root_refused" in _get(origin + "/runs/fixture")
 
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT key FROM run_objects").fetchall() == []
-            token = _claims(key, origin, storage_root=root.as_uri()).sign(key)
-            assert _post_block(origin, token, *block) == (200, "")
+            assert (
+                main(
+                    [
+                        "server",
+                        "key",
+                        "add",
+                        rootless.public_text(),
+                        "--owner",
+                        "lab",
+                        "--root",
+                        allowed.as_uri(),
+                    ]
+                )
+                == 0
+            )
+            assert _post_block(origin, rooted, *block) == (200, "")
             assert db.execute("SELECT key,storage_root FROM run_objects").fetchall() == [
                 (next(iter(block[2])), root.as_uri())
             ]
@@ -3952,6 +3995,60 @@ def test_an_evaluation_without_shared_storage_says_its_tables_stay_on_the_machin
         with psycopg.connect(postgres) as db:
             row = db.execute("SELECT storage_root FROM runs WHERE address=%s", (address,))
             assert row.fetchone() == ((tmp_path.resolve() / address).as_uri(),)
+
+        attempt(3, None)
+        assert all(notice in page for page in pages())
+        assert "experiment report" not in pages()[0]
+
+
+def test_rooted_evaluation_declaration_restores_the_report_link_after_an_exit_post(
+    postgres: str, tmp_path: Path
+) -> None:
+    root = (tmp_path / "coin").as_uri()
+    exit_record = AttemptExit(
+        started_at=None,
+        finished_at=datetime.now(UTC),
+        outcome="lost",
+        cause=None,
+        exit_code=None,
+        clocks={},
+        tally=None,
+        context=AttemptContext(
+            machine="spot", hardware=None, max_attempts=None, until=None, source=None, config=None
+        ),
+        console=None,
+    )
+    with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
+        controller = _claims(KEY, origin, repair=True)
+        assert (
+            _post(
+                origin,
+                controller.sign(KEY),
+                None,
+                exit_record.model_dump_json().encode(),
+                route="/api/attempts/exit",
+            )
+            == 200
+        )
+        result = "SELECT storage_root,state FROM runs WHERE uid='fixture'"
+        assert db.execute(result).fetchone() == (None, "lost")
+
+        worker = _claims(KEY, origin, storage_root=root)
+        record = RunRecord(id=worker.run, experiment="lab", kind="evaluation")
+        assert _post(origin, worker.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
+        page = _get(origin + "/runs/fixture")
+        assert "No shared storage is configured" not in page
+        assert '<a href="/experiments/lab#report">experiment report</a>' in page
+        assert db.execute(result).fetchone() == (root, "lost")
+        other = _claims(KEY, origin, storage_root=(tmp_path / "other").as_uri())
+        environment = Environment(name="lab", files="0" * 64)
+        assert (
+            _post(
+                origin, other.sign(KEY), "environment.json", environment.model_dump_json().encode()
+            )
+            == 200
+        )
+        assert db.execute(result).fetchone() == (root, "lost")
 
 
 def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(

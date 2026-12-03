@@ -14,7 +14,7 @@ def upgrade() -> None:
             -- Who the runs belong to. An owner can have more than one key.
             owner text NOT NULL,
             public_key bytea NOT NULL UNIQUE,
-            -- Storage-root prefixes its grants may name, with literal bucket keys;
+            -- Storage-root prefixes the server may read for the key's evaluation objects;
             -- '*' allows any root.
             allowed_roots text[] NOT NULL,
             created_at timestamptz NOT NULL DEFAULT now(),
@@ -31,7 +31,7 @@ def upgrade() -> None:
             -- Non-NULL once the run declaration has arrived.
             job text,
             latest_attempt_number bigint NOT NULL DEFAULT 0,
-            -- The latest attempt's signed bucket root; NULL when its pool has no shared storage.
+            -- The first storage root named when the latest attempt registers or accepts a file.
             storage_root text,
             accepted_rev bigint NOT NULL DEFAULT 0,
             projection_rev bigint NOT NULL DEFAULT 0,

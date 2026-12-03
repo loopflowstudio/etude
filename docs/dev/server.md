@@ -70,6 +70,8 @@ within five seconds of the remaining delivery allowance.
 The scheduler posts the ledger exit once after settling an attempt. It gives
 the request up to one second and records failures in the run's diagnostics.
 The exit can be recorded before the worker has published any tracking data.
+If registration has no storage root, the first accepted file with a rooted
+grant supplies it for the attempt's run page.
 
 `etude server publish --run RUN` is an explicit wait on the controller. It uses
 the latest allocation and its configured bucket root from `launcher.sqlite`.

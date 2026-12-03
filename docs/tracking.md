@@ -194,7 +194,7 @@ $ uv run --extra server etude server upgrade
 # Wherever you train or launch: make a signing key and enroll its public half
 $ uv run etude server key generate > etude-server-key   # keep it in your secret store
 public key: etudepub_q3Vd...
-$ uv run --extra server etude server key add etudepub_q3Vd... --owner alice --root s3://runs/alice
+$ uv run --extra server etude server key add etudepub_q3Vd... --owner alice --root '*'
 enrolled 4a057bd2f577a659 for alice
 $ uv run --extra server etude server run --experiments examples/prototype.py
 http://127.0.0.1:8765/
@@ -232,10 +232,13 @@ launch experiments, injecting the `etudekey_` private key from your secret
 store. Each issuer, such as a person or a controller, has its own Ed25519 key.
 Enroll its `etudepub_` public key on the server. A run belongs to
 the owner whose key created it, and only that owner's keys can push to it, so
-rotating a key keeps its runs. `--root` grants the server read access to
-evaluation objects under a literal storage prefix. Repeat `--root` to allow
-multiple prefixes, or use `*` for any root. Inline evidence such as training
-curves, console tails and run files can always be pushed by the run's owner.
+rotating a key keeps its runs. The local example uses `--root '*'` to read its
+evaluation tables. On a shared server, scope the key to a literal storage
+prefix with `--root s3://runs/alice`. Repeat `--root` to allow multiple prefixes.
+Run `etude server key add` again with the same public key and owner to replace
+all its prefixes. Omitting `--root` removes evaluation storage access for new
+pushes. The run's owner can still push training curves, console tails and
+run files.
 `etude server key revoke KID` refuses a key's grants from
 the next request on, on every server process. `etude server key list` shows
 enrolled keys. Enrollment commands use the database's own credentials; a new
