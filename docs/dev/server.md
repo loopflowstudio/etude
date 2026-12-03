@@ -16,9 +16,11 @@ the live pages.
   with `etude-sdk[controller]`.
 - The **worker** runs training or evaluation with the base install. It delivers
   the portable record to your bucket and publishes live attempt evidence.
+  `etude worker join` also uses the base install to announce a machine outbound
+  to the server.
 - The **server** uses `etude-sdk[server]` and Postgres to serve run state, curves,
-  console tails and reports. Shared deployments put the UI behind an
-  authentication proxy or on a private network.
+  console tails, reports and live machine inventory (`/machines`). Shared
+  deployments put the UI behind an authentication proxy or on a private network.
 
 The controller signs a grant for one origin, run UID, attempt and expiration,
 with an optional storage root. Local CLI runs sign their own grants in the
@@ -32,14 +34,25 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 ## Push protocol
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
-publisher and server. All three routes require a bearer grant. Local file roots
-require a loopback grant origin and listener.
+publisher, `etude worker join` and the server. All four routes require a bearer
+grant. Local file roots require a loopback grant origin and listener.
 
 | Route | Body |
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
 | `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics and checkpoint descriptors. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
+| `PUT /api/machines/{machine_id}` | `MachineAnnouncement` JSON (up to 64 KiB) with display name, provider, pool, labels, `MachineHardware` (from `etude.hardware`), ephemeral flag, optional hourly rate, state (`online`, `draining`, `offline`) and optional `active_runs`. |
+
+Attempt routes accept `ServerGrant`. `PUT /api/machines/{machine_id}` requires
+a `MachineGrant` (`scope="machine"`, `{origin, machine_id, exp}`, HMAC
+domain-separated with `b"machine\0"` and signed per request from
+`ETUDE_SERVER_SECRET`). Every announcement and heartbeat is an idempotent
+upsert (clearing `ended_at` unless `state="offline"`), so a server restart or
+wiped `machines` table recovers on the next heartbeat with no 404 re-register
+branch. `ServerGrant` tokens are rejected with `401 invalid_server_grant`;
+expired grants or origin/`machine_id` mismatches return `403
+server_grant_refused`.
 
 Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers publish evaluation seals
@@ -66,9 +79,11 @@ through the shared cache. These paths make zero bucket listing requests.
 | `run_objects` | Evaluation object locators and fingerprints |
 | `run_charts` | Projected training series |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
+| `machines` | Outbound-joined machine metadata, hardware summary, liveness state, heartbeat timestamps and reported active runs |
 
-`http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
-renders the live UI, and `schema.py` applies Alembic revisions from
+`http.py` owns the routes. `store.py` owns attempt ingest and snapshots,
+`machines.py` owns machine upsert, snapshots and `/machines` rendering,
+`pages.py` renders the live UI, and `schema.py` applies Alembic revisions from
 `migrations/`. The server derives progress time on its own clock, projects the
 receiving run after ingest and reconciles charts at startup. A custom report
 loads the trusted Python declarations under `--experiments` on the server.
@@ -77,8 +92,20 @@ or opening DuckDB. A failed rebuild retains the last successful report.
 Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
+Hardware detection lives in the shared standard-library `etude.hardware` module
+(used by both `etude.eval.resources` and `etude.launch.worker.join`, reporting
+accelerators as `cuda`, `metal` or `cpu`). On `/machines`, a joined row's
+display state resolves in order: `offline` (stored) → `stale` (heartbeat ≥ 120s
+old) → `draining` (stored) → `busy` (≥ 1 attached active run) → `online`.
+Active runs (within the same 10-minute silent window as open experiments)
+attach to the machine whose `machine_id` or `name` equals `runs.machine`, else
+to a machine reporting that run UID; active runs matching no joined row appear
+in the same table badged `not joined`. `/machines`, `/machines/status` and
+`/machines?observe=1` run scalar-only SQL (4 `SELECT`s) without reading
+`run_files`, `run_charts`, `run_objects`, `reports` or `attempts.observation`.
+
 ## Deferred
 
-Stored-run publishing, pushed report declarations and controller queue or spend
-updates, standalone SDK push, evaluation rollup projections and replay serving,
-and workspace authorization are future work.
+Stored-run publishing, pushed report declarations, controller machine/queue/spend
+updates, server-to-worker dispatch, standalone SDK push, evaluation rollup
+projections and replay serving, and workspace authorization are future work.

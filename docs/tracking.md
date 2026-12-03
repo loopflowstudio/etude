@@ -271,14 +271,16 @@ attempts stop publishing.
 | `/runs/UID?observe=1` | Current push/progress ages and the version of the run shown in the tab |
 | `/reports` | Experiment states and the reports built on this server |
 | `/reports/status` | The rows used to refresh the reports index |
+| `/machines` | Joined machines and hosts observed from active runs, with hardware, liveness state and active run links |
+| `/machines/status` | The machine table and rail used to refresh `/machines` |
+| `/machines?observe=1` | Live poll fragment for `/machines` |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
-The side rail switches between Experiments and Reports and lists open
+The side rail switches between Experiments, Reports and Machines and lists open
 experiments. Below 700 px it becomes a scrollable top row; printing omits it.
-Machine inventory and spending live on the controller (`etude machines` and
-`etude limits`); the server shows each attempt's assigned machine and reported
-hardware without reading `launcher.sqlite`.
+Rental billing and controller inventory stay on the controller (`etude machines`
+and `etude limits`); the server never reads `launcher.sqlite`.
 
 **Experiments.** Each card at `/` shows the primary evaluation curve once its
 report builds. Until then it shows the first drawable ML series in report order,
@@ -320,6 +322,41 @@ installed with it (`--experiments PATH`), not your local copy: an edit to
 **Refresh report** rebuilds at once. Unchanged
 tables stay cached, and the last successful report survives declaration errors,
 storage faults and server restarts.
+
+**Machines.** Run `etude worker join` on any machine you own (including behind
+NAT, with no inbound ports or SSH keys on the server) or an ephemeral cloud GPU
+to announce it outbound to the server using the base `etude-sdk` install:
+
+```text
+$ export ETUDE_SERVER_URL=https://etude.example.com
+$ export ETUDE_SERVER_SECRET=...
+$ uv run etude worker join --name mac-mini --pool home --label apple-silicon
+server: https://etude.example.com/machines
+```
+
+`etude worker join` probes local hardware (CPUs, host memory, CUDA GPUs or
+Apple Silicon Metal), registers outbound over HTTPS (or loopback HTTP) with
+per-request grants signed from `ETUDE_SERVER_SECRET`, and heartbeats every 30
+seconds (`--heartbeat-seconds SECONDS`). Pass `--name NAME` (defaults to the
+host name; match the name used with `etude machine add` so runs launched on
+that host attach to the same row), `--provider NAME` (default `self-hosted`),
+`--pool NAME`, repeatable `--label TAG`, `--ephemeral`, or
+`--hourly-rate USD`. Sending `SIGINT` or `SIGTERM` marks the machine `draining`
+then `offline` (with its end time recorded) within a 5-second shutdown window.
+During a server outage or after a server restart, `join` logs one sanitized
+error per failure streak, retries with exponential backoff up to 30 seconds,
+and re-registers automatically on the next upsert.
+
+Open `/machines` (or **Machines** in the left rail) to inspect every joined
+machine: derived liveness state (`online`, `busy`, `draining`, `stale` after
+120 seconds without a heartbeat, or `offline`), detected hardware (for example
+`1× Apple M4 Max (Metal) · 16 CPUs · 128 GB`), provider, pool, labels,
+ephemeral/rate metadata, heartbeat age, and clickable links to active runs
+(`/runs/UID`) and their experiments (`/experiments/NAME`). Active runs pushed
+from hosts that have not run `etude worker join` appear in the same table
+badged **not joined**, with `—` for hardware and last seen. Joining reports
+machine inventory and liveness only; the server does not dispatch jobs to
+joined machines, and two hosts joining with the same name share one row.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. A run page reloads when its details or chart inputs

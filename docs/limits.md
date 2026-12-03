@@ -88,8 +88,13 @@ failure recovery requires.
   delivery, but a lost machine or missed run can leave a gap on the server while
   the directory or bucket remains the portable scientific record (read stored
   runs with `etude report`). Because the server never reads `launcher.sqlite`,
-  machine inventory and dollar totals stay on the controller (`etude machines`,
-  `etude limits`), and machine CPU, GPU and memory samples are unavailable.
+  controller rental management and dollar totals stay on the controller
+  (`etude machines`, `etude limits`), and live CPU, GPU and memory utilization
+  samples are unavailable. `/machines` shows static hardware detected by
+  `etude worker join` and live heartbeat/run status (plus active push-only
+  hosts badged **not joined**); joining does not dispatch work from the server,
+  and a joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after
+  120 seconds without a heartbeat.
   After the first tracking progress report or initial match tally, 10 minutes
   with unchanged clocks or tally while heartbeats continue reads **stalled**
   (console output does not count as progress, and a job that seals less often

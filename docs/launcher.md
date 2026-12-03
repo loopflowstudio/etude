@@ -591,6 +591,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
 | `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
 | `server run [--experiments PATH]`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
+| `worker join [--name NAME] [--pool NAME] [--label TAG]` | Registers this machine outbound to the Etude Server and heartbeats hardware and liveness for `/machines`. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
 
@@ -682,7 +683,8 @@ console tails and evaluation blocks to the shared
 [Etude Server](tracking.md#etude-server). `run`, `launch`, `queue`, `continue`
 and `status RUN` print the `server:` link. Follow its experiment breadcrumb to
 compare runs and open the report. Use `etude machines` and `etude limits` on
-the controller for machine inventory and billing.
+the controller for rental management and billing, or `etude worker join` to
+publish a machine to the server's `/machines` view.
 
 ## Upgrading Etude
 
