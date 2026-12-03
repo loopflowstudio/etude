@@ -2,7 +2,7 @@
 
 from alembic import op
 
-revision = "initial_server_inline_files"
+revision = "initial_server_reports"
 down_revision = None
 
 
@@ -94,8 +94,18 @@ def upgrade() -> None:
             summary text,
             observation jsonb,
             controller_exit jsonb,
+            report_sha256 text,
             PRIMARY KEY (run_uid, number),
             UNIQUE (run_uid, attempt_id)
+        )
+    """)
+    op.execute("""
+        CREATE TABLE report_declarations (
+            experiment text PRIMARY KEY,
+            sha256 text NOT NULL,
+            report jsonb,
+            origin text,
+            tournaments jsonb NOT NULL
         )
     """)
     op.execute("""
@@ -104,6 +114,7 @@ def upgrade() -> None:
             html text NOT NULL,
             built_at timestamptz NOT NULL,
             declaration text NOT NULL,
+            declaration_sha256 text,
             headline text,
             card_chart text,
             runs_label text NOT NULL,

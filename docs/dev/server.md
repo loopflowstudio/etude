@@ -4,7 +4,7 @@
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 issuer_key="$(uv run --extra server etude server key create --owner alice)"
-uv run --extra server etude server run --experiments examples/prototype.py
+uv run --extra server etude server run
 ```
 
 Run these commands on the server host with `ETUDE_SERVER_DATABASE_URL` set.
@@ -75,6 +75,9 @@ Version 1 uses HMAC-SHA384.
 Once released, security-sensitive changes to claims require a new protocol version.
 The `repair` claim authorizes a numbered controller exit and prevents an
 unnumbered repair from starting a new attempt on an existing run.
+The optional `report_sha256` claim authorizes one exact report declaration for
+the attempt. It covers the report panels and wanted tournaments, including
+rollup definitions.
 Portable `run.json` and `outcome.json` accept additive top-level fields.
 The server retains the submitted bytes and validates the fields it understands.
 
@@ -82,7 +85,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
-| `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
+| `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. An issuer-authorized `report.json` follows `run.json`. |
 
 Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers also publish blocks
@@ -92,6 +95,12 @@ handing over the attempt.
 Directory and SSH workers clear them before starting. The last push prioritizes
 the terminal observation and root outcome ahead of buffered files, and retries
 within five seconds of the remaining delivery allowance.
+
+The submitting CLI reads the experiment's Python declarations. The controller
+retains the resulting report JSON with the queued job and binds its digest
+to the private attempt grant. Local commands do the same in their parent
+process. A newly accepted declaration replaces the experiment's previous one.
+Retrying the upload for the same attempt preserves that order.
 
 The scheduler posts the ledger exit once after settling an attempt. It gives
 the request up to one second and records failures in the run's diagnostics.
@@ -103,7 +112,8 @@ or the controller's own `track` folder for the local pool. Any `ROOT` supplied
 must match that root. For an SSH host's disk, pass the retained directory as `ROOT`. The
 command verifies the canonical `run.json` UID before replaying retained files
 through the regular ingest routes. The ledger supplies the exit when the
-attempt has settled. A worker receipt can supply a console tail and start time.
+attempt has settled and supplies its report declaration when present.
+A worker receipt can supply a console tail and start time.
 When no declaration was written, the command can publish the ledger exit alone.
 The exit endpoint preserves the worker sequence and console cursors.
 Ownership and attempt fencing apply to all repair writes. Only the explicit
@@ -126,6 +136,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files, sealed training metrics and evaluation files |
 | `run_charts` | Projected training series |
+| `report_declarations` | Latest issuer-authorized report and wanted tournaments per experiment |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
 
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
@@ -137,9 +148,9 @@ The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. A single background projector coalesces
 pending chart rebuilds by run UID, reads chart inputs from a committed snapshot,
 and publishes only if its revision is still current. Startup reconciles
-unfinished projections. A custom report
-loads the trusted Python declarations under `--experiments` on the server;
-pushed eval blocks contribute rows, and only the declaration's rollups run as SQL.
+unfinished projections. Reports load their declaration and run evidence from
+the same Postgres snapshot. Pushed eval blocks contribute rows, and only the
+issuer-authorized declaration's rollups run as SQL.
 Report builds release the Postgres snapshot before fetching Parquet and row
 table bodies by digest or opening DuckDB. A failed rebuild retains the last
 successful report. Experiment cards read the cached chart from Postgres. Polls read its build
@@ -157,6 +168,6 @@ is absent.
 
 ## Deferred
 
-Pushed report declarations and controller queue or spend updates, standalone
-SDK push, evaluation rollup projections and replay serving, and workspace
+Controller queue or spend updates, standalone SDK push, evaluation rollup
+projections and replay serving, and workspace
 authorization are future work.

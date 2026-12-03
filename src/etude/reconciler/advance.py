@@ -37,9 +37,11 @@ from etude.launch.listing import show_quote
 from etude.launch.records import Standing
 from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
+from etude.publisher import LocalPublication
 from etude.push import ServerSigner, print_server
 from etude.reconciler.declarations import (
     asked,
+    capture_report,
     format_known_run,
     read_training_jobs,
     require_checkout,
@@ -321,7 +323,12 @@ def advance(
             )
             for match in pending:
                 claims.owners[match.key] = {name}
-    server = ServerSigner.configured() if target is None and (groups or to_record) else None
+    signer = ServerSigner.configured() if target is None and (groups or to_record) else None
+    server = (
+        LocalPublication(signer, capture_report(experiment, state, tournaments=tournaments))
+        if signer
+        else None
+    )
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
@@ -359,6 +366,7 @@ def advance(
             each.decision.launched = identity if reason is None else None
     quoted = None
     submitted: tuple[str, ...] = ()
+    origin = None
     if planned:
         assert target is not None
         if quote:
@@ -372,6 +380,22 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
+            origin = server_url()
+            if (
+                origin
+                and (
+                    body := capture_report(
+                        experiment, state, tournaments=tournaments if evaluate else None
+                    )
+                )
+                is not None
+            ):
+                planned = [
+                    request.model_copy(
+                        update={"job": request.job.model_copy(update={"report_json": body})}
+                    )
+                    for request in planned
+                ]
             submitted = target.submit(planned, experiment.name, queued=queued)
             placed: dict[str | None, Standing] = {
                 item.record.id: item for item in client.standing(experiment.name)
@@ -394,7 +418,8 @@ def advance(
             any(address is not None for _, address in lines.values())
             or any(d.launched is not None for d in decisions)
         )
-        origin = server_url() if target is not None and has_links else None
+        if target is not None and has_links and not planned:
+            origin = server_url()
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:
@@ -424,7 +449,7 @@ def _play_here(
     state: ExperimentState,
     source: Storage,
     directory: Path | str | None,
-    server: ServerSigner | None,
+    server: LocalPublication | None,
 ) -> tuple[EvalResult, ...]:
     """Play with the same verified artifacts a launched run receives as inputs."""
     with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:

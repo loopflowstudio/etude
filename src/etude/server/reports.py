@@ -1,13 +1,10 @@
 """On-demand report presentation and single-build coordination."""
 
-import re
-import subprocess
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 
 from etude.page import Page, read_asset, render
 
@@ -61,63 +58,18 @@ class ReportBuilds:
         return html
 
 
-def declaration_commit(file: Path) -> str | None:
-    """Only attribute a local declaration to HEAD when its file is clean and tracked."""
-    try:
-        status = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "--literal-pathspecs",
-                "-C",
-                str(file.parent),
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "--ignored",
-                "--untracked-files=all",
-                "--",
-                file.name,
-            ],
-            capture_output=True,
-        )
-    except OSError:
-        return None
-    lines = status.stdout.splitlines()
-    if status.returncode or any(not line.startswith(b"# ") for line in lines):
-        return None
-    return next(
-        (
-            m[1].decode()
-            for line in lines
-            if (m := re.fullmatch(rb"# branch\.oid ([0-9a-f]+)", line))
-        ),
-        None,
-    )
-
-
 def stale_report(html: str) -> str:
     notice = "New evidence is available. Showing the last successful report."
     return html.replace("<body>", f'<body><p role="status">{notice}</p>', 1)
 
 
-def render_report(
-    page: Page, file: Path | None, commit: str | None, built: datetime
-) -> ServedReport:
+def render_report(page: Page, *, built: datetime) -> ServedReport:
     control = (
         '<button id="refresh-report">Refresh report</button> '
         '<span id="refresh-status" role="status"></span>'
         f"<script>{read_asset('refresh_report.js')}</script>"
     )
     html = render(page, heading=control)
-    declaration = "Default"
-    if page.origin:
-        declaration = (
-            commit[:12]
-            if file and commit and declaration_commit(file) == commit
-            else "Working tree"
-        )
     preview = page.preview()
     return ServedReport(
         html=html,
@@ -127,7 +79,7 @@ def render_report(
             else None
         ),
         built=built,
-        declaration=declaration,
+        declaration=page.origin or "Default",
         headline=preview.headline,
         runs_label="Eval only"
         if page.selections and not page.training.runs

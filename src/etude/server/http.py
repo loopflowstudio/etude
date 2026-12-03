@@ -22,13 +22,13 @@ from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
+    REPORT_FILE,
     AttemptExit,
     AttemptObservation,
     ServerGrant,
     split_run_key,
 )
 from etude.server.pages import (
-    EXPERIMENT_ROUTE,
     REPORT_ROUTE,
     Pages,
     report_error_page,
@@ -226,18 +226,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
         rail: str | None = None
         report = REPORT_ROUTE.fullmatch(path)
         try:
-            # A new declaration in the watched folder opens at its URL without visiting /reports.
-            experiment_page = EXPERIMENT_ROUTE.fullmatch(path)
-            if not observe and (
-                report
-                or path == "/reports"
-                or (experiment_page and experiment_page[1] not in store.files)
-            ):
-                store.refresh_files()
             if report:
                 experiment = report[1]
                 with store.snapshot() as snapshot:
-                    ready = snapshot.report_ready(experiment, declared=experiment in store.files)
+                    ready = snapshot.report_ready(experiment)
                     rail = "" if query.get("embed") == ["1"] else Pages(snapshot).rail("/reports")
                 if ready is None:
                     return self._reply(404)
@@ -256,7 +248,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 with store.snapshot() as snapshot:
                     pages = Pages(snapshot)
 
-                    html = pages.browse(path, query, store.files, observe=observe)
+                    html = pages.browse(path, query, observe=observe)
                     code = 200 if html else 404
                     if html is None and path.startswith("/runs/"):
                         html = waiting_run_page(
@@ -321,7 +313,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             key = self.headers.get("X-Etude-Key", "")
             digest = self.headers.get("X-Etude-Sha256", "")
             modified = datetime.fromisoformat(self.headers.get("X-Etude-Modified-At", ""))
-            split_run_key(key)
+            if key != REPORT_FILE:
+                split_run_key(key)
             if modified.utcoffset() is None:
                 raise EtudeError("invalid_server_file", 422)
             body = self._read_body(size)

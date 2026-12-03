@@ -2664,6 +2664,7 @@ class Scheduler:
             attempt_number=attempt.number,
             expires=int(expires.timestamp()),
             context=describe_attempt(session, run),
+            report_json=run.launch.spec.report_json,
         )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> None:

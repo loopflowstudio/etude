@@ -29,11 +29,12 @@ from etude.block_file import NAME
 from etude.deadline import call, limit_time, remaining
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
-from etude.records import Cause, Outcome, RunUid, Tally
+from etude.records import Cause, Digest, Outcome, RunUid, Tally
 from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
+REPORT_FILE = "report.json"
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
@@ -173,6 +174,8 @@ class ServerGrant(Record):
     # Authorize numbered controller exits and prevent unnumbered repairs from
     # starting a new attempt on an existing run.
     repair: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Workers can deliver only the report declaration selected by the issuer.
+    report_sha256: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def experiment(self) -> str:
@@ -262,6 +265,7 @@ class ServerSigner:
         expires: int,
         context: AttemptContext,
         repair: bool = False,
+        report_json: str | None = None,
     ) -> ServerGrantTarget:
         now = int(time.time())
         grant = ServerGrant(
@@ -275,11 +279,13 @@ class ServerSigner:
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
             repair=repair,
+            report_sha256=sha256(report_json.encode()).hexdigest() if report_json else None,
         )
         return ServerGrantTarget(
             origin=self.origin,
             token=grant.sign(self.key),
             context=context,
+            report_json=report_json,
         )
 
 
@@ -340,6 +346,9 @@ class ServerGrantTarget(Record):
     origin: ServerOrigin
     token: str = Field(repr=False)
     context: AttemptContext
+    report_json: str | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
 
     def place(self, session: Path, attempt: str) -> None:
         folder = session / ".server"

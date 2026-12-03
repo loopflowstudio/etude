@@ -86,7 +86,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import JsonValue, ValidationError
+from pydantic import Field, JsonValue, ValidationError
 
 from etude.errors import EtudeError, explain
 from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
@@ -982,16 +982,18 @@ def _save_cached_page(path: Path, key: str, page: Page) -> None:
 
 def _build_page(
     experiment: str,
-    loaded: _ReportFile,
+    loaded: _ReportFile | ReportDeclaration,
     runs: _ReportRuns,
     *,
     retained: tuple[Standing, ...] | None = None,
     allow_empty: bool = False,
-    require_lines: Callable[[set[str]], None] | None = None,
 ) -> _BuiltPage:
     source = runs.source
     storage = source.storage
-    report = loaded.report
+    report = loaded.report or DEFAULT_REPORT
+    local = loaded if isinstance(loaded, _ReportFile) else None
+    file = local.path if local else None
+    notes = local.notes if local else ()
     cache_path = _page_cache_path(experiment, storage) if runs.cache_pages else None
     metrics_filter = None if report.other_metrics else frozenset(report.keys())
     flames = _flames(report)
@@ -1016,10 +1018,13 @@ def _build_page(
         trained = [*trained, *(run for run in included_trained if run.key not in existing_keys)]
     offsets = _start_offsets(source, trained) if report.displace_starts else {}
     state = None
-    wanted: list[Tournament] = []
+    wanted: Sequence[Tournament] = (
+        loaded.tournaments if isinstance(loaded, ReportDeclaration) else ()
+    )
     has_included_evals = any(inc.tournaments for inc in report.include)
     if (
-        loaded.eval_jobs is not None
+        (local is not None and local.eval_jobs is not None)
+        or wanted
         or len(trained) < len(data) + len(included_trained)
         or has_included_evals
     ):
@@ -1027,28 +1032,28 @@ def _build_page(
         from etude.experiment import state_of  # noqa: PLC0415
 
         state = state_of(data, experiment, retained=retained, scoped=source.scoped)
-        wanted = loaded.tournaments(state)
+        if local:
+            wanted = local.tournaments(state)
+    sources = local.sources if local else ()
     local_versions = runs.local_versions(experiment) if state is not None else None
     lines = find_line_experiments(wanted)
-    if require_lines is not None:
-        require_lines(lines)
     referenced = {experiment, *(inc.experiment for inc in report.include)} | lines
     versions = source.versions_for(referenced)
     if cache_path is not None:
         cache_key = _page_cache_key(
             experiment=experiment,
-            file=loaded.path,
+            file=file,
             source=_source_name(storage),
             report=report,
             origin=loaded.origin,
-            notes=loaded.notes,
+            notes=notes,
             versions=versions,
             state=state,
             wanted=wanted,
             local_versions=local_versions or {},
         )
         if (cached := _load_cached_page(cache_path, cache_key)) is not None:
-            return _BuiltPage(cached, loaded.sources, referenced, versions, local_versions)
+            return _BuiltPage(cached, sources, referenced, versions, local_versions)
     if state is None:
         _, eval_notes = _selections((), report, outside=False)
         evals = _Evals(notes=eval_notes)
@@ -1065,11 +1070,11 @@ def _build_page(
     )
     page = _assemble(
         experiment,
-        loaded.path,
+        file,
         storage,
         report,
         loaded.origin,
-        (*loaded.notes, *partial),
+        (*notes, *partial),
         trained,
         evals,
         offsets=offsets,
@@ -1082,7 +1087,7 @@ def _build_page(
         page = page.model_copy(update={"ungrouped_metric": metric})
     if cache_path is not None:
         _save_cached_page(cache_path, cache_key, page)
-    return _BuiltPage(page, loaded.sources, referenced, versions, local_versions)
+    return _BuiltPage(page, sources, referenced, versions, local_versions)
 
 
 def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
@@ -1134,8 +1139,11 @@ def _flames(report: Report) -> tuple[str, ...]:
 
 
 class ReportDeclaration(Record):
-    report: Report
-    sources: SourceVersions
+    """The issuer's report and wanted tournaments, independent of the author checkout."""
+
+    report: Report | None = None
+    origin: str | None = Field(default=None, max_length=512)
+    tournaments: tuple[Tournament, ...] = ()
 
 
 class _ReportFile:
@@ -1176,15 +1184,6 @@ class _ReportFile:
             return []
         with self._imports():
             return _wanted(self.eval_jobs, state)
-
-
-def read_report(file: Path, accepted: ReportDeclaration | None) -> ReportDeclaration:
-    """Reuse accepted panels until one of their sources changes."""
-    sources = _source_versions(file, accepted.sources if accepted else ())
-    if accepted and sources == accepted.sources:
-        return accepted
-    loaded = _ReportFile(file, sources)
-    return ReportDeclaration(report=loaded.report, sources=loaded.sources)
 
 
 class CardPanel(Record):
@@ -1778,17 +1777,9 @@ def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournam
     # Only reports with authored evaluations need the evaluation stack.
     from etude.reconciler.declarations import asked  # noqa: PLC0415
 
-    wanted = []
-    for job in asked(want, state, local=True):
-        declared = job.recorded(state.experiment)
-        wanted.append(
-            Tournament(
-                definition=declared.tournament,
-                checkpoints=declared.checkpoints,
-                entrants=declared.entrants,
-            )
-        )
-    return wanted
+    return [
+        job.recorded(state.experiment).as_tournament() for job in asked(want, state, local=True)
+    ]
 
 
 def _players(

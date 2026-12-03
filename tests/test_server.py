@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -40,6 +40,7 @@ import psycopg
 import pytest
 from moto import mock_aws
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from etude import publisher
@@ -66,11 +67,12 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.page import DEFAULT_REPORT, Page, RunCharts, experiment_files, run_chart_data
+from etude.page import DEFAULT_REPORT, Page, ReportDeclaration, RunCharts, run_chart_data
 from etude.push import (
     MAX_FILE_BYTES,
     MAX_GRANT_SECONDS,
     MAX_OBSERVATION_BYTES,
+    REPORT_FILE,
     AttemptContext,
     AttemptExit,
     AttemptObservation,
@@ -84,6 +86,8 @@ from etude.push import (
     post_file,
     run_file,
 )
+from etude.reconciler.declarations import capture_report
+from etude.reconciler.experiment import read_experiment
 from etude.records import (
     ArtifactRef,
     Clock,
@@ -94,7 +98,7 @@ from etude.records import (
     RunRecord,
     RunWriter,
 )
-from etude.report import Matches, Report
+from etude.report import Curve, Include, Matches, Report, Score, Series
 from etude.run import RunListing
 from etude.server import http as server_http
 from etude.server import reports as server_reports
@@ -104,7 +108,7 @@ from etude.server.keys import create_key, generate_encryption_key
 from etude.server.pages import Pages
 from etude.server.postgres import connection_string
 from etude.server.store import ServerStore, _report_evidence
-from etude.spec import Job, RunRequest, Until
+from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import Builder, encode
@@ -114,6 +118,7 @@ from tests.eval.games import play_with_evidence
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import deals, pair
 from tests.experiments import authored
+from tests.launch.counting import job_text
 from tests.launch.fake import L4, bench, open_database
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, released, tracked_repository
@@ -134,6 +139,7 @@ def _claims(
     attempt: str = "first",
     attempt_number: int | None = 1,
     repair: bool = False,
+    report: bytes | None = None,
 ) -> ServerGrant:
     now = int(time.time())
     return ServerGrant(
@@ -147,6 +153,7 @@ def _claims(
         attempt=attempt,
         attempt_number=attempt_number,
         repair=repair,
+        report_sha256=sha256(report).hexdigest() if report is not None else None,
     )
 
 
@@ -205,15 +212,12 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 
 @contextmanager
-def _server(
-    probe: Path, port: int = 0, *, file: Path | None = None, host: str = "127.0.0.1"
-) -> Iterator[str]:
+def _server(probe: Path, port: int = 0, *, host: str = "127.0.0.1") -> Iterator[str]:
     with subprocess.Popen(
         [
             Path(sys.executable).with_name("etude"),
             "server",
             "run",
-            *(["--experiments", str(file)] if file else []),
             "--host",
             host,
             "--port",
@@ -346,14 +350,13 @@ def _post_block(
 @contextmanager
 def _live_server(
     postgres: str,
-    file: Path | None,
     *,
     audience: str | None = None,
     request_timeout: float = 10,
     request_limit: int = 8,
 ) -> Iterator[str]:
     """A loopback server accepting grants from issuer keys, such as `KEY`."""
-    store = ServerStore(postgres, file)
+    store = ServerStore(postgres)
     try:
         with EtudeServer(
             ("127.0.0.1", 0),
@@ -422,7 +425,7 @@ def test_courier_does_not_publish_replacement_when_receipt_fails(
 
     monkeypatch.setattr(ServerStore, "accept_observation", observe)
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "")
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         first = _claims(origin, run=address)
         assert (
             _post(origin, first.sign(KEY), "outcome.json", b'{"state":"finished","counters":{}}')
@@ -534,12 +537,9 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
     early = root / first
     early.parent.mkdir(parents=True)
     members.pop(first).rename(early)
-    file = tmp_path / "grouped.py"
-    file.write_text("""from etude.report import Report, Score
-
-def report() -> Report:
-    return Report(score=Score(table="plays", value="hits"))
-""")
+    report = ReportDeclaration(
+        report=Report(score=Score(table="plays", value="hits"))
+    ).model_dump_json()
     prefix = f"runs/{address}/"
     transport = BucketTransport()
     form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
@@ -550,20 +550,31 @@ def report() -> Report:
         transport,
         {address: Grant(prefix=prefix, form=form)},
     )
-    with _live_server(postgres, file) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
-        grant = _claims(origin, run=address, attempt="a")
+        grant = _claims(origin, run=address, attempt="a", report=report.encode())
         token = grant.sign(KEY)
         ServerGrantTarget(
             origin=origin,
             token=token,
+            report_json=report,
             context=AttemptContext(
                 machine="pod", hardware=None, max_attempts=1, until=None, source=None, config=None
             ),
         ).place(session, "a")
         courier.start_publication("a", address)
         files_url = f"{origin}/runs/fixture?tab=files"
-        _wait_for(lambda: indexes[0] in _get(files_url))
+        with psycopg.connect(postgres, autocommit=True) as db:
+            _wait_for(
+                lambda: (
+                    db.execute(
+                        "SELECT 1 FROM run_files WHERE run_uid=%s AND key=%s",
+                        (grant.run_uid, indexes[0]),
+                    ).fetchone()
+                    == (1,)
+                )
+            )
+        assert indexes[0] in _get(files_url)
         assert not transport.objects
         assert f"<code>{first}/outcome.json</code>" not in _get(files_url)
         report = f"{origin}/experiments/grouped/report"
@@ -707,7 +718,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
     monkeypatch.setattr(ServerStore, "accept_observation", receive)
     monkeypatch.setattr(ServerStore, "accept_file", receive_file)
     uid = secrets.token_hex(16)
-    with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
 
         def target(run: str, attempt: str, number: int = 1) -> ServerGrantTarget:
@@ -868,7 +879,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             post(handler)
 
     monkeypatch.setattr(_ServerHandler, "do_POST", receive)
-    with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
         grant = _claims(origin, run=address, attempt="a")
         ServerGrantTarget(
@@ -964,12 +975,10 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
         assert page.training.series["steps"]["loss"][0].mean == [7, 3]
 
 
-def test_hosted_report_includes_baseline_discovered_after_startup(
+def test_hosted_report_includes_pushed_baseline(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "tracked"
-    declarations = tmp_path / "recipes"
-    declarations.mkdir()
     sql_log = tmp_path / "sql.log"
     mark: int | None = None
     projections: list[str] = []
@@ -980,9 +989,9 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
         return run_chart_data(storage, data, report, clock)
 
     monkeypatch.setattr(postgres_store, "run_chart_data", chart)
-    with _live_server(postgres, declarations) as origin:
+    with _live_server(postgres) as origin:
 
-        def push(experiment: str, job: str, seed: int, loss: float) -> None:
+        def push(experiment: str, job: str, seed: int, loss: float, report: Report) -> None:
             nonlocal mark
             name = f"{job}@{seed}"
             with open_run(
@@ -996,28 +1005,34 @@ def test_hosted_report_includes_baseline_discovered_after_startup(
                 run.log({"loss": loss}, steps=1)
             address = f"{experiment}/{name}"
             root = source / address
-            grant = _claims(origin, run=address, run_uid=_run_uid(root), attempt=name)
-            for path in sorted(root.rglob("*"), key=lambda path: (path != root / "run.json", path)):
+            declaration = ReportDeclaration(report=report).model_dump_json().encode()
+            grant = _claims(
+                origin, run=address, run_uid=_run_uid(root), attempt=name, report=declaration
+            )
+            token = grant.sign(KEY)
+            assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
+            assert _post(origin, token, REPORT_FILE, declaration) == 200
+            _wait_projection(postgres, grant.run_uid)
+            for path in sorted(root.rglob("*")):
                 key = path.relative_to(root).as_posix()
-                if path.is_file() and run_file(key):
+                if path.is_file() and key != "run.json" and run_file(key):
                     mark = sql_log.stat().st_size
-                    assert _post(origin, grant.sign(KEY), key, path.read_bytes()) == 200
+                    assert _post(origin, token, key, path.read_bytes()) == 200
                     _wait_projection(postgres, grant.run_uid)
                     mark = None
 
-        baseline = declarations / "baseline.py"
-        baseline.write_text("""from etude.report import Report, Series
-
-def report() -> Report:
-    return Report(ml=(Series(title="Original loss", keys=("loss",)),))
-""")
-        push("baseline", "control", 0, 7)
-        push("candidate", "new", 0, 3)
-        (declarations / "candidate.py").write_text("""from etude.report import Include, Report
-
-def report() -> Report:
-    return Report(baseline="control", include=(Include(experiment="baseline"),), other_metrics=True)
-""")
+        push(
+            "baseline", "control", 0, 7, Report(ml=(Series(title="Original loss", keys=("loss",)),))
+        )
+        push(
+            "candidate",
+            "new",
+            0,
+            3,
+            Report(
+                baseline="control", include=(Include(experiment="baseline"),), other_metrics=True
+            ),
+        )
         url = origin + "/experiments/candidate/report"
         page = _training(_get(url))
         assert page.report.baseline == "control"
@@ -1035,18 +1050,19 @@ def report() -> Report:
                 return at
 
         built = built_at()
-        baseline.write_text(baseline.read_text().replace("Original loss", "Revised loss"))
         with urlopen(
             Request(origin + "/experiments/baseline/report", data=b"", headers={"Origin": origin})
         ) as refreshed:
             assert refreshed.status == 200
-        assert "Revised loss" in _get(origin)
+        assert "Original loss" in _get(origin)
         assert {
             trace.mean[0] for trace in _training(_get(url)).training.series["steps"]["loss"]
         } == {3, 7}
         assert built_at() == built
 
-        push("baseline", "control", 1, 5)
+        push(
+            "baseline", "control", 1, 5, Report(ml=(Series(title="Revised loss", keys=("loss",)),))
+        )
         assert {run.name for run in _training(_get(url)).training.runs} == {
             "new@0",
             "control@0",
@@ -1073,7 +1089,7 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
     writer = "0123456789ab"
     rows = Builder(("steps",))
     rows.add(1, {"steps": 1}, {"plays": digest})
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         token = _claims(origin, run=record.id, attempt="a").sign(KEY)
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, f"artifacts/{digest}.json", table) == 200
@@ -1094,17 +1110,11 @@ def test_report_snapshot_reads_row_tables_on_demand(postgres: str, tmp_path: Pat
 def test_file_push_projects_its_run_and_explicit_report_refresh_projects_siblings(
     postgres: str, tmp_path: Path
 ) -> None:
-    recipe = tmp_path / "lab.py"
-    declaration = """from etude.report import Report, Series
-
-def report() -> Report:
-    return Report(ml=(Series(title=%r, keys=("loss",)),))
-"""
-    recipe.write_text(declaration % "Original loss")
     source = tmp_path / "tracking"
-    with _live_server(postgres, recipe) as origin:
+    with _live_server(postgres) as origin:
 
-        def push(seed: int, clock: str = "steps") -> None:
+        def push(seed: int, title: str) -> None:
+            clock = "steps"
             name = f"coin@{seed}"
             with open_run(
                 experiment="lab", run=name, job="coin", seed=seed, clocks=[clock], directory=source
@@ -1112,13 +1122,21 @@ def report() -> Report:
                 run.log({"loss": seed}, **{clock: 1})
             address = f"lab/{name}"
             root = source / address
-            token = _claims(origin, run=address, run_uid=_run_uid(root), attempt="a").sign(KEY)
-            keys = ["run.json"]
-            keys.extend(
+            body = (
+                ReportDeclaration(report=Report(ml=(Series(title=title, keys=("loss",)),)))
+                .model_dump_json()
+                .encode()
+            )
+            token = _claims(
+                origin, run=address, run_uid=_run_uid(root), attempt="a", report=body
+            ).sign(KEY)
+            assert _post(origin, token, "run.json", (root / "run.json").read_bytes()) == 200
+            assert _post(origin, token, REPORT_FILE, body) == 200
+            keys = [
                 path.relative_to(root).as_posix()
                 for path in sorted((root / "metrics").iterdir())
                 if run_file(path.relative_to(root).as_posix())
-            )
+            ]
             for key in (*keys, "outcome.json"):
                 assert _post(origin, token, key, (root / key).read_bytes()) == 200
             _wait_projection(postgres, _run_uid(root))
@@ -1130,11 +1148,11 @@ def report() -> Report:
                        WHERE address IN ('lab/coin@0','lab/coin@1') ORDER BY address"""
                 ).fetchall()
 
-        push(0)
-        push(1)
+        push(0, "Original loss")
+        push(1, "Original loss")
         original = siblings()
-        recipe.write_text(declaration % "Revised loss")
-        push(3)
+        assert "Original loss" in _get(origin + "/experiments/lab/report")
+        push(3, "Revised loss")
         assert siblings() == original
 
         url = origin + "/experiments/lab/report"
@@ -1161,29 +1179,33 @@ def report() -> Report:
 def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recipe = tmp_path / "lab.py"
-    recipe.write_text("""from etude.report import Curve, Matches, Report, Score, Series
-
-def report() -> Report:
-    return Report(
-        score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
-        evals=(Curve(title="Future ladder", matches=Matches(tournament="future")),
-               Curve(title="Score vs heuristic")),
-        ml=(Series(title="Total loss", keys=("loss",)),),
-        labels={"small": "Small model", "large": "Large model"},
+    declaration = (
+        ReportDeclaration(
+            report=Report(
+                score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
+                evals=(
+                    Curve(title="Future ladder", matches=Matches(tournament="future")),
+                    Curve(title="Score vs heuristic"),
+                ),
+                ml=(Series(title="Total loss", keys=("loss",)),),
+                labels={"small": "Small model", "large": "Large model"},
+            )
+        )
+        .model_dump_json()
+        .encode()
     )
-""")
     root = tmp_path.resolve() / "runs"
     matches: list[tuple[Match, int]] = []
     heuristic = pair(tmp_path)[1].model_copy(update={"name": "heuristic"})
-    with _live_server(postgres, recipe) as origin:
+    with _live_server(postgres) as origin:
 
-        def token(address: str, uid: str) -> str:
+        def token(address: str, uid: str, report: bytes | None = None) -> str:
             return _claims(
                 origin,
                 run=address,
                 run_uid=uid,
                 attempt="a",
+                report=report,
             ).sign(KEY)
 
         for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
@@ -1206,11 +1228,16 @@ def report() -> Report:
                             )
                         )
             folder = root / address
-            grant = token(address, _run_uid(folder))
+            report = declaration if experiment == "lab" else None
+            grant = token(address, _run_uid(folder), report)
+            assert _post(origin, grant, "run.json", (folder / "run.json").read_bytes()) == 200
+            if report:
+                assert _post(origin, grant, REPORT_FILE, report) == 200
             for path in sorted(folder.rglob("*")):
                 key = path.relative_to(folder).as_posix()
-                if path.is_file() and run_file(key):
+                if path.is_file() and key != "run.json" and run_file(key):
                     assert _post(origin, grant, key, path.read_bytes()) == 200
+            _wait_projection(postgres, _run_uid(folder))
 
         report_url = origin + "/experiments/lab/report"
         _get(report_url)
@@ -1293,7 +1320,7 @@ def test_server_serves_health_while_startup_reconciles(
         refresh(view, experiment)
 
     monkeypatch.setattr(ServerStore, "_refresh_projections", reconcile)
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         try:
             assert entered.wait(5)
             assert _get(origin + "/healthz") == "ok"
@@ -1327,7 +1354,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
         session, Grant(prefix="sessions/new/out/", form=form), f"{bucket}/{inbox}", transport
     )
     work = _work(run, "retry", "true").model_copy(update={"resumes": True, "run_uid": "fixture"})
-    with _live_server(postgres, None) as origin, ExitStack() as lifecycle:
+    with _live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
         grant = _claims(origin, run=run, attempt="retry")
         target = ServerGrantTarget(
@@ -1408,7 +1435,7 @@ def test_refused_optional_files_leave_the_result_complete(
             writers=(),
         ).model_dump_json()
     )
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         grant = _claims(origin, key=secret, run=run, attempt="a")
         ServerGrantTarget(
             origin=origin,
@@ -1435,7 +1462,7 @@ def test_inline_index_requires_its_tables_and_refreshes_files_independently_of_c
     postgres: str,
 ) -> None:
     address = "lab/games@0"
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         token = _claims(origin, run=address, attempt="a").sign(KEY)
         record = RunRecord(id=address, experiment="lab", kind="evaluation")
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
@@ -1488,7 +1515,7 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(server_reports, "Future", JoinedReport)
     monkeypatch.setattr(ServerStore, "_build_report", build_after_both_arrive)
-    with _live_server(postgres, None) as origin, ThreadPoolExecutor(2) as readers:
+    with _live_server(postgres) as origin, ThreadPoolExecutor(2) as readers:
         grant = _claims(origin, run="lab/job@0", attempt="a")
         record = RunRecord(id=grant.run, experiment="lab", kind="training")
         assert _post(origin, grant.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
@@ -1504,34 +1531,38 @@ def test_readers_share_a_report_build(postgres: str, monkeypatch: pytest.MonkeyP
         assert "Refresh report" in first.result()
 
 
-def test_hosted_report_refresh_distinguishes_missing_runs_and_broken_declarations(
-    postgres: str, tmp_path: Path
-) -> None:
-    file = tmp_path / "lab.py"
-    file.write_text("raise ValueError('broken report declaration')\n")
-    with _live_server(postgres, file) as origin:
-        refresh = Request(origin + "/experiments/lab/report", data=b"", headers={"Origin": origin})
-        with pytest.raises(HTTPError) as waiting:
-            urlopen(refresh, timeout=5)
-        with waiting.value as response:
-            assert response.code == 404 and b"Waiting for run files." in response.read()
-
-        grant = _claims(origin, attempt="a")
+def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> None:
+    with _live_server(postgres) as origin:
+        url = origin + "/experiments/lab/report"
+        refresh = Request(url, data=b"", headers={"Origin": origin})
+        body = ReportDeclaration(report=Report(baseline="accepted")).model_dump_json().encode()
+        grant = _claims(origin, attempt="a", report=body)
+        token = grant.sign(KEY)
+        assert _post(origin, token, REPORT_FILE, body) == 409
         record = RunRecord(id=grant.run, experiment="lab", kind="training")
-        assert _post(origin, grant.sign(KEY), "run.json", record.model_dump_json().encode()) == 200
-        with pytest.raises(HTTPError) as broken:
-            urlopen(refresh, timeout=5)
-        with broken.value as response:
-            assert response.code == 500 and b"broken report declaration" in response.read()
+        assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
+        assert _post(origin, token, REPORT_FILE, body.replace(b"accepted", b"forged")) == 403
+        assert _post(origin, _claims(origin, attempt="a").sign(KEY), REPORT_FILE, body) == 403
+        malformed = b'{"report": "python_code"}'
+        invalid = _claims(origin, attempt="a", report=malformed).sign(KEY)
+        assert _post(origin, invalid, REPORT_FILE, malformed) == 422
+        assert _post(origin, token, REPORT_FILE, body) == 200
+        updated = ReportDeclaration(report=Report(baseline="updated")).model_dump_json().encode()
+        replacement = _claims(origin, run="lab/new@0", run_uid="another", report=updated)
+        newer = replacement.sign(KEY)
+        record = RunRecord(id=replacement.run, experiment="lab", kind="training")
+        assert _post(origin, newer, "run.json", record.model_dump_json().encode()) == 200
+        assert _training(_get(url)).report.baseline == "accepted"
+        assert _post(origin, newer, REPORT_FILE, updated) == 200
+        assert _post(origin, token, REPORT_FILE, body) == 200
+        assert _training(_get(url)).report.baseline == "updated"
+        with urlopen(refresh, timeout=5) as response:
+            assert _training(response.read().decode()).report.baseline == "updated"
 
 
-def test_report_refresh_requires_the_configured_browser_origin(
-    postgres: str, tmp_path: Path
-) -> None:
-    file = tmp_path / "lab.py"
-    file.write_text("")
+def test_report_refresh_requires_the_configured_browser_origin(postgres: str) -> None:
     public = "https://etude.example:443"
-    with _live_server(postgres, file, audience=public) as origin:
+    with _live_server(postgres, audience=public) as origin:
         url = origin + "/experiments/lab/report"
         for headers, status in (
             ({}, 403),
@@ -1563,7 +1594,7 @@ def test_server_finishes_request_handoff_on_sigterm(
 
     monkeypatch.setattr(ThreadingHTTPServer, "process_request", stop_during_handoff)
     with (
-        closing(ServerStore(postgres, None)) as store,
+        closing(ServerStore(postgres)) as store,
         EtudeServer(("127.0.0.1", 0), store, None, request_timeout=5, request_limit=1) as server,
         ThreadPoolExecutor(1) as client,
     ):
@@ -1583,7 +1614,7 @@ def test_server_finishes_request_handoff_on_sigterm(
 def test_http_security_headers_on_pages_and_errors(
     postgres: str, audience: str | None, forwarded: str | None, hsts: str | None
 ) -> None:
-    with _live_server(postgres, None, audience=audience) as origin:
+    with _live_server(postgres, audience=audience) as origin:
         address = urlsplit(origin)
         assert address.hostname is not None
         headers = {"X-Forwarded-Proto": forwarded} if forwarded else {}
@@ -1618,7 +1649,7 @@ def test_http_request_slots_bound_waiters_and_release_capacity(
     monkeypatch.setattr(_ServerHandler, "_read_body", pause)
     audience = "https://etude.example"
     with (
-        _live_server(postgres, None, audience=audience, request_limit=1) as origin,
+        _live_server(postgres, audience=audience, request_limit=1) as origin,
         ThreadPoolExecutor(1) as client,
     ):
         token = _claims(audience).sign(KEY)
@@ -1643,7 +1674,7 @@ def test_http_request_slots_bound_waiters_and_release_capacity(
 
 
 def test_http_body_timeout_keeps_partial_evidence_out_of_postgres(postgres: str) -> None:
-    with _live_server(postgres, None, request_timeout=0.5) as origin:
+    with _live_server(postgres, request_timeout=0.5) as origin:
         address = urlsplit(origin)
         assert address.hostname is not None
         token = _claims(origin).sign(KEY)
@@ -1675,7 +1706,7 @@ def test_server_suppresses_aborted_client_tracebacks(
         reply(self, code, message)
 
     monkeypatch.setattr(_ServerHandler, "send_response", send)
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         for _ in range(2):
             with pytest.raises(RemoteDisconnected):
                 _get(origin + "/status")
@@ -1692,7 +1723,7 @@ def test_hosted_get_distinguishes_render_and_storage_failures(
         raise fault
 
     monkeypatch.setattr(Pages, "experiments", cards)
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         for fault, code in (
             (ValueError("invalid card"), 500),
             (StorageUnavailable("offline"), 503),
@@ -1825,7 +1856,7 @@ def test_server_key_creation_prints_the_issuer_key_once(
         value not in dump
         for value in (key.secret, key.secret.hex().encode(), encode_base64url(key.secret).encode())
     )
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
         signer = ServerSigner.configured()
@@ -1893,7 +1924,7 @@ def test_server_starts_without_unwrapping_revoked_keys(
     assert main(["server", "key", "revoke", KEY.kid]) == 0
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
     active = _create_issuer_key("fixture")
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         assert _post(origin, _claims(origin).sign(KEY), "run.json", _DECLARATION.encode()) == 401
         grant = _claims(origin, key=active).sign(active)
         assert _post(origin, grant, "run.json", _DECLARATION.encode()) == 200
@@ -1903,7 +1934,7 @@ _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").mod
 
 
 def test_portable_files_accept_additions_and_grants_require_known_claims(postgres: str) -> None:
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         grant = _claims(origin)
         record = json.dumps({**json.loads(_DECLARATION), "future_metadata": {"notes": []}}).encode()
         outcome = b'{"state":"finished","counters":{},"future_metadata":{"notes":[]}}'
@@ -1933,7 +1964,7 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
 
 def test_server_keeps_each_run_with_the_owner_that_created_it(postgres: str) -> None:
     rotated, other = _create_issuer_key("fixture"), _create_issuer_key("other")
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         declaration = _DECLARATION.encode()
         assert _post(origin, _claims(origin).sign(KEY), "run.json", declaration) == 200
         # A valid issuer cannot take over another owner's run, even as a newer attempt.
@@ -1957,11 +1988,11 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str) -> None:
     declaration = _DECLARATION.encode()
     public = "https://etude.example"
     # Behind a loopback reverse proxy, the pinned public origin is the only audience.
-    with _live_server(postgres, None, audience=public) as origin:
+    with _live_server(postgres, audience=public) as origin:
         assert _post(origin, _claims(origin).sign(KEY), "run.json", declaration) == 403
         assert _post(origin, _claims(public).sign(KEY), "run.json", declaration) == 200
     now = int(time.time())
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         # An unpinned loopback server accepts only loopback audiences.
         assert _post(origin, _claims(public).sign(KEY), "run.json", declaration) == 403
         for refused in (
@@ -1980,7 +2011,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str) -> None:
             == 401
         )
         assert _post(origin, valid, "run.json", declaration) == 200
-    with closing(ServerStore(postgres, None)) as store:
+    with closing(ServerStore(postgres)) as store:
         for audience in (None, "http://127.0.0.1:8765"):
             with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
                 EtudeServer(("0.0.0.0", 0), store, audience, request_timeout=10, request_limit=8)
@@ -1989,7 +2020,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str) -> None:
 def test_revocation_applies_at_once_on_every_server(postgres: str, tmp_path: Path) -> None:
     key = _create_issuer_key("lab")
     declaration = _DECLARATION.encode()
-    with _live_server(postgres, None) as first, _live_server(postgres, None) as second:
+    with _live_server(postgres) as first, _live_server(postgres) as second:
         token = _claims(first, key=key).sign(key)
         assert _post(first, token, "run.json", declaration) == 200
         assert _post(second, _claims(second, key=key).sign(key), "run.json", declaration) == 200
@@ -2005,7 +2036,7 @@ def test_unknown_keys_refresh_issuer_keys_once_per_interval(
     monkeypatch.setattr(postgres_store, "time", SimpleNamespace(monotonic=lambda: tick))
     log = tmp_path / "sql.log"
     mark = log.stat().st_size
-    with closing(ServerStore(postgres, None)) as store:
+    with closing(ServerStore(postgres)) as store:
         assert store.issuer_key(KEY.kid) == KEY
         assert all(store.issuer_key(IssuerKey.generate().kid) is None for _ in range(20))
         late = _create_issuer_key("late")
@@ -2023,7 +2054,7 @@ def test_push_reports_a_failed_issuer_key_refresh(
 ) -> None:
     tick = 10.0
     monkeypatch.setattr(postgres_store, "time", SimpleNamespace(monotonic=lambda: tick))
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
         unreadable = _create_issuer_key("other")
         tick += 5
@@ -2272,7 +2303,7 @@ def test_push_acknowledges_during_projection_and_coalesces_the_new_attempt(
         chart_files.extend(storage.keys(""))
         return run_chart_data(storage, data, report, clock)
 
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         first = _claims(origin, run_uid="coin")
         token = first.sign(KEY)
         assert _post(origin, token, "run.json", record) == 200
@@ -2358,7 +2389,7 @@ def test_a_launched_run_shows_one_position_on_its_own_clock(postgres: str, tmp_p
             return int((row.fetchone() or (0,))[0])
 
     sql_log = tmp_path / "sql.log"
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         first = grant(origin, 1)
         live = observe(None, {"steps": 3200, "updates": 50})
         assert _post(origin, first, None, live.model_dump_json().encode()) == 200
@@ -2438,7 +2469,7 @@ def test_training_results_follow_writer_time(
             and key != writer_key and key.startswith(("checkpoints/", "metrics/"))
         )]  # fmt: skip
 
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         grant = _claims(origin, run=address, run_uid=uid, attempt="a2", attempt_number=2)
         tokens = {1: grant.model_copy(update={"attempt": "a1", "attempt_number": 1}).sign(KEY),
                   2: grant.sign(KEY)}  # fmt: skip
@@ -2490,7 +2521,7 @@ def test_server_keeps_the_current_declaration_bytes(postgres: str) -> None:
     address, uid = "lab/train@0", "training"
     old = b'{"id":"lab/train@0","experiment":"lab","clocks":[{"name":"steps","kind":"step","meaning":"steps"}]}'
     current = b'{ "id": "lab/train@0", "experiment": "lab" }'
-    with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
+    with _live_server(postgres) as origin, psycopg.connect(postgres) as db:
         grant = _claims(origin, run=address, run_uid=uid, attempt="one")
         first = grant.sign(KEY)
         second = grant.model_copy(update={"attempt": "two", "attempt_number": 2}).sign(KEY)
@@ -2522,7 +2553,7 @@ def test_overview_pace_after_a_resume_excludes_the_idle_time_between_writers(
     resumed = Builder(("updates",))
     resumed.add(wall_ms - 10_000, {"updates": 11}, {"loss": 1.2})
     resumed.add(wall_ms, {"updates": 20}, {"loss": 1})
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         token = _claims(origin, run=record.id, run_uid=uid, attempt_number=2, attempt="b").sign(KEY)
         assert _post(origin, token, "run.json", record.model_dump_json().encode()) == 200
         assert _post(origin, token, tail_key(0, first), encode(earlier.columns(first, 0))) == 200
@@ -2555,7 +2586,7 @@ def test_overview_updates_a_continuation_link_and_estimates_its_end(
     rows.add(wall_ms - 60_000, {"steps": 1000, "updates": 10}, {"loss": 2})
     rows.add(wall_ms, {"steps": 1400, "updates": 20}, {"loss": 1})
     writer = "0123456789ab"
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         grant = _claims(origin, run=child.id, attempt="a")
         token = grant.sign(KEY)
         parent_token = grant.model_copy(update={"run": parent.id, "run_uid": "parent"}).sign(KEY)
@@ -2990,7 +3021,7 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
             max_machines=1,
         )
     )
-    with closing(b.store), _live_server(postgres, None) as origin:
+    with closing(b.store), _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         job = Job(
@@ -3094,7 +3125,7 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
     receipt = AttemptRecord.model_validate_json(c.storage.objects[prefix + receipt_key])
     assert receipt.exited is not None and receipt.delivered
     uri = f"s3://journals/{prefix.rstrip('/')}"
-    with mock_aws(), _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
+    with mock_aws(), _live_server(postgres) as origin, psycopg.connect(postgres) as db:
         raw = boto3.client("s3", region_name="us-west-2")
         raw.create_bucket(
             Bucket="journals", CreateBucketConfiguration={"LocationConstraint": "us-west-2"}
@@ -3286,7 +3317,7 @@ def test_final_publication_records_the_exit_before_a_file_backlog(
         receiver(handler)
 
     monkeypatch.setattr(_ServerHandler, "do_POST", reject_backlog)
-    with _live_server(postgres, None) as origin, psycopg.connect(postgres) as db:
+    with _live_server(postgres) as origin, psycopg.connect(postgres) as db:
         target = ServerSigner(origin, KEY).issue(
             run="priority",
             run_uid=uid,
@@ -3323,7 +3354,7 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
 ) -> None:
     session = tmp_path / "sessions" / "bench"
     session.mkdir(parents=True)
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         for attempt in ("initial", "kept"):
             run = f"lab/{attempt}@0"
             work = _work(run, attempt, "true")
@@ -3364,7 +3395,7 @@ def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
             assert "run.json" in _get(origin + "/runs/" + attempt + "?tab=files")
 
 
-def test_group_results_and_edited_report_survive_restart(
+def test_group_results_and_pushed_report_survive_restart(
     postgres: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
@@ -3374,8 +3405,10 @@ def test_group_results_and_edited_report_survive_restart(
 import sys
 
 def offline(event: str, args: tuple[object, ...]) -> None:
-    if event in ("sqlite3.connect","socket.connect"):
+    if event in ("sqlite3.connect", "socket.connect", "subprocess.Popen"):
         raise RuntimeError("hosted reports must use Postgres evidence")
+    if event == "import" and args[0] == "boto3":
+        raise RuntimeError("hosted reports must start without a bucket client")
 
 sys.addaudithook(offline)
 """)
@@ -3387,6 +3420,9 @@ def report() -> Report:
                   ml=(Series(title="Progress",keys=("first",)),))
 """
     file.write_text(declaration)
+    declaration_json = capture_report(read_experiment(file), None)
+    assert declaration_json is not None
+    file.unlink()
     recipe = tmp_path / "evaluate.py"
     recipe.write_text("""from etude.jobs import hold_group
 from tests.test_eval_groups import group, job
@@ -3400,12 +3436,13 @@ if __name__ == "__main__":
     job = Job(
         command=shlex.join([command_python, str(recipe)]),
         experiment="grouped",
+        report_json=declaration_json,
         max_hours=0.05,
         max_usd=Decimal(1),
     )
     request = RunRequest(id="games@0", job=job, seed=0)
     report = "/experiments/grouped/report"
-    with _server(probe, file=file) as origin:
+    with _server(probe) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         (address,) = scheduler.launch(request)
         (status,) = scheduler.wait(address, every=0.05, timeout=45)
@@ -3425,19 +3462,6 @@ if __name__ == "__main__":
                 '<nav class="tabs" aria-label="Run tabs"' not in evaluation
                 and 'href="?tab=charts"' not in evaluation
             )
-        file.write_text("raise ValueError('report <unavailable>')\n")
-        for embedded in (False, True):
-            with pytest.raises(HTTPError) as failed_build:
-                _get(origin + report + ("?embed=1" if embedded else ""))
-            with failed_build.value as response:
-                assert response.code == 500 and response.headers.get_content_type() == "text/html"
-                page_error = response.read().decode()
-                assert (
-                    "Retry report</button>" in page_error
-                    and "report &lt;unavailable&gt;" in page_error
-                )
-                assert ('aria-label="Breadcrumb"' in page_error) == (not embedded)
-        file.write_text(declaration)
         page = _training(_get(origin + report))
         assert page.report.baseline == "first" and any(cell.value == 7 for cell in page.cells)
         assert "Eval only" in _get(origin + "/reports")
@@ -3466,55 +3490,11 @@ with track(clocks=["steps"]) as run:
             origin + "/runs/" + _run_uid(host / "track" / trained) + "?tab=files"
         )
         assert _training(_get(origin + report)).report.baseline == "first"
-        file.write_text(declaration.replace("first", "second"))
-        assert _training(_get(origin + report)).report.baseline == "first"
-        refresh = Request(origin + report, data=b"", headers={"Origin": origin})
-        with urlopen(refresh, timeout=10) as response:
-            assert _training(response.read().decode()).report.baseline == "second"
-        table_page = _get(table_url)
-        assert table_page.count("second 4") == 2 and "first 3" not in table_page
-        cards = _get(origin + "/status")
-        assert len(_card_charts(cards)["grouped"]) == 2
-        file.write_text("raise ValueError('invalid declaration')\n")
-        with pytest.raises(HTTPError) as failed:
-            urlopen(refresh, timeout=10)
-        assert "invalid declaration" in failed.value.read().decode()
-        failed.value.close()
-    with _server(probe, file=file) as origin:
+    with _server(probe) as origin:
         restored = _training(_get(origin + report))
-        assert restored.report.baseline == "second" and any(
+        assert restored.report.baseline == "first" and any(
             cell.value == 7 for cell in restored.cells
         )
-
-
-def test_a_new_experiment_file_opens_at_its_url_without_visiting_reports(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    folder = tmp_path / "experiments"
-    folder.mkdir()
-    declaration = (
-        "from etude.report import Report\n\ndef report() -> Report:\n    return Report()\n"
-    )
-    (folder / "exp1.py").write_text(declaration)
-    walks = 0
-
-    def counted(directory: Path, *, known: Collection[Path] = ()) -> list[Path]:
-        nonlocal walks
-        walks += 1
-        return experiment_files(directory, known=known)
-
-    monkeypatch.setattr(postgres_store, "experiment_files", counted)
-    with _live_server(postgres, folder) as origin:
-        assert "exp1" in _get(f"{origin}/experiments/exp1")
-        (folder / "exp2.py").write_text(declaration)
-        started = walks
-        for _ in range(3):
-            with pytest.raises(HTTPError) as missing:
-                urlopen(f"{origin}/experiments/exp2?observe=1", timeout=5)
-            missing.value.close()
-        assert walks == started
-        assert "exp2" in _get(f"{origin}/experiments/exp2")
-        assert walks == started + 1
 
 
 @pytest.mark.parametrize("command", ["train", "run", "eval"])
@@ -3541,6 +3521,7 @@ from etude import EvalJob, ExperimentState, track
 from etude.eval.match import environment
 from etude.eval.records import Code, Match, RoundRobin
 from etude.eval.result import Tables
+from etude.report import Report, Score, Series
 
 class Config(BaseModel):
     pass
@@ -3554,6 +3535,12 @@ def play(match: Match) -> Tables:
     assert not any(name.startswith("ETUDE_SERVER_") for name in os.environ)
     return {"scores": [{"seat": 0, "score": 7}]}
 
+def report() -> Report:
+    return Report(
+        score=Score(table="scores", value="score"),
+        ml=(Series(title="Authored loss", keys=("loss",)),),
+    )
+
 def eval_jobs(state: ExperimentState) -> EvalJob:
     return EvalJob(
         tournament=RoundRobin(name="comparison", environment=environment("local"), config={}, games=1),
@@ -3564,7 +3551,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
     )
 """
     )
-    with monkeypatch.context() as without_s3, _live_server(postgres, recipe) as origin:
+    with monkeypatch.context() as without_s3, _live_server(postgres) as origin:
         without_s3.setitem(sys.modules, "boto3", None)
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
@@ -3573,6 +3560,11 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
             args.append("--json")
         assert main(args) == 0
         capture = capsys.readouterr()
+        recipe.unlink()
+        report_url = f"{origin}/experiments/{experiment}/report"
+        page = _training(_get(report_url))
+        assert page.origin == f"{recipe.name}:report"
+        assert page.report.ml == (Series(title="Authored loss", keys=("loss",)),)
         if command == "train":
             assert json.loads(capture.out)["outcome"] == "finished"
 
@@ -3587,6 +3579,14 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 "run": ["training", "evaluation"],
                 "eval": ["evaluation"],
             }[command]
+            with db.cursor(row_factory=dict_row) as cursor:
+                saved = cursor.execute(
+                    "SELECT report,origin,tournaments FROM report_declarations WHERE experiment=%s",
+                    (experiment,),
+                ).fetchone()
+            assert saved
+            declaration = ReportDeclaration.model_validate(saved)
+            assert [each.definition.name for each in declaration.tournaments] == ["comparison"]
             for address, kind, state, number, body, uid in runs:
                 assert (state, number) == ("finished", 1)
                 assert (
@@ -3639,6 +3639,56 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                         assert _training(_get(report)).cells
 
 
+def test_queued_report_uses_the_declaration_from_submission(
+    postgres: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = tmp_path / "host"
+    host.mkdir()
+    scheduler = local(host)
+    monkeypatch.setattr("etude.launch.client._client", lambda: scheduler)
+    monkeypatch.setattr("tests.launch.tasks.RUNTIME", Runtime(python=command_python))
+    monkeypatch.setenv("ETUDE_HOME", str(host))
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    source = host / "track"
+    train = tmp_path / "train.py"
+    train.write_text("""from etude import track
+with track(clocks=["steps"]) as run:
+    run.log({"loss": 3}, steps=1)
+""")
+    command = shlex.join([command_python, str(train)])
+    declaration = """from etude import TrainingJob
+from etude.report import Report, Series
+from tests.launch.tasks import Command, RUNTIME, train_command
+
+def training_jobs() -> TrainingJob:
+    return TrainingJob(name="base", train=train_command, config=Command(command=%r),
+                       max_hours=0.05, repo=None, runtime=RUNTIME, seeds=(0, 1))
+
+def report() -> Report:
+    return Report(ml=(Series(title=%r, keys=("loss",)),))
+"""
+    recipe = tmp_path / "queued.py"
+    with _live_server(postgres) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        url = origin + "/experiments/queued/report"
+        for seed, title in enumerate(("Original title", "Revised title")):
+            recipe.write_text(declaration % (command, title))
+            assert main(["queue", str(recipe), "--source", str(source), "--seed", str(seed)]) == 0
+            recipe.unlink()
+            address = f"queued/base@{seed}"
+            (status,) = scheduler.wait(address, every=0.05, timeout=30)
+            assert status.outcome == "succeeded", job_text(
+                scheduler.logs(refresh=True, run=address)
+            )
+            assert _training(_get(url)).report.ml == (Series(title=title, keys=("loss",)),)
+        with psycopg.connect(postgres) as db:
+            db.execute("DELETE FROM reports WHERE experiment='queued'")
+            db.execute("DELETE FROM report_declarations WHERE experiment='queued'")
+            db.execute("DELETE FROM runs WHERE experiment='queued'")
+        assert main(["server", "publish", "--run", "queued/base@1"]) == 0
+        assert _training(_get(url)).report.ml == (Series(title="Revised title", keys=("loss",)),)
+
+
 def test_independent_local_and_launched_runs_share_an_address(
     postgres: str,
     tmp_path: Path,
@@ -3671,7 +3721,7 @@ def train(config: Config) -> None:
         assert main(["train", str(file), *options]) == 0
         return RunRecord.model_validate_json((home / "track" / address / "run.json").read_bytes())
 
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         first_home = tmp_path / "first"
@@ -3760,7 +3810,7 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
     players = pair(tmp_path)
     started = datetime.now(UTC)
 
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         report = f"{origin}/experiments/lab/report"
         runs: tuple[tuple[str, str, Literal["finished", "failed"]], ...] = (
             ("first", "east machine", "finished"),
@@ -3910,7 +3960,7 @@ def test_eval_projections_take_the_same_winning_block(
         )  # fmt: skip
 
     with (
-        _live_server(postgres, None) as origin,
+        _live_server(postgres) as origin,
         ConnectionPool(postgres, open=False) as connections,
     ):
 
@@ -4033,7 +4083,7 @@ def test_checkpoint_attribution_keeps_reused_ordinals(
     assert new_match.key == match.key
     new_seal = _seal_lab_match(source.root, new_eval, env, new_match, time_ms=20, score=18)
     with (
-        _live_server(postgres, None) as origin,
+        _live_server(postgres) as origin,
         ConnectionPool(postgres, open=False) as connections,
     ):
 
@@ -4131,7 +4181,7 @@ def test_coverage_credits_the_same_seal_as_the_score(
         order.reverse()
     offline = DirectoryStorage(tmp_path / "offline")
     with (
-        _live_server(postgres, None) as origin,
+        _live_server(postgres) as origin,
         ConnectionPool(postgres, open=False) as connections,
     ):
         for index, (run, time_ms, score) in enumerate(order):
@@ -4200,7 +4250,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
 
     replaying = False
     monkeypatch.setattr(_ServerHandler, "do_POST", receive)
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         (address,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
@@ -4270,7 +4320,7 @@ def train(config: Config) -> None:
 """)
     root = tmp_path / "home" / "track" / recipe.stem
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         assert main(["run", str(recipe)]) == 1
@@ -4323,7 +4373,7 @@ def train(config: Config) -> None:
         run.log({{'loss': 2.0}}, steps=1)
 """)
     args = ["train", str(recipe)]
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         with subprocess.Popen(
@@ -4408,7 +4458,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
             .encode()
         )
 
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         newer = grant(origin, 2)
         token = newer.sign(KEY)
         payload = encode_base64url(newer.model_dump_json(exclude={"run_uid"}).encode()).encode()
@@ -4438,7 +4488,7 @@ def test_signed_order_fences_attempts_when_the_newer_attempt_arrives_first(
         assert _post(origin, token, "outcome.json", outcome) == 200
         assert _post(origin, token, None, heartbeat("newer host", 2, done=True)) == 200
 
-    with _live_server(postgres, None) as origin:
+    with _live_server(postgres) as origin:
         old = grant(origin, 1).sign(KEY)
         assert _post_block(origin, old, *old_block) == 409
         assert _post_block(origin, old, *late_block) == 409

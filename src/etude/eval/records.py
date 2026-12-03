@@ -1667,6 +1667,14 @@ class TournamentRun(Record):
     # The field stays in the record so stored holds read and run names keep their digests.
     share: Share = Share()
 
+    def as_tournament(self) -> Tournament:
+        return Tournament(
+            definition=self.tournament,
+            checkpoints=self.checkpoints,
+            entrants=self.entrants,
+            seated=self.seated,
+        )
+
     def bind(self, lines: Sequence[Line], *, experiment: str) -> TournamentRun:
         """Resolve author references before comparing or storing their identities."""
 

@@ -636,13 +636,13 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at a shared Postgres)
 docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
 
-# On the server host, install etude-sdk[server] (plus your project for custom reports)
+# On the server host, install etude-sdk[server]
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 issuer_key="$(uv run --extra server etude server key create --owner alice)"
 # Save the encryption key and issuer_key in your secret store.
-uv run --extra server etude server run --experiments examples/prototype.py
+uv run --extra server etude server run
 
 # Submitting terminal or SSH `etude controller` environment
 export ETUDE_SERVER_URL=http://127.0.0.1:8765
@@ -650,7 +650,7 @@ export ETUDE_SERVER_KEY=etudekey_...:...  # inject issuer_key from your secret s
 uv run etude run examples/prototype.py
 ```
 
-`etude server run [--experiments PATH]` serves one Postgres-backed Etude Server
+`etude server run` serves one Postgres-backed Etude Server
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
 files over HTTP with attempt-scoped HMAC-SHA384 grants.
@@ -671,6 +671,11 @@ and print `server:` links.
   refresh uses the server's origin. Charts update in the background after
   a successful push. Remote Postgres requires `sslmode=verify-full`.
   HTTPS responses carry HSTS, and all responses include browser security headers.
+- **Pushed report declarations.** Local commands and queued jobs publish
+  `report()` panels and wanted tournaments as records. Start or resume a run
+  after editing the report to update the hosted view. The server builds from
+  Postgres with the server extra and encryption key. Your checkout and bucket
+  credentials stay with the processes running, submitting or replaying jobs.
 - **Recover runs after a server outage.** The controller posts each settled
   attempt's exit. Run `etude server publish --run RUN` on the controller to replay
   the exit and retained bucket evidence after an outage. For a disk-backed or
@@ -744,7 +749,7 @@ and print `server:` links.
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
-| `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run [--experiments PATH]`, `etude server upgrade` (or `etude report` for offline/stored runs) |
+| `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run`, `etude server upgrade` (or `etude report` for offline/stored runs) |
 | `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (one HMAC key per issuer), `ETUDE_SERVER_ENCRYPTION_KEY` (server only), `ETUDE_SERVER_URL` |
 
 Existing launchers need `etude controller upgrade` for run identities, machine
@@ -824,4 +829,4 @@ names what to use now.
 | `run.checkpoint_due(every)` | compare `run.at("running_hours")` with your own next mark |
 | `rent`, `terminate`, `availability`, `diagnostics` in `etude.launch.client` | the `etude rent`, `terminate` and `availability` commands; `logs(...).diagnostics` |
 | `Planned`, `PlannedPoint` report panels | removed; plot a schedule as a logged metric with `Series` |
-| `etude report PATH --serve [--host] [--port]` | `etude server run [--experiments PATH] [--host HOST] [--port PORT]` (or `etude report PATH --watch SECONDS`) |
+| `etude report PATH --serve [--host] [--port]` | `etude server run [--host HOST] [--port PORT]` (or `etude report PATH --watch SECONDS`) |

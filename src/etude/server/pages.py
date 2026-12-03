@@ -3,12 +3,11 @@
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import escape
 from itertools import groupby
-from pathlib import Path
 from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
@@ -137,21 +136,19 @@ class Pages:
         )
         return _live_status(body, version=sha256(inputs.encode()).hexdigest()[:12])
 
-    def reports(self, files: Mapping[str, Path]) -> str:
+    def reports(self) -> str:
         visible = self.snapshot.experiments()
         served = self.snapshot.report_index()
         rows = []
-        for name in sorted(visible | files.keys()):
+        for name in sorted(visible):
             report = served.get(name)
-            state = "Completed" if name in visible else "Not started"
-            if name in self.open_experiments:
-                state = "Open"
+            state = "Open" if name in self.open_experiments else "Completed"
             built = (
                 f'<time datetime="{report.built.isoformat()}">{report.built:%Y-%m-%d %H:%M:%S UTC}</time>'
                 if report
                 else "Never"
             )
-            declaration = report.declaration if report else ("—" if name in files else "Default")
+            declaration = report.declaration if report else "—"
             headline = escape(report.headline) if report and report.headline else "—"
             rows.append(
                 f'<tr><td><a href="/experiments/{quote(name)}/report">{escape(name)}</a></td>'
@@ -176,14 +173,13 @@ class Pages:
         self,
         experiment: str,
         *,
-        file: Path | None,
         run: str | None,
         tab: str,
         curves: str | None,
         observe: bool = False,
     ) -> str | None:
         rows = self.snapshot.rows(experiment)
-        if not rows and file is None:
+        if not rows:
             return None
         now = self.snapshot.now
         selected = run or (rows[0].uid if rows else None)
@@ -238,7 +234,6 @@ class Pages:
         self,
         path: str,
         query: dict[str, list[str]],
-        files: Mapping[str, Path],
         *,
         observe: bool,
     ) -> str | None:
@@ -261,14 +256,13 @@ class Pages:
         if route == "/":
             title, status = "Experiments", self.experiments(observe=observe)
         elif route == "/reports":
-            title, status = "Reports", self.reports(files)
+            title, status = "Reports", self.reports()
             section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
             fragment = observe or match[2] == "/status"
             title = match[1]
             found = self.experiment_status(
                 title,
-                file=files.get(title),
                 run=query.get("run", [""])[0] or None,
                 tab=tab if tab in _DETAIL_TABS else "console",
                 curves=query.get("curves", [None])[0] if fragment else None,

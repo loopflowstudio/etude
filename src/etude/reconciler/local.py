@@ -31,11 +31,12 @@ from etude.errors import EtudeError, LauncherError, SourceLocation, explain, san
 from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
-from etude.jobs import TrainingRunSummary, load_job_function
+from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
 from etude.launch import client
-from etude.publisher import publish_local
+from etude.publisher import LocalPublication, publish_local
 from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
+    capture_report,
     format_known_run,
     read_training_jobs,
     require_training_options,
@@ -193,7 +194,9 @@ def train(
                         refusals.append(f"{request.id}: {error}")
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
-                status = _train_each(prepared, json_output=json_output, reattach=reattach)
+                status = _train_each(
+                    prepared, definition, state, json_output=json_output, reattach=reattach
+                )
             if status == 75 or not complete:
                 return status
             failed |= status != 0
@@ -240,6 +243,8 @@ def train(
                 start_if_missing=complete and until is None,
             )
         ],
+        definition,
+        None,
         json_output=json_output,
         reattach=reattach,
     )
@@ -450,12 +455,15 @@ def _check_parents(
 
 def _train_each(
     attempts: list[_Training | _Finished],
+    definition: ExperimentFile,
+    state: ExperimentState | None,
     *,
     json_output: bool,
     reattach: str | None,
 ) -> int:
     """End at a saved stop; an experiment run can continue after a recipe fails."""
     failed = False
+    publications: dict[str, LocalPublication | None] = {}
     for attempt in attempts:
         if isinstance(attempt, _Finished):
             finished = f"finished at {attempt.position}"
@@ -473,7 +481,27 @@ def _train_each(
                 _print_outcome(attempt.address, attempt.experiment, stopped=False)
             continue
         try:
-            status = _train(attempt, json_output=json_output, complete=reattach is not None)
+            label = attempt.experiment
+            if label not in publications:
+                signer = ServerSigner.configured()
+                publication = None
+                if signer is not None:
+                    with redirect_stdout(sys.stderr) if json_output else nullcontext():
+                        observed = state
+                        if definition.eval is not None and (
+                            state is None or state.experiment != label
+                        ):
+                            observed = observe(
+                                Path(attempt.values["ETUDE_TRACK_DIR"]), label, retained=()
+                            )
+                        publication = LocalPublication(signer, capture_report(definition, observed))
+                publications[label] = publication
+            status = _train(
+                attempt,
+                server=publications[label],
+                json_output=json_output,
+                complete=reattach is not None,
+            )
         except KeyboardInterrupt:
             if reattach is None:
                 raise
@@ -496,11 +524,12 @@ def _train_each(
     return int(failed)
 
 
-def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
+def _train(
+    attempt: _Training, *, server: LocalPublication | None, json_output: bool, complete: bool
+) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
     recipe, settings = attempt.recipe, attempt.settings
     assert recipe is not None and settings is not None
-    signer = ServerSigner.configured()
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
     publishing: AbstractContextManager[Path | None] = nullcontext()
@@ -508,9 +537,9 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
     if attempt.values["ETUDE_RESUME"] == "1" and (prior := RunRecord.read(root)) is not None:
         clear_outcomes(root.resolve(), prior)
     attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
-    if signer is not None:
+    if server is not None:
         publishing = publish_local(
-            signer,
+            server,
             attempt.address,
             base.resolve() / root.relative_to(base),
             run_uid=uid,
@@ -523,7 +552,7 @@ def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
         print(attempt.address, flush=True)
     print_server(
         uid,
-        origin=signer.origin if signer else None,
+        origin=server.signer.origin if server else None,
         file=sys.stderr if json_output else sys.stdout,
     )
     stopped = False

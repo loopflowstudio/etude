@@ -24,6 +24,7 @@ from etude.deadline import limit_time, remaining
 from etude.errors import explain, sanitize
 from etude.push import (
     MAX_FILE_BYTES,
+    REPORT_FILE,
     AttemptContext,
     AttemptObservation,
     ConsoleObservation,
@@ -77,6 +78,7 @@ class AttemptPublisher:
         self._root = root
         self._target = target
         self._record: RunRecord | None = None
+        self._report_sent = False
         self._sent: dict[str, _Version] = {}
         # A refused version can only be retried after a rewrite.
         self._refused: dict[str, _Version] = {}
@@ -212,7 +214,10 @@ class AttemptPublisher:
             if name == EVAL_BLOCK_INDEX and folder in skipped:
                 continue
             try:
-                if not self._send(key, root_outcome) and name.endswith(".parquet"):
+                sent = self._send(key, root_outcome)
+                if sent and key == "run.json" and not self._report_sent:
+                    self._send_report()
+                if not sent and name.endswith(".parquet"):
                     skipped.add(folder)
             except FileNotFoundError:
                 # Files can disappear after selection when metrics compact.
@@ -227,6 +232,19 @@ class AttemptPublisher:
         if delivery is not None and not (pending or failure or self._stopping()):
             self._acknowledged = delivery
         return pending, failure or observation_failure
+
+    def _send_report(self) -> None:
+        target = self._target()
+        if target.report_json is not None:
+            try:
+                post_file(target, REPORT_FILE, target.report_json.encode(), datetime.now(UTC))
+            except EvidenceRefused as error:
+                print(
+                    f"Etude Server: skipped {REPORT_FILE}: {explain(error)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        self._report_sent = True
 
     def _keys(self, *, delivery: Publication | None) -> Iterator[str]:
         yield "run.json"
@@ -370,9 +388,15 @@ def _names(directory: Path) -> list[str]:
         return []
 
 
+@dataclass(frozen=True)
+class LocalPublication:
+    signer: ServerSigner
+    report_json: str | None = None
+
+
 @contextmanager
 def publish_local(
-    signer: ServerSigner,
+    server: LocalPublication,
     run: str,
     root: Path,
     *,
@@ -393,17 +417,24 @@ def publish_local(
         source=source,
         config=sanitize(config) if config else config,
     )
+    issued: ServerGrantTarget | None = None
+    renew_at = 0
 
     def target() -> ServerGrantTarget:
-        # The CLI can run indefinitely. Each request carries a short-lived grant
-        # for the same attempt, including after a long receiver outage.
-        return signer.issue(
-            run=run,
-            run_uid=run_uid,
-            attempt=attempt,
-            expires=int(time.time()) + 3600,
-            context=context,
-        )
+        # The CLI may run indefinitely, including through a receiver outage.
+        nonlocal issued, renew_at
+        now = int(time.time())
+        if issued is None or now >= renew_at:
+            issued = server.signer.issue(
+                run=run,
+                run_uid=run_uid,
+                attempt=attempt,
+                expires=now + 3600,
+                context=context,
+                report_json=server.report_json,
+            )
+            renew_at = now + 1800
+        return issued
 
     def declared() -> bool:
         try:

@@ -187,13 +187,13 @@ from evidence pushed to Postgres.
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
 $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
 
-# On the server host, install etude-sdk[server] (plus your project for custom report() panels)
+# On the server host, install etude-sdk[server]
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
 $ issuer_key="$(uv run --extra server etude server key create --owner alice)"
 # Save both keys in your secret store. Give the issuer only issuer_key.
-$ uv run --extra server etude server run --experiments examples/prototype.py
+$ uv run --extra server etude server run
 http://127.0.0.1:8765/
 
 # In another terminal, or in a remote `etude controller` environment
@@ -208,8 +208,6 @@ server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 Use `--host` and `--port` to change the listener. It handles up to eight HTTP
 requests at once (`--request-limit`) and allows ten seconds of socket idle
 time or total evidence body read time (`--request-timeout`).
-`--experiments PATH` is an optional Python file or folder containing
-experiment `report()` declarations; omit it to use the built-in default report.
 Both `server run` and `server upgrade` require a Postgres URL via
 `ETUDE_SERVER_DATABASE_URL` or `--database-url`, failing if absent. Run
 `etude server upgrade` before starting a new release. Before listening, the
@@ -218,8 +216,8 @@ unwrap all active issuer keys. It then serves health checks at `/healthz`
 and reconciles chart projections in the background.
 
 Install `etude-sdk[server]` on the server host. It includes the Postgres
-client and Alembic, with DuckDB from the base package. For custom reports,
-install your project beside `etude-sdk[server]`. Only the processes that
+client and Alembic, with DuckDB from the base package. Keep your project
+checkout where you run or submit experiments. Only the processes that
 write or replay the portable bucket record need bucket credentials.
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
@@ -332,12 +330,12 @@ a clock or smoothing preserves the choice in the URL across refreshes.
 the experiment report. The first visit and visits after new evidence arrives
 build from a Postgres snapshot, including baselines named by
 `Report(include=...)`. Evaluation tables are fetched from Postgres as needed
-for DuckDB. The server renders the experiment declarations
-installed with it (`--experiments PATH`), not your local copy: an edit to
-`report()` reaches the server when you redeploy or update that path, after which
-**Refresh report** rebuilds at once from the browser on the server's configured
-public origin (or its printed local origin). The last successful report
-survives declaration errors, report build failures and server restarts.
+for DuckDB. Local commands and queued or launched jobs publish the report
+and wanted tournaments from the submitting checkout. After editing `report()`,
+start or resume a run to publish the new declaration. The next report visit
+uses it. **Refresh report** rebuilds the report and its training charts from
+accepted evidence. Experiments without a custom declaration use the default
+report. The last successful build survives report errors and server restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. Charts update in the background after the server accepts

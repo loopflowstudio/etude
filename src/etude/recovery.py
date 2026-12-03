@@ -27,6 +27,7 @@ from etude.launch.schemas import AttemptRecord, ConsoleTail, build_exit, describ
 from etude.publisher import LOCAL_ATTEMPT
 from etude.push import (
     MAX_FILE_BYTES,
+    REPORT_FILE,
     AttemptContext,
     AttemptExit,
     ConsoleObservation,
@@ -50,6 +51,7 @@ class _Allocation:
     context: AttemptContext
     root: str | None
     region: str | None
+    report_json: str | None
 
 
 def publish(
@@ -90,6 +92,7 @@ def _load_allocation(run: str) -> _Allocation:
             context=describe_attempt(session, declaration),
             root=root,
             region=region,
+            report_json=declaration.launch.spec.report_json,
         )
 
 
@@ -171,6 +174,7 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
         expires=int(time.time()) + 3600,
         context=context,
         repair=True,
+        report_json=allocation.report_json if allocation else None,
     )
     if record is None or body is None:
         assert exited is not None
@@ -182,6 +186,8 @@ def _publish(signer: ServerSigner, root: str | None, run: str | None) -> str:
     post_file(target, "run.json", body, version.modified, seconds=None)
     if exited is not None:
         post_exit(target, exited, seconds=None)
+    if target.report_json:
+        post_file(target, REPORT_FILE, target.report_json.encode(), version.modified, seconds=None)
     _publish_files(target, source, record, versions, attempt.id if attempt else None)
     return uid
 

@@ -91,7 +91,7 @@ from etude.experiment_file import git_checkout
 from etude.identity import SAFE_NAME, run_address, stored_owner
 from etude.launch.records import Standing, Status
 from etude.out import MEMBERSHIP, OutFile, OutFiles, OutMember
-from etude.push import ServerSigner
+from etude.publisher import LocalPublication
 from etude.records import ArtifactRef, Continuation, Record, RunRecord
 from etude.run import RunListing, as_storage, declare, destinations, under
 from etude.spec import (
@@ -1019,7 +1019,7 @@ def _hold_group(
     storages: Sequence[Storage],
     assigned: bool,
     stop: Path | None = None,
-    server: ServerSigner | None = None,
+    server: LocalPublication | None = None,
 ) -> tuple[EvalResult, ...]:
     results: list[EvalResult] = []
     failures: list[EtudeError | RetryRequested] = []
@@ -1351,6 +1351,7 @@ def continue_from(
             "inputs": tuple(inputs.values()),
             "environment": environment,
             "config": text,
+            "report_json": None,
         }
     )
     return RunRequest(

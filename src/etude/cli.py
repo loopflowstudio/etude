@@ -484,9 +484,6 @@ def _server_database_url(value: str | None) -> str:
 @server_app.command("run")
 @kind(Kind.wait)
 def server_run(
-    experiments: Annotated[
-        Path | None, typer.Option(exists=True, readable=True, help="an experiment file or folder")
-    ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
@@ -507,7 +504,7 @@ def server_run(
         raise ValueError("install etude-sdk[server] to run the Etude Server") from error
 
     with (
-        closing(ServerStore(url, experiments)) as store,
+        closing(ServerStore(url)) as store,
         EtudeServer(
             (host, port),
             store,

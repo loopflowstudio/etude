@@ -8,6 +8,7 @@ RunRequests preserve their ids; Jobs expand to full experiment/job@seed addresse
 from __future__ import annotations
 
 import inspect
+import sys
 import typing
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -17,13 +18,21 @@ from typing import cast
 import typer
 from typer.main import get_command
 
-from etude.errors import EtudeError, LauncherError
+from etude.errors import EtudeError, LauncherError, explain
+from etude.eval.records import TournamentRun
 from etude.experiment import observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import EvalJob, ExperimentState, TrainingJob, TrainingRunSummary, evaluation_group
+from etude.page import ReportDeclaration
+from etude.push import MAX_FILE_BYTES
 from etude.reconciler.diagnostics import declaration
-from etude.reconciler.experiment import EvalFunction, ExperimentFile, read_experiment
+from etude.reconciler.experiment import (
+    EvalFunction,
+    ExperimentFile,
+    declared_report,
+    read_experiment,
+)
 from etude.spec import Job, RunRequest, declared_address, expand_runs
 from etude.storage import default_root
 
@@ -302,3 +311,38 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
                 each.require_budget()
             jobs.append(each)
     return jobs
+
+
+def capture_report(
+    experiment: ExperimentFile,
+    state: ExperimentState | None,
+    *,
+    tournaments: Sequence[TournamentRun] | None = None,
+) -> str | None:
+    """Capture the declaration on the author side. A broken report cannot stop a job."""
+    try:
+        report = declared_report(experiment)
+        if tournaments is None:
+            tournaments = (
+                [
+                    job.recorded(state.experiment)
+                    for job in asked(experiment.eval, state, local=True)
+                ]
+                if experiment.eval is not None and state is not None
+                else ()
+            )
+        body = ReportDeclaration(
+            report=report,
+            origin=f"{experiment.file.name}:report"
+            if experiment.file and report is not None
+            else None,
+            tournaments=tuple(each.as_tournament() for each in tournaments),
+        ).model_dump_json()
+        if len(body.encode()) > MAX_FILE_BYTES:
+            raise ValueError("report declaration exceeds the server's file limit")
+        return body
+    except (Exception, SystemExit) as error:
+        print(
+            "Etude Server: could not declare report: " + explain(error), file=sys.stderr, flush=True
+        )
+        return None

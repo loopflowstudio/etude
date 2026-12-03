@@ -36,13 +36,11 @@ from etude.page import (
     DEFAULT_REPORT,
     ReportDeclaration,
     _build_page,
-    _ReportFile,
     _ReportRuns,
-    experiment_files,
-    read_report,
     run_chart_data,
 )
 from etude.push import (
+    REPORT_FILE,
     AttemptExit,
     AttemptObservation,
     AttemptStatus,
@@ -69,7 +67,6 @@ from etude.server.reports import (
     ReportBuilds,
     ReportCard,
     ReportSummary,
-    declaration_commit,
     render_report,
     stale_report,
 )
@@ -261,11 +258,6 @@ def _report_evidence(
         )
     )
     return _ReportEvidence(_report_listing(db, experiment, files), experiments, revisions)
-
-
-class _ReportLines(Exception):
-    def __init__(self, names: set[str]) -> None:
-        self.names = names
 
 
 def _lock_run(db: Connection, grant: ServerGrant, owner: str) -> tuple[int, str | None, bool]:
@@ -513,7 +505,7 @@ class _Issuer:
 
 
 class ServerStore:
-    def __init__(self, url: str, path: Path | None) -> None:
+    def __init__(self, url: str) -> None:
         self._encryption_key = configured_encryption_key()
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             connection_string(url), min_size=0, max_size=8, open=True
@@ -532,12 +524,7 @@ class ServerStore:
                 check(db)
                 self._keys = self._read_issuer_keys(db)
                 self._keys_read_at = time.monotonic()
-            self.path = path.absolute() if path else None
-            self.files: dict[str, Path] = {}
-            self.refresh_files()
             self._reports = ReportBuilds()
-            self._declarations: dict[Path, ReportDeclaration] = {}
-            self._reading_declarations = Lock()
             self._projector.submit(self._reconcile_projections)
         except BaseException:
             self.close()
@@ -549,18 +536,6 @@ class ServerStore:
             self._pending_projections.clear()
         self._projector.shutdown(cancel_futures=True)
         self.pool.close()
-
-    def refresh_files(self) -> None:
-        try:
-            if self.path is not None:
-                files = (
-                    experiment_files(self.path, known=self.files.values())
-                    if self.path.is_dir()
-                    else [self.path]
-                )
-                self.files = {file.stem: file for file in files}
-        except Exception as error:
-            print(f"Experiment files: {explain(error)}", file=sys.stderr, flush=True)
 
     def issuer_key(self, kid: str) -> IssuerKey | None:
         """An unwrapped issuer key, refreshing the cache at most once per interval.
@@ -711,6 +686,9 @@ class ServerStore:
     def accept_file(
         self, grant: ServerGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
+        if key == REPORT_FILE:
+            self._accept_report(grant, digest, body)
+            return
         file = _RunFile.read(grant, key, digest, modified, body)
         block = file.block
         uid = grant.run_uid
@@ -817,14 +795,56 @@ class ServerStore:
             except (Exception, SystemExit) as error:
                 print(f"Etude Server: project {uid}: {explain(error)}", file=sys.stderr, flush=True)
 
+    def _accept_report(self, grant: ServerGrant, digest: str, body: bytes) -> None:
+        if grant.report_sha256 != digest or sha256(body).hexdigest() != digest:
+            raise EtudeError("server_report_grant_mismatch", 403)
+        declaration = ReportDeclaration.model_validate_json(body)
+        record = declaration.model_dump(mode="json")
+        uid = grant.run_uid
+        with self._attempt(grant) as (db, number, kind):
+            run = db.execute(
+                """SELECT experiment,report_sha256 FROM runs JOIN attempts ON attempts.run_uid=runs.uid
+                   WHERE runs.uid=%s AND attempts.number=%s AND job IS NOT NULL""",
+                (uid, number),
+            ).fetchone()
+            if run is None:
+                raise EtudeError("server_report_run_required", 409)
+            experiment, accepted = run
+            # A lost response must not reorder this declaration after another run's push.
+            if accepted == digest:
+                return
+            if accepted is not None:
+                raise EtudeError("server_report_declaration_conflict", 409)
+            db.execute(
+                "UPDATE attempts SET report_sha256=%s WHERE run_uid=%s AND number=%s",
+                (digest, uid, number),
+            )
+            changed = db.execute(
+                """INSERT INTO report_declarations(experiment,sha256,report,origin,tournaments)
+                   VALUES (%s,%s,%s,%s,%s)
+                   ON CONFLICT(experiment) DO UPDATE SET sha256=excluded.sha256,
+                   report=excluded.report,origin=excluded.origin,tournaments=excluded.tournaments
+                   WHERE report_declarations.sha256<>excluded.sha256""",
+                (
+                    experiment,
+                    digest,
+                    Jsonb(record["report"]) if declaration.report is not None else None,
+                    declaration.origin,
+                    Jsonb(record["tournaments"]),
+                ),
+            )
+            if not changed.rowcount or kind == "evaluation":
+                return
+            db.execute("UPDATE runs SET projection_rev=projection_rev+1 WHERE uid=%s", (uid,))
+        self._queue_projection(uid)
+
     def _panels(self, experiment: str) -> Report:
-        file = self.files.get(experiment)
-        if file is None:
-            return DEFAULT_REPORT
-        with self._reading_declarations:
-            accepted = read_report(file, self._declarations.get(file))
-            self._declarations[file] = accepted
-            return accepted.report
+        with self.pool.connection() as db:
+            row = db.execute(
+                "SELECT report FROM report_declarations WHERE experiment=%s",
+                (experiment,),
+            ).fetchone()
+        return Report.model_validate(row[0]) if row and row[0] is not None else DEFAULT_REPORT
 
     def _reconcile_projections(self) -> None:
         if self._closed:
@@ -854,10 +874,7 @@ class ServerStore:
             report = None
             definition = None
             if not evaluation:
-                try:
-                    report = self._panels(name)
-                except (Exception, SystemExit):
-                    continue  # Keep sibling charts and revisions on the last readable declaration.
+                report = self._panels(name)
                 definition = panel_definition(report)
             for uid, _, _, previous, revision, pending in siblings:
                 if self._closed:
@@ -981,6 +998,8 @@ class ServerStore:
                     """SELECT html,evidence=(
                           SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
                           FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
+                       ) AND declaration_sha256 IS NOT DISTINCT FROM (
+                          SELECT sha256 FROM report_declarations WHERE experiment=reports.experiment
                        )
                        FROM reports WHERE experiment=%s""",
                     (experiment,),
@@ -998,43 +1017,34 @@ class ServerStore:
             raise
 
     def _build_report(self, experiment: str, *, refresh: bool) -> str:
-        file = self.files.get(experiment)
-        commit = declaration_commit(file) if file else None
-        loaded = _ReportFile(file, ())
         if refresh:
             self._refresh_projections(experiment)
-        full = {experiment, *(inc.experiment for inc in loaded.report.include)}
-        lines: set[str] = set()
-        while True:
-            with self.snapshot() as view:
-                evidence = _report_evidence(view.db, self.pool, experiment, full, lines)
-                # Fence builds finishing out of order on separate web hosts.
-                started = view.now
-
-            def require_lines(names: set[str]) -> None:
-                if missing := names.difference(evidence.experiments):
-                    raise _ReportLines(missing)
-
-            try:
-                page = _build_page(
-                    experiment,
-                    loaded,
-                    _ReportRuns(evidence.listing),
-                    retained=(),
-                    require_lines=require_lines,
-                ).page
-                break
-            except _ReportLines as needed:
-                # Authored eval_jobs can compute line references from the stored state.
-                # Take a fresh coherent snapshot before resolving any of those lines.
-                lines.update(needed.names)
-        report = render_report(page, file, commit, built=started)
+        with self.snapshot() as view:
+            with view.db.cursor(row_factory=dict_row) as cursor:
+                row = cursor.execute(
+                    """SELECT sha256,report,origin,tournaments FROM report_declarations
+                       WHERE experiment=%s""",
+                    (experiment,),
+                ).fetchone()
+            digest = row.pop("sha256") if row else None
+            loaded = ReportDeclaration.model_validate(row) if row else ReportDeclaration()
+            full = {
+                experiment,
+                *(inc.experiment for inc in (loaded.report or DEFAULT_REPORT).include),
+            }
+            lines = find_line_experiments(loaded.tournaments)
+            evidence = _report_evidence(view.db, self.pool, experiment, full, lines)
+            # Fence builds finishing out of order on separate web hosts.
+            started = view.now
+        page = _build_page(experiment, loaded, _ReportRuns(evidence.listing), retained=()).page
+        report = render_report(page, built=started)
         with self.pool.connection() as db:
             db.execute(
-                """INSERT INTO reports(experiment,html,built_at,declaration,headline,card_chart,runs_label,dependencies,evidence)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """INSERT INTO reports(experiment,html,built_at,declaration,declaration_sha256,headline,card_chart,runs_label,dependencies,evidence)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
-                   declaration=excluded.declaration,headline=excluded.headline,card_chart=excluded.card_chart,
+                   declaration=excluded.declaration,declaration_sha256=excluded.declaration_sha256,
+                   headline=excluded.headline,card_chart=excluded.card_chart,
                    runs_label=excluded.runs_label,
                    dependencies=excluded.dependencies,evidence=excluded.evidence
                    WHERE reports.built_at<=excluded.built_at""",
@@ -1043,6 +1053,7 @@ class ServerStore:
                     report.html,
                     report.built,
                     report.declaration,
+                    digest,
                     report.headline,
                     report.card_chart,
                     report.runs_label,
@@ -1105,12 +1116,12 @@ class Snapshot:
     def experiments(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT DISTINCT experiment FROM runs")}
 
-    def report_ready(self, experiment: str, *, declared: bool) -> bool | None:
+    def report_ready(self, experiment: str) -> bool | None:
         row = self.db.execute(
             """SELECT CASE
                  WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s AND job IS NOT NULL) THEN true
-                 WHEN %s OR EXISTS(SELECT 1 FROM runs WHERE experiment=%s) THEN false END""",
-            (experiment, declared, experiment),
+                 WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s) THEN false END""",
+            (experiment, experiment),
         ).fetchone()
         assert row
         return None if row[0] is None else bool(row[0])

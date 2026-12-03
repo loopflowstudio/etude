@@ -35,7 +35,7 @@ uv run etude run experiment.py --open
   waiting for a provider. Running either again submits only missing work.
 - Etude's three roles are controller, server and worker. Workers run jobs on
   local or rented compute with the base install.
-- `etude server upgrade` and `etude server run [--experiments PATH]` run the
+- `etude server upgrade` and `etude server run` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
   and reports. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
   `etude server key create` there to create an issuer key. Set `ETUDE_SERVER_URL`

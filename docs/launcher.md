@@ -602,7 +602,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `wait` | Advances work until the selected runs finish and the machines rented for them are deleted. |
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
 | `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
-| `server run [--experiments PATH]`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
+| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
 
