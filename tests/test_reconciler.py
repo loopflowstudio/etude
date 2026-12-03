@@ -119,7 +119,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
             consumer.launch.spec.inputs, tmp_path / "refused", tmp_path / "artifacts", source.root
         )
     # Inject the worker's delivery failure into the scheduler's controlled records.
-    b.store.fail_before_start(attempt, "input_undelivered", b.clock())
+    b.store.finish(attempt, b.clock(), "lost", cause="input_undelivered")
     failed = b.scheduler.read(consumer.id)
     assert (failed.outcome, failed.cause, failed.attempts) == ("lost", "input_undelivered", 1)
     membership = OutFiles(
