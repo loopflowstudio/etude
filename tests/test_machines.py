@@ -235,7 +235,7 @@ def test_machines_upgrade_preserves_existing_evidence(postgres_database: str) ->
         with engine.begin() as connection:
             cfg = _migrations()
             cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "initial_server_experiments")
+            command.upgrade(cfg, "unified_card_charts")
     finally:
         engine.dispose()
 

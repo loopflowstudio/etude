@@ -1072,7 +1072,9 @@ class ServerStore:
                     report.built,
                     digest,
                     report.headline,
-                    report.card_chart,
+                    report.card_chart.model_dump_json(exclude_defaults=True)
+                    if report.card_chart
+                    else None,
                     report.runs_label,
                     list(evidence.experiments),
                     Jsonb(evidence.revisions),
@@ -1105,7 +1107,7 @@ class Snapshot:
         where = "" if experiment is None else "WHERE experiment=%s"
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
-                f"""SELECT uid,address,experiment,owner,first_push_at,job,state,last_push_at AS received,
+                f"""SELECT uid,address,experiment,owner,first_push_at,job,kind,state,last_push_at AS received,
                        last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
                        published_rev AS revision,panel_order AS "order",
                        panel_definition || ':' || run_clock AS definition,{headline},{latest}
@@ -1116,10 +1118,18 @@ class Snapshot:
 
     def report_cards(self, *, observe: bool) -> dict[str, ReportCard]:
         chart = "NULL" if observe else "card_chart"
+        # Training pushes can change the full report while its evaluation curve stays current.
         return {
-            name: ReportCard(at, data)
-            for name, at, data in self.db.execute(
-                f"SELECT experiment,built_at,{chart} FROM reports"
+            name: ReportCard(evaluated_at=at, chart=data, evaluations_current=current)
+            for name, at, data, current in self.db.execute(
+                f"""SELECT experiment,CASE WHEN card_chart IS NOT NULL THEN built_at END,{chart},
+                    NOT EXISTS (
+                        SELECT 1 FROM runs
+                        WHERE experiment=ANY(reports.dependencies)
+                          AND kind='evaluation' AND accepted_rev>0
+                          AND accepted_rev IS DISTINCT FROM (reports.evidence->>runs.uid)::bigint
+                    )
+                    FROM reports"""
             )
         }
 

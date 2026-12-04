@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import select
 import shlex
@@ -76,7 +77,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.page import DEFAULT_REPORT, Page, RunCharts, run_chart_data
+from etude.page import DEFAULT_REPORT, CardChart, Page, RunCharts, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
     MAX_FILE_BYTES,
@@ -320,15 +321,22 @@ def _observation_version(html: str) -> str:
     return html.split('data-version="', 1)[1].split('"', 1)[0]
 
 
-def _card_charts(html: str) -> dict[str, list[dict[str, object]]]:
+def _card_charts(html: str) -> dict[str, CardChart]:
     charts = {}
     for article in html.split('data-experiment="')[1:]:
         name, _, body = article.partition('"')
         body = body.split("</article>", 1)[0]
-        _, _, payload = body.partition('<div class="card-charts"><script type="application/json">')
+        _, _, payload = body.partition(
+            '<figure class="card-charts"><script type="application/json">'
+        )
         if payload:
-            charts[name] = json.loads(payload.split("</script>", 1)[0])
+            assert body.count("<figure") == 1
+            charts[name] = CardChart.model_validate_json(payload.split("</script>", 1)[0])
     return charts
+
+
+def _card_versions(html: str) -> dict[str, str]:
+    return dict(re.findall(r'data-experiment="([^"]+)" data-chart-version="([^"]+)"', html))
 
 
 def _post(
@@ -1223,21 +1231,51 @@ def test_experiment_declaration_redraws_training_runs(postgres: str, tmp_path: P
             assert "Revised loss" in _get(origin + f"/runs/{uid}?tab=charts")
 
 
-def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
+def test_default_experiment_card_uses_loss_when_a_counter_is_logged_first(
+    postgres: str, tmp_path: Path
+) -> None:
+    with _live_server(postgres) as origin:
+        for name, clock in (("learner", "steps"), ("warmup", "updates")):
+            with open_run(experiment="lab", run=name, clocks=[clock], directory=tmp_path) as run:
+                run.log({"rl/nonfinite_count": 0}, **{clock: 1})
+                if name == "learner":
+                    run.log({"rl/loss": 0.25}, **{clock: 2})
+            address = f"lab/{name}"
+            folder = tmp_path / address
+            uid = _run_uid(folder)
+            token = _claims(origin, run=address, run_uid=uid).sign(KEY)
+            assert _post(origin, token, "run.json", (folder / "run.json").read_bytes()) == 200
+            for block in (folder / "metrics").glob("*.blk"):
+                key = block.relative_to(folder).as_posix()
+                assert _post(origin, token, key, block.read_bytes()) == 200
+            _wait_projection(postgres, uid)
+
+        chart = _card_charts(_get(origin + "/"))["lab"]
+        assert (chart.kind, chart.title, chart.metric, chart.value, chart.clock) == (
+            "training",
+            "Losses",
+            "rl/loss",
+            "0.25",
+            "steps",
+        )
+        assert [trace.owner for trace in chart.series] == ["learner"]
+        table = _get(origin + "/experiments/lab")
+        assert "rl/loss 0.25" in table
+        assert "rl/nonfinite_count 0" not in table
+
+
+def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_behind(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    declaration = ExperimentDeclaration(
-        experiment="lab",
-        declared_at=datetime.now(UTC),
-        report=Report(
-            score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
-            evals=(
-                Curve(title="Future ladder", matches=Matches(tournament="future")),
-                Curve(title="Score vs heuristic"),
-            ),
-            ml=(Series(title="Total loss", keys=("loss",)),),
-            labels={"small": "Small model", "large": "Large model"},
+    report = Report(
+        score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
+        evals=(
+            Curve(title="Future ladder", matches=Matches(tournament="future")),
+            Curve(title="Score vs heuristic"),
         ),
+        ml=(Series(title="Total loss", keys=("loss", "val_loss"), unit="nats"),),
+        baseline="large",
+        labels={"small": "Small model", "large": "Large model"},
     )
     root = tmp_path.resolve() / "runs"
     matches: list[tuple[Match, int]] = []
@@ -1252,14 +1290,22 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                 attempt="a",
             ).sign(KEY)
 
-        for experiment, job in (("lab", "small"), ("lab", "large"), ("training", "only")):
-            address = f"{experiment}/{job}@0"
+        for experiment, job, seed, metrics in (
+            ("lab", "large", 0, ("val_loss",)),
+            ("lab", "large", 1, ("loss", "val_loss")),
+            ("lab", "small", 0, ("loss",)),
+            ("lab", "small", 1, ("loss", "val_loss")),
+            ("training", "a", 0, ("cost",)),
+            ("training", "b", 0, ("loss",)),
+            ("training", "c", 0, ("loss",)),
+        ):
+            address = f"{experiment}/{job}@{seed}"
             with open_run(
-                experiment=experiment, run=f"{job}@0", job=job, seed=0, clocks=["steps"],
+                experiment=experiment, run=f"{job}@{seed}", job=job, seed=seed, clocks=["steps"],
                 directory=root,
             ) as run:  # fmt: skip
                 for step in (1, 2):
-                    run.log({"loss": 3 - step}, steps=step)
+                    run.log({key: 3 - step for key in metrics}, steps=step)
                     if experiment == "lab":
                         weights = run.out / f"weights-{step}"
                         weights.write_text(f"{job}-{step}")
@@ -1280,39 +1326,74 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                     assert _post(origin, grant, key, path.read_bytes()) == 200
             _wait_projection(postgres, _run_uid(folder))
 
+        def declare(report: Report) -> None:
+            payload = (
+                ExperimentDeclaration(
+                    experiment="lab", declared_at=datetime.now(UTC), report=report
+                )
+                .model_dump_json()
+                .encode()
+            )
+            token = _experiment_token(origin, "lab", payload)
+            assert _post(origin, token, None, payload, route="/api/experiments") == 200
+
+        report_url = origin + "/experiments/lab/report"
+        reports_url = origin + "/reports"
         home = origin + "/"
-        payload = declaration.model_dump_json().encode()
-        declared = _experiment_token(origin, "lab", payload)
-        assert _post(origin, declared, None, payload, route="/api/experiments") == 200
-        _wait_for(lambda: "<td>loss 1</td>" in _get(origin + "/reports"))
-        _wait_for(lambda: "Total loss" in _get(home))
-        initial = _card_charts(_get(home))
-        assert [p["title"] for p in initial["lab"]] == ["Total loss"] * 2
-        assert [p["title"] for p in initial["training"]] == ["loss"]
+        poll = home + "?observe=1"
+        status = origin + "/status"
+        declare(report)
+        _wait_for(lambda: "<td>loss 1 nats</td>" in _get(reports_url))
+        training_runs = [("large", "large@1"), ("small", "small@0"), ("small", "small@1")]
+
+        def training_arrived() -> bool:
+            chart = _card_charts(_get(home)).get("lab")
+            return (
+                chart is not None
+                and chart.title == "Total loss"
+                and [(t.owner, t.run) for t in chart.series] == training_runs
+            )
+
+        _wait_for(training_arrived)
+        html = _get(home)
+        initial = _card_charts(html)
+        versions = _card_versions(html)
+        assert "Update report" not in html
+        chart = initial["lab"]
+        assert (chart.kind, chart.title, chart.metric, chart.value) == (
+            "training", "Total loss", "loss", "1 nats",
+        )  # fmt: skip
+        chart = initial["training"]
+        assert chart.title == chart.metric == "loss"
+        assert [t.run for t in chart.series] == ["b@0", "c@0"]
 
         scenarios = Scenarios(
             table="plays", version="v1", items=(Scenario(name="opening", category="tactics"),)
         )
         env = Environment(name="duel", files="0" * 64, scenarios=scenarios)
         address = "lab/eval@0"
+        matches.extend(
+            (
+                (matches[0][0].model_copy(update={"index": 1}), 1),
+                (matches[-1][0].model_copy(update={"index": 1}), 0),
+            )
+        )
         with _open_evaluation(env, experiment="lab", run=address, directory=root,
                               matches=[match for match, _ in matches], assigned=False) as evaluation:  # fmt: skip
-            for match, won in matches:
+            for i, (match, won) in enumerate(matches, start=1):
                 evaluation.store(match, Result(tables={"plays": [{"item": "opening", "won": won}]}))
-                evaluation._seal()
+                if i in (1, len(matches) - 2, len(matches) - 1):
+                    evaluation._seal()
         folder = root / address
         grant = token(address, _run_uid(folder))
         for key in ("run.json", "environment.json"):
             assert _post(origin, grant, key, (folder / key).read_bytes()) == 200
-        indexes = sorted(folder.glob("blocks/*/block.json"))
-        assert len(indexes) == len(matches) == 4
-        entered, release = threading.Event(), threading.Event()
+        observation = _get(poll)
+        assert observation.count("Update report") == 1
+        assert _card_versions(observation) == versions
+        assert "Update report" in _get(home)
 
-        def render_after_pushes(page: Page, *, built: datetime) -> server_reports.ServedReport:
-            if not entered.is_set():
-                entered.set()
-                assert release.wait(10), "report build was not released"
-            return server_reports.render_report(page, built=built)
+        first, second, third, last = sorted(folder.glob("blocks/*/block.json"))
 
         def push_block(index: Path) -> None:
             block = Block.model_validate_json(index.read_bytes())
@@ -1327,61 +1408,53 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
                 == 200
             )
 
-        poll = home + "?observe=1"
+        entered, release = threading.Event(), threading.Event()
+
+        def render_after_pushes(page: Page, *, built: datetime) -> server_reports.ServedReport:
+            entered.set()
+            assert release.wait(10), "report build was not released"
+            return server_reports.render_report(page, built=built)
+
         log = tmp_path / "sql.log"
         build_offset = log.stat().st_size
-        monkeypatch.setattr(postgres_store, "render_report", render_after_pushes)
-        try:
-            push_block(indexes[0])
-            assert entered.wait(5)
-            for index in indexes[1:]:
-                push_block(index)
-            push_block(indexes[-1])  # Replaying committed evidence is harmless.
+        with monkeypatch.context() as paused:
+            paused.setattr(postgres_store, "render_report", render_after_pushes)
+            try:
+                push_block(first)
+                assert entered.wait(5)
+                observation = _get(poll)
+                assert '<a href="/experiments/lab#report">Update report</a>' in observation
+                assert _card_versions(observation) == versions
+                assert _card_charts(_get(home)) == initial
+                push_block(second)
+                push_block(third)
+                push_block(third)  # Replaying committed evidence is harmless.
 
-            # A run chart can publish a new revision while the report is still rendering.
-            address = "training/only@0"
-            uid = _run_uid(root / address)
-            writer = "0123456789ab"
-            rows = Builder(("steps",))
-            rows.add(time.time_ns() // 1_000_000, {"steps": 3}, {"loss": 0.25})
-            assert (
-                _post(
-                    origin,
-                    token(address, uid),
-                    tail_key(0, writer),
-                    encode(rows.columns(writer, 0)),
-                )
-                == 200
-            )
-            _wait_projection(postgres, uid)
-            chart = _training(_get(f"{origin}/runs/{uid}?tab=charts"))
-            assert chart.training.series["steps"]["loss"][0].mean[-1] == 0.25
-            training = _card_charts(_get(home))["training"]
-            before = _observation_version(_get(poll))
-        finally:
-            release.set()
+                # The training projector can publish while a report is rendering.
+                training_address = "training/b@0"
+                uid = _run_uid(root / training_address)
+                writer = "0123456789ab"
+                rows = Builder(("steps",))
+                rows.add(time.time_ns() // 1_000_000, {"steps": 3}, {"loss": 0.25})
+                assert _post(origin, token(training_address, uid), tail_key(0, writer),
+                             encode(rows.columns(writer, 0))) == 200  # fmt: skip
+                _wait_projection(postgres, uid)
+                training = _card_charts(_get(home))["training"]
+                assert training.value == "0.25–1"
+                before = _card_versions(_get(poll))
+            finally:
+                release.set()
 
-        expected = [
-            {
-                "title": "Score vs heuristic",
-                "clock": "steps",
-                "range": [0, 1],
-                "reference": 0.5,
-                "curves": {
-                    "Score vs heuristic": {"owner": label, "x": [1, 2], "mean": values, "last": 1}
-                },
-            }
-            for label, values in (("Large model · 1 run", [1, 1]), ("Small model · 1 run", [0, 1]))
-        ]
+        routes = (home, poll, status)
 
-        def curves_arrived() -> bool:
-            charts = _card_charts(_get(home))
-            return sorted(charts["lab"], key=lambda panel: str(panel["curves"])) == expected
+        def current_evaluation() -> bool:
+            observation = _get(poll)
+            return "Evaluations as of" in observation and "Update report" not in observation
 
-        _wait_for(curves_arrived)
+        _wait_for(current_evaluation)
         assert log.read_bytes()[build_offset:].count(b"INSERT INTO reports") == 2
-        # The primary score is still pending, so the reports index keeps its training headline.
-        assert "<td>loss 1</td>" in _get(origin + "/reports")
+        # The primary curve is pending, so the reports index keeps its training headline.
+        assert "<td>loss 1 nats</td>" in _get(reports_url)
 
         def unexpected_read(*args: object, **kwargs: object) -> None:
             raise AssertionError("Experiment cards must read only their Postgres projection")
@@ -1394,34 +1467,91 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
             offset = log.stat().st_size
             observation = _get(poll)
             sql = log.read_bytes()[offset:].decode()
-        assert _observation_version(observation) == _observation_version(html) != before
+            fragment = _get(status)
+        assert _observation_version(observation) == _observation_version(html)
         assert "Last push" in observation and "application/json" not in observation
-        assert sql.count(": SELECT") == 4 and "SELECT experiment,built_at,NULL FROM reports" in sql
-        assert all(blob not in sql for blob in ("card_chart", "html", "run_charts", "run_files"))
+        assert sql.count(": SELECT") == 4
+        assert sql.count("card_chart") == sql.count("card_chart IS NOT NULL") == 1
+        assert all(blob not in sql for blob in ("html", "run_charts", "run_files"))
         assert "NULL AS headline" in sql
+        built = _card_versions(observation)
+        assert built == _card_versions(fragment) == _card_versions(html)
+        assert built["lab"] != before["lab"] and built["training"] == before["training"]
         assert updated["training"] == training
-        assert sorted(updated["lab"], key=lambda panel: str(panel["curves"])) == expected
+        chart = updated["lab"]
+        assert (chart.kind, chart.title, chart.metric, chart.value, chart.unit, chart.clock) == (
+            "evaluation", "Score vs heuristic", "plays.won", "1", "", "steps",
+        )  # fmt: skip
+        assert chart.range == (0, 1) and chart.reference == 0.5
+        assert [(t.owner, t.x, t.mean) for t in chart.series] == [
+            ("Large model · 2 runs", [1, 2], [1, 1]),
+            ("Small model · 2 runs", [1, 2], [0, 1]),
+        ]
+        assert chart.baseline == (0,)
 
-        report = declaration.report
-        assert report is not None
-        with_scorecard = (
-            ExperimentDeclaration(
-                experiment="lab",
-                declared_at=datetime.now(UTC),
-                report=report.model_copy(
-                    update={"evals": (*report.evals, Scorecard(title="Tactics"))}
-                ),
-            )
-            .model_dump_json()
-            .encode()
-        )
-        declared = _experiment_token(origin, "lab", with_scorecard)
-        assert _post(origin, declared, None, with_scorecard, route="/api/experiments") == 200
-        _wait_for(lambda: "<td>plays.won 1</td>" in _get(origin + "/reports"))
-        page = _training(_get(origin + "/experiments/lab/report"))
+        with open_run(experiment="lab", run="new@0", job="new", seed=0, clocks=["steps"],
+                      directory=root) as run:  # fmt: skip
+            run.log({"loss": 0.5}, steps=1)
+        trained = root / "lab/new@0"
+        training_grant = token("lab/new@0", _run_uid(trained))
+        (metric,) = (trained / "metrics").glob("*.blk")
+        for path in (trained / "run.json", metric):
+            key = path.relative_to(trained).as_posix()
+            assert _post(origin, training_grant, key, path.read_bytes()) == 200
+            for url in routes:
+                current = _get(url)
+                assert "Evaluations as of" in current and "Update report" not in current
+                assert _card_versions(current) == built
+
+        _get(report_url)
+        current = _get(home)
+        built_from_training = _card_versions(current)
+        assert built_from_training["lab"] != built["lab"]
+        assert _card_charts(current) == updated
+        as_of = re.search(r"Evaluations as of <time[^>]+>[^<]+</time>", current)
+        assert as_of is not None
+
+        entered.clear()
+        release.clear()
+        with monkeypatch.context() as paused:
+            paused.setattr(postgres_store, "render_report", render_after_pushes)
+            try:
+                push_block(last)
+                assert entered.wait(5)
+                for url in routes:
+                    stale = _get(url)
+                    assert (
+                        as_of.group() + ' · <a href="/experiments/lab#report">Update report</a>'
+                        in stale
+                    )
+                    assert _card_versions(stale) == built_from_training
+                assert _card_charts(_get(home)) == updated
+            finally:
+                release.set()
+        _wait_for(current_evaluation)
+        rebuilt_versions = _card_versions(_get(poll))
+        assert rebuilt_versions["lab"] != built_from_training["lab"]
+        assert rebuilt_versions["training"] == built_from_training["training"]
+        rebuilt_chart = _card_charts(_get(home))["lab"]
+        assert rebuilt_chart.value != updated["lab"].value
+
+        declare(report.model_copy(update={"evals": (*report.evals, Scorecard(title="Tactics"))}))
+        _wait_for(lambda: "<td>plays.won 0.75–1</td>" in _get(reports_url))
+        page = _training(_get(report_url))
         assert list(page.scorecards.items.values()) == [scenarios.items]
-        assert len(page.scorecards.matches) == 4
-        assert curves_arrived()
+        assert len(page.scorecards.matches) == len(matches)
+        assert _card_charts(_get(home))["lab"] == rebuilt_chart
+
+        address = "lab/eval@1"
+        new_evaluation = RunRecord(id=address, experiment="lab", kind="evaluation")
+        new_grant = token(address, "new-evaluation")
+        before = _card_versions(_get(poll))
+        assert (
+            _post(origin, new_grant, "run.json", new_evaluation.model_dump_json().encode()) == 200
+        )
+        observation = _get(poll)
+        assert "Update report" in observation and "Evaluations as of" in observation
+        assert _card_versions(observation) == before
 
 
 def test_server_serves_health_while_startup_reconciles(

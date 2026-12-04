@@ -84,6 +84,7 @@ class _RunStatus(RunLink):
 class RunRow(_RunStatus):
     first_push_at: datetime
     job: str | None
+    kind: str | None
     machine: str | None
     order: int | None
     definition: str | None
@@ -143,9 +144,9 @@ def mean_pace(data: RunData, reached: dict[str, float]) -> RunPace | None:
 
 
 def panel_definition(report: Report) -> str:
-    """Fingerprint the panel settings against stored projections."""
+    """Fingerprint the panel settings and the projection format."""
     data = report.model_dump_json(include=report.model_fields_set)
-    return sha256(b"\0" + data.encode()).hexdigest()
+    return sha256(b"\x02" + data.encode()).hexdigest()
 
 
 def checkpoint_table(stored: RunData) -> str | None:

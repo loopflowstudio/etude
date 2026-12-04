@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "machines"
-down_revision = "initial_server_experiments"
+down_revision = "unified_card_charts"
 
 
 def upgrade() -> None:
