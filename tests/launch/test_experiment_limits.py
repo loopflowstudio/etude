@@ -12,7 +12,7 @@ from etude.errors import LauncherError
 from etude.launch.client import limit, limits, queue
 from etude.launch.database import launcher_file
 from etude.launch.provisioner.machines import check_creation
-from etude.launch.records import Launch, Offer, OnDemand, Pool
+from etude.launch.records import Launch, Offer, OnDemand, Pool, RunAttempt
 from etude.launch.remote_controller import (
     FailLaunchRequest,
     LaunchInput,
@@ -21,7 +21,7 @@ from etude.launch.remote_controller import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet
-from etude.push import ServerGrantTarget
+from etude.push import ExperimentCapture, ServerGrantTarget
 from etude.records import RunRecord
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts, query_plan
@@ -531,11 +531,16 @@ def test_expired_admission_cannot_record_runs(
     commit = b.store.launch
 
     def late_commit(
-        records: Sequence[RunRecord], *, launch: str, clock: Callable[[], datetime]
+        runs: Sequence[RunRecord],
+        attempts: Sequence[RunAttempt] = (),
+        *,
+        launch: str,
+        clock: Callable[[], datetime],
+        declaration: ExperimentCapture | None = None,
     ) -> None:
         b.clock.advance(301)
         assert other.queue(_request("replacement"), rent="l4") == ("ppo/replacement",)
-        commit(records, launch=launch, clock=clock)
+        commit(runs, attempts, launch=launch, clock=clock, declaration=declaration)
 
     monkeypatch.setattr(b.store, "launch", late_commit)
     with pytest.raises(LauncherError, match="reservation expired"):
