@@ -40,7 +40,7 @@ plays only matches not yet stored. A repeated eval pass prints zero new matches.
 ```python
 import etude
 
-with etude.Experiment("hanabi").db() as db:
+with etude.statsdb("hanabi") as db:
     print(db.sql("select avg(score), count(*) from teams").fetchall())
 ```
 

@@ -40,7 +40,6 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
-from etude.call import Function
 from etude.checkpoints import CheckpointRef, seen_from
 from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
@@ -70,7 +69,7 @@ from etude.eval.records import (
     resolve_player,
     validate_checkpoints,
 )
-from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
+from etude.eval.run import ETUDE_TABLES, EvalRun, _Report
 from etude.eval.schedule import ordered
 from etude.identity import run_address
 from etude.publisher import publish_local
@@ -277,46 +276,6 @@ def _open_evaluation(
             writer.finish("finished")
 
 
-@contextmanager
-def _open_play(
-    definition: Environment | TournamentRun,
-    *,
-    experiment: str,
-    run: str,
-    matches: Sequence[Match],
-    play: Function,
-    batch: bool,
-    directory: Path,
-    storages: Sequence[Storage] = (),
-    assigned: bool = False,
-    progress: _Report | None = None,
-    server: ServerSigner | None = None,
-) -> Iterator[Playing]:
-    """Open an explicitly addressed game queue, with or without a tournament."""
-    with _open_evaluation(
-        definition,
-        experiment=experiment,
-        run=run,
-        matches=matches,
-        directory=directory,
-        storages=storages,
-        progress=progress,
-        server=server,
-        resume=True,
-        assigned=assigned,
-    ) as active:
-        yield Playing(
-            run=active,
-            play=play,
-            batch=batch,
-            tournament=(
-                definition.tournament.name
-                if isinstance(definition, TournamentRun)
-                else definition.name
-            ),
-        )
-
-
 class Delivered(Record):
     """A match, and the eval run that delivered it last: the one whose rows count."""
 
@@ -336,14 +295,12 @@ class Played(Record):
     # Failed matches carrying retry=True, also included in new.
     retry: tuple[Match, ...] = ()
 
-    @property
-    def permanent_failures(self) -> tuple[Match, ...]:
-        retryable = {match.key for match in self.retry}
-        return tuple(match for match in self.failed if match.key not in retryable)
-
     def pending(self, *, retry_failed: bool) -> tuple[Match, ...]:
         """Retryable failures already have a place among the new matches."""
-        return (*self.new, *self.permanent_failures) if retry_failed else self.new
+        if not retry_failed:
+            return self.new
+        retryable = {match.key for match in self.retry}
+        return self.new + tuple(match for match in self.failed if match.key not in retryable)
 
 
 def played(
@@ -510,7 +467,6 @@ class StoredRuns:
     def __init__(self, experiment: str, folders: Iterable[_Folder]) -> None:
         self.experiment = experiment
         self.folders = tuple(folders)
-        self._blocks: dict[str, dict[str, Block]] = {}
         self._by_environment: dict[str, _EnvironmentResults] = {}
 
     @classmethod
@@ -541,12 +497,6 @@ class StoredRuns:
             ended[each.name] = ended.get(each.name, False) or "outcome.json" in each.names
         return ended
 
-    def _sealed(self, each: _Folder) -> list[Block]:
-        return run_blocks(
-            each.place, each.folder, each.name, each.names,
-            self._blocks.setdefault(each.run, {}), experiment=self.experiment,
-        )  # fmt: skip
-
     def environment_results(self, environment: str) -> _EnvironmentResults:
         """Standing outcomes and checkpoints across every eval run in `environment`, cached once."""
         cached = self._by_environment.get(environment)
@@ -555,8 +505,14 @@ class StoredRuns:
         sealed: dict[str, dict[str, Block]] = {}
         for each in self.folders:
             if each.environment == environment:
-                sealed.setdefault(each.run, {}).update(
-                    (block.name, block) for block in self._sealed(each)
+                # Copies of one run share immutable blocks. Only the standings outlive this read.
+                run_blocks(
+                    each.place,
+                    each.folder,
+                    each.name,
+                    each.names,
+                    sealed.setdefault(each.run, {}),
+                    experiment=self.experiment,
                 )
         cached = _EnvironmentResults()
         for run, blocks in sealed.items():
@@ -602,15 +558,6 @@ class StoredRuns:
         if changes:
             self.tournaments.setdefault(name, []).append(added)
         return True
-
-    def add_standalone(self, listing: RunListing) -> None:
-        """Include a newly written standalone run without revisiting any stored outcomes."""
-        added = StoredRuns.read(self.experiment, listing).folders
-        for folder in added:
-            cached = self._by_environment.get(folder.environment)
-            if cached is not None:
-                cached.include(folder.run, self._sealed(folder))
-        self.folders += added
 
 
 def stored_runs(
