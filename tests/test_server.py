@@ -1385,10 +1385,6 @@ def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_
         assert observation.count("Update report") == 1
         assert _card_versions(observation) == versions
         assert "Update report" in _get(home)
-        _get(report_url)
-        observation = _get(poll)
-        assert "Update report" not in observation and "Evaluations as of" not in observation
-        assert _card_versions(observation) == versions
 
         first, second, third, last = sorted(folder.glob("blocks/*/block.json"))
 

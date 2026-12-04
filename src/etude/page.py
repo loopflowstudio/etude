@@ -475,7 +475,8 @@ class Page(Record):
             scorecard = self.report.evals[number]
             assert isinstance(scorecard, Scorecard)
             picked = self._headline_panel(number, scorecard)
-            if (drawn := _evaluation_chart(self, picked, title=scorecard.title)) is not None:
+            title = scorecard.title or "Scorecard"
+            if (drawn := _evaluation_chart(self, picked, title=title)) is not None:
                 headline = f"{drawn.metric} {drawn.value}"
         return ReportPreview(headline or self._training_headline(), chart)
 
