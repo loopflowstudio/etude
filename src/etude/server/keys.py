@@ -153,8 +153,9 @@ def create_key(
     owner: str,
     role: Literal["operator", "machine"] = "operator",
     machine_name: str | None = None,
+    keyring: EncryptionKeyring | None = None,
 ) -> None:
-    keyring = configured_encryption_keyring()
+    keyring = keyring or configured_encryption_keyring()
     if not owner:
         raise LauncherError("name the key's owner")
     if role == "machine" and machine_name is None:
@@ -290,9 +291,9 @@ def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> dict[s
     }
 
 
-def rewrap_keys(url: str) -> int:
+def rewrap_keys(url: str, *, keyring: EncryptionKeyring | None = None) -> int:
     """Replace every active key's wrapping in one transaction."""
-    keyring = configured_encryption_keyring()
+    keyring = keyring or configured_encryption_keyring()
     with psycopg.connect(connection_string(url)) as db:
         check(db)
         rows = _active_keys(db, lock=True)

@@ -688,8 +688,8 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 
 ```sh
 # On the server host, install etude-sdk[server].
-# Omit ETUDE_SERVER_DATABASE_URL for local Postgres under ~/.etude/server/pgdata
-# (macOS and Linux x86_64), or point it at a shared Postgres.
+# Omit ETUDE_SERVER_DATABASE_URL for local Postgres under ~/.etude/postgres
+# (Python 3.12 on macOS and Linux x86_64), or point it at a shared Postgres.
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 issuer_key="$(uv run --extra server etude server key create --owner alice)"
@@ -706,12 +706,11 @@ uv run etude run examples/prototype.py
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
 files over HTTP with attempt-scoped HMAC-SHA384 grants.
-When `ETUDE_SERVER_DATABASE_URL` and `--database-url` are omitted (or `--local`
-is passed), `etude server upgrade` creates and migrates a local Unix-socket
-Postgres database at `$ETUDE_HOME/server/pgdata` via `pgserver` (included in
-`etude-sdk[server]` on macOS and Linux x86_64; Linux arm64 requires
-`ETUDE_SERVER_DATABASE_URL`), and other server commands attach to it or fail
-until `etude server upgrade` has run.
+When `ETUDE_SERVER_DATABASE_URL` and `--database-url` are omitted,
+`etude server upgrade` creates and migrates a private Unix-socket Postgres
+database at `$ETUDE_HOME/postgres`. Other server commands attach after the first
+upgrade. The bundled database is available with Python 3.12 on macOS and Linux
+x86_64. Set `ETUDE_SERVER_DATABASE_URL` to use external Postgres.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
 `ETUDE_SERVER_KEY`. Keys default to the `operator` role; pass
 `--role machine --machine NAME` for a heartbeat-only key pinned to `NAME`

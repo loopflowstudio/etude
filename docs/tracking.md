@@ -252,15 +252,15 @@ from evidence pushed to Postgres.
 
 ```text
 # On the server host, install etude-sdk[server].
-# Omit ETUDE_SERVER_DATABASE_URL to use a local Postgres under ~/.etude/server/pgdata,
+# Omit ETUDE_SERVER_DATABASE_URL to use a local Postgres under ~/.etude/postgres,
 # or set it to your team's Postgres URL.
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
-created local Postgres at /Users/alice/.etude/server/pgdata
+created local Postgres at /Users/alice/.etude/postgres
 $ issuer_key="$(uv run --extra server etude server key create --owner alice)"
 # Save both keys in your secret store. Give the issuer only issuer_key.
 $ uv run --extra server etude server run
-http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/server/pgdata)
+http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 
 # In another terminal, or in a remote `etude controller` environment
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
@@ -274,16 +274,15 @@ server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 beside the database it opened. Use `--host` and `--port` to change the listener.
 It handles up to eight HTTP requests at once (`--request-limit`) and allows ten
 seconds of socket idle time or total evidence body read time (`--request-timeout`).
-With `ETUDE_SERVER_DATABASE_URL` and `--database-url` omitted (or with `--local`),
+With `ETUDE_SERVER_DATABASE_URL` and `--database-url` omitted,
 `etude server upgrade` creates and migrates a local Postgres database at
-`$ETUDE_HOME/server/pgdata` over a Unix socket and reports that it did.
+`$ETUDE_HOME/postgres` over a private Unix socket and prints the path.
 `server run`, `server key *`, `server token *` and `server encryption-key rewrap`
-attach to that existing database, or fail until you either set
-`ETUDE_SERVER_DATABASE_URL` or run `etude server upgrade`. Pass `--local` to
-select `$ETUDE_HOME/server/pgdata` even when `ETUDE_SERVER_DATABASE_URL` is set
-(combining `--local` with `--database-url` is refused). Local Postgres is
-included in `etude-sdk[server]` on macOS and Linux x86_64; on Linux arm64, point
-`ETUDE_SERVER_DATABASE_URL` at an external Postgres instance. Run
+attach to that database after the first upgrade. Local Postgres comes with
+`etude-sdk[server]` on macOS and Linux x86_64 with Python 3.12. Run it under
+your regular user account and choose an `ETUDE_HOME` path without spaces.
+On other platforms or for an external database, set
+`ETUDE_SERVER_DATABASE_URL` or pass `--database-url`. Run
 `etude server upgrade` before starting a new release. Before listening, the
 server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
 unwrap all active issuer keys. It then serves health checks at `/healthz`

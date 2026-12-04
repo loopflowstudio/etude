@@ -59,7 +59,12 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
-from etude.server.keys import configured_encryption_keyring, read_issuers, redeem_join_token
+from etude.server.keys import (
+    EncryptionKeyring,
+    configured_encryption_keyring,
+    read_issuers,
+    redeem_join_token,
+)
 from etude.server.machines import MachineRow, read_machines
 from etude.server.postgres import connection_string
 from etude.server.projection import (
@@ -492,8 +497,8 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
 
 
 class ServerStore:
-    def __init__(self, url: str) -> None:
-        self._keyring = configured_encryption_keyring()
+    def __init__(self, url: str, *, keyring: EncryptionKeyring | None = None) -> None:
+        self._keyring = keyring or configured_encryption_keyring()
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             connection_string(url), min_size=0, max_size=8, open=True
         )

@@ -68,6 +68,7 @@ from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_executor
 from etude.launch.records import OnDemand, Pool
 from etude.launch.records import Storage as Place
+from etude.launch.remote_controller import selected
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import AttemptRecord, Bootstrap, Delivery, Finished, Inbox, Packet, Work
 from etude.launch.ssh import AddRequest, StartRequest
@@ -240,7 +241,9 @@ def postgres(postgres_database: str) -> str:
 
 
 @contextmanager
-def _server(probe: Path, port: int = 0, *, host: str = "127.0.0.1") -> Iterator[str]:
+def _server(
+    probe: Path, port: int = 0, *, host: str = "127.0.0.1", local_database: Path | None = None
+) -> Iterator[str]:
     with subprocess.Popen(
         [
             Path(sys.executable).with_name("etude"),
@@ -260,9 +263,12 @@ def _server(probe: Path, port: int = 0, *, host: str = "127.0.0.1") -> Iterator[
     ) as process:
         try:
             assert process.stdout and select.select([process.stdout], [], [], 20)[0]
-            origin = process.stdout.readline().strip().rstrip("/")
+            origin, _, description = process.stdout.readline().strip().partition("  (")
             assert origin.startswith("http://127.0.0.1:")
-            yield origin
+            assert description == (
+                f"local Postgres: {local_database})" if local_database else "external Postgres)"
+            )
+            yield origin.rstrip("/")
         finally:
             process.terminate()
             try:
@@ -2062,6 +2068,97 @@ def test_server_commands_refuse_a_preview_schema_revision(
         ):
             assert main(["server", *command]) == 1
             assert "create a fresh database" in capsys.readouterr().err
+
+
+def test_server_commands_require_upgrade_before_using_local_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    for variable in (
+        "ETUDE_SERVER_DATABASE_URL",
+        "ETUDE_SERVER_URL",
+        "ETUDE_SERVER_ENCRYPTION_KEY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    for command in (
+        ["run"],
+        ["key", "create", "--owner", "alice"],
+        ["key", "list"],
+        ["key", "revoke", KEY.kid],
+        ["token", "create", "--owner", "alice"],
+        ["token", "list"],
+        ["encryption-key", "rewrap"],
+    ):
+        assert main(["server", *command]) == 1
+        assert (
+            "set ETUDE_SERVER_DATABASE_URL, or run etude server upgrade to create a local database"
+            in capsys.readouterr().err
+        )
+    assert not home.exists()
+
+
+def test_server_upgrade_refuses_an_unquoted_local_postgres_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "with spaces"
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    monkeypatch.delenv("ETUDE_SERVER_DATABASE_URL", raising=False)
+    assert main(["server", "upgrade"]) == 1
+    error = capsys.readouterr().err
+    assert str(home / "postgres") in error and "ETUDE_SERVER_DATABASE_URL" in error
+    assert not home.exists()
+
+
+def test_local_postgres_serves_and_releases_the_database_after_the_last_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A real hosted listener and separate CLI client must share one postmaster.
+    data = tmp_path / "postgres"
+    postmaster = data / "postmaster.pid"
+    (tmp_path / "server").write_text("alice@controller.example")
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+    for variable in ("ETUDE_SERVER_DATABASE_URL", "ETUDE_CONTROLLER_LOCAL"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("ETUDE_SERVER_URL", "https://etude.example")
+    old = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", old)
+
+    assert main(["server", "upgrade"]) == 0
+    assert f"created local Postgres at {data}" in capsys.readouterr().out
+    assert selected() == "alice@controller.example"
+    assert not postmaster.exists()
+    assert main(["server", "key", "create", "--owner", "alice"]) == 0
+    first = IssuerKey.parse(capsys.readouterr().out.strip())
+    assert not postmaster.exists()
+
+    with _server(tmp_path, host="0.0.0.0", local_database=data) as origin:
+        pid, _, _, port, socket_dir, tcp_host, *_ = postmaster.read_text().splitlines()
+        assert not tcp_host
+        socket = Path(socket_dir) / f".s.PGSQL.{port}"
+        assert stat.S_IMODE(socket.stat().st_mode) == 0o700
+
+        assert main(["server", "key", "create", "--owner", "bob"]) == 0
+        second = IssuerKey.parse(capsys.readouterr().out.strip())
+        assert main(["server", "token", "create", "--owner", "alice"]) == 0
+        assert capsys.readouterr().out.startswith("etudejoin_")
+        assert main(["server", "token", "list"]) == 0
+        assert "unused" in capsys.readouterr().out
+        assert postmaster.read_text().splitlines()[0] == pid
+        assert _get(origin + "/healthz") == "ok"
+    assert not postmaster.exists()
+    assert not socket.exists()
+
+    new = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+    assert main(["server", "encryption-key", "rewrap"]) == 0
+    assert "Rewrapped 2 active issuer keys." in capsys.readouterr().out
+    assert main(["server", "key", "revoke", first.kid]) == 0
+    assert main(["server", "key", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert f"{first.kid}  alice  operator  —  revoked" in listed
+    assert f"{second.kid}  bob  operator  —  active" in listed
+    assert not postmaster.exists()
 
 
 @pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", "require", "verify-ca", None])

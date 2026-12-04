@@ -37,9 +37,9 @@ uv run etude run experiment.py --open
   local or rented compute with the base install.
 - `etude server upgrade` and `etude server run` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
-  reports and `/machines`. Omit `ETUDE_SERVER_DATABASE_URL` (macOS and Linux
-  x86_64) to have `etude server upgrade` create a local Postgres at
-  `$ETUDE_HOME/server/pgdata`, or set `ETUDE_SERVER_DATABASE_URL` for external
+  reports and `/machines`. With Python 3.12 on macOS or Linux x86_64, omit
+  `ETUDE_SERVER_DATABASE_URL` to have `etude server upgrade` create local Postgres
+  at `$ETUDE_HOME/postgres`. Set `ETUDE_SERVER_DATABASE_URL` for external
   Postgres. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server (comma-separated
   `NEW,OLD` plus `etude server encryption-key rewrap` for zero-downtime
   rotation) and run `etude server key create --owner OWNER` there to create an

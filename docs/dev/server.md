@@ -3,7 +3,7 @@
 ```text
 controller (operator key) ──ExperimentGrant──▶ POST /api/experiments ──▶ server ──▶ Postgres
   │                                                                       ▲  ▲       (external URL or
-  └─AttemptGrant─▶ worker ──observations/files──▶ POST /api/attempts,     │  │        $ETUDE_HOME/server/pgdata)
+  └─AttemptGrant─▶ worker ──observations/files──▶ POST /api/attempts,     │  │        $ETUDE_HOME/postgres)
                                                   POST /api/files ────────┘  │
                                                                              │
 owned host ──Bearer etudejoin_…──▶ POST /api/machines/join ──────────────────┤
@@ -18,13 +18,11 @@ issuer_key="$(uv run --extra server etude server key create --owner alice)"
 uv run --extra server etude server run
 ```
 
-Run these commands on the server host. Set `ETUDE_SERVER_DATABASE_URL` (or pass
-`--database-url`) to use an external Postgres database; when both are omitted
-(or `--local` is passed), `etude server upgrade` creates and migrates a local
-Postgres instance at `$ETUDE_HOME/server/pgdata` over a Unix socket via
-`pgserver` (macOS and Linux x86_64), and `server run`, `server key *`,
-`server token *` and `server encryption-key rewrap` attach to that existing
-database or fail if it does not exist. Save the server's `etudeenc_` encryption
+Run these commands on the server host. Set `ETUDE_SERVER_DATABASE_URL` or pass
+`--database-url` to use an external Postgres database. With both omitted,
+`etude server upgrade` creates and migrates `$ETUDE_HOME/postgres` using
+`pgserver` with Python 3.12 on macOS and Linux x86_64. Subsequent server commands
+attach over a private Unix socket. Save the server's `etudeenc_` encryption
 key and pass the issuer key to the controller as `ETUDE_SERVER_KEY`. The
 [tracking guide](../tracking.md#etude-server) covers the full local setup,
 machine joining and live pages.
@@ -234,13 +232,12 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 renders the live UI, `keys.py` owns key wrapping and join tokens, `postgres.py`
 resolves external URLs and local `pgserver` lifecycle, and `schema.py` applies
 Alembic revisions from `migrations/`. `server_database(url, *, create=...)`
-creates `$ETUDE_HOME/server/pgdata` only when `create=True` (`etude server upgrade`);
-other commands attach via `pgserver.get_server(pgdata, cleanup_mode="stop")`
-over a Unix socket or fail if `pgdata` is absent. `pgserver` reference-counts
-attached clients, so short CLI commands (`server key *`, `server token *`,
-`server encryption-key rewrap`) attach to a running server's Postgres without
-stopping it, and `server run` closes its connection pool before `pgserver`
-stops. For a database created before the first server release, create a fresh
+initializes `$ETUDE_HOME/postgres` with an owner-only socket during
+`etude server upgrade`. Each command holds a reference-counted
+`pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
+`server run` finishes its HTTP request handoff and closes its connection pool before
+releasing the handle. The last command to release its handle stops Postgres.
+For a database created before the first server release, create a fresh
 database, run `etude server upgrade` and create issuer keys for each owner.
 Replay retained run evidence with `etude push run` and capture the current
 experiment declaration with `etude push experiment FILE`.
