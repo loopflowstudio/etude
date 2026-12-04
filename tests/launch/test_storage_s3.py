@@ -10,14 +10,15 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from etude.launch.aws import Keys
+from etude.aws import Keys
+from etude.errors import EtudeError
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
-from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import AlreadyThere, Bucket, Denied, open_bucket, post
-from etude.launch.storage.transport import HTTPReply
+from etude.launch.storage.bucket import BucketJournal, open_bucket
+from etude.s3 import AlreadyThere, Bucket, Denied, post
 from etude.spec import Input
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply
 
 # From "Signature Calculations for the Authorization Header" in the S3 API reference.
 KEYS = Keys(
@@ -95,6 +96,23 @@ def test_a_reading_link_is_signed_as_amazon_documents() -> None:
         "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"
         "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
     )
+
+
+def test_bucket_resigns_for_aws_region_hint() -> None:
+    storage = Storage(
+        [
+            HTTPReply(status=301, body=b"", headers={"x-amz-bucket-region": "us-west-2"}),
+            HTTPReply(status=200, body=b"weights"),
+            HTTPReply(status=200, body=b"weights"),
+        ]
+    )
+    held = Bucket("examplebucket", "us-east-1", KEYS, storage, clock=lambda: WHEN)
+    assert held.get("model%?#") == held.get("model%?#") == b"weights"
+    assert [url for _, url, _, _ in storage.asked] == [
+        f"https://examplebucket.s3.{region}.amazonaws.com/model%25%3F%23"
+        for region in ("us-east-1", "us-west-2", "us-west-2")
+    ]
+    assert "/us-west-2/s3/aws4_request" in storage.asked[1][3]["authorization"]
 
 
 def test_put_once_get_and_absence_mean_what_they_say() -> None:
@@ -292,7 +310,7 @@ def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart() -> 
         [
             HTTPReply(status=200, body=started),
             HTTPReply(status=200, body=b"", headers={"etag": '"t1"'}),
-            HTTPReply(status=500, body=b""),
+            HTTPReply(status=400, body=b""),
             HTTPReply(status=204, body=b""),
         ]
     )
@@ -320,7 +338,7 @@ def test_multipart_failure_does_not_read_the_remaining_checkpoint() -> None:
     storage = Storage(
         [
             HTTPReply(status=200, body=b"<R><UploadId>u1</UploadId></R>"),
-            HTTPReply(status=500, body=b""),
+            HTTPReply(status=400, body=b""),
             HTTPReply(status=204, body=b""),
         ]
     )
@@ -374,7 +392,7 @@ def test_a_storage_opens_its_providers_bucket_with_keys_from_the_environment(
     assert (r2.host, r2.region) == ("manabot.fixture.r2.cloudflarestorage.com", "auto")
     assert (s3.host, s3.region) == ("runs.s3.us-west-2.amazonaws.com", "us-west-2")
     monkeypatch.delenv("R2_ACCOUNT_ID")
-    with pytest.raises(StorageUnavailable, match="R2_ACCOUNT_ID"):
+    with pytest.raises(EtudeError, match="R2_ACCOUNT_ID"):
         open_bucket(Place(name="r", bucket="manabot", prefix="launch", provider="r2"))
     with pytest.raises(ValueError, match="region"):
         Place(name="r", bucket="manabot", prefix="launch", provider="r2", region="us-west-2")

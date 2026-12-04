@@ -20,7 +20,6 @@ from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
-from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
 from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
 from etude.records import (
@@ -33,6 +32,7 @@ from etude.records import (
     Tally,
     read_result,
 )
+from etude.s3 import Grant
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 
 

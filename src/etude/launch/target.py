@@ -13,7 +13,7 @@ from etude.launch.records import Storage as BucketLocation
 from etude.launch.remote_controller import read_limit, retained_scheduler, selected
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import freeze
-from etude.launch.storage.s3 import require_grant_credentials
+from etude.launch.storage.bucket import require_grant_credentials
 from etude.push import ExperimentCapture
 from etude.spec import RunRequest
 

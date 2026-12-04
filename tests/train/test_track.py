@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import subprocess
 import sys
 import time
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
-import boto3  # type: ignore[import-untyped]
 import numpy as np
 import pytest
-from moto import mock_aws
 
 from etude.carriage import publication
 from etude.cli import main
@@ -23,12 +21,14 @@ from etude.launch.database import launcher_file
 from etude.page import build
 from etude.records import Clock
 from etude.run import runs, sync
+from etude.s3 import Bucket
 from etude.storage import DirectoryStorage, S3Storage
 from etude.train.read import buckets, read
 from etude.train.records import Time
 from etude.train.report import training
 from etude.train.tracking import EtudeWarning, TrainingRun, track
 from tests.experiments import authored, experiment_file
+from tests.run.storage import MemoryBucket
 from tests.train.tracking import open_run
 
 CLOCKS = [
@@ -289,59 +289,57 @@ AT = {"progress/updates": 50, "progress/training_seconds": 12.5}
 def test_metrics_and_checkpoints_reach_an_s3_bucket_and_read_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-
+    client = MemoryBucket()
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
-        monkeypatch.setenv(name, "testing")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    with mock_aws():
-        client = boto3.client("s3")
-        client.create_bucket(Bucket="runs")
-        bucket = S3Storage("runs", "team/a", client=client)
-        run = open_run(
-            experiment="pilot",
-            run="s3",
-            clocks=CLOCKS,
-            directory=tmp_path / "local",
-            storages=[bucket],
-            segment_seconds=0.05,
-        )
-        for update in range(50):
-            run.log(manabot_row(update))
-        model = tmp_path / "latest.pt"
-        weights = os.urandom(9 * 1024 * 1024)  # Large enough to upload in parts.
-        model.write_bytes(weights)
-        first = run.checkpoint(model, AT, tags=["periodic"])
-        model.write_bytes(b"the trainer saved over the same path")
-        second = run.checkpoint(model, {**AT, "progress/updates": 60})
-        assert first is not None and second is not None
-        run.tag(first, "best")
-        run.finish(timeout=30)
-        assert run.problems == {} and run.incomplete == 0
+        monkeypatch.setenv(name, "fixture")
+    monkeypatch.setattr("etude.storage.Bucket", partial(Bucket, send=client))
+    monkeypatch.setattr("etude.s3.PART_BYTES", 32)
+    bucket = S3Storage(client.bucket("runs"), "team/a")
+    run = open_run(
+        experiment="pilot",
+        run="s3",
+        clocks=CLOCKS,
+        directory=tmp_path / "local",
+        storages=[bucket],
+        segment_seconds=0.05,
+    )
+    for update in range(50):
+        run.log(manabot_row(update))
+    model = tmp_path / "latest.pt"
+    weights = b"fixture checkpoint across several parts"
+    model.write_bytes(weights)
+    first = run.checkpoint(model, AT, tags=["periodic"])
+    model.write_bytes(b"the trainer saved over the same path")
+    second = run.checkpoint(model, {**AT, "progress/updates": 60})
+    assert first is not None and second is not None
+    run.tag(first, "best")
+    run.finish(timeout=30)
+    assert run.problems == {} and run.incomplete == 0
 
-        prefix = "team/a/pilot/s3/"
-        assert first.path == tmp_path / "local/pilot/s3/checkpoints/progress_updates-50.pt"
-        assert first.path.read_bytes() == weights
-        assert first.artifact.sha256 == sha256(weights).hexdigest()
-        assert first.artifact.size_bytes == len(weights)
-        stored = client.get_object(Bucket="runs", Key=prefix + "checkpoints/progress_updates-50.pt")
-        assert stored["Body"].read() == weights  # Not what the trainer wrote afterwards.
-        assert second.artifact.sha256 != first.artifact.sha256
+    prefix = "team/a/pilot/s3/"
+    assert first.path == tmp_path / "local/pilot/s3/checkpoints/progress_updates-50.pt"
+    assert first.path.read_bytes() == weights
+    assert first.artifact.sha256 == sha256(weights).hexdigest()
+    assert first.artifact.size_bytes == len(weights)
+    stored = client.bucket("runs").get(prefix + "checkpoints/progress_updates-50.pt")
+    assert stored == weights  # Not what the trainer wrote afterwards.
+    assert second.artifact.sha256 != first.artifact.sha256
 
-        # Everything reads back from the bucket alone.
-        data = read(bucket, "pilot", "s3")
-        assert data.rows == 50 and data.outcome is not None
-        assert [c.tags for c in data.checkpoints] == [("periodic", "best"), ()]
-        delivered = data.checkpoints[0]
-        assert delivered.key == first.key and authored(delivered.at) == AT
-        assert delivered.artifact.uri == f"s3://runs/{prefix}checkpoints/progress_updates-50.pt"
-        assert delivered.artifact.sha256 == first.artifact.sha256
-        pilot = experiment_file(tmp_path / "experiments", "pilot")
-        assert build(bucket, pilot).training.runs == build(tmp_path / "local", pilot).training.runs
-        assert sync(tmp_path / "local", storages=[bucket]) == {}
-        assert main(["checkpoints", "--source", "s3://runs/team/a"]) == 0
-        listed = capsys.readouterr().out.splitlines()
-        assert len(listed) == 2 and "\tperiodic,best\t" in listed[0]
-        assert delivered.artifact.uri in listed[0]
+    # Everything reads back from the bucket alone.
+    data = read(bucket, "pilot", "s3")
+    assert data.rows == 50 and data.outcome is not None
+    assert [c.tags for c in data.checkpoints] == [("periodic", "best"), ()]
+    delivered = data.checkpoints[0]
+    assert delivered.key == first.key and authored(delivered.at) == AT
+    assert delivered.artifact.uri == f"s3://runs/{prefix}checkpoints/progress_updates-50.pt"
+    assert delivered.artifact.sha256 == first.artifact.sha256
+    pilot = experiment_file(tmp_path / "experiments", "pilot")
+    assert build(bucket, pilot).training.runs == build(tmp_path / "local", pilot).training.runs
+    assert sync(tmp_path / "local", storages=[bucket]) == {}
+    assert main(["checkpoints", "--source", "s3://runs/team/a"]) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert len(listed) == 2 and "\tperiodic,best\t" in listed[0]
+    assert delivered.artifact.uri in listed[0]
 
 
 def test_checkpoints_are_stored_locally_and_tagged_after_a_resume(

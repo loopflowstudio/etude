@@ -14,8 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from etude.aws import Keys
 from etude.cli import main
-from etude.launch.aws import Keys
 from etude.launch.database import upgrade
 from etude.launch.errors import Refused
 from etude.launch.provisioner.machines import MachineRequest
@@ -23,8 +23,8 @@ from etude.launch.provisioner.providers.ec2.api import EC2API
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.host import fetch_boot, user_data
 from etude.launch.records import BootstrapLinks, MachineTemplate
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply
+from etude.s3 import Bucket
+from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import Storage, signed_url_expiry
 
 

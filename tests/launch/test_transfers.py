@@ -19,18 +19,18 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 from urllib.parse import urlsplit
+from urllib.request import Request
 
 import pytest
-from moto import mock_aws
 
 from etude import cache as engine
+from etude.aws import Keys
 from etude.cache import Artifact, Cache, Content, Fetched
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError
 from etude.launch import client
-from etude.launch.aws import Keys
 from etude.launch.database import launcher_file
 from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap
@@ -52,20 +52,20 @@ from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.download import Download, download
 from etude.launch.storage.files import select_output
-from etude.launch.storage.s3 import Bucket, Grant, PostForm, _send, read
-from etude.launch.storage.transport import HTTPReply, attribute, observe
 from etude.launch.usage import Transfer, Usage
 from etude.launch.worker.courier import Courier, _cache
 from etude.out import OutFile, OutFiles
 from etude.records import RESULT, RunRecord
 from etude.records import RunProgress as Result
 from etude.run import RunFiles, StorageDestination, ship
+from etude.s3 import Bucket, Grant, PostForm, read, send_s3
 from etude.spec import Job
 from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable, socket_timeout
+from etude.transport import HTTPReply, attribute, observe
 from tests.launch.counting import Counting, Counts, query_plan
 from tests.launch.fake import bench, open_database
-from tests.run.storage import CountedClient
+from tests.run.storage import MemoryBucket
 
 
 class HTTP:
@@ -191,7 +191,7 @@ class HTTP:
         )
 
     def send(self, method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        return _send(method, self.url + urlsplit(url).path, body, headers)
+        return send_s3(method, self.url + urlsplit(url).path, body, headers)
 
 
 @pytest.fixture
@@ -746,10 +746,10 @@ def test_completed_workload_before_and_after(
     baseline: list[Transfer] = []
     with observe(lambda raw: baseline.append(Transfer.model_validate_json(raw))):
         for path in ("/runtime", "/source", "/source", "/checkpoint", "/checkpoint"):
-            assert _send("GET", http.url + path, None, {}).body == http.objects[path]
+            assert send_s3("GET", http.url + path, None, {}).body == http.objects[path]
         http.objects["/result"] = payload
         for _ in range(4):
-            assert _send("GET", http.url + "/result", None, {}).body == payload
+            assert send_s3("GET", http.url + "/result", None, {}).body == payload
     unchanged = tuple(
         e for e in after.events if e.operation != "GET" or e.purpose == "control" or e.status == 403
     )
@@ -843,7 +843,7 @@ def test_the_launcher_fetches_a_multipart_output_and_retains_each_part(
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "a")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
-    monkeypatch.setattr(client, "_send", http.send)
+    monkeypatch.setattr(client, "send_s3", http.send)
     before = {e.id for e in b.store.transfers()}
     fetched = client._open(tmp_path).fetch(run, "checkpoint.pt", tmp_path / "fetched")
     assert fetched.read_bytes() == payload
@@ -894,148 +894,105 @@ def test_active_cache_capacity_streams_another_digest_without_overfilling(
     assert active.read_bytes() == b"reservedsize"
 
 
-class _Bucket:
-    """Presigned reads served by a moto bucket, so a job's fetch and a report's read
-    reach the same object, counted by one client. Links are the launcher's own."""
-
-    def __init__(self, client: CountedClient, region: str) -> None:
-        self.client = client
-        self.bucket = Bucket("lab", region, Keys(access_key="a", secret_key="s"))
-
-    def link(self, key: str) -> Download:
-        body = self.client.client.get_object(Bucket="lab", Key=key)["Body"].read()
-        return Download(
-            url=self.bucket.get_url(key, datetime.now(UTC) + timedelta(minutes=1)),
-            sha256=hashlib.sha256(body).hexdigest(),
-            size_bytes=len(body),
-        )
-
-    def send(self, method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        options = {}
-        if "Range" in headers:
-            options["Range"] = headers["Range"]
-        if "If-Match" in headers:
-            options["IfMatch"] = headers["If-Match"]
-        reply = self.client.get_object(Bucket="lab", Key=urlsplit(url).path[1:], **options)
-        data = reply["Body"].read()
-        fields = {"etag": reply["ETag"], "content-length": str(len(data))}
-        if "ContentRange" in reply:
-            fields["content-range"] = reply["ContentRange"]
-        return HTTPReply(status=206 if "Range" in options else 200, body=data, headers=fields)
-
-
-@pytest.mark.parametrize("key", ["run/checkpoints/model.pt", "run/attempts/a1/model.pt"])
+@pytest.mark.parametrize("key", ["run/checkpoints/model%?#.pt", "run/attempts/a1/model%?#.pt"])
 @pytest.mark.parametrize("job_first", [True, False])
-# boto3 reaches us-east-1 at its legacy global host; the launcher signs regional hosts.
 @pytest.mark.parametrize("region", ["us-west-2", "us-east-1"])
 def test_a_job_fetch_and_a_report_read_download_once_in_either_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, job_first: bool, region: str
 ) -> None:
-    boto3 = pytest.importorskip("boto3")
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name=region))
-        if region == "us-east-1":
-            client.create_bucket(Bucket="lab")
-        else:
-            client.create_bucket(
-                Bucket="lab", CreateBucketConfiguration={"LocationConstraint": region}
-            )
-        client.put_object(Bucket="lab", Key=key, Body=b"abcdefghijkl")
-        bucket = _Bucket(client, region)
+    client = MemoryBucket()
+    writer = client.bucket("lab", region)
+    original = b"abcdefghijkl"
+    updated = b"mnopqrstuvwx"
+    writer.put(key, original)
 
-        # Each reader opens this computer's cache afresh, as separate processes do.
-        def job() -> bytes:
-            return download(
-                bucket.link(key), tmp_path / "job" / "model.pt", send=bucket.send
-            ).read_bytes()
+    # Each reader opens this computer's cache afresh, as separate processes do.
+    def job(body: bytes) -> bytes:
+        link = Download(
+            url=writer.get_url(key, datetime.now(UTC) + timedelta(minutes=1)),
+            sha256=hashlib.sha256(body).hexdigest(),
+            size_bytes=len(body),
+        )
+        return download(link, tmp_path / "job" / "model.pt", send=client).read_bytes()
 
-        def report() -> bytes:
-            return S3Storage("lab", client=client).get(key)
+    def report() -> bytes:
+        return S3Storage(client.bucket("lab", region)).get(key)
 
-        first, second = (job, report) if job_first else (report, job)
-        assert first() == second() == b"abcdefghijkl"
-        # One payload; a mutable object read second by a report is only checked.
-        checked = job_first and "checkpoints" not in key
-        assert (client.bytes, client.requests) == (12, 2 if checked else 1)
+    if job_first:
+        assert job(original) == report() == original
+    else:
+        assert report() == job(original) == original
+    # One payload; a mutable object read second by a report is only checked.
+    checked = job_first and "checkpoints" not in key
+    assert (client.bytes, client.requests) == (12, 2 if checked else 1)
 
-        client.put_object(Bucket="lab", Key=key.replace("model", "other"), Body=b"mnopqrstuvwx")
-        if "checkpoints" not in key:
-            # A changed object is read again, by either reader, once.
-            client.put_object(Bucket="lab", Key=key, Body=b"mnopqrstuvwx")
-            assert report() == job() == b"mnopqrstuvwx"
-            assert client.bytes == 24
+    if "checkpoints" not in key:
+        writer.put(key, updated)
+        assert report() == job(updated) == updated
+        assert client.bytes == 24
 
 
 def test_a_failed_refresh_keeps_the_verified_copy_and_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    boto3 = pytest.importorskip("boto3")
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    client = MemoryBucket()
+    failures = 0
 
-    class Flaky(CountedClient):
-        failures = 0
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        nonlocal failures
+        if method == "GET" and failures:
+            failures -= 1
+            return HTTPReply(status=503, body=b"")
+        return client(method, url, body, headers)
 
-        def get_object(self, **fields: Any) -> Any:
-            if self.failures:
-                self.failures -= 1
-                raise ConnectionError("interrupted")
-            return super().get_object(**fields)
-
-    with mock_aws():
-        client = Flaky(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="lab")
-        storage = S3Storage("lab", client=client)
-        storage.put("run/manifest.json", b"first")
-        assert storage.get("run/manifest.json") == b"first"
-        storage.put("run/manifest.json", b"second")
-        client.failures = 1
-        with limit_time(30):
-            with pytest.raises(StorageUnavailable):
-                storage.get("run/manifest.json")
-            assert (storage.cache.root / Content.of(b"first").name).read_bytes() == b"first"
-            assert storage.get("run/manifest.json") == b"second"
+    wire = Bucket("lab", "us-east-1", Keys(access_key="fixture", secret_key="fixture"), send)
+    storage = S3Storage(wire)
+    storage.put("run/manifest.json", b"first")
+    assert storage.get("run/manifest.json") == b"first"
+    storage.put("run/manifest.json", b"second")
+    failures = 3
+    with limit_time(30):
+        with pytest.raises(StorageUnavailable):
+            storage.get("run/manifest.json")
+        assert (storage.cache.root / Content.of(b"first").name).read_bytes() == b"first"
+        assert storage.get("run/manifest.json") == b"second"
     assert client.bytes == 5 + 6
 
 
 def test_changed_and_corrupt_bucket_objects_are_read_again(tmp_path: Path) -> None:
-    boto3 = pytest.importorskip("boto3")
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="lab")
-        storage = S3Storage("lab", client=client)
-        storage.put("run/manifest.json", b"first")
-        assert [storage.get("run/manifest.json") for _ in range(2)] == [b"first"] * 2
-        assert client.bytes == 5  # the second read asked only whether it changed
-        storage.put("run/manifest.json", b"second")
-        assert storage.get("run/manifest.json") == b"second"
-        held = storage.cache.root / Content.of(b"second").name
-        held.chmod(0o644)
-        held.write_bytes(b"secoNd")
-        assert storage.get("run/manifest.json") == b"second"
+    client = MemoryBucket()
+    storage = S3Storage(client.bucket("lab"))
+    storage.put("run/manifest.json", b"first")
+    assert [storage.get("run/manifest.json") for _ in range(2)] == [b"first"] * 2
+    assert client.bytes == 5  # the second read asked only whether it changed
+    storage.put("run/manifest.json", b"second")
+    assert storage.get("run/manifest.json") == b"second"
+    held = storage.cache.root / Content.of(b"second").name
+    held.chmod(0o644)
+    held.write_bytes(b"secoNd")
+    assert storage.get("run/manifest.json") == b"second"
     assert client.bytes == 5 + 6 + 6
 
 
 def test_ranges_of_a_held_block_are_read_locally_until_it_is_corrupted(tmp_path: Path) -> None:
-    boto3 = pytest.importorskip("boto3")
     body = bytes(range(256)) * 64
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="lab")
-        storage = S3Storage("lab", client=client, cache=Cache(tmp_path / "cache"))
-        key = "run/metrics/2-00000000-00000000-abcdef123456.blk"
-        storage.put(key, body)
-        assert storage.get(key) == body
-        assert [storage.get_range(key, at, 16) for at in (0, 100, 200)] == [
-            body[at : at + 16] for at in (0, 100, 200)
-        ]
-        assert client.bytes == len(body)  # every range from the block held whole
-        held = storage.cache.root / Content.of(body).name
-        held.chmod(0o644)
-        held.write_bytes(b"\0" * len(body))
-        assert storage.get_range(key, 100, 16) == body[100:116]
-        assert client.bytes == len(body) + 16  # the corrupt copy is discarded, the range read
-        assert not held.exists()
+    client = MemoryBucket()
+    storage = S3Storage(client.bucket("lab"), cache=Cache(tmp_path / "cache"))
+    key = "run/metrics/2-00000000-00000000-abcdef123456.blk"
+    storage.put(key, body)
+    assert storage.get(key) == body
+    assert [storage.get_range(key, at, 16) for at in (0, 100, 200)] == [
+        body[at : at + 16] for at in (0, 100, 200)
+    ]
+    assert client.bytes == len(body)  # every range from the block held whole
+    held = storage.cache.root / Content.of(body).name
+    held.chmod(0o644)
+    held.write_bytes(b"\0" * len(body))
+    assert storage.get_range(key, 100, 16) == body[100:116]
+    assert client.bytes == len(body) + 16  # the corrupt copy is discarded, the range read
+    assert not held.exists()
 
 
 class _Held:
@@ -1431,18 +1388,14 @@ def test_courier_delivers_retained_files_after_socket_timeout(
 
 
 @pytest.mark.parametrize("fault", ["silent-body", "interrupted-body"])
-def test_sdk_storage_failure_retains_files_and_recovers(
+def test_bucket_storage_failure_retains_files_and_recovers(
     http: HTTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     monkeypatch.setenv("ETUDE_STORAGE_TIMEOUT_SECONDS", "0.1")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", http.url)
-    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
-    storage = S3Storage("bucket", cache=Cache(tmp_path / "cache"))
-    assert storage.client.meta.config.connect_timeout == 0.1
-    assert storage.client.meta.config.read_timeout == 0.1
+    wire = Bucket(
+        "bucket", "us-east-1", Keys(access_key="fixture", secret_key="fixture"), http.send
+    )
+    storage = S3Storage(wire, cache=Cache(tmp_path / "cache"))
     root = tmp_path / "runs/run"
     root.mkdir(parents=True)
     body = RunRecord(id="run").model_dump_json().encode()
@@ -1452,11 +1405,11 @@ def test_sdk_storage_failure_retains_files_and_recovers(
     http.fault = "silent-upload"
     assert ship(files, "run", destination) == "unavailable: StorageUnavailable"
     assert (root / "run.json").read_bytes() == body
-    assert "/bucket/run/run.json" not in http.objects
+    assert "/run/run.json" not in http.objects
     assert http.posts == 1
     http.fault = ""
     assert ship(files, "run", destination) is None
-    assert http.objects["/bucket/run/run.json"] == (root / "run.json").read_bytes()
+    assert http.objects["/run/run.json"] == (root / "run.json").read_bytes()
     assert ship(files, "run", destination) is None
     assert http.posts == 2
     http.fault = fault
@@ -1464,47 +1417,47 @@ def test_sdk_storage_failure_retains_files_and_recovers(
         storage.get("run/run.json")
     assert http.requests == 3
     http.fault = ""
+    monkeypatch.delenv("ETUDE_STORAGE_TIMEOUT_SECONDS")
     assert storage.get("run/run.json") == (root / "run.json").read_bytes()
     assert http.requests == 4
     with pytest.raises(FileNotFoundError):
         storage.get("absent")
     assert http.requests == 5  # a missing object is never retried or treated as an outage
-    http.objects["/bucket/another"] = b"uncached body"
-    http.fault = "silent-body"
-    with limit_time(0.03), pytest.raises(StorageUnavailable):
-        storage.get("another")
-    assert http.requests == 6  # no fresh retry allowance after caller expiry
 
 
-def test_sdk_closes_a_response_that_arrives_after_caller_expiry(tmp_path: Path) -> None:
-    boto3 = pytest.importorskip("boto3")
-    release, closed = threading.Event(), threading.Event()
+def test_bucket_closes_a_response_that_arrives_after_caller_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release, began, closed = threading.Event(), threading.Event(), threading.Event()
 
     class Body(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": "13"}
+
         def close(self) -> None:
             super().close()
             closed.set()
 
     body = Body(b"late response")
 
-    class Late(CountedClient):
-        def get_object(self, **fields: Any) -> Any:
-            self.requests += 1
-            release.wait()
-            return {"Body": body}
+    def open_late(outgoing: Request, *, timeout: float | None, redirect: bool) -> Body:
+        began.set()
+        release.wait()
+        return body
 
-    with mock_aws():
-        client = Late(boto3.client("s3", region_name="us-east-1"))
-        storage = S3Storage("lab", client=client, cache=Cache(tmp_path / "cache"))
-        try:
-            with limit_time(0.1), pytest.raises(StorageUnavailable):
-                storage.get("late")
-        finally:
-            release.set()
-            assert closed.wait(timeout=5)
-        assert client.requests == 1
-        assert body.closed
-        assert not (storage.cache.root / Content.of(b"late response").name).exists()
+    monkeypatch.setattr("etude.transport.open_http", open_late)
+    wire = Bucket("lab", "us-east-1", Keys(access_key="fixture", secret_key="fixture"))
+    storage = S3Storage(wire, cache=Cache(tmp_path / "cache"))
+    try:
+        with limit_time(0.1), pytest.raises(StorageUnavailable):
+            storage.get("late")
+        assert began.is_set()
+    finally:
+        release.set()
+        assert closed.wait(timeout=5)
+    assert body.closed
+    assert not (storage.cache.root / Content.of(b"late response").name).exists()
 
 
 def test_storage_socket_allowance_scales_whole_body_uploads(

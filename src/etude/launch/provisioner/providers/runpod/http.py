@@ -12,7 +12,7 @@ from etude.deadline import call
 from etude.errors import sanitize
 from etude.launch.errors import ProviderRejected, ProviderUnavailable
 from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_provider
-from etude.launch.storage.transport import Send
+from etude.transport import Send
 
 BASE = "https://api.runpod.io/v2/"
 _ID = re.compile(r"[a-zA-Z0-9_-]{1,200}")

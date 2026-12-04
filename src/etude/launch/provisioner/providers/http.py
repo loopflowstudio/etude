@@ -8,8 +8,8 @@ import urllib.request
 
 from etude.deadline import remaining
 from etude.launch.errors import ProviderUnavailable
-from etude.launch.storage.transport import HTTPReply
-from etude.launch.tls import describe_tls_error, open_http
+from etude.tls import describe_tls_error, open_http
+from etude.transport import HTTPReply
 
 MAX_ERROR_BYTES = 2048
 MAX_REPLY_BYTES = 8 * 1024 * 1024

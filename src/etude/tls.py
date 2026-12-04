@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from functools import cache
 from http.client import HTTPResponse
-from typing import cast
+from typing import IO, cast
 
 
 def describe_tls_error(error: ssl.SSLError) -> str:
@@ -26,12 +26,33 @@ def tls_context() -> ssl.SSLContext:
     return context
 
 
-def open_http(request: urllib.request.Request, *, timeout: float | None) -> HTTPResponse:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def open_http(
+    request: urllib.request.Request, *, timeout: float | None, redirect: bool = True
+) -> HTTPResponse:
     try:
         # urllib's return type varies by scheme. This opener serves HTTP and HTTPS.
-        return cast(
-            HTTPResponse, urllib.request.urlopen(request, timeout=timeout, context=tls_context())
+        context = tls_context()
+        if redirect:
+            return cast(
+                HTTPResponse, urllib.request.urlopen(request, timeout=timeout, context=context)
+            )
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context), _NoRedirect()
         )
+        return cast(HTTPResponse, opener.open(request, timeout=timeout))
     except urllib.error.URLError as error:
         # urllib wraps handshake failures. WSS exposes the same SSL error directly.
         if isinstance(error.reason, ssl.SSLError):

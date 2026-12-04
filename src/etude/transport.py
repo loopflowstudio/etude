@@ -10,6 +10,7 @@ import io
 import json
 import os
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -24,11 +25,13 @@ from uuid import uuid4
 
 from etude.deadline import call, remaining
 from etude.errors import sanitize
-from etude.launch.logging import write_log
-from etude.launch.tls import describe_tls_error, open_http
 from etude.storage_timeout import StorageUnavailable, socket_timeout
+from etude.tls import describe_tls_error, open_http
 
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("transfer_sink", default=None)
+_diagnostics: ContextVar[Callable[[str, str], None] | None] = ContextVar(
+    "storage_diagnostics", default=None
+)
 _context: ContextVar[dict[str, str]] = ContextVar("transfer_context", default={})
 _size_bytes: ContextVar[int | None] = ContextVar("transfer_size_bytes", default=None)
 
@@ -49,12 +52,32 @@ Send = Callable[[str, str, bytes | None, dict[str, str]], HTTPReply]
 
 
 @contextmanager
-def observe(sink: Callable[[str], None]) -> Iterator[None]:
-    token = _sink.set(sink)
+def observe(sink: Callable[[str], None], *, fallback: bool = False) -> Iterator[None]:
+    token = _sink.set((_sink.get() or sink) if fallback else sink)
     try:
         yield
     finally:
         _sink.reset(token)
+
+
+@contextmanager
+def log_diagnostics(sink: Callable[[str, str], None]) -> Iterator[None]:
+    token = _diagnostics.set(sink)
+    try:
+        yield
+    finally:
+        _diagnostics.reset(token)
+
+
+def diagnose(operation: str, message: str) -> None:
+    sink = _diagnostics.get()
+    if sink is not None:
+        sink(operation, message)
+    else:
+        try:
+            print(f"{operation}: {message}", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
 
 
 @contextmanager
@@ -102,6 +125,8 @@ def emit(
     completed: bool = False,
     reused: int = 0,
 ) -> None:
+    if _sink.get() is None:
+        return
     parts = urllib.parse.urlsplit(url)
     context = _context.get()
     event = {
@@ -131,11 +156,9 @@ def emit(
 
 
 def deliver(raw: str) -> None:
-    """Hand one observation to this thread's sink, or the worker log without one."""
+    """Hand one observation to this thread's retaining owner, if present."""
     sink = _sink.get()
-    if sink is None:
-        write_log("transfer", raw)
-    else:
+    if sink is not None:
         sink(raw)
 
 
@@ -165,7 +188,9 @@ def request(
         )
         reply: HTTPResponse | urllib.error.HTTPError
         try:
-            reply = open_http(outgoing, timeout=remaining(socket_timeout(len(body or b""))))
+            reply = open_http(
+                outgoing, timeout=remaining(socket_timeout(len(body or b""))), redirect=False
+            )
         except urllib.error.HTTPError as error:
             reply = error
             status = error.code
@@ -196,7 +221,12 @@ def request(
                 received += len(chunk)
                 consume(chunk)
             length = reply.headers.get("Content-Length")
-            if method != "HEAD" and length is not None and received != int(length):
+            if (
+                method != "HEAD"
+                and status not in (204, 304)
+                and length is not None
+                and received != int(length)
+            ):
                 raise OSError("HTTP response ended before its declared length")
             return status
 

@@ -13,12 +13,12 @@ from urllib.parse import urlencode
 
 from pydantic import AliasPath, Field, ValidationError
 
+from etude.aws import Keys, Signer
 from etude.errors import sanitize
-from etude.launch.aws import Keys, Signer
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.records import GPU, MachineTemplate, Offer
-from etude.launch.storage.transport import HTTPReply, Send
 from etude.spec import Record
+from etude.transport import HTTPReply, Send
 
 # One week of us-west-2 L4 prices moved within this margin over a day.
 SPOT_HEADROOM = Decimal("1.10")

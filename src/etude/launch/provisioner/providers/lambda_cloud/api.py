@@ -12,8 +12,8 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_provider
 from etude.launch.records import GPU, MachineTemplate, Offer
-from etude.launch.storage.transport import Send
 from etude.spec import Record
+from etude.transport import Send
 
 BASE = "https://cloud.lambda.ai/api/v1/"
 

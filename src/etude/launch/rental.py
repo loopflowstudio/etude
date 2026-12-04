@@ -33,8 +33,9 @@ from etude.launch.records import (
 from etude.launch.remote_controller import retained_scheduler
 from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.source import freeze
-from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
+from etude.launch.storage.bucket import longest_grant, open_bucket, require_grant_credentials
 from etude.push import ExperimentCapture
+from etude.s3 import send_s3
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
 
@@ -273,7 +274,7 @@ class AutomaticRental:
                     ondemand.template,
                     bucket,
                     self.storage,
-                    _send,
+                    send_s3,
                 ).offer()
                 remaining()
                 problem = refusal(ondemand, count, offer)

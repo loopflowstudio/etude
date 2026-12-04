@@ -27,10 +27,10 @@ from etude.launch.provisioner.providers.package import (
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.provisioner.providers.vast import instance
 from etude.launch.schemas import Packet
-from etude.launch.storage.transport import HTTPReply
 from etude.records import RunProgress as Result
 from etude.records import read_result
 from etude.spec import Job
+from etude.transport import HTTPReply
 from tests.launch.counting import job_text
 
 
@@ -96,7 +96,7 @@ def test_guardian_payload_runs_without_site_packages(
 from datetime import UTC, datetime
 from pathlib import Path
 from etude.launch.provisioner.providers import bootstrap
-from etude.launch.storage.transport import HTTPReply
+from etude.transport import HTTPReply
 import etude.launch.provisioner.providers.{module} as provider
 
 bootstrap.GUARDIAN_MARKER = Path("guardian-started")

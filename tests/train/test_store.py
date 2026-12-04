@@ -5,15 +5,13 @@ from __future__ import annotations
 import json
 import os
 import time
+from functools import partial
 from pathlib import Path
 
-import boto3  # type: ignore[import-untyped]
 import numpy as np
 import pytest
-from botocore.awsrequest import AWSResponse  # type: ignore[import-untyped]
-from moto import mock_aws
-from moto.core.botocore_stubber import MockRawResponse
 
+from etude.aws import Keys
 from etude.block_file import block_key, tail_key
 from etude.cache import Artifact, Cache, Content, ContentMismatch
 from etude.carriage import publication
@@ -21,6 +19,7 @@ from etude.errors import EtudeError
 from etude.page import Pages, build
 from etude.records import Clock, RunWriter
 from etude.run import RunFiles, RunListing, StorageDestination, runs, sync
+from etude.s3 import Bucket
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -33,8 +32,9 @@ from etude.train.block import Builder, LoggedRow
 from etude.train.manifest import Index, Manifest
 from etude.train.read import buckets, read, read_all
 from etude.train.tracking import log_line, seal_runs, write_block
+from etude.transport import HTTPReply
 from tests.experiments import experiment_file
-from tests.run.storage import CountedClient, MeasuredStorage
+from tests.run.storage import MeasuredStorage, MemoryBucket
 from tests.train.tracking import open_run
 
 
@@ -84,28 +84,28 @@ def test_a_folder_listed_without_a_declaration_is_not_asked_for_one(tmp_path: Pa
     # A launcher's journal beside the run can hold folders shaped like a run's.
     (tmp_path / "r/attempts/a1/share/blocks").mkdir(parents=True)
     (tmp_path / "r/attempts/a1/share/blocks/block.json").write_text("{}")
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="runs")
-        bucket = S3Storage("runs", client=client, cache=Cache(tmp_path / "cache"))
-        local = DirectoryStorage(tmp_path)
-        for key in local.keys(""):
-            if not key.startswith("cache/"):
-                bucket.put(key, local.get(key))
-        measured = MeasuredStorage(bucket)
-        (observed,) = read_all(measured)
-        assert observed.name == "r"
-        objects = client.list_objects_v2(Bucket="runs", Prefix="e/r/")["Contents"]
-        assert observed.last_write == max(item["LastModified"] for item in objects)
-        assert measured.listings == 1
-        assert client.requests == len(client.read) == 3  # declaration, attempt, state
-        client.requests = 0
-        assert runs(bucket) == [("e", "r")]
-        assert client.requests == 0  # The listing confirms the cached declaration’s ETag.
-        pages = client.list_pages
-        warm = read(bucket, "e", "r")
-        assert warm.outcome == observed.outcome and warm.writers == observed.writers
-        assert (client.list_pages - pages, client.requests) == (1, 0)
+    client = MemoryBucket()
+    bucket = S3Storage(client.bucket("runs"), cache=Cache(tmp_path / "cache"))
+    local = DirectoryStorage(tmp_path)
+    for key in local.keys(""):
+        if not key.startswith("cache/"):
+            bucket.put(key, local.get(key))
+    measured = MeasuredStorage(bucket)
+    (observed,) = read_all(measured)
+    assert observed.name == "r"
+    objects = client.bucket("runs").list_page("e/r/").objects
+    assert observed.last_write == max(
+        item.modified for item in objects if item.modified is not None
+    )
+    assert measured.listings == 1
+    assert client.requests == len(client.read) == 3  # declaration, attempt, state
+    client.requests = 0
+    assert runs(bucket) == [("e", "r")]
+    assert client.requests == 0  # The listing confirms the cached declaration’s ETag.
+    pages = client.list_pages
+    warm = read(bucket, "e", "r")
+    assert warm.outcome == observed.outcome and warm.writers == observed.writers
+    assert (client.list_pages - pages, client.requests) == (1, 0)
 
 
 def test_a_run_whose_declaration_is_invalid_reads_without_one(tmp_path: Path) -> None:
@@ -182,40 +182,38 @@ def test_a_new_model_at_a_recorded_step_is_a_new_version(
 ) -> None:
     local = tmp_path / "local"
     model = tmp_path / ("weights" + suffix)
-    with mock_aws():
-        destination: Storage = DirectoryStorage(tmp_path / "bucket")
-        if backend == "s3":
-            client = boto3.client("s3", region_name="us-east-1")
-            client.create_bucket(Bucket="etude-checkpoints")
-            destination = S3Storage("etude-checkpoints", client=client)
-        measured = MeasuredStorage(destination)
-        extension = suffix + ".data" if suffix == ".json" else suffix
-        # Each process: an attempt record and the state, then any new checkpoint and its record.
-        # Every run has an out, so the first delivery also publishes its (empty) membership.
-        kept = {"": b"first", ".ordinal-2": b"other"}
-        for body, uploads, recorded in ((b"first", 6, 1), (b"other", 4, 2), (b"other", 2, 2)):
-            model.write_bytes(body)
-            with open_run(
-                resume=recorded > 1,
-                experiment="e",
-                run="r",
-                clocks=[Clock(name="step", kind="step", meaning="steps")],
-                directory=local,
-            ) as run:
-                run.checkpoint(model, step=10)
-                model.write_bytes(b"overwritten by training")
-            before = measured.uploads
-            assert sync(local, storages=[measured]) == {}
-            assert measured.uploads - before == uploads
-            checkpoints = read(destination, "e", "r").checkpoints
-            assert [c.ordinal for c in checkpoints] == list(range(1, recorded + 1))
-            # Nothing delivered is replaced: a new model at the same step is a new version.
-            for version, held in list(kept.items())[:recorded]:
-                assert destination.get(f"e/r/checkpoints/step-10{version}{extension}") == held
-            assert checkpoints[-1].artifact.size_bytes == len(body)
-            before = measured.uploads
-            assert sync(local, storages=[measured]) == {}
-            assert measured.uploads == before
+    destination: Storage = DirectoryStorage(tmp_path / "bucket")
+    if backend == "s3":
+        client = MemoryBucket()
+        destination = S3Storage(client.bucket("etude-checkpoints"))
+    measured = MeasuredStorage(destination)
+    extension = suffix + ".data" if suffix == ".json" else suffix
+    # Each process: an attempt record and the state, then any new checkpoint and its record.
+    # Every run has an out, so the first delivery also publishes its (empty) membership.
+    kept = {"": b"first", ".ordinal-2": b"other"}
+    for body, uploads, recorded in ((b"first", 6, 1), (b"other", 4, 2), (b"other", 2, 2)):
+        model.write_bytes(body)
+        with open_run(
+            resume=recorded > 1,
+            experiment="e",
+            run="r",
+            clocks=[Clock(name="step", kind="step", meaning="steps")],
+            directory=local,
+        ) as run:
+            run.checkpoint(model, step=10)
+            model.write_bytes(b"overwritten by training")
+        before = measured.uploads
+        assert sync(local, storages=[measured]) == {}
+        assert measured.uploads - before == uploads
+        checkpoints = read(destination, "e", "r").checkpoints
+        assert [c.ordinal for c in checkpoints] == list(range(1, recorded + 1))
+        # Nothing delivered is replaced: a new model at the same step is a new version.
+        for version, held in list(kept.items())[:recorded]:
+            assert destination.get(f"e/r/checkpoints/step-10{version}{extension}") == held
+        assert checkpoints[-1].artifact.size_bytes == len(body)
+        before = measured.uploads
+        assert sync(local, storages=[measured]) == {}
+        assert measured.uploads == before
 
 
 def test_recent_blocks_compact_and_delete_covered_uploads(
@@ -293,31 +291,29 @@ def test_removals_wait_for_successful_replacement_delivery(
     replacement = block_key(2, 0, 0, "abcdef123456")
     (root / first).write_bytes(b"first")
     prefix = run_prefix("r")
-    with mock_aws():
-        storage: Storage = DirectoryStorage(tmp_path / "destination")
-        if backend == "s3":
-            client = boto3.client("s3", region_name="us-east-1")
-            client.create_bucket(Bucket="etude-removals")
-            storage = S3Storage("etude-removals", client=client)
-        destination = StorageDestination(storage)
-        destination.ship(files, "r")
-        (root / replacement).write_bytes(b"replacement")
-        (root / "metrics/abcdef123456.removed").write_text(first + "\n")
-        (root / first).unlink()
-        put_file = storage.put_file
+    storage: Storage = DirectoryStorage(tmp_path / "destination")
+    if backend == "s3":
+        client = MemoryBucket()
+        storage = S3Storage(client.bucket("etude-removals"))
+    destination = StorageDestination(storage)
+    destination.ship(files, "r")
+    (root / replacement).write_bytes(b"replacement")
+    (root / "metrics/abcdef123456.removed").write_text(first + "\n")
+    (root / first).unlink()
+    put_file = storage.put_file
 
-        def unavailable(key: str, path: Path) -> None:
-            raise failure("unavailable")
+    def unavailable(key: str, path: Path) -> None:
+        raise failure("unavailable")
 
-        monkeypatch.setattr(storage, "put_file", unavailable)
-        with pytest.raises(failure, match="unavailable"):
-            destination.ship(files, "r")
-        assert storage.get(prefix + first) == b"first"
-        monkeypatch.setattr(storage, "put_file", put_file)
+    monkeypatch.setattr(storage, "put_file", unavailable)
+    with pytest.raises(failure, match="unavailable"):
         destination.ship(files, "r")
-        assert storage.get(prefix + replacement) == b"replacement"
-        assert prefix + first not in storage.keys(prefix)
-        assert files.shipped(destination.name, first) is None
+    assert storage.get(prefix + first) == b"first"
+    monkeypatch.setattr(storage, "put_file", put_file)
+    destination.ship(files, "r")
+    assert storage.get(prefix + replacement) == b"replacement"
+    assert prefix + first not in storage.keys(prefix)
+    assert files.shipped(destination.name, first) is None
 
 
 def test_permanent_and_recent_duplicate_is_read_once(tmp_path: Path) -> None:
@@ -394,35 +390,33 @@ def test_manifest_chart_fetches_only_reduced_columns(tmp_path: Path, backend: st
     key = block_key(2, 0, 0, writer)
     write_block(root, key, builder.columns(writer, 0))
     Index(root, writer).write()
-    with mock_aws():
-        storage: Storage = DirectoryStorage(tmp_path)
-        if backend == "s3":
-            client = boto3.client("s3", region_name="us-east-1")
-            client.create_bucket(Bucket="etude-chart")
-            storage = S3Storage("etude-chart", client=client)
-            for path in root.rglob("*"):
-                if path.is_file():
-                    storage.put(prefix + path.relative_to(root).as_posix(), path.read_bytes())
-        measured = MeasuredStorage(storage)
-        data = read(measured, "e", "r")
-        assert data.blocks  # blocks are read on first use: here, the manifest alone
-        assert measured.ranges == 0
-        before = measured.bytes
-        chart = data.chart("value", "step", 8)
-        assert len(chart) == 8
-        assert int(chart.count.sum()) == 32768
-        assert chart.max.max() == 32767
-        assert measured.bytes == before
-        chart = data.chart("value", "step", 32)
-        assert len(chart) == 32
-        assert int(chart.count.sum()) == 32768
-        assert measured.ranges == 2
-        zoom = data.chart("value", "step", 32, span=(100, 200))
-        assert zoom.count.sum() == 101
-        assert measured.ranges > 0
-        assert "tables" not in data.__dict__
-        assert data.metrics() == ["value", "other"]
-        assert data.rows == 32768
+    storage: Storage = DirectoryStorage(tmp_path)
+    if backend == "s3":
+        client = MemoryBucket()
+        storage = S3Storage(client.bucket("etude-chart"))
+        for path in root.rglob("*"):
+            if path.is_file():
+                storage.put(prefix + path.relative_to(root).as_posix(), path.read_bytes())
+    measured = MeasuredStorage(storage)
+    data = read(measured, "e", "r")
+    assert data.blocks  # blocks are read on first use: here, the manifest alone
+    assert measured.ranges == 0
+    before = measured.bytes
+    chart = data.chart("value", "step", 8)
+    assert len(chart) == 8
+    assert int(chart.count.sum()) == 32768
+    assert chart.max.max() == 32767
+    assert measured.bytes == before
+    chart = data.chart("value", "step", 32)
+    assert len(chart) == 32
+    assert int(chart.count.sum()) == 32768
+    assert measured.ranges == 2
+    zoom = data.chart("value", "step", 32, span=(100, 200))
+    assert zoom.count.sum() == 101
+    assert measured.ranges > 0
+    assert "tables" not in data.__dict__
+    assert data.metrics() == ["value", "other"]
+    assert data.rows == 32768
 
 
 @pytest.mark.parametrize("rows", [4000, 60000])
@@ -520,50 +514,42 @@ class AppendOnlyDirectory(DirectoryStorage):
 
 
 def test_s3_reads_use_one_request_and_normalize_missing_objects() -> None:
-    with mock_aws():
-        client = boto3.client("s3", region_name="us-east-1")
-        client.create_bucket(Bucket="etude-reads")
-        storage = S3Storage("etude-reads", client=client)
-        storage.put("block", b"abcdef")
-        requests = 0
-
-        def count_get(**fields: object) -> None:
-            nonlocal requests
-            requests += 1
-
-        client.meta.events.register("after-call.s3.GetObject", count_get)
-        assert storage.get("block") == b"abcdef"
-        assert requests == 1
-        assert storage.get_range("block", 2, 3) == b"cde"
-        assert requests == 2
-        assert storage.get_range("block", 0, 0) == b""
-        assert requests == 2
-        with pytest.raises(FileNotFoundError):
-            storage.get("missing")
-        with pytest.raises(FileNotFoundError):
-            storage.get_range("missing", 0, 1)
-        assert requests == 4
+    client = MemoryBucket()
+    storage = S3Storage(client.bucket("etude-reads"))
+    storage.put("block", b"abcdef")
+    assert storage.get("block") == b"abcdef"
+    assert client.requests == 1
+    assert storage.get_range("block", 2, 3) == b"cde"
+    assert client.requests == 2
+    assert storage.get_range("block", 0, 0) == b""
+    assert client.requests == 2
+    with pytest.raises(FileNotFoundError):
+        storage.get("missing")
+    with pytest.raises(FileNotFoundError):
+        storage.get_range("missing", 0, 1)
+    assert client.requests == 4
 
 
 def test_refused_bucket_credentials_are_one_diagnostic_with_a_fix(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with mock_aws():
-        client = boto3.client("s3", region_name="us-east-1")
-        client.create_bucket(Bucket="etude-keys")
-        storage = S3Storage("etude-keys", client=client)
-        monkeypatch.setattr(client._request_signer, "_credentials", None)
-        with pytest.raises(EtudeError) as missing:
-            storage.versions("experiment/")
-        assert missing.value.code == "storage_credentials_refused"
-        assert "NoCredentialsError" in str(missing.value)
-        assert missing.value.fix is not None
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    storage = S3Storage("etude-keys")
+    with pytest.raises(EtudeError) as missing:
+        storage.versions("experiment/")
+    assert missing.value.code == "storage_credentials_refused"
+    assert "NoCredentialsError" in str(missing.value)
+    assert missing.value.fix is not None
 
 
 def test_incomplete_bucket_credentials_are_reported_before_the_first_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
@@ -879,27 +865,25 @@ def test_watched_reports_read_each_bucket_file_once_per_computer(tmp_path: Path)
     ) as run:
         for step in range(5000):
             run.log({"loss": 1 / (step + 1), "reward": float(step)}, step=step)
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="etude-watched")
-        assert sync(local, storages=[S3Storage("etude-watched", client=client)]) == {}
-        written = client.stored("etude-watched")
-        # `etude report --watch` builds the page every few seconds.
-        file = experiment_file(tmp_path / "experiments", "e")
-        first = build(S3Storage("etude-watched", client=client), file)
-        assert 0 < client.bytes <= written
-        read_once = client.bytes
-        requests_once = client.requests
-        for _ in range(5):
-            assert build(S3Storage("etude-watched", client=client), file) == first
-        assert client.bytes == read_once
-        assert client.requests == requests_once
-        # Kept between builds, a page is checked by publication alone while nothing changes.
-        pages = Pages(S3Storage("etude-watched", client=client))
-        for _ in range(3):
-            assert pages.build(file) == first
-        assert client.bytes == read_once
-        assert client.requests == requests_once
+    client = MemoryBucket()
+    assert sync(local, storages=[S3Storage(client.bucket("etude-watched"))]) == {}
+    written = client.stored()
+    # `etude report --watch` builds the page every few seconds.
+    file = experiment_file(tmp_path / "experiments", "e")
+    first = build(S3Storage(client.bucket("etude-watched")), file)
+    assert 0 < client.bytes <= written
+    read_once = client.bytes
+    requests_once = client.requests
+    for _ in range(5):
+        assert build(S3Storage(client.bucket("etude-watched")), file) == first
+    assert client.bytes == read_once
+    assert client.requests == requests_once
+    # Kept between builds, a page is checked by publication alone while nothing changes.
+    pages = Pages(S3Storage(client.bucket("etude-watched")))
+    for _ in range(3):
+        assert pages.build(file) == first
+    assert client.bytes == read_once
+    assert client.requests == requests_once
 
 
 def test_a_long_run_uploads_a_small_multiple_of_what_it_finally_stores(tmp_path: Path) -> None:
@@ -956,35 +940,32 @@ def test_an_r2_uri_reaches_the_accounts_endpoint_with_r2_keys(
     monkeypatch.setenv("R2_ACCOUNT_ID", "fixture")
     monkeypatch.setenv("R2_ACCESS_KEY_ID", "fixture-access")
     monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture-secret")
-    # moto answers for this endpoint as it does for S3's own.
-    monkeypatch.setenv("MOTO_S3_CUSTOM_ENDPOINTS", "https://fixture.r2.cloudflarestorage.com")
+    wire = MemoryBucket()
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        assert url.startswith("https://manabot.fixture.r2.cloudflarestorage.com/")
+        assert "Credential=fixture-access/" in headers["authorization"]
+        assert "/auto/s3/aws4_request" in headers["authorization"]
+        return wire(method, url, body, headers)
+
+    monkeypatch.setattr("etude.storage.Bucket", partial(Bucket, send=send))
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    with mock_aws():
-        storage = storage_from_uri("r2://manabot/runs")
-        assert isinstance(storage, S3Storage)
-        assert storage.client.meta.endpoint_url == "https://fixture.r2.cloudflarestorage.com"
-        assert storage.client.meta.region_name == "auto"
-        storage.client.create_bucket(
-            Bucket="manabot", CreateBucketConfiguration={"LocationConstraint": "auto"}
-        )
-        local = tmp_path / "local"
-        with open_run(
-            experiment="e",
-            run="r",
-            clocks=[Clock(name="step", kind="step", meaning="steps")],
-            directory=local,
-        ) as run:
-            run.log({"loss": 0.5}, step=1)
-        assert sync(local, storages=[storage]) == {}
-        assert storage.uri("r/run.json") == "r2://manabot/runs/r/run.json"
-        assert storage.name == "r2-manabot-runs"
-        assert read(storage_from_uri("r2://manabot/runs"), "e", "r").rows == 1
+    storage = storage_from_uri("r2://manabot/runs")
+    local = tmp_path / "local"
+    with open_run(
+        experiment="e",
+        run="r",
+        clocks=[Clock(name="step", kind="step", meaning="steps")],
+        directory=local,
+    ) as run:
+        run.log({"loss": 0.5}, step=1)
+    assert sync(local, storages=[storage]) == {}
+    assert storage.uri("r/run.json") == "r2://manabot/runs/r/run.json"
+    assert storage.name == "r2-manabot-runs"
+    assert read(storage_from_uri("r2://manabot/runs"), "e", "r").rows == 1
 
 
-def test_r2_listing_preserves_botocore_object_versions(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("R2_ACCOUNT_ID", "fixture")
-    monkeypatch.setenv("R2_ACCESS_KEY_ID", "fixture-access")
-    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture-secret")
+def test_bucket_listing_parses_aws_and_r2_timestamps() -> None:
     timestamps = {
         "fractional": "2026-11-22T01:02:03.123Z",
         "seconds": "2026-11-22T01:02:03Z",
@@ -996,20 +977,26 @@ def test_r2_listing_preserves_botocore_object_versions(monkeypatch: pytest.Monke
         for key, stamp in timestamps.items()
     )
 
-    def _list_response(**_: object) -> AWSResponse:
-        body = MockRawResponse(f"<ListBucketResult>{contents}</ListBucketResult>")
-        return AWSResponse("https://fixture", 200, {}, body)
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        return HTTPReply(
+            status=200, body=f"<ListBucketResult>{contents}</ListBucketResult>".encode()
+        )
 
-    with mock_aws():
-        s3 = S3Storage("bucket")
-        r2 = S3Storage("bucket", provider="r2")
-        for storage in (s3, r2):
-            storage.client.meta.events.register_first(
-                "before-send.s3.ListObjectsV2", _list_response
-            )
-        expected = s3.versions("")
-        assert expected.keys() == timestamps.keys()
-        assert r2.versions("") == expected
+    storage = S3Storage(
+        Bucket(
+            "bucket",
+            "auto",
+            Keys(access_key="fixture", secret_key="fixture"),
+            send,
+            account="fixture",
+        )
+    )
+    found = storage.versions("")
+    assert found == {
+        "fractional": '"abc":7:2026-11-22 01:02:03.123000+00:00',
+        "seconds": '"abc":7:2026-11-22 01:02:03+00:00',
+        "http-date": '"abc":7:2026-11-22 01:02:03+00:00',
+    }
 
 
 def test_live_writer_describes_each_permanent_block_only_once(
@@ -1129,24 +1116,22 @@ def report():
     return Report(perf=(), ml=(Series(title="Wanted", keys=("wanted",)),))
 """,
     )
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="runs")
-        cache = Cache(tmp_path / "cache")
-        bucket = S3Storage("runs", client=client, cache=cache)
-        local = DirectoryStorage(root.parent)
-        for key in local.keys(""):
-            bucket.put(key, local.get(key))
-        first = build(S3Storage("runs", client=client, cache=cache), file)
-        assert first.training.metrics == ("wanted",)
-        blocks = [key for key in client.read if key.endswith(".blk")]
-        # One read of each block, whole; every array the charts need comes from the cache.
-        assert len(blocks) == 4
-        assert all(client.read[key] == len(local.get(key)) for key in blocks)
-        read_once = client.bytes
-        assert build(S3Storage("runs", client=client, cache=cache), file) == first
-        assert client.bytes == read_once
-        assert client.list_pages == 2  # one page per render on a small source
+    client = MemoryBucket()
+    cache = Cache(tmp_path / "cache")
+    bucket = S3Storage(client.bucket("runs"), cache=cache)
+    local = DirectoryStorage(root.parent)
+    for key in local.keys(""):
+        bucket.put(key, local.get(key))
+    first = build(S3Storage(client.bucket("runs"), cache=cache), file)
+    assert first.training.metrics == ("wanted",)
+    blocks = [key for key in client.read if key.endswith(".blk")]
+    # One read of each block, whole; every array the charts need comes from the cache.
+    assert len(blocks) == 4
+    assert all(client.read[key] == len(local.get(key)) for key in blocks)
+    read_once = client.bytes
+    assert build(S3Storage(client.bucket("runs"), cache=cache), file) == first
+    assert client.bytes == read_once
+    assert client.list_pages == 2  # one page per render on a small source
 
 
 @pytest.mark.parametrize("uri", ["s3://runs/producer/out/weights%?#.pt", "file"])
@@ -1157,24 +1142,24 @@ def test_placing_a_checkpoint_verifies_and_reuses_its_bytes(
 ) -> None:
     body = b"earlier experiment weights"
     content = Content.of(body)
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="runs")
-        client.put_object(Bucket="runs", Key="producer/out/weights%?#.pt", Body=body)
-        monkeypatch.setattr("etude.storage._client", lambda provider, *, region: client)
-        if uri == "file":
-            path = tmp_path / "weights%?#.pt"
-            path.write_bytes(body)
-            uri = path.as_uri()
-        artifact = Artifact(location=uri, sha256=content.sha256, size_bytes=content.size_bytes)
-        assert place_artifact(artifact, tmp_path / "first").read_bytes() == body
-        assert place_artifact(artifact, tmp_path / "second").read_bytes() == body
-        assert client.requests == (1 if uri.startswith("s3:") else 0)
-        assert client.bytes == (len(body) if uri.startswith("s3:") else 0)
-        wrong = artifact.model_copy(update={"sha256": "0" * 64})
-        with pytest.raises(ContentMismatch):
-            place_artifact(wrong, tmp_path / "refused")
-        assert not (tmp_path / "refused").exists()
+    client = MemoryBucket()
+    client.bucket("runs").put("producer/out/weights%?#.pt", body)
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "fixture")
+    monkeypatch.setattr("etude.storage.Bucket", partial(Bucket, send=client))
+    if uri == "file":
+        path = tmp_path / "weights%?#.pt"
+        path.write_bytes(body)
+        uri = path.as_uri()
+    artifact = Artifact(location=uri, sha256=content.sha256, size_bytes=content.size_bytes)
+    assert place_artifact(artifact, tmp_path / "first").read_bytes() == body
+    assert place_artifact(artifact, tmp_path / "second").read_bytes() == body
+    assert client.requests == (1 if uri.startswith("s3:") else 0)
+    assert client.bytes == (len(body) if uri.startswith("s3:") else 0)
+    wrong = artifact.model_copy(update={"sha256": "0" * 64})
+    with pytest.raises(ContentMismatch):
+        place_artifact(wrong, tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
 
 
 def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path) -> None:
@@ -1183,99 +1168,83 @@ def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path
     with open_run(experiment="exp", run="historical", clocks=[], directory=local.root):
         pass
 
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="big")
-        bucket = S3Storage("big", "jobs/exp", client=client, cache=Cache(tmp_path / "cache"))
-        for key in local.keys(""):
+    client = MemoryBucket()
+    bucket = S3Storage(client.bucket("big"), "jobs/exp", cache=Cache(tmp_path / "cache"))
+    for key in local.keys(""):
+        bucket.put(key, local.get(key))
+    # Nested and flat run folders share the source. Its 1,040 artifacts exceed a LIST page.
+    for i in range(40):
+        for j in range(26):
+            bucket.put(f"exp/eval-{i:02d}/artifacts/b-{j:02d}", b"first")
+    first = build(bucket, file)
+    assert [run.name for run in first.training.runs] == ["historical"]
+    inventory = bucket.versions("")
+    assert len(inventory) == 1040 + len(local.keys(""))
+    (boundary,) = bucket._split_points(sorted(inventory))
+
+    before = client.list_pages
+    assert build(bucket, file) == first
+    assert client.list_pages - before == 2
+
+    bucket.delete(boundary)
+    bucket.put(boundary + "-new", b"after the deleted split")
+    bucket.put("00-first", b"below every previous key")
+    bucket.put("zz-last", b"above every previous key")
+    with open_run(experiment="exp", run="later", clocks=[], directory=local.root):
+        pass
+    for key in local.keys(""):
+        if key not in inventory:
             bucket.put(key, local.get(key))
-        # Nested and flat run folders share the source. Its 1,040 artifacts exceed a LIST page.
-        for i in range(40):
-            for j in range(26):
-                bucket.put(f"exp/eval-{i:02d}/artifacts/b-{j:02d}", b"first")
-        first = build(bucket, file)
-        assert [run.name for run in first.training.runs] == ["historical"]
-        inventory = bucket.versions("")
-        assert len(inventory) == 1040 + len(local.keys(""))
-        (boundary,) = bucket._split_points(sorted(inventory))
+    # Compare the listing with what the bucket holds, across stale boundaries.
+    expected = {
+        key.removeprefix(bucket.prefix): version
+        for key, version in client.versions(bucket.prefix).items()
+    }
+    assert (
+        boundary not in expected and {boundary + "-new", "00-first", "zz-last"} <= expected.keys()
+    )
+    assert bucket.versions("", split_points=(boundary, boundary + "-new")) == expected
+    before = client.list_pages
+    assert {run.name for run in build(bucket, file).training.runs} == {"historical", "later"}
+    assert client.list_pages - before == 2
 
-        before = client.list_pages
-        assert build(bucket, file) == first
-        assert client.list_pages - before == 2
+    # A fresh S3Storage sharing the cache (as Pages or statsdb opens) reuses the same hints.
+    other = S3Storage(client.bucket("big"), "jobs/exp", cache=Cache(tmp_path / "cache"))
+    before = client.list_pages
+    assert other.versions("") == expected
+    assert client.list_pages - before == 2
 
-        bucket.delete(boundary)
-        bucket.put(boundary + "-new", b"after the deleted split")
-        bucket.put("00-first", b"below every previous key")
-        bucket.put("zz-last", b"above every previous key")
-        with open_run(experiment="exp", run="later", clocks=[], directory=local.root):
-            pass
-        for key in local.keys(""):
-            if key not in inventory:
-                bucket.put(key, local.get(key))
-        # Compare every fresh version with boto3's serial paginator, including a key
-        # newly inserted at a supplied boundary and one removed from the middle.
-        pages = client.get_paginator("list_objects_v2").paginate(Bucket="big", Prefix=bucket.prefix)
-        expected = {
-            item["Key"].removeprefix(
-                bucket.prefix
-            ): f"{item['ETag']}:{item['Size']}:{item['LastModified']}"
-            for page in pages
-            for item in page["Contents"]
-        }
-        assert (
-            boundary not in expected
-            and {boundary + "-new", "00-first", "zz-last"} <= expected.keys()
-        )
-        assert bucket.versions("", split_points=(boundary, boundary + "-new")) == expected
-        before = client.list_pages
-        assert {run.name for run in build(bucket, file).training.runs} == {"historical", "later"}
-        assert client.list_pages - before == 2
-
-        # A fresh S3Storage sharing the cache (as Pages or statsdb opens) reuses the same hints.
-        other = S3Storage("big", "jobs/exp", client=client, cache=Cache(tmp_path / "cache"))
-        before = client.list_pages
-        assert other.versions("") == expected
-        assert client.list_pages - before == 2
-
-        # When the prefix shrinks below one LIST page, stale split points are cleared.
-        for key in list(expected):
-            if key.startswith("exp/eval-"):
-                bucket.delete(key)
-        bucket.versions("")
-        before = client.list_pages
-        bucket.versions("")
-        assert client.list_pages - before == 1
+    # When the prefix shrinks below one LIST page, stale split points are cleared.
+    for key in list(expected):
+        if key.startswith("exp/eval-"):
+            bucket.delete(key)
+    bucket.versions("")
+    before = client.list_pages
+    bucket.versions("")
+    assert client.list_pages - before == 1
 
 
 def test_cold_bucket_listing_covers_a_partially_read_nested_prefix(tmp_path: Path) -> None:
     # Tiny LIST pages exercise both levels of cold discovery with a few objects.
-    def small_pages(params: dict[str, object], **_: object) -> None:
-        params["MaxKeys"] = 3
-
-    with mock_aws():
-        client = boto3.client("s3", region_name="us-east-1")
-        client.create_bucket(Bucket="nested")
-        client.meta.events.register("before-parameter-build.s3.ListObjectsV2", small_pages)
-        bucket = S3Storage("nested", "runs", client=client, cache=Cache(tmp_path / "cache"))
-        keys = {"a", "exp/b", "exp/run-c", "exp/z", "final"}
-        keys.update(f"exp/run-{run}/{i}" for run in ("a", "b", "d") for i in range(5))
-        for key in keys:
-            bucket.put(key, key.encode())
-        assert bucket.versions("").keys() == keys
+    client = MemoryBucket(page_size=3)
+    bucket = S3Storage(client.bucket("nested"), "runs", cache=Cache(tmp_path / "cache"))
+    keys = {"a", "exp/b", "exp/run-c", "exp/z", "final"}
+    keys.update(f"exp/run-{run}/{i}" for run in ("a", "b", "d") for i in range(5))
+    for key in keys:
+        bucket.put(key, key.encode())
+    assert bucket.versions("").keys() == keys
 
 
 def test_a_report_listing_validates_only_its_own_reads(tmp_path: Path) -> None:
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="scoped")
-        storage = S3Storage("scoped", client=client, cache=Cache(tmp_path / "cache"))
-        storage.put("run.json", b"first")
-        report = RunListing.read(storage).storage
-        assert report.get("run.json") == report.get("run.json") == b"first"
-        assert report.get_range("run.json", 1, 3) == b"irs"
-        assert client.requests == 1
+    client = MemoryBucket()
+    storage = S3Storage(client.bucket("scoped"), cache=Cache(tmp_path / "cache"))
+    storage.put("run.json", b"first")
+    report = RunListing.read(storage).storage
+    assert report.get("run.json") == report.get("run.json") == b"first"
+    assert report.get_range("run.json", 1, 3) == b"irs"
+    assert client.requests == 1
 
-        storage.put("run.json", b"second")
-        assert storage.get_range("run.json", 1, 3) == b"eco"
-        assert storage.get("run.json") == b"second"
-        assert client.requests == 3
+    storage.put("run.json", b"second")
+    assert storage.get_range("run.json", 1, 3) == b"eco"
+    assert storage.get("run.json") == b"second"
+    assert client.requests == 3

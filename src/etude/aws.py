@@ -5,44 +5,80 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import urllib.parse
 from typing import Literal
 
+from pydantic import Field
+
+from etude.errors import EtudeError
 from etude.spec import Record
-from etude.storage_timeout import StorageUnavailable
-
-
-def require_environment(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise StorageUnavailable(f"{name} is not set")
-    return value
-
 
 AWS_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
 
 
 class Keys(Record):
     access_key: str
-    secret_key: str
-    session_token: str | None = None
+    secret_key: str = Field(repr=False)
+    session_token: str | None = Field(default=None, repr=False)
 
-    @staticmethod
-    def from_environment(provider: Literal["s3", "r2"]) -> Keys:
-        """The provider's standard variables: `AWS_*` for S3, `R2_*` for R2.
 
-        Long-lived keys are needed for links that outlast an hour.
-        """
+def credentials_refused(reason: str) -> EtudeError:
+    return EtudeError(
+        "storage_credentials_refused",
+        401,
+        detail=reason,
+        fix="refresh the bucket credentials in this environment (AWS SSO: aws sso login)",
+    )
+
+
+class Credentials:
+    """Current keys and endpoint settings for S3 or R2."""
+
+    def __init__(self, provider: Literal["s3", "r2"]) -> None:
+        self.account: str | None = None
+        self._keys: Keys | None = None
         if provider == "r2":
-            return Keys(
-                access_key=require_environment("R2_ACCESS_KEY_ID"),
-                secret_key=require_environment("R2_SECRET_ACCESS_KEY"),
+            self.account = _r2_environment("R2_ACCOUNT_ID")
+            self._keys = Keys(
+                access_key=_r2_environment("R2_ACCESS_KEY_ID"),
+                secret_key=_r2_environment("R2_SECRET_ACCESS_KEY"),
             )
-        return Keys(
-            access_key=require_environment(AWS_KEYS[0]),
-            secret_key=require_environment(AWS_KEYS[1]),
-            session_token=os.environ.get("AWS_SESSION_TOKEN") or None,
+            return
+        access, secret = (os.environ.get(name) for name in AWS_KEYS)
+        token = os.environ.get("AWS_SESSION_TOKEN") or None
+        if access and secret:
+            self._keys = Keys(access_key=access, secret_key=secret, session_token=token)
+        elif access or secret or token:
+            raise credentials_refused("PartialCredentialsError")
+
+    def keys(self) -> Keys:
+        if self._keys is None:
+            raise credentials_refused("NoCredentialsError")
+        return self._keys
+
+    def region(self, explicit: str | None) -> str:
+        if self.account is not None:
+            return "auto"
+        for name in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
+            if os.environ.get(name):
+                raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=name)
+        region = (
+            explicit
+            or os.environ.get("AWS_REGION")
+            or os.environ.get("AWS_DEFAULT_REGION")
+            or "us-east-1"
         )
+        if not re.fullmatch(r"[a-z0-9-]+", region):
+            raise EtudeError("invalid_aws_region", 422)
+        return region
+
+
+def _r2_environment(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise EtudeError(f"r2_requires_{name.lower()}", 422, detail=f"{name} is not set")
+    return value
 
 
 def _hash(data: bytes) -> str:
@@ -55,7 +91,7 @@ def uri_encode(text: str, safe: str = "") -> str:
 
 class SignedRequest(Record):
     url: str
-    headers: dict[str, str]
+    headers: dict[str, str] = Field(repr=False)
 
 
 class Signer:

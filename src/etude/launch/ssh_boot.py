@@ -30,7 +30,8 @@ _PREINSTALL_MODULES = (
     "etude.errors",
     "etude.deadline",
     "etude.storage_timeout",
-    "etude.launch.tls",
+    "etude.tls",
+    "etude.transport",
     "etude.launch.logging",
     "etude.launch.ssh_boot",
 )
@@ -373,10 +374,10 @@ def install_archive(
             sys.modules.setdefault(name, types.ModuleType(name))
         for name in _PREINSTALL_MODULES:
             module = types.ModuleType(name)
+            sys.modules[name] = module
             exec(
                 compile(archive.read(name.replace(".", "/") + ".py"), name, "exec"), module.__dict__
             )
-            sys.modules[name] = module
         logging_mod = sys.modules["etude.launch.logging"]
         source = archive.read("etude/launch/environment.py")
     namespace: dict[str, Any] = {"__name__": "etude_install"}

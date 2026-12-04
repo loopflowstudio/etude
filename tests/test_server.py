@@ -35,11 +35,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-import boto3  # type: ignore[import-untyped]
 import duckdb
 import psycopg
 import pytest
-from moto import mock_aws
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -72,8 +70,6 @@ from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import AttemptRecord, Bootstrap, Delivery, Finished, Inbox, Packet, Work
 from etude.launch.ssh import AddRequest, StartRequest
 from etude.launch.ssh_boot import handle_add
-from etude.launch.storage.s3 import Grant, PostForm
-from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
@@ -112,6 +108,7 @@ from etude.records import (
 )
 from etude.report import Curve, Include, Matches, Report, Score, Scorecard, Series
 from etude.run import RunListing
+from etude.s3 import Grant, PostForm
 from etude.server import http as server_http
 from etude.server import reports as server_reports
 from etude.server import store as postgres_store
@@ -126,6 +123,7 @@ from etude.storage_timeout import StorageUnavailable
 from etude.train.block import Builder, encode
 from etude.train.read import RunData, read, read_all, writer_name
 from etude.train.records import RowTable, TablePoint
+from etude.transport import HTTPReply
 from tests.eval.games import play_with_evidence
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import deals, pair
@@ -135,7 +133,7 @@ from tests.launch.fake import L4, bench, open_database
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, released, tracked_repository
 from tests.launch.test_worker_attempts import local
-from tests.run.storage import CountedClient
+from tests.run.storage import MemoryBucket
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
@@ -669,38 +667,36 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
         assert "outcome.json" not in files
         assert all(key in files for key in indexes)
 
-        with mock_aws():
-            raw = boto3.client("s3", region_name="us-east-1")
-            raw.create_bucket(Bucket="journals")
-            retained = {
-                key: value for key, value in transport.objects.items() if key.startswith(prefix)
-            }
-            for key, value in retained.items():
-                raw.put_object(Bucket="journals", Key=key, Body=value)
-            counted = CountedClient(raw)
-            bucket = S3Storage("journals", prefix, client=counted, cache=Cache(tmp_path / "cache"))
+        counted = MemoryBucket()
+        wire = counted.bucket("journals")
+        retained = {
+            key: value for key, value in transport.objects.items() if key.startswith(prefix)
+        }
+        for key, value in retained.items():
+            wire.put(key, value)
+        bucket = S3Storage(wire, prefix, cache=Cache(tmp_path / "cache"))
 
-            def open_bucket(uri: str, *, region: str | None = None) -> S3Storage:
-                assert uri == bucket.uri("").rstrip("/")
-                return bucket
+        def open_bucket(uri: str, *, region: str | None = None) -> S3Storage:
+            assert uri == bucket.uri("").rstrip("/")
+            return bucket
 
-            monkeypatch.setattr("etude.recovery.storage_from_uri", open_bucket)
-            monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-            monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
-            with psycopg.connect(postgres) as db:
-                db.execute("DELETE FROM runs WHERE uid=%s", (grant.run_uid,))
-                db.execute("DELETE FROM reports WHERE experiment=%s", ("grouped",))
-            assert main(["push", "run", "--root", bucket.uri("").rstrip("/")]) == 0
-            assert counted.list_pages == 1
-            assert {
-                key: size for key, size in counted.read.items() if key.endswith(".parquet")
-            } == {key: len(value) for key, value in retained.items() if key.endswith(".parquet")}
-            assert not any(key.endswith("/blobs.zip") for key in counted.read)
-            requests = counted.requests
-            assert any(cell.value == 3 for cell in _training(_get(report)).cells)
-            files = _get(files_url)
-            assert all(key in files for key in indexes)
-            assert counted.requests == requests
+        monkeypatch.setattr("etude.recovery.storage_from_uri", open_bucket)
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        with psycopg.connect(postgres) as db:
+            db.execute("DELETE FROM runs WHERE uid=%s", (grant.run_uid,))
+            db.execute("DELETE FROM reports WHERE experiment=%s", ("grouped",))
+        assert main(["push", "run", "--root", bucket.uri("").rstrip("/")]) == 0
+        assert counted.list_pages == 1
+        assert {key: size for key, size in counted.read.items() if key.endswith(".parquet")} == {
+            key: len(value) for key, value in retained.items() if key.endswith(".parquet")
+        }
+        assert not any(key.endswith("/blobs.zip") for key in counted.read)
+        requests = counted.requests
+        assert any(cell.value == 3 for cell in _training(_get(report)).cells)
+        files = _get(files_url)
+        assert all(key in files for key in indexes)
+        assert counted.requests == requests
 
 
 def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
@@ -3438,13 +3434,11 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
     receipt = AttemptRecord.model_validate_json(c.storage.objects[prefix + receipt_key])
     assert receipt.exited is not None and receipt.delivered
     uri = f"s3://journals/{prefix.rstrip('/')}"
-    with mock_aws(), _live_server(postgres) as origin, psycopg.connect(postgres) as db:
-        raw = boto3.client("s3", region_name="us-west-2")
-        raw.create_bucket(
-            Bucket="journals", CreateBucketConfiguration={"LocationConstraint": "us-west-2"}
+    with _live_server(postgres) as origin, psycopg.connect(postgres) as db:
+        counted = MemoryBucket()
+        source = S3Storage(
+            counted.bucket("journals", "us-west-2"), prefix, cache=Cache(tmp_path / "cache")
         )
-        counted = CountedClient(raw)
-        source = S3Storage("journals", prefix, client=counted, cache=Cache(tmp_path / "cache"))
 
         def stored_root(root: str, *, region: str | None = None) -> Storage:
             if root != uri or region != "us-west-2":

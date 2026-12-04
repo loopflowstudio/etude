@@ -17,11 +17,11 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from websockets.sync.server import ServerConnection, serve
 
+from etude.aws import Keys
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.jobs import evaluation_group
 from etude.launch import client, database
-from etude.launch.aws import Keys
 from etude.launch.client import _open
 from etude.launch.database import launcher_file, migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
@@ -61,13 +61,13 @@ from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import AttemptRecord, Bootstrap, Finished, Inbox, Work
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import GRANT_LIMIT, Bucket
-from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import attempts as worker_attempts
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_courier
 from etude.records import Outcome
+from etude.s3 import GRANT_LIMIT, Bucket
 from etude.spec import Job
+from etude.transport import HTTPReply
 from tests.launch.fake import open_database
 from tests.launch.test_runpod_machines import Storage, released, repository
 

@@ -37,7 +37,7 @@ from etude.launch.provisioner.providers.vast.api import (
     VastOffer,
 )
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer
-from etude.launch.storage.s3 import Bucket
+from etude.s3 import Bucket
 from etude.spec import Record
 
 # Fifteen minutes of a single-GPU rental costs cents; its disk can hold days of work.

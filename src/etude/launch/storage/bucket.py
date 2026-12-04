@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Concatenate
 
+from etude.aws import Credentials
 from etude.carriage import (
     CHECKPOINTS,
     checkpoint_file,
@@ -44,16 +46,43 @@ from etude.launch.schemas import (
 from etude.launch.source import source_archive
 from etude.launch.storage.download import Download, download
 from etude.launch.storage.files import select_output
-from etude.launch.storage.s3 import Bucket, Grant, Version
-from etude.launch.storage.transport import attribute
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.push import ServerGrantTarget
+from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant, Version, require_r2_token, send_s3
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import Send, attribute
 
 # Sessions whose last-read versions stay in memory. Logs are the bulk; one
 # beyond this is read again, once, when it is next asked about.
 _SESSIONS_KEPT = 64
+
+
+def longest_grant(storage: Storage) -> int:
+    """Seconds a machine's grant on this storage can last, and so the longest rental it serves.
+
+    R2 issues temporary keys for up to a week; AWS federation keys last 36 hours.
+    """
+    return WEEK if storage.provider == "r2" else GRANT_LIMIT
+
+
+def require_grant_credentials(storage: Storage) -> None:
+    """Check for the separate credential needed to grant temporary access."""
+    if storage.provider == "r2":
+        require_r2_token(os.environ.get("R2_API_TOKEN"))
+
+
+def open_bucket(storage: Storage, send: Send = send_s3) -> Bucket:
+    """Open the bucket named by a launcher storage."""
+    credentials = Credentials(storage.provider)
+    return Bucket(
+        storage.bucket,
+        credentials.region(storage.region),
+        credentials,
+        send,
+        account=credentials.account,
+        token=os.environ.get("R2_API_TOKEN") or None,
+    )
 
 
 def _grant_expiry(deadline: datetime | None = None) -> datetime:

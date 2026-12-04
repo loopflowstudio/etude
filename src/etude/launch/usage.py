@@ -51,7 +51,7 @@ class Usage(Record):
     coverage: tuple[str, ...] = (
         "Observed HTTP response bodies; upload bodies supplied, not confirmed socket bytes.",
         "Missing events and hard-kill intervals are unknown; totals are lower bounds.",
-        "Tracking boto3/report reads, dependency installs, SSH and storage byte-hours are unobserved.",
+        "Tracking and report traffic outside launcher collection, dependency installs, SSH and storage byte-hours are unobserved.",
         "Final usage-journal uploads and HTTP outside observed collection/fetch paths are unknown.",
         "Run selections exclude shared traffic from totals; shared_events remain unallocated.",
         "Retransferred bytes cover overlapping observed SHA256 ranges; other repeats are unknown.",

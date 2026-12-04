@@ -24,7 +24,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
 )
 from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
-from etude.launch.storage.s3 import AlreadyThere, Bucket
+from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
 

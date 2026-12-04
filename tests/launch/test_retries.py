@@ -10,10 +10,10 @@ import pytest
 
 from etude.deadline import limit_time, remaining
 from etude.launch.logging import log_to
-from etude.launch.storage.s3 import Bucket, read
-from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import _serve
+from etude.s3 import Bucket, read
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply
 from tests.launch.test_storage_s3 import KEYS
 
 
@@ -59,16 +59,18 @@ def test_permanent_replies_are_not_retried(status: int) -> None:
     assert transport.requests == 1
 
 
-def test_exhausted_reads_remain_failures_and_writes_are_not_replayed() -> None:
+def test_exhausted_reads_and_ambiguous_writes_stop_retrying() -> None:
     transport = Transport([(429, b""), (502, b""), (504, b"")])
     with pytest.raises(StorageUnavailable, match="504"):
         read("https://storage.invalid", transport)
     assert transport.requests == 3
-    replies: list[tuple[int, bytes] | OSError] = [(503, b""), OSError("reply lost")]
-    for reply in replies:
+    writing = Transport([(503, b""), (200, b"")])
+    Bucket("b", "r", KEYS, writing).put("object", b"data")
+    assert writing.requests == 2
+    for once, reply in ((True, (503, b"")), (False, TimeoutError("reply lost"))):
         writing = Transport([reply])
         with pytest.raises(StorageUnavailable):
-            Bucket("b", "r", KEYS, writing).put("object", b"data")
+            Bucket("b", "r", KEYS, writing).put("object", b"data", once=once)
         assert writing.requests == 1
 
 
@@ -81,7 +83,7 @@ def test_retry_backoff_and_nested_reads_share_callers_deadline(
         now[0] += seconds
 
     monkeypatch.setattr("etude.deadline.time.monotonic", lambda: now[0])
-    monkeypatch.setattr("etude.launch.storage.s3.time.sleep", sleep)
+    monkeypatch.setattr("etude.s3.time.sleep", sleep)
     transport = Transport([(503, b""), (503, b"")])
     with limit_time(0.15):
         with limit_time(100):
@@ -116,7 +118,7 @@ def test_bootstrap_retries_cannot_renew_startup_allowance(
 
     monkeypatch.setattr("etude.launch.environment.datetime", Clock)
     monkeypatch.setattr("etude.deadline.time.monotonic", lambda: now[0])
-    monkeypatch.setattr("etude.launch.storage.s3.time.sleep", sleep)
+    monkeypatch.setattr("etude.s3.time.sleep", sleep)
     monkeypatch.setenv("ETUDE_STARTUP_DEADLINE", (start + timedelta(seconds=0.2)).isoformat())
     monkeypatch.delenv("ETUDE_DEADLINE", raising=False)
     with log_to(tmp_path / "log"), pytest.raises(StorageUnavailable, match="timed out"):

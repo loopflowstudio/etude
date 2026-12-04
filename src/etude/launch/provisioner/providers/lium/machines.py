@@ -29,7 +29,7 @@ from etude.launch.provisioner.machines import (
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
 from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
-from etude.launch.storage.s3 import Bucket
+from etude.s3 import Bucket
 from etude.spec import Record
 
 
