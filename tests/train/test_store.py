@@ -19,7 +19,7 @@ from etude.errors import EtudeError
 from etude.page import Pages, build
 from etude.records import Clock, RunWriter
 from etude.run import RunFiles, RunListing, StorageDestination, runs, sync
-from etude.s3 import Bucket
+from etude.s3 import Bucket, open_bucket
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -933,7 +933,7 @@ def test_a_printed_directory_uri_reads_the_same_runs_as_its_path(tmp_path: Path)
 def test_an_r2_uri_reaches_the_accounts_endpoint_with_r2_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for name in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
+    for name in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(EtudeError, match="r2_requires_r2_account_id"):
         storage_from_uri("r2://manabot/runs")
@@ -948,7 +948,7 @@ def test_an_r2_uri_reaches_the_accounts_endpoint_with_r2_keys(
         assert "/auto/s3/aws4_request" in headers["authorization"]
         return wire(method, url, body, headers)
 
-    monkeypatch.setattr("etude.storage.Bucket", partial(Bucket, send=send))
+    monkeypatch.setattr("etude.storage.open_bucket", partial(open_bucket, send=send))
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     storage = storage_from_uri("r2://manabot/runs")
     local = tmp_path / "local"
@@ -1147,7 +1147,7 @@ def test_placing_a_checkpoint_verifies_and_reuses_its_bytes(
     client.bucket("runs").put("producer/out/weights%?#.pt", body)
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "fixture")
-    monkeypatch.setattr("etude.storage.Bucket", partial(Bucket, send=client))
+    monkeypatch.setattr("etude.storage.open_bucket", partial(open_bucket, send=client))
     if uri == "file":
         path = tmp_path / "weights%?#.pt"
         path.write_bytes(body)

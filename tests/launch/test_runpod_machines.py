@@ -1329,7 +1329,7 @@ def test_courier_keeps_old_files_when_replacement_upload_fails(
 def test_a_large_checkpoint_goes_in_parts_and_arrives_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(courier_module, "PART_BYTES", 4)
+    monkeypatch.setattr("etude.s3.PART_BYTES", 4)
     storage = Storage()
     courier, _, tracked = machine(tmp_path, storage)
     (tracked / "checkpoints").mkdir()

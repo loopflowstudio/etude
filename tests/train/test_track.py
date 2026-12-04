@@ -21,7 +21,7 @@ from etude.launch.database import launcher_file
 from etude.page import build
 from etude.records import Clock
 from etude.run import runs, sync
-from etude.s3 import Bucket
+from etude.s3 import open_bucket
 from etude.storage import DirectoryStorage, S3Storage
 from etude.train.read import buckets, read
 from etude.train.records import Time
@@ -292,7 +292,7 @@ def test_metrics_and_checkpoints_reach_an_s3_bucket_and_read_back(
     client = MemoryBucket()
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "fixture")
-    monkeypatch.setattr("etude.storage.Bucket", partial(Bucket, send=client))
+    monkeypatch.setattr("etude.storage.open_bucket", partial(open_bucket, send=client))
     monkeypatch.setattr("etude.s3.PART_BYTES", 32)
     bucket = S3Storage(client.bucket("runs"), "team/a")
     run = open_run(
