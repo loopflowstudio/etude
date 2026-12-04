@@ -1,0 +1,1000 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Etude × Modal (Round 4) — Developer Experience, Minimal API &amp; Positioning (f4109f)</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #ffffff;
+  --surface: #ffffff;
+  --ink: #0a0a0a;
+  --ink-2: #5f5f5f;
+  --muted: #8a8a8a;
+  --grid: #f0f0f0;
+  --axis: #e3e3e3;
+  --line: #e8e8e8;
+  --wash: #f5f6f8;
+  --bar: #e8f0fb;
+  --code-bg: #f6f7f9;
+  --term-bg: #111317;
+  --term-ink: #e7ebf0;
+  --term-muted: #8b95a5;
+  --j1: #2a78d6;
+  --j2: #eb6834;
+  --j3: #1baf7a;
+  --j4: #eda100;
+  --j6: #6250d6;
+  --good: #0ca30c;
+  --warn: #b77900;
+  --bad: #d03b3b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #111214;
+    --ink: #ededed;
+    --ink-2: #a8a8a8;
+    --muted: #767676;
+    --grid: #1b1b1b;
+    --axis: #2a2a2a;
+    --line: #222222;
+    --wash: #14161a;
+    --bar: #10233b;
+    --code-bg: #131519;
+    --term-bg: #08090b;
+    --term-ink: #e7ebf0;
+    --term-muted: #7f8a9a;
+    --j1: #3987e5;
+    --j2: #d95926;
+    --j3: #199e70;
+    --j4: #c98500;
+    --j6: #9085e9;
+    --good: #3fbf6f;
+    --warn: #e0a33a;
+    --bad: #f06a6a;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface: #111214;
+  --ink: #ededed;
+  --ink-2: #a8a8a8;
+  --muted: #767676;
+  --grid: #1b1b1b;
+  --axis: #2a2a2a;
+  --line: #222222;
+  --wash: #14161a;
+  --bar: #10233b;
+  --code-bg: #131519;
+  --term-bg: #08090b;
+  --term-ink: #e7ebf0;
+  --term-muted: #7f8a9a;
+  --j1: #3987e5;
+  --j2: #d95926;
+  --j3: #199e70;
+  --j4: #c98500;
+  --j6: #9085e9;
+  --good: #3fbf6f;
+  --warn: #e0a33a;
+  --bad: #f06a6a;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 14.5px/1.6 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.col { max-width: 820px; margin: 0 auto; padding: 28px 18px 96px; }
+
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+code {
+  font-size: 12.5px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+pre {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  tab-size: 2;
+}
+pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+pre.term { background: var(--term-bg); color: var(--term-ink); border-color: #242933; }
+.k { color: var(--j6); font-weight: 500; }
+.s { color: var(--j3); }
+.c { color: var(--muted); }
+.f { color: var(--j1); font-weight: 500; }
+.d { color: var(--j2); font-weight: 500; }
+.t-dim { color: var(--term-muted); }
+.t-ok { color: #4ade80; }
+.t-warn { color: #fbbf24; }
+.t-hi { color: #60a5fa; }
+
+.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.eyebrow { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+h1 { margin: 6px 0 8px; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em; }
+.lede { margin: 0; color: var(--ink-2); font-size: 15px; }
+
+.decision-box {
+  margin-top: 18px;
+  padding: 14px 16px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--j1);
+  border-radius: 8px;
+}
+.decision-box strong {
+  display: block;
+  font-size: 12.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--j1);
+  margin-bottom: 4px;
+}
+.decision-box p { margin: 0; font-size: 14px; }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.badge.existing { color: var(--ink-2); background: var(--wash); border-color: var(--axis); }
+.badge.proposed {
+  color: var(--j1);
+  background: color-mix(in srgb, var(--j1) 10%, transparent);
+  border-color: color-mix(in srgb, var(--j1) 35%, transparent);
+}
+.badge.radical {
+  color: var(--j6);
+  background: color-mix(in srgb, var(--j6) 11%, transparent);
+  border-color: color-mix(in srgb, var(--j6) 35%, transparent);
+}
+.badge.cost {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+.seg button {
+  font: inherit;
+  font-size: 12.5px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--ink-2);
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.seg button[aria-pressed="true"] { background: var(--wash); color: var(--ink); font-weight: 600; }
+
+.jump { display: flex; gap: 8px; flex-wrap: wrap; margin: 18px 0 0; }
+.jump a {
+  text-decoration: none;
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.jump a:hover { border-color: var(--ink-2); background: var(--wash); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+
+section { margin-top: 34px; padding-top: 26px; border-top: 1px solid var(--line); }
+h2 { margin: 0 0 6px; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+h3 { margin: 14px 0 6px; font-size: 13.5px; font-weight: 600; }
+p { margin: 6px 0 10px; }
+ul { margin: 6px 0 10px; padding-left: 20px; }
+li { margin: 4px 0; }
+
+.vision {
+  margin-top: 28px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.vision-head { padding: 18px 20px 14px; border-bottom: 1px solid var(--line); background: var(--wash); }
+.vision-kicker { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.vision-title { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
+.vision-truth { margin: 6px 0 0; font-size: 14.5px; color: var(--ink); }
+.vision-body { padding: 18px 20px 20px; }
+
+.stage {
+  margin: 14px 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px;
+  background: var(--page);
+}
+.stage-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.stage-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.metric { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: var(--wash); }
+.metric .m-lbl { font-size: 11.5px; color: var(--ink-2); }
+.metric .m-val { font-size: 17.5px; font-weight: 650; margin-top: 2px; }
+.metric .m-sub { font-size: 11.5px; color: var(--muted); }
+
+.split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.box { border: 1px solid var(--line); border-radius: 8px; padding: 12px 13px; background: var(--wash); font-size: 13.5px; }
+.box h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-2); }
+.box ul { margin: 0; padding-left: 17px; }
+.box li { margin: 4px 0; }
+.box.appeal { border-top: 2px solid var(--good); }
+.box.costrisk { border-top: 2px solid var(--warn); }
+
+.demo-strip {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--j3);
+  border-radius: 8px;
+  background: var(--wash);
+  font-size: 13.5px;
+}
+
+/* Landing / Hero card preview (Vision D) */
+.hero-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px 18px;
+  background: var(--surface);
+}
+.hero-h { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; margin: 0 0 4px; }
+.hero-sub { font-size: 13.5px; color: var(--ink-2); margin: 0 0 10px; }
+.hero-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+
+.scroll { overflow-x: auto; margin-top: 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12px; font-weight: 600; color: var(--ink-2); background: var(--wash); }
+
+.q-list { display: grid; gap: 14px; margin-top: 14px; }
+.q-card { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; background: var(--surface); }
+.q-card h3 { margin: 0 0 8px; font-size: 14.5px; }
+.q-opts { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.q-opts li { margin: 0; padding: 6px 10px; border-radius: 6px; background: var(--wash); font-size: 13.5px; }
+.q-opts b { color: var(--j1); margin-right: 6px; font-family: ui-monospace, Menlo, monospace; }
+
+.hidden { display: none !important; }
+
+@media (max-width: 680px) {
+  .split { grid-template-columns: 1fr; }
+  .vision-head, .vision-body { padding: 14px; }
+  h1 { font-size: 21px; }
+}
+</style>
+</head>
+<body>
+<main class="col">
+  <header>
+    <div class="top">
+      <div class="eyebrow">
+        <span>Task <code>f4109f</code></span>
+        <span>·</span>
+        <span>Focus: <b>Modal-Inspired DX, Minimal API &amp; Positioning</b></span>
+        <span>·</span>
+        <span><b>Exploration Round 4</b></span>
+      </div>
+      <div class="seg" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="auto" aria-pressed="true">Auto</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+
+    <h1>Making Etude Feel Like Modal: Author API, CLI &amp; Positioning</h1>
+    <p class="lede">
+      Now that the fast eval engine (<code>EXP-77</code> + <code>6db832</code> Design 1) is taking shape underneath,
+      what should the <b>developer experience on top</b> look like — and how do we position it so a researcher gets the "aha" in 60 seconds?
+    </p>
+
+    <div class="decision-box">
+      <strong>Decision needed (Round 4)</strong>
+      <p>
+        How should we collapse Etude's current <b>127-line / 8-import / 7-hook / 9-CLI-command</b> ceremony into a Modal-grade developer experience without breaking Etude's core principles (one way to do each thing, fast startup, typed reproducibility)?
+        Current code on <code>6db832</code> is tagged <span class="badge existing">Existing</span>; designs are tagged <span class="badge proposed">Proposed</span> or <span class="badge radical">Radical success</span>.
+      </p>
+    </div>
+
+    <nav class="jump" aria-label="Jump to visions">
+      <a href="#audit"><span class="dot" style="background:var(--muted)"></span>0 · DX Friction Today</a>
+      <a href="#dx-a"><span class="dot" style="background:var(--j1)"></span>A · Modal App &amp; Decorators</a>
+      <a href="#dx-b"><span class="dot" style="background:var(--j3)"></span>B · Plain Functions + Smart Defaults</a>
+      <a href="#dx-c"><span class="dot" style="background:var(--j2)"></span>C · Zero-Config Remote CLI</a>
+      <a href="#dx-d"><span class="dot" style="background:var(--j6)"></span>D · 60-Second Playable Lab</a>
+      <a href="#compare"><span class="dot" style="background:var(--ink-2)"></span>Compare &amp; Questions</a>
+    </nav>
+  </header>
+
+  <!-- SECTION 0: REAL DX FRICTION ON 6db832 TODAY -->
+  <section id="audit">
+    <h2>0 · Five Concrete DX Taxes in Etude Today <span class="badge existing">Existing on 6db832</span></h2>
+    <p>
+      Audited directly from <code>examples/prototype.py</code> (127 lines), <code>examples/vectorized.py</code> (3 files!), and <code>docs/getting-started.md</code>:
+    </p>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Friction point</th>
+            <th>What a user hits today <span class="badge existing">Existing</span></th>
+            <th>What Modal does instead</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>1. Import archipelago</b></td>
+            <td><b>8 separate <code>etude.*</code> import paths</b> in <code>examples/prototype.py</code> (<code>checkpoints</code>, <code>eval.agents</code>, <code>eval.match</code>, <code>eval.records</code>, <code>eval.result</code>, <code>jobs</code>, <code>report</code>, <code>train.tracking</code>).</td>
+            <td><code>import modal</code> — 1 import, zero module archaeology.</td>
+          </tr>
+          <tr>
+            <td><b>2. 7 hooks for 1 toy run</b></td>
+            <td>Must define <code>train</code>, <code>load</code>, <code>build</code>, <code>play</code>, <code>training_jobs</code>, <code>eval_jobs</code>, <code>report</code> + <code>PANEL</code> + 3 Pydantic models. Adding one simple baseline forces writing <code>build()</code> + <code>isinstance</code> dispatch.</td>
+            <td>Write 2–3 functions; framework supplies the glue.</td>
+          </tr>
+          <tr>
+            <td><b>3. Vectorized ceremony</b></td>
+            <td><code>play_many</code> wraps a single NumPy array as <code>await forward([batch], rows=len(half))</code>, unpacks <code>[output] = await ...</code>, and splits a tiny demo across <b>3 files</b> (<code>vectorized.py</code>, <code>vector_game.py</code>, <code>vector_models.py</code>).</td>
+            <td><code>@modal.batched</code>: pass a batch, get a batch back.</td>
+          </tr>
+          <tr>
+            <td><b>4. Multi-step CLI choreography</b></td>
+            <td>Local: 3 commands (<code>train</code> → <code>eval</code> → <code>report</code>). Remote: <b>9 commands</b> (<code>database upgrade</code> → <code>storage add</code> → <code>provider set</code> → <code>ondemand add</code> → <code>launch</code> → <code>wait</code> → <code>launch</code> → <code>wait</code> → <code>report --source</code>).</td>
+            <td><code>modal run file.py</code> — one command, local or remote, live logs + web URL.</td>
+          </tr>
+          <tr>
+            <td><b>5. Understated positioning</b></td>
+            <td><code>README.md</code> leads with "run your Python on local, SSH or rented machines, keep results in your own storage" — sounds like a generic job runner, hiding the fast GPU batch eval + paired curves superpower.</td>
+            <td>Leads with the single unmistakable superpower + copy-paste 20-line snippet.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- DX VISION A: MODAL APP & DECORATORS -->
+  <article id="dx-a" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge proposed">DX Vision A · Proposed</span>
+        <span class="badge cost">3–5 weeks · lazy top-level facade + etude run</span>
+      </div>
+      <h2 class="vision-title">A · Modal-Style <code>etude.App</code> &amp; Decorators (1 Import, 36 Lines, 1 Command)</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> Every Modal developer immediately recognizes Etude — one lazy <code>import etude</code>, an <code>app = etude.App("coin")</code> with <code>@app.train</code>, <code>@app.policy</code>, and <code>@app.eval</code>, and one <code>etude run coin.py</code> command that trains, evaluates as checkpoints land, and opens the live report.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Python's PEP 562 module <code>__getattr__</code> lets <code>import etude</code> expose a single flat authoring surface while keeping <code>etude/__init__.py</code> zero-cost at CLI/worker startup (nothing eager-loaded!). Underneath, <code>@app.train</code>, <code>@app.policy</code>, and <code>@app.eval</code> compile cleanly into the exact <code>TrainingJob</code>, <code>EvalJob</code>, and <code>Report</code> records Etude already runs.
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">Side-by-side: coin prototype <span class="badge proposed">Proposed</span></span>
+          <div class="seg" role="group" aria-label="DX A comparison">
+            <button type="button" class="dxa-btn" data-dxa="before" aria-pressed="false">Existing prototype.py (127 lines)</button>
+            <button type="button" class="dxa-btn" data-dxa="after" aria-pressed="true">Proposed DX A (35 lines)</button>
+            <button type="button" class="dxa-btn" data-dxa="vector" aria-pressed="false">Proposed DX A · play_many</button>
+          </div>
+        </div>
+
+        <div id="dxa-before" class="hidden">
+<pre><code><span class="c"># EXISTING (examples/prototype.py on 6db832): 8 imports, 7 functions, 127 lines</span>
+<span class="k">from</span> etude.checkpoints <span class="k">import</span> CheckpointRef
+<span class="k">from</span> etude.eval.agents <span class="k">import</span> Forward, ModelForward
+<span class="k">from</span> etude.eval.match <span class="k">import</span> environment
+<span class="k">from</span> etude.eval.records <span class="k">import</span> Benchmark, CheckpointPlayer, CheckpointSlot, Code, Match, Seating
+<span class="k">from</span> etude.eval.result <span class="k">import</span> Tables
+<span class="k">from</span> etude.jobs <span class="k">import</span> Agents, EvalJob, ExperimentState, TrainingJob
+<span class="k">from</span> etude.report <span class="k">import</span> Curve, Report, Score
+<span class="k">from</span> etude.train.tracking <span class="k">import</span> track
+<span class="c"># + Config, Rules, Counts, train(), load(), _fair(), build(), play(), PANEL,</span>
+<span class="c">#   training_jobs(), eval_jobs(state), report()  ... (115 more lines)</span></code></pre>
+        </div>
+
+        <div id="dxa-after">
+<pre><code><span class="c"># PROPOSED (DX A): 1 import, 35 lines — train + policy + eval + live curve out of the box</span>
+<span class="k">from</span> random <span class="k">import</span> Random
+<span class="k">import</span> etude
+
+app = etude.App(<span class="s">"coin"</span>)
+
+<span class="d">@app.train</span>(seeds=(0, 1, 2), updates=20)
+<span class="k">def</span> <span class="f">train</span>(run, heads: float = 0.7):
+    hits = 0
+    <span class="k">for</span> step <span class="k">in</span> run.steps(<span class="s">"updates"</span>):
+        hits += Random(<span class="s">f"{run.seed}:{step}"</span>).random() &lt; heads
+        run.log(heads=hits / step)
+    run.checkpoint(p=hits / step)
+
+<span class="d">@app.policy</span>(max_batch=128)
+<span class="k">def</span> <span class="f">load</span>(ckpt):
+    p = ckpt.read_json()[<span class="s">"p"</span>]
+    <span class="k">return lambda</span> xs: [p <span class="k">for</span> _ <span class="k">in</span> xs]
+
+<span class="d">@app.eval</span>(vs={<span class="s">"fair"</span>: <span class="k">lambda</span> xs: [0.5 <span class="k">for</span> _ <span class="k">in</span> xs]}, games=64, score=<span class="s">"won"</span>)
+<span class="k">async def</span> <span class="f">play</span>(match, agents):
+    target = Random(<span class="s">f"{match.seed}:game"</span>).random() &lt; 0.7
+    <span class="k">return</span> [
+        {<span class="s">"seat"</span>: i, <span class="s">"won"</span>: (Random(<span class="s">f"{match.seed}:p:{i}"</span>).random() &lt; (<span class="k">await</span> a(None))) == target}
+        <span class="k">for</span> i, a <span class="k">in</span> enumerate(agents)
+    ]</code></pre>
+        </div>
+
+        <div id="dxa-vector" class="hidden">
+<pre><code><span class="c"># PROPOSED (DX A · vectorized play_many): direct tensor call — no [batch] list wrapping!</span>
+<span class="k">import</span> numpy <span class="k">as</span> np
+<span class="k">import</span> etude
+
+app = etude.App(<span class="s">"manabot"</span>)
+
+<span class="d">@app.policy</span>(max_batch=256, module=<span class="s">"manabot_models:load"</span>)   <span class="c"># keeps heavy Torch/MLX import out of game proc!</span>
+<span class="k">def</span> <span class="f">policy</span>(): ...
+
+<span class="d">@app.eval_many</span>(vs=[<span class="s">"self"</span>, heuristic], games=512, score=<span class="s">"won"</span>)
+<span class="k">async def</span> <span class="f">play_many</span>(matches):
+    pool = RolloutPool(slots=256)
+    <span class="k">async for</span> batch <span class="k">in</span> pool.batches(matches):
+        logits = <span class="k">await</span> batch.forward(batch.obs)         <span class="c"># direct ndarray → zero-copy LocalForwardBus!</span>
+        <span class="k">for</span> match, won <span class="k">in</span> pool.step(logits):
+            <span class="k">yield</span> match, {<span class="s">"won"</span>: won}</code></pre>
+        </div>
+
+<pre class="term"><span class="t-dim"># One command replaces train + eval + report:</span>
+$ uv run etude run coin.py --open
+<span class="t-hi">etude</span>  train  coin@0..2 (3 seeds) ████████████ 20/20 updates · 3 checkpoints
+<span class="t-hi">etude</span>  eval   192 paired matches · direct bus (0 pickle · 0 copies) · 0.14s
+<span class="t-ok">✓</span> win_rate 0.69 ±0.04 vs fair (0.50) · report → http://127.0.0.1:8787/coin</pre>
+      </div>
+
+      <div class="demo-strip">
+        <strong>60-second demo:</strong> Copy-paste the 35-line file, run <code>uv run etude run coin.py --open</code>, watch training + batched zero-copy eval + paired win-rate report open automatically in one step.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>Instant Modal familiarity:</b> 1 import, <code>app = etude.App()</code>, decorators, <code>etude run</code> — zero mental translation for Modal/FastAPI/Typer developers.</li>
+            <li><b>Kills <code>build()</code> boilerplate:</b> inline baselines (<code>vs={"fair": fn}</code>) work without writing type-dispatch glue.</li>
+            <li><b>Clean heavy-import boundary:</b> <code>@app.policy(module="models:load")</code> keeps Torch/MLX out of game processes cleanly.</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Medium (3–5 weeks): lazy PEP 562 top-level module, <code>App</code> lowering to existing <code>TrainingJob</code>/<code>EvalJob</code>/<code>Report</code>, unified <code>etude run</code>.</li>
+            <li><b>Risk — "two ways to do each thing":</b> `AGENTS.md` strongly prefers one way. If `App` decorators sit beside `training_jobs()`/`eval_jobs(state)`, you must decide whether `App` *replaces* the top-level convention or is strictly a thin sugar layer over `jobs`.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- DX VISION B: PLAIN FUNCTIONS + SMART DEFAULTS -->
+  <article id="dx-b" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge proposed">DX Vision B · Proposed</span>
+        <span class="badge cost">2–4 weeks · zero second API, pure subtraction</span>
+      </div>
+      <h2 class="vision-title">B · Zero-Decorator Minimalism ("Keep Plain Functions, Delete the Boilerplate")</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> No new <code>App</code> or decorator layer — Etude keeps ONE concept per real thing, flattens imports into one lazy namespace, lets plain <code>train</code> + <code>load</code> + <code>play</code> run with zero <code>training_jobs()</code>/<code>eval_jobs()</code>/<code>build()</code>/<code>report()</code> boilerplate, and scales smoothly to full explicit declarations without rewriting a line.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Notice why `examples/prototype.py` is 127 lines: not because Etude lacks decorators, but because **every simple default is currently mandatory** (you must declare `Benchmark`, `Seating`, `environment`, `TrainingJob`, `EvalJob`, `Agents`, `build()`, and `Report` even when there's only 1 train function, 1 loader, 1 baseline, and 1 score column!). Vision B fixes the *existing* API directly so there is still strictly **one** Etude programming model.
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">Progressive disclosure — 0 rewrites as you scale <span class="badge proposed">Proposed</span></span>
+          <div class="seg" role="group" aria-label="DX B level">
+            <button type="button" class="dxb-btn" data-dxb="l1" aria-pressed="true">Level 1 · 32 lines (minimal)</button>
+            <button type="button" class="dxb-btn" data-dxb="l2" aria-pressed="false">Level 2 · Add sweep &amp; caps</button>
+            <button type="button" class="dxb-btn" data-dxb="l3" aria-pressed="false">Level 3 · Direct batch array sugar</button>
+          </div>
+        </div>
+
+        <div id="dxb-l1">
+<pre><code><span class="c"># PROPOSED (DX B · Level 1): plain functions, 1 import, NO training_jobs/eval_jobs/build/report!</span>
+<span class="k">from</span> random <span class="k">import</span> Random
+<span class="k">from</span> pydantic <span class="k">import</span> BaseModel
+<span class="k">import</span> etude
+
+<span class="k">class</span> <span class="f">Config</span>(BaseModel):
+    updates: int = 20
+    heads: float = 0.7
+
+<span class="k">def</span> <span class="f">train</span>(config: Config) -> None:
+    <span class="k">with</span> etude.track(config) <span class="k">as</span> run:
+        hits = 0
+        <span class="k">for</span> step <span class="k">in</span> run.steps(<span class="s">"updates"</span>, to=config.updates):
+            hits += Random(<span class="s">f"{run.seed}:{step}"</span>).random() &lt; config.heads
+            run.log(heads=hits / step)
+        run.checkpoint(p=hits / config.updates)
+
+<span class="k">def</span> <span class="f">load</span>(ckpt: etude.CheckpointRef) -> etude.ModelForward:
+    p = ckpt.read_json()[<span class="s">"p"</span>]
+    <span class="k">return lambda</span> xs: [p <span class="k">for</span> _ <span class="k">in</span> xs]
+
+<span class="k">async def</span> <span class="f">play</span>(match: etude.Match, agents: list[etude.Forward]) -> etude.Tables:
+    target = Random(<span class="s">f"{match.seed}:game"</span>).random() &lt; 0.7
+    <span class="k">return</span> {<span class="s">"scores"</span>: [
+        {<span class="s">"seat"</span>: i, <span class="s">"won"</span>: (Random(<span class="s">f"{match.seed}:p:{i}"</span>).random() &lt; (<span class="k">await</span> a.one(None))) == target}
+        <span class="k">for</span> i, a <span class="k">in</span> enumerate(agents)
+    ]}
+<span class="c"># `etude run coin.py` auto-discovers train + load + play, plays self-play (or --vs), and plots `scores.won`!</span></code></pre>
+        </div>
+
+        <div id="dxb-l2" class="hidden">
+<pre><code><span class="c"># Level 2: Need baselines, 3 seeds, or budget caps? Add ONLY the declarations you want — train/load/play stay untouched!</span>
+PANEL = etude.Benchmark(
+    <span class="s">"prediction"</span>,
+    vs=[etude.Code(<span class="s">"fair"</span>, fn=<span class="k">lambda</span> xs: [0.5 <span class="k">for</span> _ <span class="k">in</span> xs])],  <span class="c"># Code(fn=...) eliminates build() completely!</span>
+    games=64,
+)
+
+<span class="k">def</span> <span class="f">training_jobs</span>():
+    <span class="k">return</span> [etude.TrainingJob(<span class="s">"coin"</span>, train, Config(), seeds=(0, 1, 2), max_hours=0.1)]</code></pre>
+        </div>
+
+        <div id="dxb-l3" class="hidden">
+<pre><code><span class="c"># Level 3: Clean direct batch call on Forward (no [batch] list wrapping / [output] unpacking!)</span>
+<span class="c"># EXISTING on 6db832:   [output] = await forward([batch], rows=len(half))</span>
+<span class="c"># PROPOSED on DX B:     output   = await forward.batch(batch)     # rows inferred from batch.shape[0]!</span>
+<span class="c"># And for single-item play:  logits = await agent.one(obs)        # no [logits] = await agent([obs])!</span></code></pre>
+        </div>
+      </div>
+
+      <div class="demo-strip">
+        <strong>60-second demo:</strong> Write 3 plain Python functions (`train`, `load`, `play`) with `import etude` — zero decorators, zero `build()`, zero `Benchmark`/`Report` boilerplate — and run <code>uv run etude run coin.py --open</code>.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>100% aligned with Etude's `AGENTS.md`:</b> strictly ONE way to do each thing; simplifies the existing API instead of building a second facade beside it.</li>
+            <li><b>Tiny, high-leverage wins immediately:</b> lazy `import etude`, `Code(fn=...)` killing `build()`, `forward.batch(arr)` / `forward.one(x)` killing `[x]` wrapping, and `etude run` unifying train → eval → report.</li>
+            <li><b>Zero ceiling:</b> when you need Manabot-scale `eval_jobs(state)` with relative seats (`Earlier`, `Final`), nothing changes style.</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Low-medium (2–4 weeks) — mostly pure subtraction and defaults on top of `6db832`.</li>
+            <li><b>Risk:</b> Implicit function-name conventions (`train`, `load`, `play`) feel slightly more "pytest magic" than Modal's explicit `@app.train` / `@app.eval`; doesn't by itself remove the 9-command remote cloud setup.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- DX VISION C: ZERO-CONFIG REMOTE CLI -->
+  <article id="dx-c" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge proposed">DX Vision C · Proposed</span>
+        <span class="badge cost">6–10 weeks · auto-bootstrap + unified etude run --gpu</span>
+      </div>
+      <h2 class="vision-title">C · Modal's Zero-Config Remote CLI ("9 Commands → <code>etude run --gpu 4090</code>")</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> Moving an experiment from your Mac to a rented RTX 4090 takes <b>one flag (<code>--gpu 4090</code>)</b> — no <code>database upgrade</code>, no <code>storage add</code>, no <code>provider set</code>, no <code>ondemand add</code>, no provider-specific GPU spelling tables, and no two-pass <code>launch; wait; launch; wait</code>.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Even if an experiment file is only 30 lines, today's <b>first remote run</b> hits a 9-command wall (`docs/getting-started.md`). Modal's real UX punch is that **the CLI hides the entire provisioning choreography** behind a single streaming command (`etude run`) with clear live spend, automatic eval chaining as checkpoints land, and automatic rental cleanup on exit.
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">Interactive <code>etude run</code> environment detector <span class="badge proposed">Proposed</span></span>
+          <div class="seg" role="group" aria-label="DX C env">
+            <button type="button" class="dxc-btn" data-dxc="local" aria-pressed="false">No keys (Local Mac)</button>
+            <button type="button" class="dxc-btn" data-dxc="vast" aria-pressed="true">VAST_API_KEY + R2</button>
+            <button type="button" class="dxc-btn" data-dxc="multi" aria-pressed="false">Vast + RunPod + Lab SSH</button>
+            <button type="button" class="dxc-btn" data-dxc="colab" aria-pressed="false">Colab OAuth</button>
+          </div>
+        </div>
+
+<pre class="term" id="dxc-term"></pre>
+
+        <div class="metrics">
+          <div class="metric">
+            <div class="m-lbl">Setup commands before run</div>
+            <div class="m-val" id="dxc-cmds">0</div>
+            <div class="m-sub">down from 4 (db/storage/provider/ondemand)</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Run commands for train+eval</div>
+            <div class="m-val">1</div>
+            <div class="m-sub">down from 5 (launch/wait ×2 + report)</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">GPU naming</div>
+            <div class="m-val">Canonical</div>
+            <div class="m-sub"><code>L4</code> / <code>4090</code> / <code>A100</code> across providers</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Explicit spend safety</div>
+            <div class="m-val">--max-usd</div>
+            <div class="m-sub">prints quote + confirms on first rent</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="demo-strip">
+        <strong>60-second demo:</strong> User with an existing Vast or RunPod key runs <code>uv run etude run hanabi.py --gpu 4090 --max-usd 1</code> — zero setup commands, live training + batched eval streaming in one terminal, machine auto-deleted on finish, live report opens automatically.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>Fixes the biggest real bounce point in the docs:</b> `docs/getting-started.md` goes from a 10-step ops tutorial to a 1-line command.</li>
+            <li><b>Directly leverages Etude's existing launcher moat:</b> auto-selects across owned SSH pools, Vast, RunPod, EC2 spot, Lium, and Colab (`9dcf56` + `2daf03`).</li>
+            <li><b>Respects "consequential actions are explicit":</b> `--gpu` / `--rent` is explicit and bounded by `--max-usd` (with interactive 1-line quote prompt unless `--yes`).</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> High (6–10 weeks): auto-DB-upgrade for single-user local DB, env-based provider/storage discovery, canonical GPU catalog + failover (`9dcf56`), unified streaming `etude run` loop.</li>
+            <li><b>Risk:</b> VM/pod cold start on Vast/RunPod/EC2 is still 60–150s (unlike Modal's 3s containers) and users still need their own bucket credentials for remote delivery unless Etude adds temporary relay or managed storage.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- DX VISION D: RADICAL SUCCESS + POSITIONING -->
+  <article id="dx-d" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge radical">DX Vision D · Radical Success</span>
+        <span class="badge cost">Staged · DX B/A + C + Positioning + Hosted View</span>
+      </div>
+      <h2 class="vision-title">D · Category Positioning &amp; The 60-Second "Playable" Hero Experience</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> Etude isn't marketed as "a multi-provider job launcher with tracking" — it owns one unmistakable hero loop (<code>uvx etude new</code> → 30 lines of Python → <code>etude run</code> → saturated GPU batch eval + live shareable paired report) with positioning tailored cleanly to its sharpest audience.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        How you position Etude determines which docs, examples, and defaults matter most. Toggle the three concrete positioning angles below to inspect the exact README hero, target developer, and competitive wedge side by side:
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">Interactive README hero &amp; positioning tester <span class="badge radical">Proposed</span></span>
+          <div class="seg" role="group" aria-label="Positioning angle">
+            <button type="button" class="dxd-btn" data-dxd="rl" aria-pressed="true">1 · Batch-Native RL &amp; Agent Evals</button>
+            <button type="button" class="dxd-btn" data-dxd="embodied" aria-pressed="false">2 · RL + Robotics Policy Evals</button>
+            <button type="button" class="dxd-btn" data-dxd="cheap" aria-pressed="false">3 · Modal DX on Cheap GPUs</button>
+          </div>
+        </div>
+
+        <div class="hero-card" id="dxd-card"></div>
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>What makes marketing actually work (learned from Modal)</h4>
+          <ul>
+            <li><b>Benchmark-first proof, not feature lists:</b> Modal published viral engineering posts ("How we built sub-second cold starts"). Etude's equivalent is a public benchmark post: <i>"Zero-copy GPU batch inference for RL &amp; MLX evals: 29% → 85% GPU utilization in 30 lines of Python."</i></li>
+            <li><b>Flagship real examples people recognize:</b> Manabot (flagship multi-agent RL) + PufferLib (`EXP-62`) + Apple Silicon MLX (zero-PyTorch local demo anyone with a MacBook can run in 30 seconds!).</li>
+            <li><b>Shareable artifact as growth loop:</b> Every `etude report` / hosted `etude view` (`fdba33`) page shared on X/Discord/papers carries reproducible paired win-rate curves and match counts.</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Depends on the wedge — rewriting `README.md`, `getting-started.md`, and 2–3 killer examples + 1 benchmark blog post takes <b>1–2 weeks</b> once DX A/B lands; hosted `etude.dev` sharing builds on `fdba33`.</li>
+            <li><b>Risk:</b> Marketing before the 60-second local demo (`etude run` + 30-line file + MLX/PufferLib example) is effortless wastes the first impression.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- COMPARISON TABLE -->
+  <section id="compare">
+    <h2>Round 4 Comparison: DX &amp; Positioning Bets</h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Vision</th>
+            <th>Core DX mechanism</th>
+            <th>Lines for coin prototype</th>
+            <th>Fits <code>AGENTS.md</code> "one way"?</th>
+            <th>Fixes remote 9-cmd setup?</th>
+            <th>Effort</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>A · Modal <code>App</code> &amp; Decorators</b></td>
+            <td><code>import etude</code> + <code>@app.train/@app.policy/@app.eval</code> + <code>etude run</code></td>
+            <td>~35 lines (1 import)</td>
+            <td>Adds decorator facade beside <code>jobs</code> (or replaces it)</td>
+            <td>Unifies local loop; remote needs C</td>
+            <td>3–5 wk</td>
+          </tr>
+          <tr>
+            <td><b>B · Plain Functions + Defaults</b></td>
+            <td>Lazy <code>import etude</code> + smart defaults + <code>Code(fn=)</code> + <code>forward.batch()</code> + <code>etude run</code></td>
+            <td>~32 lines (1 import)</td>
+            <td><b>100% — pure subtraction on existing API</b></td>
+            <td>Unifies local loop; remote needs C</td>
+            <td>2–4 wk</td>
+          </tr>
+          <tr>
+            <td><b>C · Zero-Config Remote CLI</b></td>
+            <td>Auto-env provider/storage + canonical <code>--gpu</code> + streaming <code>etude run</code></td>
+            <td>Unchanged (pairs with A or B)</td>
+            <td><b>Yes</b> (replaces manual setup boilerplate)</td>
+            <td><b>Yes (9 cmds → 1)</b></td>
+            <td>6–10 wk</td>
+          </tr>
+          <tr>
+            <td><b>D · Positioning + 60s Hero</b></td>
+            <td>Sharp category pitch + Manabot/PufferLib/MLX demos + benchmark post + hosted view</td>
+            <td>~30 lines + 1-line <code>uvx</code></td>
+            <td><b>Yes</b></td>
+            <td>Pairs with C / hosted <code>fdba33</code></td>
+            <td>1–2 wk (+ C / <code>fdba33</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- NUMBERED QUESTIONS -->
+  <section id="questions">
+    <h2>Open Questions (Round 4)</h2>
+    <p style="color:var(--ink-2)">
+      Reply with codes (e.g. <code>1b + 2a + 3b + 4a</code>) or tell me what to adjust for Round 5.
+    </p>
+
+    <div class="q-list">
+      <div class="q-card">
+        <h3>1 · Which Python authoring surface should Etude standardize on?</h3>
+        <ul class="q-opts">
+          <li><b>1a</b> <b>DX A (Modal-style <code>app = etude.App()</code> + decorators):</b> optimize for instant recognition by Modal/FastAPI developers.</li>
+          <li><b>1b</b> <b>DX B (Plain functions + smart defaults, zero decorators):</b> keep one Etude model — lazy <code>import etude</code>, optional <code>training_jobs</code>/<code>eval_jobs</code>, <code>Code(fn=...)</code> killing <code>build()</code>, and <code>forward.batch(arr)</code> / <code>forward.one(x)</code>.</li>
+          <li><b>1c</b> <b>DX B + <code>etude run</code> first, then DX C (zero-config <code>--gpu</code> CLI):</b> nail the 30-line local/MPS/MLX experience in 3 weeks, then crush the 9-command remote setup next.</li>
+          <li><b>1d</b> <b>DX C first:</b> the Python API is already fine for power users — spend the next milestone purely on making remote GPUs a 1-command <code>etude run --gpu 4090</code> experience.</li>
+        </ul>
+      </div>
+
+      <div class="q-card">
+        <h3>2 · How should top-level <code>import etude</code> handle Etude's fast-startup rule?</h3>
+        <ul class="q-opts">
+          <li><b>2a</b> <b>PEP 562 lazy <code>__getattr__</code> in <code>etude/__init__.py</code>:</b> authors write <code>import etude</code>, while CLI/worker startup still imports zero heavy modules (update the empty-<code>__init__.py</code> rule specifically for top-level lazy exports).</li>
+          <li><b>2b</b> <b>Keep <code>__init__.py</code> strictly empty and add <code>import etude.sdk as etude</code> (or <code>from etude.api import ...</code>):</b> 1 import line without touching package-root import semantics.</li>
+          <li><b>2c</b> <b>Keep explicit defining-module imports</b> (no barrel module) and focus only on shrinking hooks &amp; CLI steps.</li>
+        </ul>
+      </div>
+
+      <div class="q-card">
+        <h3>3 · Which positioning angle should lead <code>README.md</code> and the hero demo?</h3>
+        <ul class="q-opts">
+          <li><b>3a</b> <b>Angle 1 — Batch-Native RL &amp; Agent Evals:</b> sharpest, most credible today (Manabot + PufferLib + Apple Silicon MLX zero-copy benchmark).</li>
+          <li><b>3b</b> <b>Angle 2 — RL &amp; Robotics Policy Evals:</b> frame for both RL agents and robotics policies (OpenPI/LeRobot/MJX) as soon as one robotics example lands.</li>
+          <li><b>3c</b> <b>Angle 3 — Modal DX on Your Own Cheap GPUs:</b> lead with multi-provider spot/Vast/RunPod/Colab economics + built-in evals.</li>
+        </ul>
+      </div>
+
+      <div class="q-card">
+        <h3>4 · What should the signature 60-second hero demo be?</h3>
+        <ul class="q-opts">
+          <li><b>4a</b> <b>Apple Silicon MLX / local laptop demo:</b> zero cloud keys, zero PyTorch bloat — runs in 30 seconds on any Mac with live zero-copy batch throughput + paired curve.</li>
+          <li><b>4b</b> <b>PufferLib multi-agent game (`EXP-62`):</b> recognizable RL benchmark showing train → batched eval → paired bootstrap report in one command.</li>
+          <li><b>4c</b> <b>Manabot flagship case study + engineering post:</b> real 29% → 85% GPU utilization numbers on a 4090 + live hosted report link (`fdba33`).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  // Theme switcher
+  const root = document.documentElement;
+  document.querySelectorAll('[data-theme-set]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mode = btn.getAttribute('data-theme-set');
+      if (mode === 'auto') root.removeAttribute('data-theme');
+      else root.setAttribute('data-theme', mode);
+      document.querySelectorAll('[data-theme-set]').forEach(b =>
+        b.setAttribute('aria-pressed', String(b === btn))
+      );
+    });
+  });
+
+  // DX A tabs
+  document.querySelectorAll('.dxa-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-dxa');
+      document.querySelectorAll('.dxa-btn').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      ['before', 'after', 'vector'].forEach(k =>
+        document.getElementById('dxa-' + k).classList.toggle('hidden', k !== m)
+      );
+    });
+  });
+
+  // DX B progressive disclosure
+  document.querySelectorAll('.dxb-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-dxb');
+      document.querySelectorAll('.dxb-btn').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      ['l1', 'l2', 'l3'].forEach(k =>
+        document.getElementById('dxb-' + k).classList.toggle('hidden', k !== m)
+      );
+    });
+  });
+
+  // DX C interactive environment detector
+  const dxcData = {
+    local: {
+      cmds: '0',
+      term: `<span class="t-dim"># No cloud keys set — runs locally with zero setup</span>
+$ uv run etude run hanabi.py --open
+<span class="t-hi">etude</span>  local Apple Silicon (16 CPUs · unified memory · direct ForwardBus)
+<span class="t-dim">[00:04]</span> train  hanabi@0  updates 20/20 · 4 checkpoints stored locally
+<span class="t-dim">[00:06]</span> eval   256 paired matches · 0 pickle · 0 copies · 1 MLX/MPS model
+<span class="t-ok">✓</span> Done in 6.2s · report → http://127.0.0.1:8787/hanabi`
+    },
+    vast: {
+      cmds: '0',
+      term: `<span class="t-dim"># Reads VAST_API_KEY + R2 bucket from env; auto-migrates local DB &amp; caches provider profile</span>
+$ uv run etude run hanabi.py --gpu 4090 --spot --max-usd 1.00
+<span class="t-hi">etude</span>  quote: Vast RTX 4090 spot at $0.34/hr · cap $1.00 · storage r2://lab/etude
+<span class="t-hi">etude</span>  rented vast-9a4e · deadline guardian armed · live view → http://127.0.0.1:8787/hanabi
+<span class="t-dim">[01:18]</span> train  hanabi@0  update 500/2000 · ckpt #1 delivered · <span class="t-ok">$0.01</span>
+<span class="t-dim">[01:21]</span> <span class="t-hi">eval</span>   direct ForwardBus · 256 matches · 84% GPU · win_rate 0.63 ±0.03
+<span class="t-ok">✓</span> 4 checkpoints trained &amp; evaluated · vast-9a4e deleted · spend $0.09 / $1.00`
+    },
+    multi: {
+      cmds: '0',
+      term: `<span class="t-dim"># Detects owned SSH pool + Vast + RunPod; uses free owned capacity first, fails over automatically</span>
+$ uv run etude run hanabi.py --gpu L4 --max-usd 2.00
+<span class="t-hi">etude</span>  pool 'lab' (mini-r2) busy → falling back to cheapest L4: Vast $0.31/hr (backup: RunPod $0.72/hr)
+<span class="t-warn">etude</span>  Vast out of stock (no charge) → auto-failing over to RunPod NVIDIA L4 ($0.72/hr)
+<span class="t-dim">[02:05]</span> train + eval streaming live · 0 duplicate matches · <span class="t-ok">$0.14</span>
+<span class="t-ok">✓</span> Complete · rental deleted · report → http://127.0.0.1:8787/hanabi`
+    },
+    colab: {
+      cmds: '0',
+      term: `<span class="t-dim"># Uses existing gcloud ADC / Colab OAuth — zero credit card or S3 IAM setup for quick runs</span>
+$ uv run etude run hanabi.py --gpu L4 --provider colab
+<span class="t-hi">etude</span>  connected Colab L4 runtime (included compute units · deadline guardian armed)
+<span class="t-dim">[00:54]</span> train + batched eval complete · 512 paired matches
+<span class="t-ok">✓</span> Runtime released · artifacts synced · report → http://127.0.0.1:8787/hanabi`
+    }
+  };
+  function renderDxc(k) {
+    document.getElementById('dxc-term').innerHTML = dxcData[k].term;
+    document.getElementById('dxc-cmds').textContent = dxcData[k].cmds;
+  }
+  document.querySelectorAll('.dxc-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.dxc-btn').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderDxc(btn.getAttribute('data-dxc'));
+    });
+  });
+  renderDxc('vast');
+
+  // DX D interactive positioning preview
+  const dxdData = {
+    rl: {
+      h: 'Etude — Zero-Copy Batch Evaluation &amp; Training for RL Agents',
+      sub: 'Write <code>train</code> and <code>play</code> in 30 lines of Python. Etude saturates your GPU (CUDA or Apple Silicon MLX/MPS), deduplicates paired matches, and plots live confidence-interval curves.',
+      tags: ['Zero-copy ForwardBus', 'PyTorch · MLX · JAX', 'Paired deterministic seeds', 'BYO Vast / RunPod / Mac'],
+      cmd: 'uvx etude new hanabi &amp;&amp; uv run etude run hanabi.py --open',
+      beats: 'Replaces brittle 500-line custom eval scripts, Ray RLlib boilerplate, and slow socket loops.',
+      proof: 'Hero proof: Manabot 29% → 85% 4090 GPU utilization + 30-second zero-PyTorch MLX demo on any MacBook.'
+    },
+    embodied: {
+      h: 'Etude — High-Throughput Policy Evaluation for RL &amp; Robotics',
+      sub: 'Keep your own simulator (PufferLib, MuJoCo, Isaac Lab, Manabot). Plug in any PyTorch, JAX, or MLX checkpoint and get batched GPU inference, paired cross-sim benchmarks, and resumable training.',
+      tags: ['Never wraps your sim', 'Cross-venv SHM / DLPack roadmap', 'OpenPI · LeRobot · PufferLib', 'Paired leaderboards'],
+      cmd: 'uv run etude run libero_eval.py --gpu 4090 --max-usd 2',
+      beats: 'Replaces 1-robot OpenPI/LeRobot WebSocket eval loops and fragmented per-simulator benchmark harnesses.',
+      proof: 'Hero proof: 10× faster batched checkpoint eval across LIBERO / MuJoCo Playground + Manabot.'
+    },
+    cheap: {
+      h: 'Etude — Modal\'s Developer Experience on Your Own Cheap GPUs',
+      sub: 'Run resumable Python training and batched evals on Vast, RunPod, EC2 Spot, Colab, or your homelab Mac Mini from one command — with deadline guardians, spot recovery, and live reports built in.',
+      tags: ['1-command --gpu 4090', 'Spot failover', 'No 2–3× serverless markup', 'You own your bucket'],
+      cmd: 'uv run etude run experiment.py --gpu 4090 --spot --max-usd 1',
+      beats: 'Beats SkyPilot on RL/eval primitives &amp; reports; beats Modal on GPU cost (Vast/Spot/homelab).',
+      proof: 'Hero proof: 3-seed sweep + paired evals on Vast 4090 spot for $0.18 with automatic spot recovery.'
+    }
+  };
+  function renderDxd(k) {
+    const d = dxdData[k];
+    document.getElementById('dxd-card').innerHTML = `
+      <div class="hero-h">${d.h}</div>
+      <p class="hero-sub">${d.sub}</p>
+      <div class="hero-tags">${d.tags.map(t => `<span class="badge proposed">${t}</span>`).join('')}</div>
+      <pre class="term" style="margin:8px 0 10px">$ ${d.cmd}</pre>
+      <div style="font-size:13px;color:var(--ink-2)">
+        <p style="margin:4px 0"><b>Wedge:</b> ${d.beats}</p>
+        <p style="margin:4px 0"><b>60-second proof:</b> ${d.proof}</p>
+      </div>`;
+  }
+  document.querySelectorAll('.dxd-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.dxd-btn').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderDxd(btn.getAttribute('data-dxd'));
+    });
+  });
+  renderDxd('rl');
+})();
+</script>
+</body>
+</html>

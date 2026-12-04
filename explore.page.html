@@ -1,0 +1,407 @@
+<h1>Etude after Modal: five worlds for the author's experience and the story</h1>
+
+<p><strong>Decision needed:</strong> which mechanism carries Etude's developer experience and its
+positioning. The eval transport (EXP-77, <code data-no-check>6db832</code>, <code data-no-check>fddc05</code>) is held fixed.
+The previous round covered decorators, convention-inferred jobs and collapsing the CLI; none of
+those is repeated here. These five differ in <em>where the simplicity comes from</em>.</p>
+
+<table>
+  <thead><tr><th></th><th>World</th><th>Simplicity comes from</th><th>What the author writes</th><th>Size</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><a href="#v1">Nothing New To Learn</a></td><td>interfaces researchers already implement</td><td><code>load</code></td><td>medium</td></tr>
+    <tr><td>2</td><td><a href="#v2">The Lab Notebook</a></td><td>holding the experiment as a Python value</td><td>today's file, driven from a cell</td><td>medium</td></tr>
+    <tr><td>3</td><td><a href="#v3">Receipts</a></td><td>starting from a proven file, never a blank one</td><td>an edit to a gallery file</td><td>small + running cost</td></tr>
+    <tr><td>4</td><td><a href="#v4">The Agent's Runner</a></td><td>the agent writes the file; Etude makes it checkable and budget-safe</td><td>a sentence</td><td>small</td></tr>
+    <tr><td>5</td><td><a href="#v5">Open Arena</a> <strong>(radical)</strong></td><td>the two functions belong to two different people</td><td><code>play</code> <em>or</em> <code>load</code>, never both</td><td>large</td></tr>
+  </tbody>
+</table>
+
+<div data-choice="world" data-label="1 · Which world">
+  <p><strong>1 · Which world should be built first?</strong> Recommendation: World 1, shown through World 3, with World 4's <code>etude check</code> as a cheap rider.</p>
+  <button data-value="1 Nothing New To Learn">1 Nothing New</button>
+  <button data-value="2 Lab Notebook">2 Notebook</button>
+  <button data-value="3 Receipts">3 Receipts</button>
+  <button data-value="4 Agent's Runner">4 Agent's Runner</button>
+  <button data-value="5 Open Arena">5 Open Arena</button>
+  <button data-value="a combination (say which below)">a combination</button>
+</div>
+
+<h2>What Modal did, and where Etude stands today</h2>
+
+<table>
+  <thead><tr><th>Modal's move</th><th>Why it worked</th><th>Etude today (measured in this checkout)</th></tr></thead>
+  <tbody>
+    <tr><td>You decorate a function you already have</td><td>nothing to learn before the first result</td><td><code>examples/prototype.py</code>: 123 lines, 18 names imported from 8 Etude modules, to fit a coin</td></tr>
+    <tr><td><code>modal run file.py</code> streams logs back</td><td>the cloud feels like the laptop</td><td>37 top-level commands; first rental needs 4 setup commands and a bucket before <code>launch</code></td></tr>
+    <tr><td>The docs are a gallery of runnable files</td><td>every claim is a file you can copy</td><td>3 examples; none shows a GPU, a cost, or a published report</td></tr>
+    <tr><td>Per-second price shown beside the run</td><td>trust to press enter</td><td><code>--quote</code>, <code>--max-usd</code>, <code>max_hours</code> and a guardian that deletes the machine: <strong>stronger than Modal's, and unadvertised</strong></td></tr>
+    <tr><td>One narrow promise ("serverless GPUs for Python")</td><td>a sentence people repeat</td><td>README opens with four clauses and no promise a stranger could repeat</td></tr>
+  </tbody>
+</table>
+
+<p>What Modal has no answer to, and Etude already owns: a match's seed is independent of its players,
+so results are paired and joinable; delivered matches are never replayed; training and eval are one
+resumable loop with identity.</p>
+
+<hr>
+
+<h2 id="v1">World 1 · Nothing New To Learn</h2>
+
+<p><strong>True in this world:</strong> a PettingZoo or Gymnasium environment <em>is</em> an Etude game and a
+<code>wandb</code>-shaped call <em>is</em> tracking. Etude ships the <code>play_many</code>; the one Etude function an
+outsider writes is <code>load</code>.</p>
+
+<p><em>Pitch:</em> "You already wrote the Etude file. Point it at your env and your checkpoints; get paired, batched, resumable evals."</p>
+
+<lf-component name="before-after">
+  <div slot="before">
+    <p>Today — the eval half of <code>examples/hanabi.py</code>, after 100 lines of hand-written episode loop:</p>
+    <lf-file path="examples/hanabi.py" lines="146-220"></lf-file>
+  </div>
+  <div slot="after">
+    <p><strong>Proposed</strong> — the whole eval file:</p>
+<pre><code>from pettingzoo.classic import hanabi_v5
+import torch
+
+from etude.checkpoints import CheckpointRef
+from etude.eval.agents import ModelForward
+from etude.eval.pettingzoo import Game          # proposed
+from etude.eval.records import RoundRobin
+from etude.jobs import Agents, EvalJob, ExperimentState
+
+HANABI = Game(hanabi_v5.env, players=2, colors=1, ranks=3)
+
+
+def load(checkpoint: CheckpointRef) -&gt; ModelForward:
+    policy = torch.jit.load(checkpoint.path / "policy.pt").eval()
+
+    def forward(inputs: list[object]) -&gt; list[object]:
+        with torch.no_grad():
+            return [policy(torch.as_tensor(batch)) for batch in inputs]
+
+    return forward
+
+
+def eval_jobs(state: ExperimentState) -&gt; EvalJob:
+    return EvalJob(
+        tournament=RoundRobin(name="hanabi", environment=HANABI.environment, games=200),
+        enter=[run.final for run in state.runs],
+        play_many=HANABI.play_many,     # Etude's loop: reset(seed=match.seed), masked argmax
+        agents=Agents(load=load, max_batch=64),
+        max_hours=0.5,
+    )</code></pre>
+  </div>
+</lf-component>
+
+<details>
+  <summary><strong>Demo</strong> — what someone runs once the first slice works (mock output)</summary>
+<pre><code>$ uv add 'etude-sdk[eval,pettingzoo]'
+$ uv run etude eval hanabi_eval.py --source runs/
+game       pettingzoo hanabi_v5 (players=2 colors=1 ranks=3) · seeded from match.seed
+matches    1,200 wanted · 0 delivered
+agents     4 checkpoints loaded once · batches pre-collated by Etude
+played     1,200 / 1,200 · mean batch 58 of 64
+report     runs/hanabi_eval/report.html
+
+$ uv run etude eval hanabi_eval.py --source runs/      # again
+matches    1,200 wanted · 1,200 delivered · nothing to play</code></pre>
+</details>
+
+<details>
+  <summary><strong>The training half</strong> — an unmodified CleanRL-style script (proposed)</summary>
+<pre><code>- import wandb
++ import etude.train.wandb as wandb     # proposed: init/log/save map onto track(), run.log, run.checkpoint
+
+  wandb.init(config=vars(args))
+  ...
+  wandb.log({"charts/episodic_return": ret}, step=global_step)
+  wandb.save(f"runs/{run_name}/agent.pt")</code></pre>
+  <p>Honest limit: the wandb shape has no word for <code>run.resume</code> or <code>run.steps</code>. A shimmed
+  script is tracked and checkpointed but restarts from zero on a spot loss. Resumption stays the reason to
+  adopt <code>track</code> properly.</p>
+</details>
+
+<table>
+  <tbody>
+    <tr><th>Appeal</th><td>The minimal API is literally one function. The hero demo needs no new concept: "your env, your checkpoint, one command". It is the direct showcase for the batching work in EXP-77 / <code data-no-check>6db832</code>: the adapter is the one <code>play_many</code> Etude can tune itself. Gymnasium <code>VectorEnv</code> (PufferLib, Isaac, MJX) fits the same shape later.</td></tr>
+    <tr><th>Cost</th><td>Medium. A PettingZoo AEC + parallel adapter with determinism tests; an optional dependency extra; one rewritten example. The wandb shim is a second, separable piece.</td></tr>
+    <tr><th>Risk</th><td>Etude now ships a game loop, against "you own the game rules": action selection must stay an author-supplied <code>act</code>, seeded from <code>match.seed</code>. Does nothing for Manabot, whose engine is custom. Ties a public surface to third-party APIs that churn. PettingZoo's audience may be smaller than PufferLib's or LLM-agent builders' (question 2).</td></tr>
+  </tbody>
+</table>
+
+<hr>
+
+<h2 id="v2">World 2 · The Lab Notebook</h2>
+
+<p><strong>True in this world:</strong> an experiment is a value you hold in a Python session. Train it, play
+it, quote it, query it; the CLI is that object's thin shadow. Results arrive as tables you already know
+how to plot.</p>
+
+<p><em>Pitch:</em> "Experiments as values. From the cell you are already in."</p>
+
+<pre><code># proposed — notebook cells over examples/prototype.py, unchanged
+from etude.experiment import Experiment            # proposed: one object over functions that exist today
+
+exp = Experiment("examples/prototype.py")
+exp                                                # ▸ coin@0 · 20/20 updates · 20 checkpoints · eval 0/160 matches
+
+exp.train()                                        # the live curve renders under the cell
+exp.eval()
+exp.tables["scores"].df().groupby("seat").won.mean()
+#   seat 0  0.71      seat 1  0.49
+
+exp.compare(table="scores", value="won")           # resamples whole matches, as etude.eval.query.compare does
+
+exp.quote(rent="demo-cpu")                         # a read: rents nothing
+#   1 machine · 2 vCPU · planned $0.004 of $0.20
+runs = exp.launch(rent="demo-cpu", max_usd="0.20") # an ask: returns run ids at once
+exp.wait(timeout=600)                              # the only call that depends on another machine</code></pre>
+
+<details>
+  <summary><strong>What exists already</strong></summary>
+  <ul>
+    <li><code>etude.launch.client</code>: <code>launch</code>, <code>queue</code>, <code>status</code>, <code>wait</code>, <code>logs</code>, <code>cancel</code>, <code>quote</code>.</li>
+    <li><code>etude.eval.query</code>: <code>statsdb</code>, <code>compare</code>, <code>estimate</code>; DuckDB relations convert to pandas or polars.</li>
+    <li><code>etude.experiment</code> reads state; <code>docs/dev/providers.md</code> already describes a notebook-hosted worker.</li>
+    <li>Missing: the one object, its <code>_repr_html_</code>, and inline live charts.</li>
+  </ul>
+</details>
+
+<details>
+  <summary><strong>Demo</strong></summary>
+  <p>An "Open in Colab" badge at the top of the README. The notebook installs <code>etude-sdk</code>, trains the
+  coin, plays 160 matches, and ends on a chart and a dataframe, in the browser, with no account. The last cell
+  is commented out: <code># exp.launch(rent=..., max_usd="0.20")</code>.</p>
+</details>
+
+<table>
+  <tbody>
+    <tr><th>Appeal</th><td>It is where small-budget researchers actually analyse. A zero-install hero demo. It honours "Python is the interface" more literally than the CLI does, and it shrinks the 37-command surface by making most of it methods on one noun.</td></tr>
+    <tr><th>Cost</th><td>Medium. Mostly composition, but to stay "one way to do each thing" the CLI must be rewritten to call this object, not sit beside it.</td></tr>
+    <tr><th>Risk</th><td>Games run in spawned processes and must be importable module-level definitions, so <code>play</code> and <code>load</code> cannot live in cells: the notebook drives a file. People will try anyway and hit it. The file itself stays 123 lines. Notebook state versus retained evidence invites "why does my cell show stale numbers".</td></tr>
+  </tbody>
+</table>
+
+<hr>
+
+<h2 id="v3">World 3 · Receipts</h2>
+
+<p><strong>True in this world:</strong> nobody starts from a blank file or takes a claim on trust. Every example
+is a runnable experiment with its published report and its bill, rerun on a schedule so the numbers stay true.</p>
+
+<p><em>Pitch:</em> "Multi-agent RL results, with receipts." The API does not change; the first contact does.</p>
+
+<p><strong>Mock gallery</strong> (figures illustrative, not measured):</p>
+
+<table>
+  <thead><tr><th>Experiment</th><th>What it shows</th><th>Machine</th><th>Wall</th><th>Bill</th><th>Last rerun</th><th>Start from it</th></tr></thead>
+  <tbody>
+    <tr><td>Coin</td><td>the whole loop, no model library</td><td>your laptop</td><td>4 s</td><td>$0.00</td><td>every commit</td><td><code>etude new coin</code></td></tr>
+    <tr><td>Tiny Hanabi</td><td>self-play vs random teammate, PyTorch</td><td>2 vCPU rental</td><td>3 min</td><td>$0.02</td><td>6 days ago</td><td><code>etude new hanabi</code></td></tr>
+    <tr><td>PufferLib league (EXP-62)</td><td>round robin over 12 checkpoints, shared GPU batches</td><td>1× A10G</td><td>14 min</td><td>$0.21</td><td>6 days ago</td><td><code>etude new puffer-league</code></td></tr>
+    <tr><td>LLM negotiators (EXP-70)</td><td>API agents, paired seeds, retried matches</td><td>your laptop</td><td>9 min</td><td>$0.00 + tokens</td><td>6 days ago</td><td><code>etude new negotiators</code></td></tr>
+    <tr><td>Killed mid-run</td><td>a spot machine is taken at update 300; the rerun resumes and replays nothing</td><td>1× spot A10G</td><td>22 min</td><td>$0.11</td><td>6 days ago</td><td><code>etude new spot-loss</code></td></tr>
+  </tbody>
+</table>
+
+<details>
+  <summary><strong>Demo</strong> — first contact (proposed commands, mock output)</summary>
+<pre><code>$ uvx --from etude-sdk etude new hanabi
+wrote     hanabi/experiment.py  hanabi/pyproject.toml
+receipt   last rerun 2026-11-21 · 2 vCPU · 3 min · $0.02 · https://etude.gg/gallery/hanabi
+next      cd hanabi && uv run etude smoke experiment.py      # spends nothing
+
+$ uv run etude report experiment.py --publish                # proposed: explicit, prints what becomes public
+published https://etude.gg/r/8c1f…  (report + receipt; checkpoints stay in your bucket)</code></pre>
+</details>
+
+<table>
+  <tbody>
+    <tr><th>Appeal</th><td>Modal's actual growth engine was its examples. Receipts turn Etude's least-advertised strength (caps, quotes, resumption, replay-nothing) into the headline, and "Killed mid-run" is a demo no generic GPU cloud can show. Small engineering.</td></tr>
+    <tr><th>Cost</th><td>Small to build (<code>etude new</code>, a scheduled rerun, static publishing on etude.gg). Ongoing: rental dollars for reruns inside the weekly pace, and every entry is an example to keep working.</td></tr>
+    <tr><th>Risk</th><td>It puts today's verbose file in the shop window: the gallery sells whatever the file looks like. Receipts only impress once the batching work lands. A receipt is a claim about a bill, and <code>docs/limits.md</code> says caps bound admission, not the provider's invoice; the wording must match. Publishing is a new consequential action.</td></tr>
+  </tbody>
+</table>
+
+<hr>
+
+<h2 id="v4">World 4 · The Agent's Runner</h2>
+
+<p><strong>True in this world:</strong> the person who types <code>etude</code> is usually a coding agent working
+for a researcher. Minimal API matters less than <em>checkable</em> API: the agent writes the 123 lines, and
+Etude's job is to tell it precisely what is wrong, what a launch would cost, and to make overspending impossible.</p>
+
+<p><em>Pitch:</em> "Give your agent a GPU budget, not your credit card."</p>
+
+<details open>
+  <summary><strong>Demo</strong> — a session (mock output; <code>check</code>, <code>allowance</code> and <code>--format json</code> are proposed)</summary>
+<pre><code>you$ uv run etude allowance set 5.00 --experiment hanabi     # a ceiling no launch flag can raise
+
+you&gt; sweep lr over 1e-3, 3e-3, 1e-2 with 3 seeds each on hanabi; which is best with a random teammate?
+
+agent$ uv run etude check hanabi.py                # a read: no provider key, no network
+hanabi.py:201  play is `def`; EvalJob.play must be `async def`
+               write: async def play(match: Match, agents: Sequence[Forward | None]) -&gt; Tables
+hanabi.py:117  torch.set_num_threads(1) runs before track(); fine
+1 problem
+
+agent$ uv run etude check hanabi.py
+ok   9 training runs (3 configs × 3 seeds) · 36 checkpoints · 1,440 matches
+
+agent$ uv run etude launch hanabi.py --rent a10g --max-usd 5 --quote
+1 machine · planned $1.84 · allowance $5.00 remaining for hanabi
+
+agent$ uv run etude launch hanabi.py --rent a10g --max-usd 5
+agent$ uv run etude wait --timeout 3600
+agent$ uv run etude report hanabi.py --format json
+
+agent&gt; lr=3e-3 is best with a random teammate: 2.41 ± 0.12 against 2.05 and 1.77. Spent $1.79 of $5.</code></pre>
+</details>
+
+<details>
+  <summary><strong>What exists already, and the real gap</strong></summary>
+  <ul>
+    <li>Exists: <code>--quote</code>, <code>--max-usd</code>, <code>max_hours</code>, the deadline guardian, reads that work offline and state their freshness, the read / ask / wait rule, plain output, <code>etude smoke</code>.</li>
+    <li>Gap 1: every cap is a flag the caller chooses, so an agent chooses its own limit. A standing allowance set by a person is the missing piece.</li>
+    <li>Gap 2: errors describe what failed; they do not carry the fix. <code>etude check</code> is the compiler-style front door (and it helps people as much as agents).</li>
+    <li>Gap 3: a shipped guide (<code>etude guide</code> prints the conventions an agent needs) so no one writes their own.</li>
+  </ul>
+</details>
+
+<table>
+  <tbody>
+    <tr><th>Appeal</th><td>Cheapest world, and it reframes the verbosity problem: explicit typed declarations are an asset when the writer is an agent and the reader is a checker. It sells what is already built. It is a position Modal does not hold.</td></tr>
+    <tr><th>Cost</th><td>Small. One command, one stored ceiling (a migration), one output format, one guide.</td></tr>
+    <tr><th>Risk</th><td>"Cannot overspend" is stronger than <code>docs/limits.md</code> allows today (provider bills, outages delaying deletion, transfer costs). The promise must be worded as a rental-allocation ceiling or the guarantee must be tightened. It leaves the human-typed file as long as it is. The framing could date quickly, or read as following fashion.</td></tr>
+  </tbody>
+</table>
+
+<hr>
+
+<h2 id="v5">World 5 · Open Arena <small>(radical success)</small></h2>
+
+<p><strong>True in this world:</strong> the two functions belong to two different people. A game author publishes
+<code>play</code> once. Anyone enters a checkpoint by writing <code>load</code> and running it on their own
+machine. Because a match's seed never depends on who is seated, every lab's results join into one table without
+a central server ever running a game.</p>
+
+<p><em>Pitch:</em> "One game file. Every lab's checkpoints. Paired seeds, your own GPU." Etude stops being a
+runner and becomes where multi-agent results are compared.</p>
+
+<details open>
+  <summary><strong>Demo</strong> — entering an arena (all proposed, mock output)</summary>
+<pre><code>$ uv run etude enter hanabi-2p my_policy.py --checkpoint hanabi/ppo@0 --max-usd 1
+arena     hanabi-2p · game source pinned at a commit · seeds 0–199 · the draws every entrant faced
+field     7 entrants from 4 labs · 5 with public checkpoints, playable here
+wanted    2,400 matches (self-play + cross-play with 5 public entrants)
+reused    1,000 delivered by other entrants, verified by key · 1,400 to play here
+played    1,400 / 1,400 on this machine · $0.31
+
+                      self-play        cross-play (zero-shot)
+1  lab-b/obl@2        19.1 ± 0.3       16.8 ± 0.4
+2  lab-a/sad@0        18.7 ± 0.3       11.2 ± 0.6
+3  you/ppo@0          17.2 ± 0.4       14.9 ± 0.5      ← new
+...
+published your result blocks to the arena index (explicit: --publish was set in arena config)</code></pre>
+</details>
+
+<details>
+  <summary><strong>How it works, and what it leans on</strong></summary>
+  <ul>
+    <li>An arena is a pinned game file, an environment identity, and an index of entrants and result blocks in a bucket or git repository. Result blocks are Parquet that plain DuckDB reads without Etude (<code>docs/dev/evaluation.md</code>).</li>
+    <li>Paired seeds and reuse of delivered matches by key already exist; the arena widens "one experiment" to "everyone who entered".</li>
+    <li>Cross-play runs another lab's <code>load</code> in its own environment beside yours. That is exactly the cross-venv isolation Design 2 (<code data-no-check>fddc05</code>) unlocks, so this world gives that filed work a customer.</li>
+    <li>First slice with no strangers: the arena is a shared prefix inside one organisation, and Manabot's league is the first one.</li>
+  </ul>
+</details>
+
+<table>
+  <tbody>
+    <tr><th>Appeal</th><td>A network effect and a category, not a nicer runner. Zero-shot coordination and ad hoc teamwork research needs exactly this and currently does it by emailing checkpoints. The minimal API becomes one function per person.</td></tr>
+    <tr><th>Cost</th><td>Large. Arena records and index, entrant packaging, cross-environment loading, verification by rerun, a public table.</td></tr>
+    <tr><th>Risk</th><td>Running a stranger's <code>load</code> is arbitrary code execution; public arenas need a sandbox or a trusted-entrant rule. Self-reported results need verification. A cold start: an arena with one entrant is a README. Depends on work that is filed, not started.</td></tr>
+  </tbody>
+</table>
+
+<hr>
+
+<h2>Side by side</h2>
+
+<table>
+  <thead><tr><th></th><th>1 Nothing New</th><th>2 Notebook</th><th>3 Receipts</th><th>4 Agent's Runner</th><th>5 Open Arena</th></tr></thead>
+  <tbody>
+    <tr><th>Modal lesson borrowed</th><td>decorate what you have</td><td>feels local</td><td>examples are the docs</td><td>price beside the run</td><td>none: goes past Modal</td></tr>
+    <tr><th>Outsider's first file</th><td>~30 lines</td><td>0 (drives an example)</td><td>a copied example</td><td>agent-written</td><td>~15 lines (<code>load</code>)</td></tr>
+    <tr><th>Helps Manabot</th><td>no</td><td>somewhat</td><td>as an entry</td><td>yes</td><td>yes, as first arena</td></tr>
+    <tr><th>Shrinks the Python surface</th><td>for standard envs</td><td>no</td><td>no</td><td>no, makes it matter less</td><td>splits it</td></tr>
+    <tr><th>Uses the batching work</th><td>directly</td><td>indirectly</td><td>as headline numbers</td><td>no</td><td>directly + Design 2</td></tr>
+    <tr><th>New consequential action</th><td>none</td><td>none</td><td>publish</td><td>none (adds a ceiling)</td><td>publish, run others' code</td></tr>
+    <tr><th>Size</th><td>medium</td><td>medium</td><td>small + upkeep</td><td>small</td><td>large</td></tr>
+  </tbody>
+</table>
+
+<h2>Recommendation</h2>
+
+<p><strong>Build World 1, show it through World 3, add World 4's <code>etude check</code> and standing allowance as riders;
+keep World 5 as the direction the others should not block.</strong> World 1 is the only one that makes the
+outsider's API one function and gives a hero demo with no new concept, and its adapter is where the transport
+work becomes visible. World 3 is how it is seen. World 4 is nearly free and sells what exists. The weakest point
+of this recommendation is that World 1 does nothing for Manabot and bets on which ecosystem to adopt first.</p>
+
+<h2>Questions</h2>
+
+<div data-choice="first-user" data-label="2 · First outside user">
+  <p><strong>2 · Who is the first outside user?</strong> This picks World 1's first adapter and World 3's lead example.</p>
+  <button data-value="a PettingZoo / CleanRL multi-agent researcher">a · PettingZoo / CleanRL</button>
+  <button data-value="b PufferLib / vectorized-env user">b · PufferLib / vector envs</button>
+  <button data-value="c LLM-agent eval builder">c · LLM-agent evals</button>
+  <button data-value="d robotics lab (Isaac / MJX)">d · robotics lab</button>
+  <button data-value="e nobody yet: Manabot only">e · Manabot only for now</button>
+</div>
+
+<div data-choice="reader" data-label="3 · Who types etude">
+  <p><strong>3 · Who is the CLI's primary reader?</strong></p>
+  <button data-value="a a person">a · a person</button>
+  <button data-value="b their coding agent">b · their agent</button>
+  <button data-value="c both, person first">c · both, person first</button>
+</div>
+
+<div data-choice="file-length" data-label="4 · Does the file need to shrink">
+  <p><strong>4 · If agents write most experiment files, does the 123-line explicit file still need to shrink?</strong></p>
+  <button data-value="a yes, people read and trust short files">a · yes</button>
+  <button data-value="b no, make it checkable instead">b · no, checkable instead</button>
+  <button data-value="c only for standard envs via adapters">c · only via adapters</button>
+</div>
+
+<div data-choice="game-loop" data-label="5 · May Etude ship a game loop">
+  <p><strong>5 · May Etude ship game-stepping code</strong> (World 1's adapter owns <code>reset</code>/<code>step</code> and takes the author's <code>act</code>), given "you own the game rules"?</p>
+  <button data-value="a yes, as an optional adapter module">a · yes, optional adapter</button>
+  <button data-value="b only as an example file people copy">b · example only</button>
+  <button data-value="c no">c · no</button>
+</div>
+
+<div data-choice="publish" data-label="6 · Public reports">
+  <p><strong>6 · Should a report be publishable to etude.gg</strong> (Worlds 3 and 5), as an explicit command?</p>
+  <button data-value="a yes">a · yes</button>
+  <button data-value="b only Etude's own gallery, not users'">b · gallery only</button>
+  <button data-value="c no">c · no</button>
+</div>
+
+<div data-choice="tagline" data-label="7 · Sentence a stranger repeats">
+  <p><strong>7 · Which sentence should a stranger be able to repeat?</strong></p>
+  <button data-value="a You already wrote the Etude file.">a · You already wrote the Etude file.</button>
+  <button data-value="b Experiments as values.">b · Experiments as values.</button>
+  <button data-value="c Multi-agent RL results, with receipts.">c · Multi-agent RL results, with receipts.</button>
+  <button data-value="d Give your agent a GPU budget, not your credit card.">d · Give your agent a GPU budget, not your credit card.</button>
+  <button data-value="e One game file. Every lab's checkpoints.">e · One game file. Every lab's checkpoints.</button>
+</div>
+
+<div data-question="q8" data-label="8 · Rerun budget for receipts">
+  <p><strong>8 · If receipts are kept true by scheduled reruns, how many dollars a week may that use?</strong></p>
+  <textarea></textarea>
+</div>
+
+<div data-question="q9" data-label="9 · Anything else">
+  <p><strong>9 · A combination, a world to vary, or three more with something held fixed?</strong></p>
+  <textarea></textarea>
+</div>

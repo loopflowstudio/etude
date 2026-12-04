@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Etude × Modal — Four Radically Different DX Mental Models (f4109f · Neon Explore)</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #ffffff;
+  --surface: #ffffff;
+  --ink: #0a0a0a;
+  --ink-2: #5f5f5f;
+  --muted: #8a8a8a;
+  --grid: #f0f0f0;
+  --axis: #e3e3e3;
+  --line: #e8e8e8;
+  --wash: #f5f6f8;
+  --code-bg: #f6f7f9;
+  --term-bg: #111317;
+  --term-ink: #e7ebf0;
+  --term-muted: #8b95a5;
+  --j1: #2a78d6;
+  --j2: #eb6834;
+  --j3: #1baf7a;
+  --j4: #eda100;
+  --j6: #6250d6;
+  --good: #0ca30c;
+  --warn: #b77900;
+  --bad: #d03b3b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #111214;
+    --ink: #ededed;
+    --ink-2: #a8a8a8;
+    --muted: #767676;
+    --grid: #1b1b1b;
+    --axis: #2a2a2a;
+    --line: #222222;
+    --wash: #14161a;
+    --code-bg: #131519;
+    --term-bg: #08090b;
+    --term-ink: #e7ebf0;
+    --term-muted: #7f8a9a;
+    --j1: #3987e5;
+    --j2: #d95926;
+    --j3: #199e70;
+    --j4: #c98500;
+    --j6: #9085e9;
+    --good: #3fbf6f;
+    --warn: #e0a33a;
+    --bad: #f06a6a;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface: #111214;
+  --ink: #ededed;
+  --ink-2: #a8a8a8;
+  --muted: #767676;
+  --grid: #1b1b1b;
+  --axis: #2a2a2a;
+  --line: #222222;
+  --wash: #14161a;
+  --code-bg: #131519;
+  --term-bg: #08090b;
+  --term-ink: #e7ebf0;
+  --term-muted: #7f8a9a;
+  --j1: #3987e5;
+  --j2: #d95926;
+  --j3: #199e70;
+  --j4: #c98500;
+  --j6: #9085e9;
+  --good: #3fbf6f;
+  --warn: #e0a33a;
+  --bad: #f06a6a;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 14.5px/1.6 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.col { max-width: 820px; margin: 0 auto; padding: 28px 18px 96px; }
+
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+code {
+  font-size: 12.5px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+pre {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  tab-size: 2;
+}
+pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+pre.term { background: var(--term-bg); color: var(--term-ink); border-color: #242933; }
+.k { color: var(--j6); font-weight: 500; }
+.s { color: var(--j3); }
+.c { color: var(--muted); }
+.f { color: var(--j1); font-weight: 500; }
+.d { color: var(--j2); font-weight: 500; }
+.t-dim { color: var(--term-muted); }
+.t-ok { color: #4ade80; }
+.t-warn { color: #fbbf24; }
+.t-hi { color: #60a5fa; }
+
+.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.eyebrow { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+h1 { margin: 6px 0 8px; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em; }
+.lede { margin: 0; color: var(--ink-2); font-size: 15px; }
+
+.decision-box {
+  margin-top: 18px;
+  padding: 14px 16px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--j1);
+  border-radius: 8px;
+}
+.decision-box strong {
+  display: block;
+  font-size: 12.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--j1);
+  margin-bottom: 4px;
+}
+.decision-box p { margin: 0; font-size: 14px; }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.badge.existing { color: var(--ink-2); background: var(--wash); border-color: var(--axis); }
+.badge.proposed {
+  color: var(--j1);
+  background: color-mix(in srgb, var(--j1) 10%, transparent);
+  border-color: color-mix(in srgb, var(--j1) 35%, transparent);
+}
+.badge.radical {
+  color: var(--j6);
+  background: color-mix(in srgb, var(--j6) 11%, transparent);
+  border-color: color-mix(in srgb, var(--j6) 35%, transparent);
+}
+.badge.cost {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+.seg button {
+  font: inherit;
+  font-size: 12.5px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--ink-2);
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.seg button[aria-pressed="true"] { background: var(--wash); color: var(--ink); font-weight: 600; }
+
+.btn {
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  padding: 5px 11px;
+  cursor: pointer;
+}
+.btn:hover { background: var(--wash); }
+.btn.primary { background: var(--j1); border-color: var(--j1); color: #fff; }
+.btn.primary:hover { filter: brightness(1.06); }
+
+.jump { display: flex; gap: 8px; flex-wrap: wrap; margin: 18px 0 0; }
+.jump a {
+  text-decoration: none;
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.jump a:hover { border-color: var(--ink-2); background: var(--wash); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+
+section { margin-top: 34px; padding-top: 26px; border-top: 1px solid var(--line); }
+h2 { margin: 0 0 6px; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+h3 { margin: 14px 0 6px; font-size: 13.5px; font-weight: 600; }
+p { margin: 6px 0 10px; }
+ul { margin: 6px 0 10px; padding-left: 20px; }
+li { margin: 4px 0; }
+
+.vision {
+  margin-top: 28px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.vision-head { padding: 18px 20px 14px; border-bottom: 1px solid var(--line); background: var(--wash); }
+.vision-kicker { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.vision-title { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
+.vision-truth { margin: 6px 0 0; font-size: 14.5px; color: var(--ink); }
+.vision-body { padding: 18px 20px 20px; }
+
+.stage {
+  margin: 14px 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px;
+  background: var(--page);
+}
+.stage-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.stage-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.metric { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: var(--wash); }
+.metric .m-lbl { font-size: 11.5px; color: var(--ink-2); }
+.metric .m-val { font-size: 17.5px; font-weight: 650; margin-top: 2px; }
+.metric .m-sub { font-size: 11.5px; color: var(--muted); }
+
+/* Interactive day-in-the-life timeline (World 3) */
+.loop-bars { display: grid; gap: 8px; margin: 10px 0; }
+.lb-row { display: grid; grid-template-columns: 122px 1fr 64px; gap: 8px; align-items: center; font-size: 12.5px; }
+.lb-lbl { color: var(--ink-2); text-align: right; }
+.lb-track { height: 18px; background: var(--grid); border-radius: 4px; overflow: hidden; display: flex; border: 1px solid var(--line); }
+.lb-seg { height: 100%; font-size: 10px; font-weight: 600; color: #fff; display: flex; align-items: center; justify-content: center; overflow: hidden; white-space: nowrap; }
+.lb-val { font-family: ui-monospace, Menlo, monospace; font-weight: 600; text-align: right; }
+
+/* Benchmark card (World 4) */
+.bench-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px 16px;
+  background: var(--surface);
+}
+.bench-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.bar-row { display: grid; grid-template-columns: 150px 1fr 78px; gap: 10px; align-items: center; padding: 5px 0; font-size: 13px; border-top: 1px solid var(--line); }
+.bar-row .trk { height: 8px; background: var(--grid); border-radius: 3px; position: relative; }
+.bar-row .trk b { position: absolute; inset: 0 auto 0 0; border-radius: 3px; }
+.bar-row .ci { position: absolute; top: -2px; bottom: -2px; border-left: 2px solid var(--ink); opacity: 0.45; }
+
+.split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.box { border: 1px solid var(--line); border-radius: 8px; padding: 12px 13px; background: var(--wash); font-size: 13.5px; }
+.box h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-2); }
+.box ul { margin: 0; padding-left: 17px; }
+.box li { margin: 4px 0; }
+.box.appeal { border-top: 2px solid var(--good); }
+.box.costrisk { border-top: 2px solid var(--warn); }
+
+.demo-strip {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--j3);
+  border-radius: 8px;
+  background: var(--wash);
+  font-size: 13.5px;
+}
+
+.scroll { overflow-x: auto; margin-top: 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12px; font-weight: 600; color: var(--ink-2); background: var(--wash); }
+
+.q-list { display: grid; gap: 14px; margin-top: 14px; }
+.q-card { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; background: var(--surface); }
+.q-card h3 { margin: 0 0 8px; font-size: 14.5px; }
+.q-opts { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.q-opts li { margin: 0; padding: 6px 10px; border-radius: 6px; background: var(--wash); font-size: 13.5px; }
+.q-opts b { color: var(--j1); margin-right: 6px; font-family: ui-monospace, Menlo, monospace; }
+
+.hidden { display: none !important; }
+
+@media (max-width: 680px) {
+  .split { grid-template-columns: 1fr; }
+  .vision-head, .vision-body { padding: 14px; }
+  .lb-row { grid-template-columns: 84px 1fr 54px; }
+  .bar-row { grid-template-columns: 110px 1fr 66px; }
+  h1 { font-size: 21px; }
+}
+</style>
+</head>
+<body>
+<main class="col">
+  <header>
+    <div class="top">
+      <div class="eyebrow">
+        <span>Task <code>f4109f</code></span>
+        <span>·</span>
+        <span><b>Independent DX Explore (Neon)</b></span>
+        <span>·</span>
+        <span>Compare alongside <code>claude:fable</code>'s take</span>
+      </div>
+      <div class="seg" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="auto" aria-pressed="true">Auto</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+
+    <h1>Four Different Mental Models for Etude's Developer Experience</h1>
+    <p class="lede">
+      Modal didn't win by making YAML slightly shorter — it changed <b>who owns the control loop, how fast edit-run feels, and what the unit of sharing is</b>.
+      Here are four genuinely different DX worlds for Etude on top of <code>EXP-77</code> + <code>6db832</code>.
+    </p>
+
+    <div class="decision-box">
+      <strong>Decision needed</strong>
+      <p>
+        Which <b>mental model</b> should govern how an author uses Etude day-to-day?
+        Each world below changes a different fundamental axis: <b>who owns <code>main()</code></b> (World 1), <b>what gets automated away</b> (World 2), <b>edit-to-GPU latency</b> (World 3), and <b>social/verifiable benchmark distribution</b> (World 4).
+      </p>
+    </div>
+
+    <nav class="jump" aria-label="Jump to worlds">
+      <a href="#w1"><span class="dot" style="background:var(--j1)"></span>1 · Library-First Python (No Framework)</a>
+      <a href="#w2"><span class="dot" style="background:var(--j3)"></span>2 · Pure 2-Function Recipe</a>
+      <a href="#w3"><span class="dot" style="background:var(--j2)"></span>3 · 2-Second Warm Dev Loop</a>
+      <a href="#w4"><span class="dot" style="background:var(--j6)"></span>4 · Portable Verifiable Arenas</a>
+      <a href="#compare"><span class="dot" style="background:var(--ink-2)"></span>Compare &amp; Questions</a>
+    </nav>
+  </header>
+
+  <!-- WORLD 1: LIBRARY-FIRST PYTHON -->
+  <article id="w1" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge proposed">World 1 · Proposed</span>
+        <span class="badge cost">4–6 weeks · invert control back to user Python</span>
+      </div>
+      <h2 class="vision-title">1 · Library-First Python ("Your Code Owns <code>main()</code> — Like Modal's <code>.remote()</code>")</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> There is no special "Etude experiment file" with magic <code>training_jobs()</code> / <code>eval_jobs(state)</code> hooks. Etude is a normal Python library you call inside any training loop, curriculum, notebook, or pytest — and every call is transparently cached, deduplicated, and remote-capable.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Today Etude uses <b>inversion of control</b>: you don't run your script — you hand a declarative file to <code>etude launch</code> and Etude calls your hooks back. Researchers hate inversion-of-control frameworks the moment they want dynamic logic (self-play curricula, population-based training, early stopping based on live eval win rates). Modal's deepest lesson: <b>keep Python imperative</b>. Call <code>arena.score(ckpt)</code> wherever you want, and let Etude handle zero-copy batching, dedup, storage, and remote GPUs underneath!
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">What becomes trivial when your code owns <code>main()</code> <span class="badge proposed">Proposed</span></span>
+          <div class="seg" role="group" aria-label="World 1 example">
+            <button type="button" class="w1-btn" data-w1="curriculum" aria-pressed="true">Live RL Curriculum Loop</button>
+            <button type="button" class="w1-btn" data-w1="notebook" aria-pressed="false">Interactive Notebook / REPL</button>
+          </div>
+        </div>
+
+        <div id="w1-curriculum">
+<pre><code><span class="c"># PROPOSED (World 1): Just run `uv run python train_league.py` — NO experiment-file schema!</span>
+<span class="k">import</span> etude
+
+arena = etude.Arena(play_many=rollout_pool, load=load_policy, max_batch=256)
+opponents = [heuristic]
+
+<span class="k">with</span> etude.track(cfg, experiment=<span class="s">"hanabi-curriculum"</span>) <span class="k">as</span> run:
+    <span class="k">for</span> step <span class="k">in</span> run.steps(<span class="s">"updates"</span>, to=10_000):
+        run.log(learner.step(opponents))
+        <span class="k">if</span> step % 500 == 0:
+            ckpt = run.checkpoint(policy=model)
+            <span class="c"># Call eval INLINE! Cached by match key; zero-copy local or `--gpu 4090` remote:</span>
+            score = arena.score(ckpt, vs=opponents, games=256, gpu=<span class="s">"local"</span>)
+            <span class="k">if</span> score.win_rate &gt; 0.65:
+                opponents.append(ckpt)               <span class="c"># impossible in static eval_jobs() today!</span>
+                print(<span class="s">f"Promoted {ckpt.key} to league → {score.report_url}"</span>)</code></pre>
+        </div>
+
+        <div id="w1-notebook" class="hidden">
+<pre><code><span class="c"># Works directly in a Jupyter notebook, pytest, or one-off ablation script:</span>
+<span class="k">import</span> etude
+
+arena = etude.Arena(play=play_hanabi, load=load_mlx, max_batch=128)
+r = arena.compare([<span class="s">"runs/v3#8"</span>, <span class="s">"runs/v4#8"</span>], vs=[<span class="s">"random"</span>, <span class="s">"heuristic"</span>], games=512)
+
+r.summary()          <span class="c"># prints paired bootstrap CIs; re-running is instant (all 1,024 matches cached!)</span>
+r.open_report()      <span class="c"># opens Etude's HTML report directly</span></code></pre>
+        </div>
+      </div>
+
+      <div class="demo-strip">
+        <strong>60-second demo:</strong> Run <code>uv run python train_league.py</code> — plain Python trains, calls `arena.score()` inline with zero-copy `ForwardBus`, promotes winning checkpoints into the opponent pool, and re-running the script skips every already-sealed match automatically.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>Zero framework lock-in:</b> drops into PufferLib, CleanRL, Manabot, or Jupyter in 5 lines — no rewriting your script into <code>training_jobs()</code> / <code>eval_jobs(state)</code>.</li>
+            <li><b>Unlocks RL-native loops directly:</b> self-play leagues, adaptive curricula, and hyperparam search that branch on eval results become ordinary <code>if</code> statements.</li>
+            <li><b>True Modal DNA:</b> imperative Python calling durable, cached, remote-capable primitives.</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Medium (4–6 weeks): expose high-level imperative <code>etude.Arena</code> over <code>evaluating()</code> + launcher client, with inline caching &amp; optional remote dispatch.</li>
+            <li><b>Risk:</b> Loses declarative static planning (`--quote` before spending money across a whole 20-job DAG) unless paired with dry-run/budget scopes (`with etude.budget(max_usd=5):`).</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- WORLD 2: PURE 2-FUNCTION RECIPE -->
+  <article id="w2" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge proposed">World 2 · Proposed</span>
+        <span class="badge cost">4–5 weeks · self-describing checkpoints + zero boilerplate</span>
+      </div>
+      <h2 class="vision-title">2 · The Pure Two-Function Recipe ("Literally Just <code>train</code> + <code>play</code> — Even <code>load</code> Is Optional")</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> For 90% of PyTorch &amp; MLX experiments, you write <b>only 2 functions</b> (<code>train</code> and <code>play</code>/<code>play_many</code>) in ~25 lines. Because <code>run.checkpoint(model)</code> records <code>(module:qualname, config_json, weights)</code>, Etude reconstructs and batches the model automatically — eliminating <code>load()</code>, <code>build()</code>, <code>Benchmark</code>, <code>Seating</code>, and <code>Report</code> boilerplate.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Look closely at <code>examples/hanabi.py</code> (220 lines) and <code>examples/prototype.py</code> (127 lines): almost half of every file is <b>ceremony for re-instantiating the exact same model class you already constructed in <code>train()</code></b>, then wrapping it in <code>load()</code> + <code>build()</code> + <code>Benchmark</code> + <code>Report</code>. World 2 makes the happy path radically small while keeping custom <code>load()</code> as an explicit escape hatch.
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">The complete 26-line PyTorch / MLX experiment <span class="badge proposed">Proposed</span></span>
+          <span class="badge existing">vs 220 lines in examples/hanabi.py</span>
+        </div>
+
+<pre><code><span class="c"># PROPOSED (World 2): 2 functions, 1 import, 26 lines — NO load(), NO build(), NO EvalJob, NO Report!</span>
+<span class="k">import</span> etude
+
+<span class="k">class</span> <span class="f">Policy</span>(etude.Policy):                        <span class="c"># records (module:qualname, config) + safetensors</span>
+    <span class="k">def</span> <span class="f">__init__</span>(self, obs_dim: int = 24, actions: int = 6): ...
+    <span class="k">def</span> <span class="f">forward</span>(self, obs_batch): ...              <span class="c"># Etude auto-loads, batches on GPU/MLX, zero-copy!</span>
+
+<span class="k">def</span> <span class="f">train</span>(run: etude.Run, lr: float = 1e-2, updates: int = 200):
+    policy = Policy()
+    opt = make_optimizer(policy, lr)
+    <span class="k">for</span> step <span class="k">in</span> run.steps(<span class="s">"updates"</span>, to=updates):
+        loss, score = train_episode(policy, opt, seed=run.seed + step)
+        run.log(loss=loss, score=score)
+        <span class="k">if</span> step % 50 == 0:
+            run.checkpoint(policy)                 <span class="c"># self-describing: no separate load() needed!</span>
+
+<span class="k">async def</span> <span class="f">play</span>(match: etude.Match, agents):        <span class="c"># auto-evaluated against self-play + prior ckpts</span>
+    score = <span class="k">await</span> eval_episode(agents, seed=match.seed)
+    <span class="k">return</span> {<span class="s">"score"</span>: score}                        <span class="c"># auto-plotted as the headline report curve!</span></code></pre>
+
+        <div class="metrics">
+          <div class="metric">
+            <div class="m-lbl">Author functions required</div>
+            <div class="m-val">2</div>
+            <div class="m-sub">down from 7 in prototype.py</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Etude imports</div>
+            <div class="m-val">1</div>
+            <div class="m-sub">down from 8 submodules</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Default eval opponents</div>
+            <div class="m-val">Auto-ladder</div>
+            <div class="m-sub">self-play + earlier ckpts + optional vs=</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Escape hatch</div>
+            <div class="m-val">Custom <code>load()</code></div>
+            <div class="m-sub">for C++ / JAX / custom binaries</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="demo-strip">
+        <strong>60-second demo:</strong> Write 26 lines (`Policy` + `train` + `play`), run `etude run hanabi.py --open` — zero `load()`, zero `build()`, zero `Report` boilerplate; checkpoints auto-load on CUDA or MLX through `ForwardBus` and plot the learning curve immediately.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>Closest to a true 2-function contract:</b> directly delivers "implement `train` and `play`/`play_many`, Etude does the rest."</li>
+            <li><b>Clean, non-fragile serialization:</b> stores `(module:qualname, pydantic_init_args, weights)` — never raw pickled code!</li>
+            <li><b>Drastically lowers the tutorial cliff:</b> first-time users go from `uv add etude-sdk` to a real PyTorch/MLX learning curve in 3 minutes.</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Medium (4–5 weeks): `etude.Policy` / self-describing checkpoint loader hook, default auto-ladder &amp; auto-report, `etude run`.</li>
+            <li><b>Risk:</b> If a user renames/refactors `Policy` in git later, loading an old checkpoint without a custom `load()` needs git-pinned source or an explicit migration path (Etude already records git provenance, which helps, but cross-commit comparisons still need care).</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- WORLD 3: 2-SECOND WARM DEV LOOP -->
+  <article id="w3" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge proposed">World 3 · Proposed</span>
+        <span class="badge cost">5–8 weeks · warm-lease dev loop + hot sync</span>
+      </div>
+      <h2 class="vision-title">3 · The 2-Second Edit-Run Loop (<code>etude dev --gpu 4090</code> — Killing the Slurm Tax)</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> What actually makes Modal feel magical isn't syntax — it's <b>2-second edit → remote GPU feedback</b>. <code>etude dev exp.py --gpu 4090 --idle 15m</code> holds one warm cheap GPU (Vast/RunPod/Mac Mini), syncs changed <code>.py</code> files in 200 ms, hot-runs your eval/smoke step in 1.5s, and auto-terminates after 15 minutes idle.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Right now, every Etude remote launch is <b>Slurm-shaped</b>: rent pod → wait 90–180s for boot + git clone + <code>uv sync</code> → run → delete pod. Change one reward constant and pay another 2-minute cold boot! World 3 introduces an explicit <b>warm dev lease</b> (distinct from clean git-committed production runs) so iterating on a $0.34/hr Vast 4090 feels faster than running locally on a laptop.
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">Day-in-the-life: 5 quick iterations on a remote 4090 <span class="badge proposed">Proposed</span></span>
+          <div class="seg" role="group" aria-label="World 3 mode">
+            <button type="button" class="w3-btn" data-w3="batch" aria-pressed="false">Today · etude launch × 5 (cold pods)</button>
+            <button type="button" class="w3-btn" data-w3="dev" aria-pressed="true">Proposed · etude dev --gpu 4090</button>
+          </div>
+        </div>
+
+        <div class="loop-bars" id="w3-bars"></div>
+
+        <div class="metrics">
+          <div class="metric">
+            <div class="m-lbl">Edit #2 → GPU result</div>
+            <div class="m-val" id="w3-iter">1.8 sec</div>
+            <div class="m-sub" id="w3-iter-sub">200ms rsync + warm venv + LRU</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">5 iterations total time</div>
+            <div class="m-val" id="w3-total">2m 04s</div>
+            <div class="m-sub" id="w3-total-sub">vs 11m 40s cold boots</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Idle protection</div>
+            <div class="m-val">15m auto-kill</div>
+            <div class="m-sub">guardian deletes idle rental</div>
+          </div>
+          <div class="metric">
+            <div class="m-lbl">Provenance safety</div>
+            <div class="m-val">Isolated <code>dev/</code></div>
+            <div class="m-sub">never pollutes prod reports</div>
+          </div>
+        </div>
+
+<pre class="term" id="w3-term"><span class="t-dim">$ uv run etude dev manabot_exp.py --gpu 4090 --idle 15m --max-usd 1.50</span>
+<span class="t-hi">etude dev</span>  warm lease vast-7c12 (RTX 4090 · $0.34/hr · auto-delete after 15m idle)
+<span class="t-dim">[00:00.2]</span> synced 2 changed files (4.1 KB) · venv warm · 3 checkpoints hot in VRAM
+<span class="t-dim">[00:01.9]</span> smoke train + 64 paired eval matches · 86% GPU · win_rate 0.62 → <span class="t-ok">0.68 (+0.06)</span>
+<span class="t-dim">watching for edits… press [r] rerun · [p] promote clean commit to prod · [q] terminate lease</span></pre>
+      </div>
+
+      <div class="demo-strip">
+        <strong>60-second demo:</strong> Run `etude dev exp.py --gpu 4090 --idle 15m`, save an edit to your reward or game code in your editor, and watch the remote 4090 re-run 64 paired eval matches in <b>&lt;2 seconds</b> with checkpoints still hot in memory.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>Actually beats Modal's cold-start advantage on Vast/RunPod:</b> once your 15-minute warm lease is up, edit-to-GPU is <b>1.8 seconds</b> at <b>1/3 of Modal's hourly GPU price</b>!</li>
+            <li><b>Massive daily quality-of-life win for Manabot right now:</b> eliminates waiting for pod boots and `uv sync` while debugging eval/training scripts.</li>
+            <li><b>Clean promotion path:</b> `[p]` or `etude launch` runs the exact same file from a clean git commit for durable production records.</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Medium-high (5–8 weeks): warm-lease lifecycle + idle-timeout guardian, fast delta file sync, hot-reloading worker loop, `dev/` namespace isolation.</li>
+            <li><b>Risk:</b> Users forgetting a warm lease running (mitigated by mandatory `--idle 15m` + `--max-usd` hard deadline guardian); doesn't shrink the 127-line Python file on its own.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- WORLD 4: RADICAL SUCCESS -->
+  <article id="w4" class="vision">
+    <div class="vision-head">
+      <div class="vision-kicker">
+        <span class="badge radical">World 4 · Radical Success</span>
+        <span class="badge cost">Staged · portable bench CLI (4–6 wk) → public hub (6+ mo)</span>
+      </div>
+      <h2 class="vision-title">4 · Portable Verifiable Arenas ("<code>uvx etude bench</code> — GitHub + Modal for Agent Evals")</h2>
+      <p class="vision-truth">
+        <b>What is true in this world:</b> Every RL/agent repo ships a 25-line <code>etude.py</code> arena; anyone on earth runs <code>uvx etude bench github:org/repo --enter ./my_ckpt</code> on their Mac or GPU, gets deterministic paired win rates against canonical anchors, and shares a cryptographically verifiable leaderboard URL.
+      </p>
+    </div>
+
+    <div class="vision-body">
+      <p>
+        Ask: <b>what can Etude become that Modal *never* could?</b> Modal is stateless single-user compute — there's no network effect when one user runs a function. Multi-agent &amp; RL evaluation is <b>inherently comparative and social</b>: every researcher wants to challenge an existing baseline on identical seeds and prove their gain. Etude ALREADY has the cryptographic core for this (<code>sha256</code> checkpoint artifacts, deterministic <code>match.seed</code>, paired bootstrap CIs, self-contained HTML reports)!
+      </p>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-label">Interactive "Challenge a Benchmark" simulation <span class="badge radical">Radical success</span></span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="btn primary" id="w4-enter">Run `uvx etude bench --enter ./my_mlx_ckpt`</button>
+            <button type="button" class="btn" id="w4-reset">Reset</button>
+          </div>
+        </div>
+
+        <div class="bench-card">
+          <div class="bench-top">
+            <div>
+              <strong style="font-size:15px">Arena: <code>puffer/hanabi-2p</code></strong>
+              <span class="badge existing" style="margin-left:6px">512 paired seeds · git <code>7f3a91c</code></span>
+            </div>
+            <span class="mono" style="font-size:12px;color:var(--ink-2)" id="w4-meta">3 verified entrants</span>
+          </div>
+
+          <div id="w4-rows">
+            <div class="bar-row">
+              <span><b>manabot-ppo-v4</b> <span style="color:var(--muted);font-size:11px">anchor</span></span>
+              <div class="trk"><b style="width:74%;background:var(--j1)"></b><i class="ci" style="left:71%"></i><i class="ci" style="left:77%"></i></div>
+              <span class="mono" style="text-align:right"><b>74.2%</b> ±2.8</span>
+            </div>
+            <div class="bar-row">
+              <span><b>puffer-baseline</b> <span style="color:var(--muted);font-size:11px">anchor</span></span>
+              <div class="trk"><b style="width:66%;background:var(--j3)"></b><i class="ci" style="left:63%"></i><i class="ci" style="left:69%"></i></div>
+              <span class="mono" style="text-align:right">66.1% ±3.0</span>
+            </div>
+            <div class="bar-row">
+              <span><b>random-teammate</b> <span style="color:var(--muted);font-size:11px">code</span></span>
+              <div class="trk"><b style="width:21%;background:var(--muted)"></b></div>
+              <span class="mono" style="text-align:right">21.0% ±1.9</span>
+            </div>
+            <div class="bar-row hidden" id="w4-new" style="background:color-mix(in srgb, var(--j6) 9%, transparent);border-radius:5px;padding:6px 4px">
+              <span><b>my_mlx_ckpt</b> <span class="badge radical">YOU</span></span>
+              <div class="trk"><b style="width:79%;background:var(--j6)"></b><i class="ci" style="left:76%"></i><i class="ci" style="left:82%"></i></div>
+              <span class="mono" style="text-align:right;color:var(--good)"><b>78.9%</b> ±2.5</span>
+            </div>
+          </div>
+
+          <p id="w4-foot" style="margin:10px 0 0;font-size:12.5px;color:var(--ink-2)">
+            Click above to pit a local MLX checkpoint against these exact 512 deterministic seeds via zero-copy <code>ForwardBus</code>.
+          </p>
+        </div>
+      </div>
+
+      <div class="demo-strip">
+        <strong>End-state demo:</strong> Drop a 25-line `etude.py` in Manabot or PufferLib; anyone runs `uvx etude bench github:loopflowstudio/manabot --enter ./ckpt` on their MacBook or 4090 and gets a verified, paired comparison against published baselines in 30 seconds — with a shareable link.
+      </div>
+
+      <div class="split">
+        <div class="box appeal">
+          <h4>Appeal</h4>
+          <ul>
+            <li><b>Built-in viral marketing loop:</b> every paper, blog post, or repo linking an Etude benchmark recruits the next researcher who wants to beat that number.</li>
+            <li><b>Uniquely Etude (Modal has none of this):</b> turns deterministic match seeds, content-addressed checkpoints, and paired CIs from internal plumbing into the headline product!</li>
+            <li><b>Can start local &amp; lightweight:</b> Phase 1 (`uvx etude bench <repo-or-file> --enter <ckpt>`) needs zero hosted infra!</li>
+          </ul>
+        </div>
+        <div class="box costrisk">
+          <h4>Cost &amp; Risk</h4>
+          <ul>
+            <li><b>Build cost:</b> Staged — local portable `etude bench` takes 4–6 weeks; hosted public leaderboards + sandboxed verification (`etude.dev`) is a 6+ month platform bet.</li>
+            <li><b>Risk:</b> Requires at least 2–3 flagship arenas people actually care about challenging (Manabot, PufferLib, OpenSpiel/LIBERO) before a public hub has gravity.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <!-- COMPARISON -->
+  <section id="compare">
+    <h2>Comparison: Four Different Axes of Modal-Grade DX</h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>World</th>
+            <th>Core mental model change</th>
+            <th>Biggest user pain killed</th>
+            <th>Effort</th>
+            <th>Combines cleanly with…</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>1 · Library-First Python</b></td>
+            <td>User Python owns <code>main()</code>; call <code>arena.score()</code> inline</td>
+            <td>Inversion-of-control rigidity (curricula, notebooks, self-play)</td>
+            <td>4–6 wk</td>
+            <td>World 3 (warm dev GPU)</td>
+          </tr>
+          <tr>
+            <td><b>2 · Pure 2-Function Recipe</b></td>
+            <td>Self-describing checkpoints + auto-ladder kill <code>load</code>/<code>build</code>/<code>Report</code></td>
+            <td>127-line / 7-hook boilerplate for simple experiments</td>
+            <td>4–5 wk</td>
+            <td>World 3 + World 4</td>
+          </tr>
+          <tr>
+            <td><b>3 · 2-Second Warm Dev Loop</b></td>
+            <td>Warm lease + 200ms rsync + idle auto-kill (<code>etude dev --gpu</code>)</td>
+            <td>2-minute Slurm-style pod cold boots between edits</td>
+            <td>5–8 wk</td>
+            <td>World 1 or World 2</td>
+          </tr>
+          <tr>
+            <td><b>4 · Portable Verifiable Arenas</b></td>
+            <td><code>uvx etude bench</code> turns paired evals into shareable challenges</td>
+            <td>Unreproducible RL benchmarks + zero viral distribution</td>
+            <td>4–6 wk (CLI) / 6+ mo (hub)</td>
+            <td>World 2 + <code>fdba33</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- QUESTIONS -->
+  <section id="questions">
+    <h2>Open Questions</h2>
+    <p style="color:var(--ink-2)">
+      Reply with codes (e.g. <code>1a + 2b</code>) or mix ideas from this page and <code>claude:fable</code>'s <code>scratch/explore.html</code> once it finishes.
+    </p>
+    <div class="q-list">
+      <div class="q-card">
+        <h3>1 · Which control-flow model feels right for Etude?</h3>
+        <ul class="q-opts">
+          <li><b>1a</b> <b>World 1 (Library-first imperative Python):</b> researchers keep their own <code>main()</code> and call <code>arena.score(ckpt)</code> inline.</li>
+          <li><b>1b</b> <b>World 2 (Declarative 2-function recipe):</b> keep Etude driving <code>train</code> + <code>play</code>/<code>play_many</code>, and crush boilerplate via self-describing checkpoints &amp; smart defaults.</li>
+          <li><b>1c</b> <b>Both layered:</b> imperative <code>etude.Arena</code> underneath (World 1), with a tiny 2-function CLI runner on top (World 2).</li>
+        </ul>
+      </div>
+      <div class="q-card">
+        <h3>2 · Where does the biggest "feels like Modal" speedup come from next?</h3>
+        <ul class="q-opts">
+          <li><b>2a</b> <b>World 3 (`etude dev --gpu 4090 --idle 15m`):</b> 2-second edit-run loop on warm cheap GPUs.</li>
+          <li><b>2b</b> <b>World 2 (25-line zero-boilerplate local + MLX/MPS demo):</b> 30 seconds from `uv add` to first paired learning curve.</li>
+          <li><b>2c</b> <b>World 4 (`uvx etude bench`):</b> portable challengeable arenas for Manabot, PufferLib, and robotics benchmarks.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  document.querySelectorAll('[data-theme-set]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-theme-set');
+      if (m === 'auto') root.removeAttribute('data-theme');
+      else root.setAttribute('data-theme', m);
+      document.querySelectorAll('[data-theme-set]').forEach(b =>
+        b.setAttribute('aria-pressed', String(b === btn))
+      );
+    });
+  });
+
+  // World 1 tabs
+  document.querySelectorAll('.w1-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-w1');
+      document.querySelectorAll('.w1-btn').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      document.getElementById('w1-curriculum').classList.toggle('hidden', m !== 'curriculum');
+      document.getElementById('w1-notebook').classList.toggle('hidden', m !== 'notebook');
+    });
+  });
+
+  // World 3 edit-run timeline
+  function renderW3(mode) {
+    const bars = document.getElementById('w3-bars');
+    if (mode === 'batch') {
+      bars.innerHTML = [1, 2, 3, 4, 5].map(i => `
+        <div class="lb-row">
+          <div class="lb-lbl">Edit #${i}</div>
+          <div class="lb-track">
+            <div class="lb-seg" style="width:52%;background:var(--warn)">Rent + boot (75s)</div>
+            <div class="lb-seg" style="width:36%;background:var(--bad)">uv sync (52s)</div>
+            <div class="lb-seg" style="width:12%;background:var(--j1)">run</div>
+          </div>
+          <div class="lb-val">2m 20s</div>
+        </div>`).join('');
+      document.getElementById('w3-iter').textContent = '2m 20s';
+      document.getElementById('w3-iter-sub').textContent = 'fresh pod + uv sync every edit';
+      document.getElementById('w3-total').textContent = '11m 40s';
+      document.getElementById('w3-total-sub').textContent = '90% waiting on cold boots';
+    } else {
+      bars.innerHTML = `
+        <div class="lb-row">
+          <div class="lb-lbl">Edit #1 (boot)</div>
+          <div class="lb-track">
+            <div class="lb-seg" style="width:45%;background:var(--warn)">Lease boot once (70s)</div>
+            <div class="lb-seg" style="width:30%;background:var(--j4)">uv sync once</div>
+            <div class="lb-seg" style="width:10%;background:var(--j3)">run</div>
+          </div>
+          <div class="lb-val">1m 57s</div>
+        </div>` + [2, 3, 4, 5].map(i => `
+        <div class="lb-row">
+          <div class="lb-lbl">Edit #${i} (hot)</div>
+          <div class="lb-track">
+            <div class="lb-seg" style="width:4%;background:var(--j3)"></div>
+            <div class="lb-seg" style="width:8%;background:var(--j1)">1.8s</div>
+          </div>
+          <div class="lb-val" style="color:var(--good)">1.8s</div>
+        </div>`).join('');
+      document.getElementById('w3-iter').textContent = '1.8 sec';
+      document.getElementById('w3-iter-sub').textContent = '200ms rsync + warm venv + LRU';
+      document.getElementById('w3-total').textContent = '2m 04s';
+      document.getElementById('w3-total-sub').textContent = '5.6× faster dev loop ($0.01)';
+    }
+  }
+  document.querySelectorAll('.w3-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.w3-btn').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderW3(btn.getAttribute('data-w3'));
+    });
+  });
+  renderW3('dev');
+
+  // World 4 challenge button
+  document.getElementById('w4-enter').addEventListener('click', () => {
+    document.getElementById('w4-new').classList.remove('hidden');
+    document.getElementById('w4-meta').innerHTML = '<span style="color:var(--good)">● 4 verified entrants · +4.7% vs top anchor</span>';
+    document.getElementById('w4-foot').innerHTML =
+      '<b>Verified in 14.2s</b> on Apple Silicon MLX (zero-copy <code>ForwardBus</code>, 0 pickle, sha256 <code>c4a1…8e</code>). Shareable URL: <code>etude.dev/puffer/hanabi-2p?compare=my_mlx_ckpt</code>';
+  });
+  document.getElementById('w4-reset').addEventListener('click', () => {
+    document.getElementById('w4-new').classList.add('hidden');
+    document.getElementById('w4-meta').textContent = '3 verified entrants';
+    document.getElementById('w4-foot').innerHTML =
+      'Click above to pit a local MLX checkpoint against these exact 512 deterministic seeds via zero-copy <code>ForwardBus</code>.';
+  });
+})();
+</script>
+</body>
+</html>
