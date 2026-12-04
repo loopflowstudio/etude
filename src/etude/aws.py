@@ -47,7 +47,10 @@ def credentials_refused(reason: str) -> EtudeError:
         "storage_credentials_refused",
         401,
         detail=reason,
-        fix="refresh the bucket credentials (AWS: inject environment keys or run aws sso login)",
+        fix=(
+            "refresh the bucket credentials (R2: R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY;"
+            " AWS: inject environment keys or run aws sso login)"
+        ),
     )
 
 

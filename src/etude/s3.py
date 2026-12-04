@@ -85,7 +85,7 @@ def _expiration(now: datetime, until: datetime) -> datetime:
 
 TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 CREDENTIAL_ERRORS = frozenset(
-    {"AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "SignatureDoesNotMatch"}
+    {"AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "InvalidToken", "SignatureDoesNotMatch"}
 )
 
 
@@ -99,7 +99,7 @@ class Denied(StorageUnavailable):
 
 def _failed(what: str, reply: HTTPReply) -> StorageUnavailable:
     code = _xml_text(reply.body, "Code")
-    message = f"{what}: status {reply.status}"
+    message = f"{what}: status {reply.status}" + (f" {code}" if code else "")
     if reply.status == 403 or code in CREDENTIAL_ERRORS:
         return Denied(message, code=code)
     return StorageUnavailable(message)

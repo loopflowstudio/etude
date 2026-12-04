@@ -531,3 +531,15 @@ def test_input_links_keep_literal_keys_in_unsigned_source_locators(scheme: str) 
     assert urlsplit(download.url).path == "/etude/physical/r/out/model%2520weights%3F%23.bin"
     assert (download.sha256, download.size_bytes) == ("a" * 64, 7)
     assert len(transport.asked) == 0
+
+
+def test_storage_errors_name_what_the_bucket_said() -> None:
+    def refusal(code: str, status: int) -> HTTPReply:
+        return HTTPReply(status=status, body=f"<Error><Code>{code}</Code></Error>".encode())
+
+    rejected = S3Storage(bucket(Storage([refusal("InvalidToken", 400)])), "runs")
+    with pytest.raises(EtudeError, match="storage_credentials_refused: InvalidToken"):
+        rejected.keys("")
+    absent = S3Storage(bucket(Storage([refusal("NoSuchBucket", 404)])), "runs")
+    with pytest.raises(StorageUnavailable, match="status 404 NoSuchBucket"):
+        absent.keys("")
