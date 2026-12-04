@@ -4,7 +4,7 @@ import atexit
 import os
 import signal
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
@@ -37,10 +37,6 @@ class ServerDatabase:
         return f"local Postgres: {self.path}" if self.path is not None else "external Postgres"
 
 
-def local_postgres() -> Path:
-    return (home() / "postgres").resolve()
-
-
 def server_database(
     url: str | None, *, create: bool = False
 ) -> AbstractContextManager[ServerDatabase]:
@@ -48,7 +44,7 @@ def server_database(
     url = url or os.environ.get("ETUDE_SERVER_DATABASE_URL")
     if url:
         return nullcontext(ServerDatabase(url))
-    pgdata = local_postgres()
+    pgdata = (home() / "postgres").resolve()
     if not create and not pgdata.exists():
         raise LauncherError(_DATABASE_HELP)
     return _open_local_postgres(pgdata, create=create)
@@ -65,8 +61,6 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
 
     # pgserver is optional on platforms without a bundled Unix Postgres.
     try:
-        # The package exports commands dynamically from its bundled binaries.
-        from pgserver import initdb  # type: ignore[attr-defined]  # noqa: PLC0415
         from pgserver.postgres_server import PostgresServer, get_server  # noqa: PLC0415
     except ModuleNotFoundError as error:
         if error.name != "pgserver":
@@ -97,49 +91,38 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
 
     previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}
     try:
-        if create:
-            pgdata.parent.mkdir(parents=True, exist_ok=True)
-        with lock_file(pgdata.with_suffix(".lock")) if create else nullcontext():
-            created = not pgdata.exists()
-            if create and created:
-                # The socket can fall back to the runtime directory if pgdata
-                # is too long for Unix sockets. Keep it private in either location.
-                with TemporaryDirectory(dir=pgdata.parent, prefix=".postgres-") as staging:
-                    initdb(
-                        [
-                            "--auth=trust",
-                            "--encoding=UTF8",
-                            "-U",
-                            "postgres",
-                            "--set=unix_socket_permissions=0700",
-                        ],
-                        pgdata=Path(staging),
-                    )
-                    Path(staging).rename(pgdata)
+        with ExitStack() as cluster:
+            created = False
+            if create:
+                pgdata.parent.mkdir(parents=True, exist_ok=True)
+                # Serialize upgrades through migration, including the first initialization.
+                cluster.enter_context(lock_file(pgdata.with_suffix(".lock")))
+                created = _initialize_postgres(pgdata)
             if not (pgdata / "PG_VERSION").is_file():
                 raise LauncherError(f"{pgdata} is not an initialized Postgres database")
+
             postgres = get_server(pgdata, cleanup_mode="stop")
-            try:
-                with postgres:
-                    info = postgres.get_postmaster_info()
-                    if info.socket_dir is None:
-                        raise LauncherError(f"local Postgres at {pgdata} requires a Unix socket")
-                    options = urlencode({"host": str(info.socket_dir), "port": info.port})
-                    try:
-                        active = True
-                        if stopped is not None:
-                            raise SystemExit(128 + stopped)
-                        yield ServerDatabase(
-                            f"postgresql://postgres@/postgres?{options}", pgdata, created
-                        )
-                    finally:
-                        active = False
-            finally:
-                # pgserver 0.1.4 keeps a closed handle cached if another process
-                # still holds the database. Reusing it skips PID registration.
+
+            def forget_closed_handle() -> None:
+                # pgserver 0.1.4 caches a closed handle while another process
+                # holds the database. Reusing it skips PID registration.
                 if not postgres._count:
                     PostgresServer._instances.pop(pgdata, None)
                     atexit.unregister(postgres._cleanup)
+
+            cluster.callback(forget_closed_handle)
+            cluster.enter_context(postgres)
+            info = postgres.get_postmaster_info()
+            if info.socket_dir is None:
+                raise LauncherError(f"local Postgres at {pgdata} requires a Unix socket")
+            options = urlencode({"host": str(info.socket_dir), "port": info.port})
+            try:
+                active = True
+                if stopped is not None:
+                    raise SystemExit(128 + stopped)
+                yield ServerDatabase(f"postgresql://postgres@/postgres?{options}", pgdata, created)
+            finally:
+                active = False
         if stopped is not None:
             raise SystemExit(128 + stopped)
     except SubprocessError:
@@ -147,6 +130,30 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+
+
+def _initialize_postgres(pgdata: Path) -> bool:
+    """Publish a complete cluster once under the upgrade lock."""
+    if pgdata.exists():
+        return False
+    # The optional pgserver package exports commands from its bundled binaries.
+    from pgserver import initdb  # type: ignore[attr-defined]  # noqa: PLC0415
+
+    # Long data paths put the Unix socket in the runtime directory.
+    # Restrict the socket itself so either location is private.
+    with TemporaryDirectory(dir=pgdata.parent, prefix=".postgres-") as staging:
+        initdb(
+            [
+                "--auth=trust",
+                "--encoding=UTF8",
+                "-U",
+                "postgres",
+                "--set=unix_socket_permissions=0700",
+            ],
+            pgdata=Path(staging),
+        )
+        Path(staging).rename(pgdata)
+    return True
 
 
 def _local(host: str) -> bool:

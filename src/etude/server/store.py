@@ -11,7 +11,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -19,7 +19,7 @@ from itertools import groupby
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Self
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -48,10 +48,10 @@ from etude.push import (
     AttemptStatus,
     ExperimentGrant,
     IssuerKey,
+    MachineCredential,
     MachineGrant,
     MachineHeartbeat,
     MachineJoinRequest,
-    MachineJoinResponse,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -66,7 +66,7 @@ from etude.server.keys import (
     redeem_join_token,
 )
 from etude.server.machines import MachineRow, read_machines
-from etude.server.postgres import connection_string, server_database
+from etude.server.postgres import ServerDatabase, connection_string, server_database
 from etude.server.projection import (
     ACTIVE_RUN,
     SILENT,
@@ -497,10 +497,19 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
 
 
 class ServerStore:
-    def __init__(self, url: str, *, keyring: EncryptionKeyring | None = None) -> None:
-        self._keyring = keyring or configured_encryption_keyring(server_database(url))
+    @classmethod
+    @contextmanager
+    def open(cls, url: str | None) -> Iterator[Self]:
+        """Close the pool and its workers before releasing the local postmaster."""
+        keyring = configured_encryption_keyring(url)
+        with server_database(url) as database, closing(cls(database, keyring)) as store:
+            yield store
+
+    def __init__(self, database: ServerDatabase, keyring: EncryptionKeyring) -> None:
+        self.database = database
+        self._keyring = keyring
         self.pool: ConnectionPool[Connection] = ConnectionPool(
-            connection_string(url), min_size=0, max_size=8, open=True
+            connection_string(database.url), min_size=0, max_size=8, open=True
         )
         self._projector = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="etude-server-panels"
@@ -573,24 +582,23 @@ class ServerStore:
             is None
         ):
             raise EtudeError("server_key_revoked", 401)
-        scope = issuer.scope
-        if scope.role == "operator":
-            return scope.owner
-        if scope.role != "machine" or machine is None:
+        if issuer.role == "operator":
+            return issuer.owner
+        if issuer.role != "machine" or machine is None:
             raise EtudeError("server_key_role_refused", 403)
-        if machine != scope.machine_name:
+        if machine != issuer.machine_name:
             raise EtudeError("server_machine_scope_refused", 403)
-        return scope.owner
+        return issuer.owner
 
-    def exchange_join_token(self, token: str, request: MachineJoinRequest) -> MachineJoinResponse:
+    def exchange_join_token(self, token: str, request: MachineJoinRequest) -> MachineCredential:
         with self.pool.connection() as db:
             issuer = redeem_join_token(db, self._keyring, token, request)
         # Publish only after commit, and serialize with refreshes of the issuer cache.
         with self._reading_keys:
             self._keys[issuer.key.kid] = issuer
-        name = issuer.scope.machine_name
+        name = issuer.machine_name
         assert name is not None
-        return MachineJoinResponse(name=name, key=issuer.key.text())
+        return MachineCredential(name=name, key=issuer.key.text())
 
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
         with self.pool.connection() as db:

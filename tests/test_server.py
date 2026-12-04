@@ -233,6 +233,13 @@ def postgres_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
             )
 
 
+def _dump_postgres(url: str) -> bytes:
+    binary = distribution("pgserver").locate_file("pgserver/pginstall/bin/pg_dump")
+    return subprocess.run(
+        [str(binary), "--data-only", url], check=True, capture_output=True, timeout=5
+    ).stdout
+
+
 @pytest.fixture
 def postgres(postgres_database: str) -> str:
     assert main(["server", "upgrade"]) == 0
@@ -399,24 +406,23 @@ def _live_server(
     request_limit: int = 8,
 ) -> Iterator[str]:
     """A loopback server accepting grants from issuer keys, such as `KEY`."""
-    store = ServerStore(postgres)
-    try:
-        with EtudeServer(
+    with (
+        ServerStore.open(postgres) as store,
+        EtudeServer(
             ("127.0.0.1", port),
             store,
             audience,
             request_timeout=request_timeout,
             request_limit=request_limit,
-        ) as server:
-            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-            worker.start()
-            try:
-                yield f"http://127.0.0.1:{server.server_port}"
-            finally:
-                server.shutdown()
-                worker.join()
-    finally:
-        store.close()
+        ) as server,
+    ):
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def _work(address: str, attempt: str, command: str) -> Work:
@@ -1913,7 +1919,7 @@ def test_server_finishes_request_handoff_on_sigterm(
 
     monkeypatch.setattr(ThreadingHTTPServer, "process_request", stop_during_handoff)
     with (
-        closing(ServerStore(postgres)) as store,
+        ServerStore.open(postgres) as store,
         EtudeServer(("127.0.0.1", 0), store, None, request_timeout=5, request_limit=1) as server,
         ThreadPoolExecutor(1) as client,
     ):
@@ -2235,7 +2241,7 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
 
 def _create_issuer_key(owner: str) -> IssuerKey:
     key = IssuerKey.generate()
-    create_key(os.environ["ETUDE_SERVER_DATABASE_URL"], key, owner=owner)
+    create_key(None, key, owner=owner)
     return key
 
 
@@ -2260,12 +2266,7 @@ def test_server_key_creation_prints_the_issuer_key_once(
     listed = capsys.readouterr().out
     assert f"{key.kid}  alice  operator  —  active" in listed and key.text() not in listed
 
-    binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
-    dump = subprocess.run(
-        [binaries / "pg_dump", "--data-only", "--table=issuer_keys", postgres],
-        check=True,
-        capture_output=True,
-    ).stdout
+    dump = _dump_postgres(postgres)
     assert key.kid.encode() in dump
     assert all(
         value not in dump
@@ -2503,7 +2504,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str) -> None:
             == 401
         )
         assert _post(origin, valid, "run.json", declaration) == 200
-    with closing(ServerStore(postgres)) as store:
+    with ServerStore.open(postgres) as store:
         for audience in (None, "http://127.0.0.1:8765"):
             with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
                 EtudeServer(("0.0.0.0", 0), store, audience, request_timeout=10, request_limit=8)
@@ -2528,7 +2529,7 @@ def test_unknown_keys_refresh_issuer_keys_once_per_interval(
     monkeypatch.setattr(postgres_store, "time", SimpleNamespace(monotonic=lambda: tick))
     log = tmp_path / "sql.log"
     mark = log.stat().st_size
-    with closing(ServerStore(postgres)) as store:
+    with ServerStore.open(postgres) as store:
         assert store.issuer_key(KEY.kid) == KEY
         assert all(store.issuer_key(IssuerKey.generate().kid) is None for _ in range(20))
         late = _create_issuer_key("late")

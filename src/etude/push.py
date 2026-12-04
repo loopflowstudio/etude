@@ -164,9 +164,6 @@ def _issuer_key_text(value: str) -> str:
     return value
 
 
-IssuerKeyText = Annotated[str, AfterValidator(_issuer_key_text)]
-
-
 class _Grant(Record):
     model_config = ConfigDict(extra="forbid", strict=True)
     _max_seconds: ClassVar[int]
@@ -262,13 +259,13 @@ class MachineJoinRequest(Record):
     name: MachineName
 
 
-class MachineJoinResponse(Record):
+class MachineCredential(Record):
     """The server's selected name and the key it issued for that name."""
 
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
     name: MachineName
-    key: IssuerKeyText = Field(repr=False)
+    key: Annotated[str, AfterValidator(_issuer_key_text)] = Field(repr=False)
 
 
 class MachineGPU(Record):
@@ -545,17 +542,17 @@ def put_heartbeat(
 
 def post_machine_join(
     origin: str, token: str, request: MachineJoinRequest, *, seconds: float | None
-) -> MachineJoinResponse:
+) -> MachineCredential:
     """Exchange one bearer token without retrying or following redirects."""
     origin = _origin(origin)
     # Prevent malformed arguments from reaching header encoding or error diagnostics.
-    if not token.isascii() or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in token):
+    if not token.isascii() or not token.isprintable() or " " in token:
         raise EtudeError("invalid_join_token", 401)
     with limit_time(seconds):
         return call(lambda: _join_exchange(origin, token, request))
 
 
-def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> MachineJoinResponse:
+def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> MachineCredential:
     context = None
     if urlsplit(origin).scheme == "https":
         context = ssl.create_default_context()
@@ -572,7 +569,7 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
     ) as response:
         if response.status == 200:
             try:
-                return MachineJoinResponse.model_validate_json(response.read(4096))
+                return MachineCredential.model_validate_json(response.read(4096))
             except ValueError:
                 raise LauncherError("Etude Server returned an invalid machine membership") from None
         code = response.read(128).decode("ascii", errors="replace")

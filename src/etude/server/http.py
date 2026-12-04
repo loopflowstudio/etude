@@ -135,7 +135,7 @@ class EtudeServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def serve(server: EtudeServer, *, database: str | None = None) -> None:
+def serve(server: EtudeServer) -> None:
     stopping = False
 
     def stop_server(signum: int, frame: FrameType | None) -> None:
@@ -148,8 +148,7 @@ def serve(server: EtudeServer, *, database: str | None = None) -> None:
     }
     server.timeout = 0.5
     try:
-        description = f"  ({database})" if database else ""
-        print(f"{server.listen_origin}/{description}", flush=True)
+        print(f"{server.listen_origin}/  ({server.store.database.description})", flush=True)
         while not stopping:
             server.handle_request()
     finally:

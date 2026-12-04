@@ -18,7 +18,6 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha384
 from html import escape
 from http.client import HTTPConnection
-from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
@@ -42,12 +41,12 @@ from etude.push import (
     AttemptExit,
     AttemptObservation,
     IssuerKey,
+    MachineCredential,
     MachineGPU,
     MachineGrant,
     MachineHardware,
     MachineHeartbeat,
     MachineJoinRequest,
-    MachineJoinResponse,
     ServerSigner,
     decode_base64url,
     put_heartbeat,
@@ -58,6 +57,7 @@ from tests.test_server import (
     _DECLARATION,
     KEY,
     _claims,
+    _dump_postgres,
     _experiment_token,
     _get,
     _live_server,
@@ -73,9 +73,9 @@ _HARDWARE = MachineHardware(
 )
 
 
-def _grant(name: str) -> MachineGrant:
+def _grant(name: str, *, key: IssuerKey = KEY) -> MachineGrant:
     now = int(time.time())
-    return MachineGrant(v=1, kid=KEY.kid, origin=_ORIGIN, name=name, iat=now, exp=now + 60)
+    return MachineGrant(v=1, kid=key.kid, origin=_ORIGIN, name=name, iat=now, exp=now + 60)
 
 
 def _put(
@@ -445,8 +445,8 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
         console=None,
     )
     observation = AttemptObservation.model_validate(exited.model_dump() | {"producer_seq": 1})
-    pinned = _grant("mini").model_copy(update={"kid": key.kid}).sign(key)
-    other = _grant("other").model_copy(update={"kid": key.kid}).sign(key)
+    pinned = _grant("mini", key=key).sign(key)
+    other = _grant("other", key=key).sign(key)
     with _live_server(postgres, audience=_ORIGIN) as url:
         assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
@@ -576,13 +576,13 @@ def test_join_token_states_and_atomic_exchange(
         assert statements.count(b"FROM join_tokens") == 2
         assert statements.count(b"UPDATE join_tokens") == 1
         assert statements.count(b"INSERT INTO issuer_keys") == 1
-        membership = MachineJoinResponse.model_validate_json(accepted[1])
+        membership = MachineCredential.model_validate_json(accepted[1])
         assert membership.name == "mini"
         key = IssuerKey.parse(membership.key)
         heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
-        grant = _grant("mini").model_copy(update={"kid": key.kid}).sign(key)
+        grant = _grant("mini", key=key).sign(key)
         assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, "")
-        grant = _grant("other").model_copy(update={"kid": key.kid}).sign(key)
+        grant = _grant("other", key=key).sign(key)
         assert _put(url, "other", grant, heartbeat, length=str(len(heartbeat))) == (
             403,
             "server_machine_scope_refused",
@@ -600,14 +600,7 @@ def test_join_token_states_and_atomic_exchange(
         assert db.execute(
             "SELECT key_id,owner,machine_name FROM issuer_keys WHERE role='machine'"
         ).fetchall() == [(key.kid, "alice", "mini")]
-    binaries = distribution("pgserver").locate_file("pgserver/pginstall/bin")
-    dumped = subprocess.run(
-        [str(binaries / "pg_dump"), "--data-only", postgres],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    ).stdout
+    dumped = _dump_postgres(postgres).decode()
     assert "sha384:" in dumped
     if token in dumped or expired in dumped or membership.key in dumped:
         pytest.fail("Postgres retained raw credential material")

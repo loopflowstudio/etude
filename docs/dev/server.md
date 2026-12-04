@@ -82,22 +82,21 @@ Malformed lists fail before Etude opens Postgres. If the setting is empty or
 unset, Etude checks the issuer table. Existing rows prompt for the server's
 saved key. An empty table prompts for `etude server encryption-key generate`.
 New keys wrap under the first key, and unwrapping tries each key in order.
-The server derives AAD from the row using `json.dumps((kid, owner))` for
-`operator` rows and `json.dumps((kid, owner, role, machine_name))` for scoped
-rows, so pre-upgrade `operator` rows authenticate unchanged with no fallback
-branch while tampering with a row's role or machine pin breaks the tag. Before
-listening, the server unwraps every active key and caches them in memory. If
-startup reports a key unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against
-the keys saved for this database. To rotate encryption keys without downtime,
-switch replicas and issuer key creation to `NEW_ENC,OLD_ENC`, run
-`etude server encryption-key rewrap`
-(which re-wraps every active row under the first key in one transaction under
-`FOR UPDATE`, skips revoked rows, and aborts atomically on any unreadable active
-row), then drop `OLD_ENC`. The server rereads `issuer_keys` for an unknown `kid`
-at most every five seconds. The accepting transaction checks revocation, role
-and scope, and enforces the run's owner. `etude.errors.sanitize()` redacts
-`etudeenc_…`, `etudejoin_…`, and the secret half of `etudekey_<kid>:<secret>`
-(preserving `<kid>` for diagnostics).
+AES-GCM authenticates the JSON array `[kid, owner]` for operator keys,
+preserving the wrapping used before roles were introduced. For scoped keys,
+the array is `[kid, owner, role, machine_name]`. Changing the scope makes
+unwrapping fail.
+
+Before listening, the server unwraps and caches every active issuer. It
+refreshes the cache for an unknown key ID at most once every five seconds.
+Each write checks revocation in its transaction and enforces the issuer's
+authenticated scope and the run's owner.
+
+For rotation, deploy `NEW_ENC,OLD_ENC` to all replicas and key issuers. Run
+`etude server encryption-key rewrap` to lock and re-encrypt every active row
+in one transaction. Drop the old key after success. If any row fails to
+unwrap, the transaction rolls back. Diagnostics redact encryption keys, join
+tokens and issuer secrets while preserving the issuer key ID.
 
 Controller grants carry the allocation's attempt number. Postgres assigns
 local attempts a number on their first accepted push. The run row lock
@@ -130,7 +129,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token and returns `MachineJoinResponse` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
+| `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token and returns `MachineCredential` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
 | `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);

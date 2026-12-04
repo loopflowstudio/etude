@@ -318,23 +318,21 @@ any) and status. `etude server key revoke KID` refuses its grants from the next
 request on, across replicas. Allow up to five seconds for a new key to be
 recognized.
 
-To rotate `ETUDE_SERVER_ENCRYPTION_KEY` without downtime, set a comma-separated
-list with the new key first (`NEW_ENC,OLD_ENC`). New issuer keys wrap under the
-first key. Unwrapping tries each key in order. Switch every replica and any
-command that creates issuer keys to the new list before rewrapping active rows
-and dropping the old key.
+To rotate the wrapping key, start with the server's current
+`ETUDE_SERVER_ENCRYPTION_KEY` in your environment.
 
 ```bash
 export NEW_ENC="$(uv run --extra server etude server encryption-key generate)"
-export ETUDE_SERVER_ENCRYPTION_KEY="$NEW_ENC,$OLD_ENC"
-# Restart server replicas with both keys, then re-wrap active issuer keys:
+export ETUDE_SERVER_ENCRYPTION_KEY="$NEW_ENC,$ETUDE_SERVER_ENCRYPTION_KEY"
+# Deploy this list to every replica and every command that creates issuer keys.
 uv run --extra server etude server encryption-key rewrap
-# Restart server replicas with only ETUDE_SERVER_ENCRYPTION_KEY="$NEW_ENC".
+# After rewrap succeeds, deploy just the new key.
+export ETUDE_SERVER_ENCRYPTION_KEY="$NEW_ENC"
 ```
 
-Existing operator and machine keys keep authenticating throughout the rotation.
-Revoked keys are skipped, and an unreadable active key aborts `rewrap` without
-partial changes.
+The first key wraps new issuers. Both keys can unwrap existing issuers during
+the rollout. Rewrap updates all active rows in one transaction and skips
+revoked rows. If it fails, keep both keys configured.
 
 Remote Postgres URLs require `sslmode=verify-full` and a trusted CA.
 Localhost and Unix sockets work with local defaults. See the
@@ -532,38 +530,27 @@ ETUDE_SERVER_URL=https://etude.example.com \
 etude machine join
 ```
 
-Run `etude machine join` on a host you own. It uses only outbound HTTPS
-or loopback HTTP and runs locally even with an SSH controller selected.
+`etude machine join` runs on the host, including when an SSH controller is
+selected. It connects over outbound HTTPS or loopback HTTP.
 
-`etude server token create --owner OWNER [--machine NAME] [--pool POOL] [--hours 1]`
-prints a single-use `etudejoin_…` token once and stores only its SHA-384 digest
-in Postgres. Pass `--machine NAME` to pin the token to a machine name, or omit
-it to let the joining host choose its name. `--hours` sets the token's lifetime
-(default `1`); `--pool` records a pool label on the token. `etude server token list`
-shows tokens, their owners, pins, expiry and state without printing raw secrets.
+A token's `--machine NAME` pin sets the joined name. With an unpinned token,
+the host uses positional `NAME`, then `ETUDE_MACHINE`, then its hostname.
+Set `--hours` to change the one-hour lifetime or `--pool` to record a pool
+label. Postgres stores the SHA-384 digest. `etude server token list` shows
+each token's owner, pin, pool, expiry and state.
 
-Exchanging `--token` via `etude machine join` mints a fresh `machine`-scoped
-HMAC-SHA384 key pinned to that host and saves one membership record to
-`$ETUDE_HOME/machine.json` (`{"origin", "name", "key"}`, mode `0600`). That key
-can only heartbeat its pinned machine; run pushes, experiment declarations and
-heartbeats for other names are refused (`403`).
+The command chooses credentials in this order.
 
-`etude machine join` resolves credentials in order:
-
-1. `--token` always exchanges the token (requiring `ETUDE_SERVER_URL`) and
-   replaces `$ETUDE_HOME/machine.json`. Use a fresh token after revoking a
-   host's key or moving it to another server.
-2. Otherwise, an existing `$ETUDE_HOME/machine.json` supplies the server origin,
-   machine name and narrow machine key, even if a full `ETUDE_SERVER_KEY` is set
-   in your shell. To change the name, join again with a fresh token.
-3. Otherwise, `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` from the environment
-   work directly (with an `operator` key or a `--role machine --machine NAME` key).
-
-A pinned token supplies the machine name. An unpinned token uses the positional
-`NAME`, `ETUDE_MACHINE`, or the hostname, in that order. After saving the
-membership, the command prints `joined as NAME`. Replaying a used token fails
-(`401`). If `$ETUDE_HOME/machine.json` is already present for that server, the
-command reports the joined name and tells you to run without `--token`.
+1. With `--token`, it contacts `ETUDE_SERVER_URL` and saves the returned
+   name, origin and heartbeat-only HMAC-SHA384 key in
+   `$ETUDE_HOME/machine.json` (mode `0600`). A successful exchange replaces
+   the prior membership. Use a fresh token to rename a host, move servers or
+   replace a revoked key. Reusing a token returns HTTP 401.
+2. With a saved membership, it heartbeats under the joined name even when
+   the shell has an operator key. After a token replay on a joined host,
+   restart with plain `etude machine join`.
+3. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
+   operator key or a machine key pinned to the heartbeat name.
 
 Controller-launched runs use the machine name assigned by the controller.
 Local `etude run` invocations still identify the host with `ETUDE_MACHINE` or

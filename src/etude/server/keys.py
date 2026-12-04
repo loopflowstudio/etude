@@ -10,8 +10,8 @@ import hmac
 import json
 import os
 import re
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha384
 from typing import Literal
@@ -31,7 +31,7 @@ from etude.push import (
     decode_base64url,
     encode_base64url,
 )
-from etude.server.postgres import ServerDatabase, connection_string, server_database
+from etude.server.postgres import connection_string, server_database
 from etude.server.schema import check
 from etude.spec import Record
 
@@ -45,31 +45,32 @@ _JOIN_TOKEN = re.compile(_JOIN_TOKEN_PREFIX + r"[A-Za-z0-9_-]{64}")
 type KeyRole = Literal["operator", "machine", "attempt"]
 
 
-class IssuerKeyScope(Record):
+class _IssuerScope(Record):
     """The issuer metadata authenticated by the wrapping key."""
 
-    kid: str
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     owner: str
     role: KeyRole
     machine_name: MachineName | None
 
-    def _context(self) -> bytes:
+    def _context(self, kid: str) -> bytes:
         # The operator role keeps the context used before the role column existed.
         if self.role == "operator":
-            return json.dumps((self.kid, self.owner)).encode()
-        return json.dumps((self.kid, self.owner, self.role, self.machine_name)).encode()
+            return json.dumps((kid, self.owner)).encode()
+        return json.dumps((kid, self.owner, self.role, self.machine_name)).encode()
 
 
-class IssuerKeyInfo(IssuerKeyScope):
+class IssuerKeyInfo(_IssuerScope):
     """An issuer key's database metadata, safe to list once the secret is stored."""
 
+    kid: str
     created_at: datetime
     revoked_at: datetime | None
 
 
-class _WrappedKey(IssuerKeyScope):
-    model_config = ConfigDict(hide_input_in_errors=True)
-
+class _WrappedKey(_IssuerScope):
+    kid: str
     wrapped_key: bytes = Field(repr=False)
 
 
@@ -89,29 +90,35 @@ class _JoinToken(Record):
     used_at: datetime | None
 
 
-@dataclass(frozen=True)
-class Issuer:
-    key: IssuerKey
-    scope: IssuerKeyScope
+class Issuer(_IssuerScope):
+    """An active signing key and the scope authenticated with it."""
+
+    key: IssuerKey = Field(repr=False, exclude=True)
 
 
-@dataclass(frozen=True)
 class EncryptionKeyring:
     """Wrap under the first key and try each key in order when unwrapping."""
 
-    _first: AESGCM
-    _previous: tuple[AESGCM, ...]
+    def __init__(self, setting: str) -> None:
+        self._keys = tuple(_parse_encryption_key(value) for value in setting.split(","))
 
-    def wrap(self, key: IssuerKey, scope: IssuerKeyScope) -> bytes:
+    def wrap(self, issuer: Issuer) -> bytes:
         nonce = os.urandom(_NONCE_BYTES)
-        return nonce + self._first.encrypt(nonce, key.secret, scope._context())
+        key = issuer.key
+        return nonce + self._keys[0].encrypt(nonce, key.secret, issuer._context(key.kid))
 
-    def unwrap(self, row: _WrappedKey) -> IssuerKey:
+    def unwrap(self, row: _WrappedKey) -> Issuer:
         nonce, ciphertext = row.wrapped_key[:_NONCE_BYTES], row.wrapped_key[_NONCE_BYTES:]
-        context = row._context()
-        for key in (self._first, *self._previous):
+        context = row._context(row.kid)
+        for key in self._keys:
             try:
-                return IssuerKey(row.kid, key.decrypt(nonce, ciphertext, context))
+                secret = key.decrypt(nonce, ciphertext, context)
+                return Issuer(
+                    key=IssuerKey(row.kid, secret),
+                    owner=row.owner,
+                    role=row.role,
+                    machine_name=row.machine_name,
+                )
             except InvalidTag:
                 continue
             except ValueError:
@@ -126,27 +133,23 @@ def generate_encryption_key() -> str:
     return _ENCRYPTION_KEY_PREFIX + encode_base64url(os.urandom(_ENCRYPTION_KEY_BYTES))
 
 
-def configured_encryption_keyring(
-    database: AbstractContextManager[ServerDatabase],
-) -> EncryptionKeyring:
+def configured_encryption_keyring(url: str | None) -> EncryptionKeyring:
     """Validate configured keys without connecting. Consult Postgres if they are missing."""
     text = os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY", "")
     if not text:
-        raise _missing_encryption_key(database)
+        raise _missing_encryption_key(url)
     try:
-        first, *previous = [_parse_encryption_key(value) for value in text.split(",")]
+        return EncryptionKeyring(text)
     except ValueError:
         raise LauncherError(
             "set ETUDE_SERVER_ENCRYPTION_KEY to the 256-bit key from "
             "etude server encryption-key generate, or a comma-separated list of those keys"
         ) from None
-    return EncryptionKeyring(first, tuple(previous))
 
 
-def _missing_encryption_key(database: AbstractContextManager[ServerDatabase]) -> LauncherError:
+def _missing_encryption_key(url: str | None) -> LauncherError:
     try:
-        with database as selected, psycopg.connect(connection_string(selected.url)) as db:
-            check(db)
+        with _connect(url) as db:
             has_keys = db.execute("SELECT 1 FROM issuer_keys LIMIT 1").fetchone() is not None
     except psycopg.OperationalError:
         return LauncherError(
@@ -172,16 +175,23 @@ def _parse_encryption_key(text: str) -> AESGCM:
     return AESGCM(key)
 
 
+@contextmanager
+def _connect(url: str | None) -> Iterator[Connection[TupleRow]]:
+    """Hold the selected Postgres database for one key or token transaction."""
+    with server_database(url) as database, psycopg.connect(connection_string(database.url)) as db:
+        check(db)
+        yield db
+
+
 def create_key(
-    url: str,
+    url: str | None,
     key: IssuerKey,
     *,
     owner: str,
     role: Literal["operator", "machine"] = "operator",
     machine_name: str | None = None,
-    keyring: EncryptionKeyring | None = None,
 ) -> None:
-    keyring = keyring or configured_encryption_keyring(server_database(url))
+    keyring = configured_encryption_keyring(url)
     if not owner:
         raise LauncherError("name the key's owner")
     if role == "machine" and machine_name is None:
@@ -189,20 +199,18 @@ def create_key(
     if role != "machine" and machine_name is not None:
         raise LauncherError("--machine requires --role machine")
     try:
-        scope = IssuerKeyScope(kid=key.kid, owner=owner, role=role, machine_name=machine_name)
+        issuer = Issuer(key=key, owner=owner, role=role, machine_name=machine_name)
     except ValidationError:
         raise LauncherError("use a valid machine name for --machine") from None
-    with psycopg.connect(connection_string(url)) as db:
-        check(db)
-        _insert_issuer(db, Issuer(key, scope), keyring)
+    with _connect(url) as db:
+        _insert_issuer(db, issuer, keyring)
 
 
 def _insert_issuer(db: Connection[TupleRow], issuer: Issuer, keyring: EncryptionKeyring) -> None:
-    key, scope = issuer.key, issuer.scope
     db.execute(
         """INSERT INTO issuer_keys(key_id,owner,role,machine_name,wrapped_key)
            VALUES (%s,%s,%s,%s,%s)""",
-        (scope.kid, scope.owner, scope.role, scope.machine_name, keyring.wrap(key, scope)),
+        (issuer.key.kid, issuer.owner, issuer.role, issuer.machine_name, keyring.wrap(issuer)),
     )
 
 
@@ -213,7 +221,7 @@ def _join_token_hash(token: str) -> str:
 
 
 def create_join_token(
-    url: str, *, owner: str, machine_name: str | None, pool: str | None, hours: float
+    url: str | None, *, owner: str, machine_name: str | None, pool: str | None, hours: float
 ) -> str:
     """Store a token's digest and return its bearer value once."""
     if not owner:
@@ -233,8 +241,7 @@ def create_join_token(
         except ValidationError:
             raise LauncherError("use a valid machine name for --machine") from None
     token = _JOIN_TOKEN_PREFIX + encode_base64url(os.urandom(48))
-    with psycopg.connect(connection_string(url)) as db:
-        check(db)
+    with _connect(url) as db:
         db.execute(
             """INSERT INTO join_tokens(token_hash,owner,machine_name,pool,expires_at)
                VALUES (%s,%s,%s,%s,%s)""",
@@ -243,9 +250,8 @@ def create_join_token(
     return token
 
 
-def list_join_tokens(url: str) -> list[JoinTokenInfo]:
-    with psycopg.connect(connection_string(url)) as db:
-        check(db)
+def list_join_tokens(url: str | None) -> list[JoinTokenInfo]:
+    with _connect(url) as db:
         with db.cursor(row_factory=class_row(JoinTokenInfo)) as cursor:
             return cursor.execute(
                 """SELECT owner,machine_name,pool,expires_at,used_at,
@@ -271,24 +277,18 @@ def redeem_join_token(
     if row.used_at is not None:
         raise EtudeError("join_token_used", 401)
     # Test expiry against the database clock after acquiring the row lock.
-    if (
-        db.execute(
-            """UPDATE join_tokens SET used_at=clock_timestamp()
-           WHERE token_hash=%s AND expires_at>clock_timestamp() RETURNING used_at""",
-            (digest,),
-        ).fetchone()
-        is None
-    ):
+    updated = db.execute(
+        """UPDATE join_tokens SET used_at=clock_timestamp()
+           WHERE token_hash=%s AND expires_at>clock_timestamp()""",
+        (digest,),
+    )
+    if not updated.rowcount:
         raise EtudeError("join_token_expired", 401)
-    key = IssuerKey.generate()
     issuer = Issuer(
-        key,
-        IssuerKeyScope(
-            kid=key.kid,
-            owner=row.owner,
-            role="machine",
-            machine_name=row.machine_name or request.name,
-        ),
+        key=IssuerKey.generate(),
+        owner=row.owner,
+        role="machine",
+        machine_name=row.machine_name or request.name,
     )
     _insert_issuer(db, issuer, keyring)
     return issuer
@@ -304,35 +304,25 @@ def _active_keys(db: Connection[TupleRow], *, lock: bool = False) -> list[_Wrapp
 
 
 def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> dict[str, Issuer]:
-    return {
-        row.kid: Issuer(
-            key=keyring.unwrap(row),
-            scope=IssuerKeyScope(
-                kid=row.kid, owner=row.owner, role=row.role, machine_name=row.machine_name
-            ),
-        )
-        for row in _active_keys(db)
-    }
+    return {row.kid: keyring.unwrap(row) for row in _active_keys(db)}
 
 
-def rewrap_keys(url: str, *, keyring: EncryptionKeyring | None = None) -> int:
+def rewrap_keys(url: str | None) -> int:
     """Replace every active key's wrapping in one transaction."""
-    keyring = keyring or configured_encryption_keyring(server_database(url))
-    with psycopg.connect(connection_string(url)) as db:
-        check(db)
+    keyring = configured_encryption_keyring(url)
+    with _connect(url) as db:
         rows = _active_keys(db, lock=True)
         with db.cursor() as cursor:
             cursor.executemany(
                 "UPDATE issuer_keys SET wrapped_key=%s WHERE key_id=%s",
-                [(keyring.wrap(keyring.unwrap(row), row), row.kid) for row in rows],
+                [(keyring.wrap(keyring.unwrap(row)), row.kid) for row in rows],
             )
     return len(rows)
 
 
-def revoke_key(url: str, kid: str) -> str:
+def revoke_key(url: str | None, kid: str) -> str:
     """Revoke the key and return its owner."""
-    with psycopg.connect(connection_string(url)) as db:
-        check(db)
+    with _connect(url) as db:
         row: tuple[str] | None = db.execute(
             """UPDATE issuer_keys SET revoked_at=coalesce(revoked_at,now()) WHERE key_id=%s
                RETURNING owner""",
@@ -343,14 +333,10 @@ def revoke_key(url: str, kid: str) -> str:
     return row[0]
 
 
-def list_keys(url: str) -> list[IssuerKeyInfo]:
-    with psycopg.connect(connection_string(url)) as db:
-        check(db)
-        return (
-            db.cursor(row_factory=class_row(IssuerKeyInfo))
-            .execute(
+def list_keys(url: str | None) -> list[IssuerKeyInfo]:
+    with _connect(url) as db:
+        with db.cursor(row_factory=class_row(IssuerKeyInfo)) as cursor:
+            return cursor.execute(
                 """SELECT key_id AS kid,owner,role,machine_name,created_at,revoked_at FROM issuer_keys
                ORDER BY owner,created_at"""
-            )
-            .fetchall()
-        )
+            ).fetchall()
