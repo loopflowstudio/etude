@@ -28,25 +28,18 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from itertools import chain
 from threading import Lock
-from typing import IO
+from typing import IO, Literal
 
 from pydantic import model_validator
 
-from etude.aws import (
-    BucketProvider,
-    Credentials,
-    Keys,
-    Signer,
-    aws_region,
-    require_r2_environment,
-    sts_request,
-    uri_encode,
-)
+from etude.aws import Credentials, Keys, Signer, aws_region, checked_keys, sts_request, uri_encode
 from etude.deadline import remaining
 from etude.errors import EtudeError
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import HTTPReply, Send, attribute, diagnose, request
+
+type BucketProvider = Literal["s3", "r2"]
 
 
 class Version(Record):
@@ -233,15 +226,20 @@ def open_bucket(
 ) -> Bucket:
     """Open tracking or launcher storage without contacting the provider."""
     if provider == "r2":
-        account = require_r2_environment("R2_ACCOUNT_ID")
+        account = _require_r2_environment("R2_ACCOUNT_ID")
         if not _DNS_LABEL.fullmatch(account):
             raise EtudeError("invalid_r2_account_id", 422)
         if len(name) < 3 or not _DNS_LABEL.fullmatch(name):
             raise EtudeError("invalid_r2_bucket_name", 422)
+        keys = checked_keys(
+            _require_r2_environment("R2_ACCESS_KEY_ID"),
+            _require_r2_environment("R2_SECRET_ACCESS_KEY"),
+            None,
+        )
         return Bucket(
             name,
             "auto",
-            Credentials(provider),
+            keys,
             send,
             account=account,
             token=_r2_token(),
@@ -251,7 +249,7 @@ def open_bucket(
         if os.environ.get(variable):
             raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=variable)
     region = aws_region(region)
-    return Bucket(name, region, Credentials(provider), send, provider=provider)
+    return Bucket(name, region, Credentials(), send, provider=provider)
 
 
 def open_granted(access: BucketAccess, send: Send = send_s3) -> Bucket:
@@ -264,6 +262,13 @@ def open_granted(access: BucketAccess, send: Send = send_s3) -> Bucket:
         host=access.host,
         provider="r2" if access.region == "auto" else "s3",
     )
+
+
+def _require_r2_environment(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise EtudeError(f"r2_requires_{name.lower()}", 422, detail=f"{name} is not set")
+    return value
 
 
 def _r2_token() -> str | None:

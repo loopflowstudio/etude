@@ -35,23 +35,22 @@ match table path in [evaluation](evaluation.md).
 
 ## Storage
 
+For R2, inject `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`
+from your secret store before syncing.
+
 ```sh
-uv run etude sync --directory /data/retained-runs --to s3://bucket/runs
-uv run etude checkpoints --source s3://bucket/runs
+uv run etude sync --directory /data/retained-runs --to r2://bucket/runs
 ```
 
-Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
-Add bucket destinations in Python with
-`storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`). S3
-and R2 bucket access—including `storage_from_uri`, `etude sync`,
-`etude report --source`, `etude checkpoints --source` and launching—work in the
-base `etude-sdk` install over TLS 1.3; TLS 1.2 servers and untrusted
-certificates are refused.
+For S3 with an IAM Identity Center (SSO) profile, sign in with AWS CLI v2.
 
-Tracking, reports, EC2 and the launcher share one credential resolver. Inject
-secrets from your secret store. For R2, set `R2_ACCOUNT_ID`,
-`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Launcher rental grants also
-need `R2_API_TOKEN`. The R2 signing region is `auto`.
+```sh
+aws sso login --profile work
+AWS_PROFILE=work uv run etude report --experiment prototype --source s3://bucket/runs
+```
+
+The same bucket credentials serve tracking, reports and launching. For AWS
+credentials, what works for `aws s3 ls` works for Etude with the sources below.
 
 For S3 and EC2, Etude checks these sources in order.
 
@@ -62,8 +61,7 @@ For S3 and EC2, Etude checks these sources in order.
    with `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`. Etude reads
    static keys and runs `credential_process` directly. IAM Identity Center
    (SSO), IAM role and web-identity profiles use AWS CLI v2 to export
-   credentials from the selected profile. Run `aws sso login --profile NAME`
-   to sign in to an SSO profile.
+   credentials from the selected profile.
 3. Web identity configured in the environment (`AWS_WEB_IDENTITY_TOKEN_FILE`
    and `AWS_ROLE_ARN`), through AWS CLI v2.
 4. An EC2 instance role via IMDSv2. Set `AWS_EC2_METADATA_DISABLED=true`
@@ -76,6 +74,16 @@ bucket names use the regional AWS host and put the bucket name in the path.
 
 S3 rejects `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` with a diagnostic
 naming the variable.
+
+The R2 signing region is `auto`. R2 launcher rental grants also need
+`R2_API_TOKEN`.
+
+Local results live below `~/.etude/track`. `ETUDE_HOME` relocates Etude's home.
+Add bucket destinations in Python with
+`storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
+Commands that read results, including `etude checkpoints --source`, accept
+either bucket URI. S3 and R2 access requires TLS 1.3 and a trusted certificate
+and works in the base `etude-sdk` install.
 
 Storage writes files, not an Etude-hosted database. A launched run's courier
 carries those files to its bucket. Readers see only delivered results. Sync is

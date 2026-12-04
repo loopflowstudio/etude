@@ -1,4 +1,4 @@
-"""Resolve AWS and R2 keys and sign requests to regional AWS services.
+"""Resolve AWS credentials and sign requests with AWS Signature Version 4.
 
 Each Credentials instance owns one in-memory credential cache. Temporary
 credentials are renewed from their source under the caller's deadline.
@@ -30,8 +30,6 @@ from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import HTTPReply, Send, send
 
-type BucketProvider = Literal["s3", "r2"]
-
 _REFRESH_BEFORE = timedelta(minutes=5)
 _IMDS = "http://169.254.169.254/latest"
 _CONFIG = ("AWS_CONFIG_FILE", "~/.aws/config")
@@ -56,21 +54,13 @@ def credentials_refused(reason: str) -> EtudeError:
 class Credentials:
     """Lazily resolve keys, serializing renewal for concurrent readers."""
 
-    def __init__(self, provider: BucketProvider) -> None:
+    def __init__(self) -> None:
         self._profile = _profile_name()
         self._lock = Lock()
-        keys = (
-            _checked_keys(
-                require_r2_environment("R2_ACCESS_KEY_ID"),
-                require_r2_environment("R2_SECRET_ACCESS_KEY"),
-                None,
-            )
-            if provider == "r2"
-            else _static_keys(
-                os.environ.get("AWS_ACCESS_KEY_ID"),
-                os.environ.get("AWS_SECRET_ACCESS_KEY"),
-                os.environ.get("AWS_SESSION_TOKEN"),
-            )
+        keys = _static_keys(
+            os.environ.get("AWS_ACCESS_KEY_ID"),
+            os.environ.get("AWS_SECRET_ACCESS_KEY"),
+            os.environ.get("AWS_SESSION_TOKEN"),
         )
         self._current = None if keys is None else _Lease(keys)
 
@@ -146,27 +136,20 @@ class _CredentialReply(Record):
         if temporary and (self.session_token is None or self.expires is None):
             raise credentials_refused(f"{source}: incomplete temporary credentials")
         return _Lease(
-            _checked_keys(self.access_key, self.secret_key, self.session_token),
+            checked_keys(self.access_key, self.secret_key, self.session_token),
             self.expires,
         )
 
 
-def require_r2_environment(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise EtudeError(f"r2_requires_{name.lower()}", 422, detail=f"{name} is not set")
-    return value
-
-
 def _static_keys(access: str | None, secret: str | None, token: str | None) -> Keys | None:
     if access and secret:
-        return _checked_keys(access, secret, token or None)
+        return checked_keys(access, secret, token or None)
     if access or secret or token:
         raise credentials_refused("PartialCredentialsError")
     return None
 
 
-def _checked_keys(access: str, secret: str, token: str | None) -> Keys:
+def checked_keys(access: str, secret: str, token: str | None) -> Keys:
     # HTTP header errors can include the rejected value. Validate before signing.
     if not all(value.isascii() and value.isprintable() for value in (access, token) if value):
         raise credentials_refused("invalid access key ID or session token")

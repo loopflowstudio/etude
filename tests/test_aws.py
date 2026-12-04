@@ -6,7 +6,7 @@ import shlex
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -51,11 +51,11 @@ def test_environment_keys_win_and_partial_keys_fail_before_io(
         S3Storage("trial.data", region="us-west-2")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "environment-secret")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "environment-token")
-    keys = Credentials("s3").keys()
+    keys = Credentials().keys()
     assert (keys.access_key, keys.session_token) == ("environment", "environment-token")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "fixture-private\ntoken")
     with pytest.raises(EtudeError, match="invalid access key ID or session token") as error:
-        Credentials("s3")
+        Credentials()
     assert "fixture-private" not in str(error.value)
 
 
@@ -72,7 +72,7 @@ def test_profile_names_files_and_region_precedence(
         "aws_session_token = shared-token\n"
     )
     monkeypatch.setenv("AWS_DEFAULT_PROFILE", "test profile")
-    assert Credentials("s3").keys().session_token == "shared-token"
+    assert Credentials().keys().session_token == "shared-token"
     assert open_bucket("trial.data", "s3").region == "eu-west-1"
     monkeypatch.setenv("AWS_PROFILE", "default")
     assert open_bucket("trial.data", "s3").region == "us-west-1"
@@ -128,7 +128,7 @@ def test_complex_credential_sources_use_the_aws_cli(
         f'#!/bin/sh\n[ "$*" = {shlex.quote(expected)} ] && printf "%s" {shlex.quote(json.dumps(reply))}\n'
     )
     program.chmod(0o700)
-    assert Credentials("s3").keys().session_token == "cli-token"
+    assert Credentials().keys().session_token == "cli-token"
 
 
 def test_missing_aws_cli_names_the_profile_and_gives_a_fix(
@@ -138,7 +138,7 @@ def test_missing_aws_cli_names_the_profile_and_gives_a_fix(
     monkeypatch.setenv("AWS_PROFILE", "work")
     (tmp_path / "config").write_text("[profile work]\nsso_session = work\n")
     with pytest.raises(EtudeError, match="AWS profile 'work' via AWS CLI v2 failed") as error:
-        Credentials("s3").keys()
+        Credentials().keys()
     assert "aws sso login" in (error.value.fix or "")
 
 
@@ -154,14 +154,41 @@ def test_native_keys_do_not_run_a_credential_subprocess(
     (tmp_path / "credentials").write_text(
         "[default]\naws_access_key_id = shared\naws_secret_access_key = fixture-secret\n"
     )
-    assert Credentials("s3").keys().access_key == "shared"
+    assert Credentials().keys().access_key == "shared"
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "environment")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret")
-    assert Credentials("s3").keys().access_key == "environment"
+    assert Credentials().keys().access_key == "environment"
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY")
+    (tmp_path / "credentials").unlink()
+    monkeypatch.setenv("R2_ACCOUNT_ID", "fixture")
     monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2")
     monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture-secret")
-    assert Credentials("r2").keys().access_key == "r2"
+    bucket = open_bucket("trial", "r2")
+    url = bucket.get_url("key", datetime.now(UTC) + timedelta(minutes=1))
+    assert parse_qs(urlsplit(url).query)["X-Amz-Credential"][0].startswith("r2/")
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("missing", ["R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"])
+def test_r2_open_reports_the_first_missing_variable(
+    missing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        if name == missing:
+            break
+        monkeypatch.setenv(name, "fixture")
+    with pytest.raises(EtudeError, match=f"r2_requires_{missing.lower()}"):
+        open_bucket("trial", "r2")
+
+
+def test_r2_open_rejects_a_malformed_access_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("R2_ACCOUNT_ID", "fixture")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "fixture-private\nkey")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture-secret")
+    with pytest.raises(EtudeError, match="invalid access key ID or session token") as error:
+        open_bucket("trial", "r2")
+    assert "fixture-private" not in str(error.value)
 
 
 def test_credential_process_refresh_reaches_an_existing_ec2_client(
@@ -207,7 +234,7 @@ def test_credential_process_refresh_reaches_an_existing_ec2_client(
         )
 
     publish("first")
-    api = EC2API(Credentials("s3"), "us-east-1", ec2)
+    api = EC2API(Credentials(), "us-east-1", ec2)
     assert api.instances("run") == []
     now += timedelta(minutes=50)
     publish("second")
@@ -227,7 +254,7 @@ def test_invalid_credential_process_output_never_appears_in_errors(tmp_path: Pat
         f"[default]\ncredential_process = {shlex.quote(str(program))}\n"
     )
     with pytest.raises(EtudeError, match="credential_process failed") as error:
-        Credentials("s3").keys()
+        Credentials().keys()
     assert "fixture-private" not in str(error.value)
     assert error.value.__suppress_context__
 
@@ -268,12 +295,12 @@ def test_region_only_profile_uses_direct_imdsv2_with_one_shared_allowance(
 
     monkeypatch.setattr(aws, "send", metadata)
     with pytest.raises(EtudeError, match="NoCredentialsError"):
-        Credentials("s3").keys()
+        Credentials().keys()
     assert calls == []
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "false")
     monkeypatch.setenv("AWS_METADATA_SERVICE_TIMEOUT", "20")
     with limit_time(10):
-        assert Credentials("s3").keys().session_token == "instance-session"
+        assert Credentials().keys().session_token == "instance-session"
     assert calls == [
         ("PUT", "/latest/api/token"),
         ("GET", "/latest/meta-data/iam/security-credentials/"),

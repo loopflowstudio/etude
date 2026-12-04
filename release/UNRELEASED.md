@@ -28,8 +28,8 @@ same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
   launching on RunPod, Vast, Lium, EC2, Lambda and owned pools work with
   `uv add etude-sdk`; `etude-sdk[controller]` remains for the controller role
   (adding Google Colab support).
-- **One AWS and R2 credential resolver.** Tracking, reports, EC2 and the
-  launcher all read the same sources:
+- **Shared bucket credentials.** Tracking, reports and launching use the
+  same credentials for each provider. EC2 uses the AWS credential sources.
   - **R2 (`r2://`)**: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
     `R2_SECRET_ACCESS_KEY` (plus `R2_API_TOKEN` for launcher grants).
   - **S3 (`s3://`)**, in order: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`

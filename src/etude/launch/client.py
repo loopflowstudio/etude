@@ -124,7 +124,7 @@ def _ec2(
     region, zone = location(template, storage.region)
     return EC2Machines(
         template,
-        EC2API(Credentials("s3"), region, send),
+        EC2API(Credentials(), region, send),
         zone,
         bucket,
         storage.prefix,
