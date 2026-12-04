@@ -55,8 +55,13 @@ failure recovery requires.
 - Logs, status and the Etude Server show retained or pushed evidence, not live
   remote probes. Reads show freshness. Only explicit waits collect remote facts;
   expiry of a wait does not prove remote work was cancelled.
-- The Etude Server (`etude server run`) requires Postgres
-  (`ETUDE_SERVER_DATABASE_URL`) and an encryption key (`ETUDE_SERVER_ENCRYPTION_KEY`).
+- The Etude Server (`etude server run`) requires Postgres and an encryption key
+  (`ETUDE_SERVER_ENCRYPTION_KEY`, which accepts one 256-bit key or a
+  comma-separated `NEW,OLD` keyring during rotation). On macOS and Linux
+  x86_64, omitting `ETUDE_SERVER_DATABASE_URL` uses a local Unix-socket
+  Postgres database at `$ETUDE_HOME/server/pgdata`, created only by
+  `etude server upgrade`; on Linux arm64 and in shared deployments, set
+  `ETUDE_SERVER_DATABASE_URL`.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
   authentication or a private network in front of it when exposing it further. `uv add etude-sdk` alone gives
   terminal progress and static `etude report` HTML, not live browser curves.
@@ -96,6 +101,11 @@ failure recovery requires.
   through active runs); joining does not dispatch work from the server,
   and a joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after
   120 seconds without a heartbeat (or `busy` while a run still pushes from it).
+  `etude machine join --token` saves one membership record per host at
+  `$ETUDE_HOME/machine.json` (mode `0600`) with a `machine`-scoped key limited
+  to heartbeating its pinned name; re-joining mints a new key without
+  automatically revoking earlier keys for the same name, and local `etude run`
+  still reads `ETUDE_MACHINE` or the hostname rather than `machine.json`.
   After the first tracking progress report or initial match tally, 10 minutes
   with unchanged clocks or tally while heartbeats continue reads **stalled**
   (console output does not count as progress, and a job that seals less often

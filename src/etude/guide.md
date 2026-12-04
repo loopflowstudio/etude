@@ -37,17 +37,25 @@ uv run etude run experiment.py --open
   local or rented compute with the base install.
 - `etude server upgrade` and `etude server run` run the
   Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
-  reports and `/machines`. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
-  `etude server key create` there to create an issuer key. Set `ETUDE_SERVER_URL`
-  and that `ETUDE_SERVER_KEY` where you train or launch. Jobs push experiment
-  declarations and run evidence. The server shows run and report owners.
-  Use `etude push experiment FILE` to update a declaration and
-  `etude push run RUN` to replay a run after an outage.
-- On a machine you own, set `ETUDE_SERVER_URL` and its issuer key in
-  `ETUDE_SERVER_KEY`. Set `ETUDE_MACHINE` to the name from `etude machine add`
-  for both local runs and `etude machine join`, then run `etude machine join`
-  to keep the host visible on `/machines` while idle.
-  Rented machines appear through their active runs.
+  reports and `/machines`. Omit `ETUDE_SERVER_DATABASE_URL` (macOS and Linux
+  x86_64) to have `etude server upgrade` create a local Postgres at
+  `$ETUDE_HOME/server/pgdata`, or set `ETUDE_SERVER_DATABASE_URL` for external
+  Postgres. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server (comma-separated
+  `NEW,OLD` plus `etude server encryption-key rewrap` for zero-downtime
+  rotation) and run `etude server key create --owner OWNER` there to create an
+  `operator` issuer key (or `--role machine --machine NAME` for a
+  heartbeat-only key). Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where
+  you train or launch. Jobs push experiment declarations and run evidence. The
+  server shows run and report owners. Use `etude push experiment FILE` to
+  update a declaration and `etude push run RUN` to replay a run after an outage.
+- On a machine you own, create a one-time join token on the server with
+  `etude server token create --owner OWNER [--machine NAME] [--hours 1]`, then
+  exchange it once with `ETUDE_SERVER_URL=... etude machine join --token TOKEN`.
+  That writes `$ETUDE_HOME/machine.json` (mode `0600`) with a narrow
+  machine-scoped key so later `etude machine join` runs need no token or server
+  environment. If the joined name differs from the hostname and you also run
+  local jobs there, set `ETUDE_MACHINE` for those runs so they share one row on
+  `/machines`. Rented machines appear through their active runs.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).
 - Every command is one of three kinds: **read** (answers locally, never waits

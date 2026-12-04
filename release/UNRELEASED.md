@@ -687,11 +687,9 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 ## Etude Server and role-based packaging
 
 ```sh
-# Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at a shared Postgres)
-docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
-
-# On the server host, install etude-sdk[server]
-export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+# On the server host, install etude-sdk[server].
+# Omit ETUDE_SERVER_DATABASE_URL for local Postgres under ~/.etude/server/pgdata
+# (macOS and Linux x86_64), or point it at a shared Postgres.
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 issuer_key="$(uv run --extra server etude server key create --owner alice)"
@@ -708,11 +706,23 @@ uv run etude run examples/prototype.py
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
 files over HTTP with attempt-scoped HMAC-SHA384 grants.
+When `ETUDE_SERVER_DATABASE_URL` and `--database-url` are omitted (or `--local`
+is passed), `etude server upgrade` creates and migrates a local Unix-socket
+Postgres database at `$ETUDE_HOME/server/pgdata` via `pgserver` (included in
+`etude-sdk[server]` on macOS and Linux x86_64; Linux arm64 requires
+`ETUDE_SERVER_DATABASE_URL`), and other server commands attach to it or fail
+until `etude server upgrade` has run.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
-`ETUDE_SERVER_KEY`. Postgres stores it with AES-256-GCM encryption under
-`ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can unwrap every
-active issuer key before listening. A run belongs to the key's owner.
-Rotate a key by creating one for the same owner and revoking the previous key.
+`ETUDE_SERVER_KEY`. Keys default to the `operator` role; pass
+`--role machine --machine NAME` for a heartbeat-only key pinned to `NAME`
+(non-heartbeat routes and other machine names return `403`). `etude server key list`
+shows each key's role and pinned machine. Postgres stores keys with AES-256-GCM
+encryption under `ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can
+unwrap every active issuer key before listening. A run belongs to the key's
+owner. Rotate an issuer key by creating one for the same owner and revoking the
+previous key; rotate `ETUDE_SERVER_ENCRYPTION_KEY` without downtime by passing
+comma-separated `NEW_ENC,OLD_ENC`, running
+`etude server encryption-key rewrap`, and dropping `OLD_ENC`.
 Run `etude server upgrade` to apply its Alembic migrations
 before starting a release. A server bound beyond loopback requires
 `ETUDE_SERVER_URL`, its public HTTPS origin, and accepts only grants for it;
@@ -768,13 +778,18 @@ and print `server:` links.
   progress and static HTML reports. Use `etude report` to read runs that predate the
   server or were missed during an outage. Rental management and spend live
   on the controller (`etude machines`, `etude limits`).
-- **Machines on Etude Server.** Run `etude server upgrade` to enable machine heartbeats.
-  On a host you own, configure its issuer key and run `etude machine join`.
-  Set `ETUDE_MACHINE` to give join and local runs a shared name. Both default
-  to the hostname.
-  The server's **Machines** page shows hardware, heartbeat age and active run
-  links. After 14 days without a heartbeat, a host appears only while its runs
-  are active. [Machine setup](../docs/tracking.md#machines)
+- **Machines on Etude Server.** Run `etude server upgrade` to enable machine
+  heartbeats and one-time join tokens. Create a token on the server with
+  `etude server token create --owner OWNER [--machine NAME] [--pool POOL] [--hours 1]`
+  (Postgres stores only its SHA-384 digest) and exchange it once on an owned
+  host with `ETUDE_SERVER_URL=... etude machine join --token TOKEN`. That mints
+  a `machine`-scoped HMAC-SHA384 key pinned to that host and saves
+  `$ETUDE_HOME/machine.json` (mode `0600`), so later `etude machine join` runs
+  and boot services need no token or `ETUDE_SERVER_*` variables. Set
+  `ETUDE_MACHINE` on local runs when the joined name differs from the hostname
+  so they share a row. The server's **Machines** page shows hardware, heartbeat
+  age and active run links. After 14 days without a heartbeat, a host appears
+  only while its runs are active. [Machine setup](../docs/tracking.md#machines)
 - **Inline evaluation tables.** Local and launched evaluations push Parquet
   tables and block indexes directly to Postgres, up to 32 MiB per file.
   Oversized files produce a diagnostic and their block stays in the portable
