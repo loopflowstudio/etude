@@ -89,8 +89,13 @@ failure recovery requires.
   bucket delivery. `etude push run` can recover missed pushes from a retained
   run directory or bucket. Read that record offline with `etude report`.
   Because the server never reads `launcher.sqlite`,
-  machine inventory and dollar totals stay on the controller (`etude machines`,
-  `etude limits`), and machine CPU, GPU and memory samples are unavailable.
+  controller rental management and dollar totals stay on the controller
+  (`etude machines`, `etude limits`), and live CPU, GPU and memory utilization
+  samples are unavailable. `/machines` shows static hardware detected by
+  `etude machine join` and live heartbeat/run status (plus hosts seen only
+  through active runs); joining does not dispatch work from the server,
+  and a joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after
+  120 seconds without a heartbeat (or `busy` while a run still pushes from it).
   After the first tracking progress report or initial match tally, 10 minutes
   with unchanged clocks or tally while heartbeats continue reads **stalled**
   (console output does not count as progress, and a job that seals less often

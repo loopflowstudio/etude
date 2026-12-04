@@ -1,7 +1,8 @@
 """Etude Server push protocol: grants, evidence bodies and HTTP delivery.
 
-An issuer signs grants for attempts and experiment declarations with its
-HMAC key from `ETUDE_SERVER_KEY`. Only attempt grants go to workers.
+An issuer signs grants for attempts, experiment declarations and machine
+heartbeats with its HMAC key from `ETUDE_SERVER_KEY`. Only attempt grants
+go to workers.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from etude.spec import Record, Until
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
+MAX_MACHINE_REQUEST_BYTES = 64 * 1024
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
@@ -104,7 +106,7 @@ ServerOrigin = Annotated[str, AfterValidator(_origin)]
 
 # A grant names its attempt's deadline; longer windows are reissued, never trusted.
 MAX_GRANT_SECONDS = 30 * 24 * 3600
-_EXPERIMENT_GRANT_SECONDS = 60
+_PUSH_GRANT_SECONDS = 60
 # Issuer and server clocks may disagree by this much about signed timestamps.
 CLOCK_SKEW_SECONDS = 300
 _KEY_PREFIX = "etudekey_"
@@ -223,9 +225,45 @@ class AttemptGrant(_Grant):
 class ExperimentGrant(_Grant):
     """Short-lived authority to deliver one exact experiment declaration."""
 
-    _max_seconds = _EXPERIMENT_GRANT_SECONDS
+    _max_seconds = _PUSH_GRANT_SECONDS
     experiment: str = Field(pattern=SAFE_NAME.pattern)
     sha256: Digest
+
+
+_MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
+# A machine's name is its key and one URL path segment.
+_MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
+_Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class MachineGrant(_Grant):
+    """Short-lived authority to send heartbeats for one machine."""
+
+    _max_seconds = _PUSH_GRANT_SECONDS
+    name: _MachineName
+
+
+class MachineGPU(Record):
+    name: _MachineText
+    count: int = Field(default=1, ge=1)
+    memory_gb: _Gigabytes | None = None
+
+
+class MachineHardware(Record):
+    cpus: int | None = Field(default=None, ge=1)
+    memory_gb: _Gigabytes | None = None
+    gpus: tuple[MachineGPU, ...] = ()
+    accelerator: Literal["cuda", "metal", "cpu"] | None = None
+    platform: _MachineText | None = None
+    arch: _MachineText | None = None
+
+
+class MachineHeartbeat(Record):
+    """Current hardware and labels from a joined machine. A final heartbeat marks a clean stop."""
+
+    labels: tuple[_MachineText, ...] = ()
+    hardware: MachineHardware
+    ended: bool = False
 
 
 class ExperimentCapture(Record):
@@ -391,7 +429,8 @@ def post_file(
     *,
     seconds: float | None = 5,
 ) -> None:
-    _post(
+    _send(
+        "POST",
         target.origin,
         target.token,
         "/api/files",
@@ -409,7 +448,8 @@ def post_file(
 def post_observation(
     target: ServerGrantTarget, observation: AttemptObservation, *, seconds: float | None = 5
 ) -> None:
-    _post(
+    _send(
+        "POST",
         target.origin,
         target.token,
         "/api/attempts",
@@ -420,7 +460,8 @@ def post_observation(
 
 def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
     """Send one controller exit on the attempt's repair grant."""
-    _post(
+    _send(
+        "POST",
         target.origin,
         target.token,
         "/api/attempts/exit",
@@ -442,14 +483,40 @@ def post_experiment(
         kid=signer.key.kid,
         origin=signer.origin,
         iat=now,
-        exp=now + _EXPERIMENT_GRANT_SECONDS,
+        exp=now + _PUSH_GRANT_SECONDS,
         experiment=capture.experiment,
         sha256=sha256(data).hexdigest(),
     )
-    _post(grant.origin, grant.sign(signer.key), "/api/experiments", data, seconds=seconds)
+    _send("POST", grant.origin, grant.sign(signer.key), "/api/experiments", data, seconds=seconds)
 
 
-def _post(
+def put_heartbeat(
+    signer: ServerSigner, name: str, heartbeat: MachineHeartbeat, *, seconds: float | None
+) -> None:
+    """Issue a fresh grant for each heartbeat, including retries and clean stops."""
+    body = heartbeat.model_dump_json().encode()
+    if len(body) > MAX_MACHINE_REQUEST_BYTES:
+        raise LauncherError("machine heartbeat exceeds 64 KiB")
+    now = int(time.time())
+    try:
+        grant = MachineGrant(
+            v=1,
+            kid=signer.key.kid,
+            origin=signer.origin,
+            name=name,
+            iat=now,
+            exp=now + _PUSH_GRANT_SECONDS,
+        )
+    except ValueError:
+        raise LauncherError(
+            "machine name must be 1-255 characters without '/' or controls"
+        ) from None
+    route = "/api/machines/" + quote(name, safe="")
+    _send("PUT", signer.origin, grant.sign(signer.key), route, body, seconds=seconds)
+
+
+def _send(
+    method: Literal["POST", "PUT"],
     origin: str,
     token: str,
     route: str,
@@ -461,20 +528,39 @@ def _post(
     content_headers = headers or {"Content-Type": "application/json"}
     # Even a peer that slowly drips bytes cannot hold up final delivery.
     with limit_time(seconds):
-        call(lambda: _exchange(origin, token, route, body, content_headers))
+        call(lambda: _exchange(method, origin, token, route, body, content_headers))
 
 
-def _exchange(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+def _exchange(
+    method: Literal["POST", "PUT"],
+    origin: str,
+    token: str,
+    route: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> None:
     url = urlsplit(origin)
     assert url.hostname is not None
     connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
     # A single exchange never follows a redirect carrying the grant.
     client = connection(url.hostname, url.port, timeout=remaining())
     try:
-        client.request("POST", route, body, {**headers, "Authorization": "Bearer " + token})
+        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
         with client.getresponse() as response:
             if response.status == 200:
                 return
+            if response.status == 401:
+                raise OSError(
+                    f"Etude Server rejected the grant for {route} (HTTP 401). "
+                    "Check that ETUDE_SERVER_KEY names an active issuer key."
+                )
+            if method == "PUT":
+                if response.status == 403:
+                    raise OSError(
+                        "HTTP 403. Check that ETUDE_SERVER_URL is the origin the server prints "
+                        "and that this machine's clock is correct"
+                    )
+                raise OSError(f"HTTP {response.status} while sending a machine heartbeat")
             code = response.read(128).decode("ascii", errors="replace")
             if response.status == 409 and code == "server_block_prerequisites_pending":
                 raise EvidencePending(code)
@@ -485,17 +571,13 @@ def _exchange(origin: str, token: str, route: str, body: bytes, headers: dict[st
                 raise EvidenceRefused(
                     f"Etude Server refused {route} (HTTP {response.status}{suffix})"
                 )
-            if response.status == 401:
-                raise OSError(
-                    f"Etude Server rejected the grant for {route} (HTTP 401). "
-                    "Check that ETUDE_SERVER_KEY names an active issuer key."
-                )
             if response.status == 503 and code == "server_keys_unavailable":
                 raise OSError(
                     "Etude Server could not load issuer keys (HTTP 503). Check the server logs."
                 )
             raise OSError(f"Etude Server returned HTTP {response.status}")
     except HTTPException as error:
-        raise OSError(f"Invalid HTTP response from Etude Server: {error}") from None
+        # Protocol errors may quote arbitrary bytes from the peer.
+        raise OSError(f"Invalid HTTP response from Etude Server: {type(error).__name__}") from None
     finally:
         client.close()

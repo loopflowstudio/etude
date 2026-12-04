@@ -463,14 +463,19 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
 (a short socket folder fits Darwin's path limit). Set
 `ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, then
-`etude server encryption-key generate > enc`, export it as `ETUDE_SERVER_ENCRYPTION_KEY`,
-`etude server upgrade` (silent) and `etude server key create --owner qa > issuer` (never
-print it). Start `etude server run --port PORT` in the background from a folder outside the
+`(umask 077; etude server encryption-key generate > enc)`, export it as `ETUDE_SERVER_ENCRYPTION_KEY`,
+`etude server upgrade` (silent) and `(umask 077; etude server key create --owner qa > issuer)`.
+Start `etude server run --port PORT` in the background from a folder outside the
 lab with no AWS variables: the server takes no checkout, flags or bucket credentials, and
 `sys.modules` in a server driver (`from etude.cli import main` on a thread) should hold no
 `boto3` or lab module after serving a report. A different encryption key must stop
-`server run` before it listens. Pick a free port. With `ETUDE_SERVER_URL` and
-`ETUDE_SERVER_KEY="$(cat issuer)"`, run `etude run experiment.py` and follow its `server:` link. zsh does not word-split a `$PSQL` variable: put
+`server run` before it listens. Set `ETUDE_SERVER_URL`, `ETUDE_SERVER_KEY="$(cat issuer)"` and
+`ETUDE_MACHINE=lab` for the clients. Start `etude machine join` in the background
+and open its `/machines` link. Run `etude run experiment.py`, check that the same
+row turns busy, and follow the run link. Stop join with `SIGTERM` and check its end
+time. join takes about 2 s to its first heartbeat: wait for its `server:` line before
+a SIGKILL that should leave a stale row (stale shows after 120 s). Age a row past
+the 14-day cutoff with `update machines set seen_at = now() - interval '15 days'`. zsh does not word-split a `$PSQL` variable: put
 `exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.

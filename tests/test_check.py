@@ -133,7 +133,9 @@ def test_short_prototype_trains_evaluates_and_reports(
     file = Path(__file__).resolve().parents[1] / "examples/prototype.py"
     monkeypatch.setenv("ETUDE_TRACK_DIR", str(tmp_path))
     monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
-    monkeypatch.setattr("etude.eval.pool.detect_accelerator", lambda: "no accelerator")
+    monkeypatch.setattr(
+        "etude.eval.pool.detect_accelerator", lambda **kwargs: "no accelerator detected"
+    )
     assert len(file.read_text().splitlines()) <= 50
     assert main(["train", str(file)]) == 0
     assert (tmp_path / "prototype/run.json").is_file()

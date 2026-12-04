@@ -143,7 +143,7 @@ def test_checkpoints_are_promoted_in_training_and_reused_between_stages(
     experiment = etude.Experiment("promotion", directory=root)
     measured = MeasuredStorage(DirectoryStorage(root))
     monkeypatch.setattr(experiment, "_storage", measured)
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
     arena = experiment.arena(play=play, games=2, measure=MEASURE)
     reused = etude.MatchScore(value=1, interval=(1, 1), matches=2, played=0, reused=2)
 
@@ -238,7 +238,7 @@ def test_curriculum_resumes_after_ctrl_c_and_starts_its_second_stage(
     examples = Path(__file__).resolve().parents[1] / "examples"
     monkeypatch.syspath_prepend(str(examples))
     monkeypatch.setenv("ETUDE_TRACK_DIR", str(tmp_path))
-    monkeypatch.setattr("etude.eval.resources.available_cpus", lambda: 2)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 2)
     original_save = TrainingRun.save
     stage1_steps: list[float] = []
 

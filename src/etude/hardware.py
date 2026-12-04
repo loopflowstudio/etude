@@ -1,27 +1,14 @@
-"""Hardware and deadline queries for the eval pool, without model-library imports."""
+"""Inspect local CPU, memory and accelerators without importing model libraries."""
 
 import os
 import platform
 import shutil
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
-from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
-
-from etude.deadline import remaining
-from etude.errors import RetryRequested
-
-THREAD_VARIABLES = (
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "BLIS_NUM_THREADS",
-)
 
 
 def _cgroups(controller: str) -> Iterator[Path]:
@@ -64,14 +51,21 @@ def available_cpus() -> int:
     return max(1, count)
 
 
-def memory_bytes() -> int:
+def memory_bytes(*, timeout: float | None = None) -> int:
     """Host memory capped by the container's inherited memory limits."""
     physical = (
         os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") if sys.platform != "darwin" else 0
     )
     if not physical:
         # macOS exposes physical memory through sysctl, not SC_PHYS_PAGES.
-        physical = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
+        physical = int(
+            subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+        )
     for folder in _cgroups("memory"):
         limit = folder / "memory.max"
         if limit.is_file() and (value := limit.read_text().strip()) != "max":
@@ -82,29 +76,37 @@ def memory_bytes() -> int:
     return physical
 
 
-def seconds_left() -> float | None:
-    """Seconds before the run or caller's deadline, never negative."""
-    deadline = os.environ.get("ETUDE_DEADLINE")
-    left = (
-        max(0.0, datetime.fromisoformat(deadline).timestamp() - time.time()) if deadline else None
-    )
-    try:
-        return remaining(left)
-    except TimeoutError:
-        return 0.0
-
-
-type Accelerator = Literal["cuda", "metal"]
 type Device = Literal["cuda", "metal", "cpu"]
 type _Unavailable = Literal[
     "no accelerator detected", "CUDA_VISIBLE_DEVICES hides GPUs", "nvidia-smi failed"
 ]
 
 
-def detect_accelerator() -> Accelerator | _Unavailable:
-    """Find visible hardware or explain its absence without importing a model library."""
+@dataclass(frozen=True)
+class GPU:
+    name: str
+    memory_mib: int | None = None
+
+
+@dataclass(frozen=True)
+class Accelerator:
+    kind: Literal["cuda", "metal"]
+    gpus: tuple[GPU, ...]
+
+
+def detect_accelerator(*, timeout: float | None = None) -> Accelerator | _Unavailable:
+    """Find hardware or explain its absence. A CUDA probe timeout propagates to the caller."""
     if sys.platform == "darwin" and platform.machine() == "arm64":
-        return "metal"
+        try:
+            chip = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            chip = ""
+        return Accelerator("metal", (GPU(chip or "Apple Silicon"),))
     command = shutil.which("nvidia-smi")
     if command is None:
         return "no accelerator detected"
@@ -112,13 +114,18 @@ def detect_accelerator() -> Accelerator | _Unavailable:
         return "CUDA_VISIBLE_DEVICES hides GPUs"
     try:
         listed = subprocess.check_output(
-            [command, "--query-gpu=index", "--format=csv,noheader"],
+            [command, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             text=True,
-            timeout=seconds_left(),
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
         )
-    except subprocess.CalledProcessError:
+    except (OSError, subprocess.CalledProcessError):
         # A missing or mismatched driver leaves the CPU available.
         return "nvidia-smi failed"
-    except subprocess.TimeoutExpired as error:
-        raise RetryRequested("nvidia-smi did not answer before the deadline") from error
-    return "cuda" if listed.strip() else "no accelerator detected"
+    gpus = []
+    for row in listed.splitlines():
+        name, _, memory = row.rpartition(",")
+        if name.strip():
+            mib = int(memory) if memory.strip().isdecimal() else 0
+            gpus.append(GPU(name.strip(), mib or None))
+    return Accelerator("cuda", tuple(gpus)) if gpus else "no accelerator detected"

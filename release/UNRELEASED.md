@@ -766,8 +766,15 @@ and print `server:` links.
   `uv run --with`.
 - **Etude Server replaces `etude view`.** `uv add etude-sdk` gives terminal
   progress and static HTML reports. Use `etude report` to read runs that predate the
-  server or were missed during an outage. Machine inventory and spend live on
-  the controller (`etude machines`, `etude limits`).
+  server or were missed during an outage. Rental management and spend live
+  on the controller (`etude machines`, `etude limits`).
+- **Machines on Etude Server.** Run `etude server upgrade` to enable machine heartbeats.
+  On a host you own, configure its issuer key and run `etude machine join`.
+  Set `ETUDE_MACHINE` to give join and local runs a shared name. Both default
+  to the hostname.
+  The server's **Machines** page shows hardware, heartbeat age and active run
+  links. After 14 days without a heartbeat, a host appears only while its runs
+  are active. [Machine setup](../docs/tracking.md#machines)
 - **Inline evaluation tables.** Local and launched evaluations push Parquet
   tables and block indexes directly to Postgres, up to 32 MiB per file.
   Oversized files produce a diagnostic and their block stays in the portable

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import signal
 import socket
 import sys
@@ -21,11 +22,14 @@ from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
     MAX_FILE_BYTES,
+    MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
     AttemptExit,
     AttemptGrant,
     AttemptObservation,
     ExperimentGrant,
+    MachineGrant,
+    MachineHeartbeat,
     split_run_key,
 )
 from etude.server.pages import (
@@ -39,11 +43,13 @@ from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
-_EVIDENCE_ROUTES = {
-    "/api/experiments": ("experiment", MAX_FILE_BYTES),
-    "/api/files": ("file", MAX_FILE_BYTES),
-    "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES),
-    "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES),
+_MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
+type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
+_EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
+    "/api/experiments": ("experiment", MAX_FILE_BYTES, ExperimentGrant),
+    "/api/files": ("file", MAX_FILE_BYTES, AttemptGrant),
+    "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES, AttemptGrant),
+    "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES, AttemptGrant),
 }
 
 
@@ -276,13 +282,24 @@ class _ServerHandler(BaseHTTPRequestHandler):
         route = _EVIDENCE_ROUTES.get(self.path)
         if route is None:
             return self._reply(404)
-        evidence, limit = route
+        self._write(*route)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        match = _MACHINE_ROUTE.fullmatch(urlsplit(self.path).path)
+        if match is None:
+            return self._reply(404)
+        self._write("machine", MAX_MACHINE_REQUEST_BYTES, MachineGrant, machine=unquote(match[1]))
+
+    def _write(
+        self, evidence: str, limit: int, kind: _GrantKind, *, machine: str | None = None
+    ) -> None:
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            kind = ExperimentGrant if evidence == "experiment" else AttemptGrant
             grant = kind.verify(token, self.server.store.issuer_key, self.server.origin)
+            if isinstance(grant, MachineGrant) and grant.name != machine:
+                raise EtudeError("server_grant_refused", 403)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes
@@ -292,8 +309,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 or "Transfer-Encoding" in self.headers
             ):
                 raise EtudeError("content_length_required", 411)
-            size = int(sizes[0])
-            if size > limit:
+            digits = sizes[0].lstrip("0") or "0"
+            if len(digits) > len(str(limit)) or (size := int(digits)) > limit:
                 raise EtudeError("server_file_too_large", 413)
             if evidence != "file":
                 if self.headers.get_content_type() != "application/json":
@@ -303,6 +320,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
                 if isinstance(grant, ExperimentGrant):
                     self.server.store.accept_experiment(grant, data)
+                elif isinstance(grant, MachineGrant):
+                    self.server.store.record_heartbeat(
+                        grant, MachineHeartbeat.model_validate_json(data)
+                    )
                 elif evidence == "exit":
                     if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)

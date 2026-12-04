@@ -48,6 +48,8 @@ from etude.push import (
     AttemptStatus,
     ExperimentGrant,
     IssuerKey,
+    MachineGrant,
+    MachineHeartbeat,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -56,8 +58,11 @@ from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.keys import configured_encryption_key, unwrap_key
+from etude.server.machines import MachineRow, read_machines
 from etude.server.postgres import connection_string
 from etude.server.projection import (
+    ACTIVE_RUN,
+    SILENT,
     AttemptProgress,
     RunDetail,
     RunRow,
@@ -577,6 +582,25 @@ class ServerStore:
                 return issuer.owner
         raise EtudeError("server_key_revoked", 401)
 
+    def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
+        with self.pool.connection() as db:
+            self._authorize(db, grant.kid)
+            db.execute(
+                """INSERT INTO machines (name, labels, hardware, ended_at)
+                   VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
+                   ON CONFLICT (name) DO UPDATE SET
+                     labels=excluded.labels, hardware=excluded.hardware, seen_at=excluded.seen_at,
+                     ended_at=excluded.ended_at,
+                     joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
+                                    THEN excluded.joined_at ELSE machines.joined_at END""",
+                (
+                    grant.name,
+                    list(heartbeat.labels),
+                    Jsonb(heartbeat.hardware.model_dump(mode="json")),
+                    heartbeat.ended,
+                ),
+            )
+
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
         with self.pool.connection() as db:
@@ -1068,12 +1092,13 @@ class Snapshot:
 
     def open_experiments(self) -> tuple[str, ...]:
         rows = self.db.execute(
-            """SELECT DISTINCT experiment FROM runs
-               WHERE last_push_at > %s-interval '10 minutes'
-               AND state IN ('running','setting_up') ORDER BY experiment""",
-            (self.now,),
+            f"SELECT DISTINCT experiment FROM runs WHERE {ACTIVE_RUN} ORDER BY experiment",
+            (self.now - SILENT,),
         )
         return tuple(row[0] for row in rows)
+
+    def machines(self) -> list[MachineRow]:
+        return read_machines(self.db, self.now)
 
     def rows(self, experiment: str | None, *, observe: bool = False) -> list[RunRow]:
         # Only the full cards render downsampled headlines. The experiment table needs the latest values.

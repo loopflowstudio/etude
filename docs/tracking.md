@@ -349,14 +349,13 @@ attempts stop pushing.
 | `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
 | `/reports` | Experiment states and the reports built on this server |
+| `/machines` | Joined machines and hosts running active jobs, with hardware, liveness and run links |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
-The side rail switches between Experiments and Reports and lists open
+The side rail switches between Experiments, Reports and Machines and lists open
 experiments. Below 700 px it becomes a scrollable top row; printing omits it.
-Machine inventory and spending live on the controller (`etude machines` and
-`etude limits`); the server shows each attempt's assigned machine and reported
-hardware without reading `launcher.sqlite`.
+Use `etude machines` and `etude limits` on the controller for rentals and spending.
 
 **Experiments.** A card on `/` shows one metric, its current value or range
 (such as `0.42–0.61 nats`), its clock and any log scale. Its tag tells you
@@ -479,6 +478,102 @@ same attempt can refine the process exit.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
+
+### Machines
+
+```bash
+# On the controller, use the name assigned to runs on this host.
+etude machine add mini me@mini.local
+
+# On mini, inject the issuer key from your secret store.
+export ETUDE_MACHINE=mini
+export ETUDE_SERVER_URL=https://etude.example.com
+export ETUDE_SERVER_KEY=etudekey_...:...
+etude machine join
+```
+
+Run `etude machine join` on a host you own. It uses only outbound HTTPS
+or loopback HTTP and runs locally even with an SSH controller selected.
+Use `etude server key create --owner OWNER` on the server to give each machine
+its own issuer key so you can revoke it independently. A machine can join
+under any name with an active issuer key. Hosts using the same name share a row.
+
+Set `ETUDE_MACHINE` in the environment of both `join` and local Etude runs
+so they share a row. Both use the hostname when the variable is unset.
+Use `etude machine join NAME` to override the name for that process.
+Controller-launched runs use the machine name assigned by the controller.
+
+Open **Machines** to see detected CPU, memory and GPU hardware, labels,
+heartbeat age and active run links. A machine is **busy** while a run is
+active under its name. Otherwise it is **online** while heartbeats arrive,
+**stale** after 120 seconds without a heartbeat, or **offline** after a clean
+stop. Hosts with active runs and no recent heartbeat appear as **seen through its runs**.
+
+`join` sends a heartbeat every 30 seconds. Repeat `--label` to add labels. It retries
+outages with exponential backoff up to 30 seconds. On `SIGINT` or `SIGTERM`
+it has 5 seconds to record the end time.
+After 14 days without a heartbeat, a machine appears only while it has active
+runs, and its next heartbeat restores its hardware and heartbeat age.
+
+#### Start join at boot
+
+Put the three environment assignments from the example above in
+`/etc/etude/machine.env`, without `export`. Inject the issuer key from your
+secret store and restrict the file to its owner with mode `0600`. Substitute
+your service account for `me` and the absolute path of your installed Etude
+executable for `/opt/etude/bin/etude` in the examples below.
+
+On macOS, make the environment file readable by `me` and save the following
+as `/Library/LaunchDaemons/com.etude.machine-join.plist`, owned by `root:wheel`
+with mode `0644`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.etude.machine-join</string>
+  <key>UserName</key>
+  <string>me</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -ae; . /etc/etude/machine.env; exec /opt/etude/bin/etude machine join</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+```
+
+```bash
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.etude.machine-join.plist
+```
+
+On Linux with systemd, save this as `/etc/systemd/system/etude-machine-join.service`.
+
+```ini
+[Unit]
+Description=Etude machine heartbeat
+After=network.target
+
+[Service]
+User=me
+EnvironmentFile=/etc/etude/machine.env
+ExecStart=/opt/etude/bin/etude machine join
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now etude-machine-join.service
+```
 
 ### Recover a run after a server outage
 

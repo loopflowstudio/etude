@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import secrets
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -54,6 +53,7 @@ from etude.eval.result import Result as Result
 from etude.eval.result import Row
 from etude.eval.result import Tables as Tables
 from etude.eval.worker import Fault, Outcome, Play, PlayBatch, _match_type
+from etude.identity import machine_name
 from etude.records import TABLE_IDENTIFIER, RunCounters, RunWriter, Tally
 from etude.run import Declared, Run, StorageDestination, report_progress
 from etude.stopping import Stopped
@@ -428,7 +428,7 @@ def _writer(address: str, writer: str, *, assigned: bool) -> RunWriter:
         writer=writer,
         run=address,
         started_ms=_now_ms(),
-        host=socket.gethostname(),
+        host=machine_name(),
         attempt=os.environ.get("ETUDE_ATTEMPT") if assigned else None,
         commit=os.environ.get("ETUDE_COMMIT") if assigned else None,
     )
