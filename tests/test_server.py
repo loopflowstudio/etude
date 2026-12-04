@@ -2287,27 +2287,48 @@ def test_server_key_creation_prints_the_issuer_key_once(
 @pytest.mark.parametrize(
     "value",
     [
-        None,
         encode_base64url(bytes(32)),
         "etudeenc_" + encode_base64url(bytes(31)),
         "etudeenc_!",
         generate_encryption_key() + ",",
         generate_encryption_key() + ",etudeenc_!",
     ],
-    ids=["missing", "unprefixed", "wrong-length", "invalid-encoding", "empty-tail", "invalid-tail"],
+    ids=["unprefixed", "wrong-length", "invalid-encoding", "empty-tail", "invalid-tail"],
 )
-def test_server_requires_a_valid_encryption_key(
-    value: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_server_rejects_malformed_encryption_keys_before_connecting(
+    value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-    monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY", raising=False)
-    if value is not None:
-        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", value)
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", value)
     for command in (["run"], ["key", "create", "--owner", "alice"], ["encryption-key", "rewrap"]):
         assert main(["server", *command, "--database-url", "postgresql://127.0.0.1/db"]) == 1
         rejected = capsys.readouterr()
         assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err
         assert not rejected.out
+
+
+@pytest.mark.parametrize("has_issuer_keys", [False, True], ids=["new-server", "existing-server"])
+def test_missing_encryption_key_guidance(
+    has_issuer_keys: bool,
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    if has_issuer_keys:
+        create_key(postgres_database, KEY, owner="fixture")
+    monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY")
+
+    for command in (["run"], ["key", "create", "--owner", "alice"], ["encryption-key", "rewrap"]):
+        assert main(["server", *command]) == 1
+        rejected = capsys.readouterr()
+        assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err and not rejected.out
+        if has_issuer_keys:
+            assert "this server's encryption key" in rejected.err
+            assert "A newly generated key cannot read existing issuer keys" in rejected.err
+            assert "encryption-key generate" not in rejected.err
+        else:
+            assert "etude server encryption-key generate" in rejected.err
 
 
 def test_server_sanitizes_keys_and_join_tokens_outside_the_environment() -> None:

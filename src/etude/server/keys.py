@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 import re
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha384
@@ -30,7 +31,7 @@ from etude.push import (
     decode_base64url,
     encode_base64url,
 )
-from etude.server.postgres import connection_string
+from etude.server.postgres import ServerDatabase, connection_string, server_database
 from etude.server.schema import check
 from etude.spec import Record
 
@@ -125,8 +126,13 @@ def generate_encryption_key() -> str:
     return _ENCRYPTION_KEY_PREFIX + encode_base64url(os.urandom(_ENCRYPTION_KEY_BYTES))
 
 
-def configured_encryption_keyring() -> EncryptionKeyring:
+def configured_encryption_keyring(
+    database: AbstractContextManager[ServerDatabase],
+) -> EncryptionKeyring:
+    """Validate configured keys without connecting. Consult Postgres if they are missing."""
     text = os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY", "")
+    if not text:
+        raise _missing_encryption_key(database)
     try:
         first, *previous = [_parse_encryption_key(value) for value in text.split(",")]
     except ValueError:
@@ -135,6 +141,26 @@ def configured_encryption_keyring() -> EncryptionKeyring:
             "etude server encryption-key generate, or a comma-separated list of those keys"
         ) from None
     return EncryptionKeyring(first, tuple(previous))
+
+
+def _missing_encryption_key(database: AbstractContextManager[ServerDatabase]) -> LauncherError:
+    try:
+        with database as selected, psycopg.connect(connection_string(selected.url)) as db:
+            check(db)
+            has_keys = db.execute("SELECT 1 FROM issuer_keys LIMIT 1").fetchone() is not None
+    except psycopg.OperationalError:
+        return LauncherError(
+            "set ETUDE_SERVER_ENCRYPTION_KEY to this server's encryption key. "
+            "Could not check for existing issuer keys in Postgres"
+        )
+    if has_keys:
+        return LauncherError(
+            "set ETUDE_SERVER_ENCRYPTION_KEY to this server's encryption key. "
+            "A newly generated key cannot read existing issuer keys"
+        )
+    return LauncherError(
+        "set ETUDE_SERVER_ENCRYPTION_KEY to a key from etude server encryption-key generate"
+    )
 
 
 def _parse_encryption_key(text: str) -> AESGCM:
@@ -155,7 +181,7 @@ def create_key(
     machine_name: str | None = None,
     keyring: EncryptionKeyring | None = None,
 ) -> None:
-    keyring = keyring or configured_encryption_keyring()
+    keyring = keyring or configured_encryption_keyring(server_database(url))
     if not owner:
         raise LauncherError("name the key's owner")
     if role == "machine" and machine_name is None:
@@ -291,7 +317,7 @@ def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> dict[s
 
 def rewrap_keys(url: str, *, keyring: EncryptionKeyring | None = None) -> int:
     """Replace every active key's wrapping in one transaction."""
-    keyring = keyring or configured_encryption_keyring()
+    keyring = keyring or configured_encryption_keyring(server_database(url))
     with psycopg.connect(connection_string(url)) as db:
         check(db)
         rows = _active_keys(db, lock=True)

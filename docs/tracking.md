@@ -289,6 +289,9 @@ On other platforms or for an external database, set
 server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
 unwrap all active issuer keys. It then serves health checks at `/healthz`
 and reconciles chart projections in the background.
+When restarting the server or creating another issuer key, set
+`ETUDE_SERVER_ENCRYPTION_KEY` to the server's saved key. A newly generated key
+cannot read existing issuer keys.
 
 Install `etude-sdk[server]` on the server host. It includes the Postgres
 client and Alembic, with DuckDB from the base package. Keep your project

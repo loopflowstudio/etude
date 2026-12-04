@@ -76,11 +76,13 @@ for their pinned `machine_name`. Authorization checks revocation first (`401`), 
 and machine scope (`403 server_key_role_refused` on non-heartbeat routes,
 `403 server_machine_scope_refused` on another machine's heartbeat).
 
-`EncryptionKeyring` in `etude.server.keys` parses `ETUDE_SERVER_ENCRYPTION_KEY`
-as a comma-separated, ordered, non-empty tuple of 256-bit AES-256-GCM keys
-before touching Postgres or starting `pgserver`; any empty segment or malformed
-key fails immediately. New keys wrap under the first key; unwrapping tries each
-key in order. AAD is defined by the row: `json.dumps((kid, owner))` for
+`etude.server.keys` parses `ETUDE_SERVER_ENCRYPTION_KEY` into an
+`EncryptionKeyring` from a comma-separated list of 256-bit AES-GCM keys.
+Malformed lists fail before Etude opens Postgres. If the setting is empty or
+unset, Etude checks the issuer table. Existing rows prompt for the server's
+saved key. An empty table prompts for `etude server encryption-key generate`.
+New keys wrap under the first key, and unwrapping tries each key in order.
+The server derives AAD from the row using `json.dumps((kid, owner))` for
 `operator` rows and `json.dumps((kid, owner, role, machine_name))` for scoped
 rows, so pre-upgrade `operator` rows authenticate unchanged with no fallback
 branch while tampering with a row's role or machine pin breaks the tag. Before

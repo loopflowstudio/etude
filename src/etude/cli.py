@@ -498,7 +498,7 @@ def server_run(
         raise ValueError("install etude-sdk[server] to run the Etude Server") from error
 
     connection = server_database(database_url)
-    keyring = configured_encryption_keyring()
+    keyring = configured_encryption_keyring(connection)
     with (
         connection as database,
         closing(ServerStore(database.url, keyring=keyring)) as store,
@@ -594,7 +594,7 @@ def encryption_key_rewrap(
     from etude.server.postgres import server_database
 
     connection = server_database(database_url)
-    keyring = configured_encryption_keyring()
+    keyring = configured_encryption_keyring(connection)
     with connection as database:
         count = rewrap_keys(database.url, keyring=keyring)
     print(f"Rewrapped {count} active issuer {'key' if count == 1 else 'keys'}.")
@@ -621,7 +621,7 @@ def key_create(
     from etude.server.postgres import server_database
 
     connection = server_database(database_url)
-    keyring = configured_encryption_keyring()
+    keyring = configured_encryption_keyring(connection)
     key = IssuerKey.generate()
     with connection as database:
         create_key(database.url, key, owner=owner, role=role, machine_name=machine, keyring=keyring)
