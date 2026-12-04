@@ -13,15 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
-        "Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
-        "Code Composition Emit Environment Estimate EvalJob Experiment ExperimentState "
-        "Match MatchScore Record Report Result RetryRequested RoundRobin Scenario Scenarios "
+        "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
+        "Code Composition Emit Environment Estimate EvalJob ExperimentState "
+        "Match Record Report Result RetryRequested RoundRobin Scenario Scenarios "
         "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
         "Until checkpoint_player compare compose continue_from environment push_experiment "
         "push_run restore statsdb track".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
-    "etude.reconciler.inline": ("Experiment", "Arena", "MatchScore"),
     "etude.jobs": tuple(
         "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
         "EvalRunSummary Policy Checkpoints OutMembers".split()
