@@ -12,8 +12,8 @@ with etude.track(config=config) as run:
     run.log_table("episodes", [{"reward": 4.0}, {"reward": 7.0}])
 ```
 
-Call `track` inside `train(config)`, run through `etude train`, `etude launch`,
-or `Experiment.train`. Etude supplies experiment, job, seed and output paths. A
+Call `track` inside `train(config)`, run through `etude train`, `etude run`, or
+`etude launch`. Etude supplies experiment, job, seed and output paths. A
 process without an Etude assignment is refused; standalone tracking is not a
 supported entry point.
 
@@ -110,7 +110,9 @@ uv run etude report examples --open
 `etude report` writes a self-contained, printable HTML page you can archive or
 commit to git, and is how you read stored runs that predate the Etude Server or
 were missed during an outage. Omit the file path and pass `--experiment NAME` to
-build the default report for an experiment driven by `etude.Experiment(NAME)`.
+build the default report for an experiment written by
+`evaluating(..., experiment=NAME)` (or any stored experiment without a
+declaration file).
 For a folder, it writes one page per experiment file and an `index.html` with
 their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source`
 uses `etude-sdk[controller]` for S3 or R2 access.
