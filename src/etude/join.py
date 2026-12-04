@@ -18,6 +18,7 @@ from etude.deadline import call, limit_time, remaining
 from etude.errors import LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
 from etude.push import (
+    MACHINE_GRANT_SECONDS,
     MAX_MACHINE_REQUEST_BYTES,
     MachineAnnouncement,
     MachineGPU,
@@ -78,9 +79,7 @@ def _announce(signer: ServerSigner, grant: MachineGrant, body: bytes) -> None:
         headers={"Content-Type": "application/json"},
     ) as response:
         if response.status == 401:
-            raise LauncherError(
-                "HTTP 401. Check that the public key of ETUDE_SERVER_KEY is enrolled and not revoked"
-            )
+            raise LauncherError("HTTP 401. Check that ETUDE_SERVER_KEY names an active issuer key")
         if response.status == 403:
             # The server refuses a grant signed for another origin or outside its time window.
             raise LauncherError(
@@ -108,7 +107,12 @@ def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float
         now = int(time.time())
         try:
             grant = MachineGrant(
-                kid=signer.key.kid, origin=signer.origin, name=name, iat=now, exp=now + 60
+                v=1,
+                kid=signer.key.kid,
+                origin=signer.origin,
+                name=name,
+                iat=now,
+                exp=now + MACHINE_GRANT_SECONDS,
             )
         except ValueError:
             raise LauncherError("NAME must be 1-255 characters without '/' or controls") from None

@@ -1,4 +1,4 @@
-"""What the launcher asks of a machine's session, and what crosses to that session.
+"""Messages between the launcher, its worker sessions and the hosted view.
 
 One packet goes out per session; one journal entry per attempt comes back. The
 service never decides anything about jobs. The `session` key and service
@@ -8,19 +8,31 @@ arguments identify one working session, on added and rented machines alike.
 from __future__ import annotations
 
 import re
+from collections import deque
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
 from pydantic import Field, field_validator
 
-from etude.launch.records import Limit, Output, Prepared
+from etude.errors import LauncherError, sanitize
+from etude.launch.logging import LIMIT, TRUNCATED, Console
+from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
-from etude.push import ServerGrantTarget
-from etude.records import Cause, Outcome, RunProgress, RunUid, RunWriter, Tally, read_result
+from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
+from etude.records import (
+    Cause,
+    Outcome,
+    RunProgress,
+    RunRecord,
+    RunUid,
+    RunWriter,
+    Tally,
+    read_result,
+)
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 
 
@@ -36,7 +48,7 @@ class Work(Record):
     attempt: str
     command: str
     limit_seconds: int
-    limit_kind: Limit
+    limit_kind: Limit  # Already running workers may still require this in newly delivered work.
     seed: int | None
     until: Until | None  # the job's target; crosses as "clock=value"
     config: str | None
@@ -146,7 +158,7 @@ class Observation(Record):
 
 
 class Finished(Record):
-    """`attempts/<attempt>/finished.json`: how an attempt ended, written once by its worker.
+    """Terminal execution facts, stored by the worker in `attempts/<attempt>/finished.json`.
 
     Its journal entry without the attempt and start time, which its folder and
     claim supply (`progress`).
@@ -187,6 +199,80 @@ class Finished(Record):
         )
 
 
+def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
+    """Display context shared by the hosted grant and the controller's exit."""
+    spec = run.launch.spec
+    return AttemptContext(
+        machine=session.machine,
+        hardware=str(session.hardware) if session.hardware else None,
+        max_attempts=spec.max_attempts,
+        until=spec.until,
+        source=spec.revision,
+        config=sanitize(spec.config) if spec.config else spec.config,
+    )
+
+
+class ConsoleTail:
+    """Retain the latest whole sanitized lines for a hosted attempt's console."""
+
+    def __init__(self, start: int = 0, *, max_bytes: int | None = LIMIT) -> None:
+        self.position = start
+        self._max_bytes = max_bytes
+        self._gaps = self._skip_partial = start > 0
+        self._lines: deque[str] = deque()
+        self._size = 0
+        self._console = Console("job", retain=self._append)
+
+    def _append(self, line: str) -> None:
+        self._lines.append(line)
+        self._size += len(line.encode()) + 1
+        self._gaps |= TRUNCATED in line
+        while len(self._lines) > 500 or (
+            self._max_bytes is not None and self._size > self._max_bytes
+        ):
+            self._size -= len(self._lines.popleft().encode()) + 1
+            self._gaps = True
+
+    def write(self, body: bytes) -> None:
+        self.position += len(body)
+        if self._skip_partial:
+            # Starting inside a line could expose the rest of a credential.
+            _, newline, body = body.partition(b"\n")
+            self._skip_partial = not newline
+        self._console.write(body)
+
+    def observation(self, *, complete: bool) -> ConsoleObservation:
+        if complete:
+            self._console.write(b"", final=True)
+        return ConsoleObservation(
+            position=self.position, body="\n".join(self._lines), gaps=self._gaps, complete=complete
+        )
+
+
+def build_exit(
+    attempt: RunAttempt,
+    facts: Finished | RunAttempt,
+    context: AttemptContext,
+    *,
+    started_at: datetime | None = None,
+    console: ConsoleObservation | None = None,
+) -> AttemptExit:
+    """Combine terminal facts with the allocation and any retained console."""
+    if facts.finished_at is None or facts.outcome is None:
+        raise LauncherError(f"{attempt.run} has an active attempt with no recorded exit")
+    return AttemptExit(
+        started_at=attempt.started_at or started_at,
+        finished_at=facts.finished_at,
+        outcome=facts.outcome,
+        cause=facts.cause,
+        exit_code=facts.exit_code,
+        clocks=facts.clocks,
+        tally=facts.tally,
+        context=context,
+        console=console,
+    )
+
+
 def read_progress(home: Path) -> Progress:
     """Read the attempt journal, preferring the final result as soon as it exists."""
     claim, finished, log = home / "claim", home / "finished.json", home / "log"
@@ -210,8 +296,8 @@ class Fetch(Record):
     inputs: tuple[Download, ...] = ()
 
 
-# `bootstrap.json` and `inbox.json` are read only by the program version that
-# wrote them, so their shape may change with it.
+# Bootstrap starts the version that wrote it. An inbox can receive work from
+# a newer scheduler while that worker is still running.
 class Bootstrap(Record):
     server_grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
     packet: Packet

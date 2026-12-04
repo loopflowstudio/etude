@@ -32,7 +32,7 @@ from etude.launch.provisioner.providers.colab.api import (
     RuntimeProxyInfo,
     resolve_template,
 )
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -78,7 +78,7 @@ def _cap_deadline(
 # for the life of the worker and emits a periodic heartbeat so Jupyter's
 # `last_activity` advances, while `start_new_session=True` isolates the
 # watchdog's `killpg` from the Jupyter server.
-def _kernel_bootstrap_code(env: dict[str, str], code: str) -> str:
+def _kernel_bootstrap_code(boot: Boot) -> str:
     return f"""import os, pathlib, shutil, subprocess, sys
 root = pathlib.Path('/run/etude')
 root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -86,10 +86,10 @@ try:
     (root / 'boot-claim').open('x').close()
 except FileExistsError:
     raise SystemExit(0)
-env = {env!r}
+env = {boot.env!r}
 python = shutil.which('python3.12') or sys.executable
 proc = subprocess.Popen(
-    [python, '-c', {code!r}],
+    [python, '-c', {boot.code!r}],
     env={{**os.environ, **env}},
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
@@ -107,7 +107,8 @@ while True:
 
 
 class ColabMachines(Machines):
-    safeguards = Safeguards()
+    safeguards = Safeguards(lifetime=True)
+    startup_seconds = 900
     owned = False
 
     def __init__(
@@ -119,7 +120,7 @@ class ColabMachines(Machines):
     ) -> None:
         self._spec = resolve_template(template)
         self._api, self._bucket, self._prefix = api, bucket, prefix
-        self._program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
         self._checked_kernel: dict[str, float] = {}
         self._channels: dict[str, ChannelHandle] = {}
         self._booted: set[str] = set()
@@ -196,7 +197,7 @@ class ColabMachines(Machines):
             return self._restore(request.session, receipt, None)
         spec, before = self._availability()
         now = datetime.now(UTC)
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if now >= cutoff:
             raise Refused("Colab rental or startup deadline already passed")
         intent = Intent(request=request, spec=spec, requested_at=now)
@@ -227,7 +228,7 @@ class ColabMachines(Machines):
         assert request.deadline is not None
         effective_deadline = receipt.deadline or request.deadline
         bounded_request = request.model_copy(update={"deadline": effective_deadline})
-        cutoff = min(effective_deadline, request.startup_deadline or effective_deadline)
+        cutoff = bounded_request.rental_startup_deadline
         if (
             datetime.now(UTC) < cutoff
             and self._bucket.get(self._key(request.session, "booted")) is None
@@ -235,10 +236,7 @@ class ColabMachines(Machines):
             if proxy is None:
                 proxy = self._proxy_for(receipt.endpoint)
             if proxy is not None:
-                env = self._program.prepare(bounded_request)
-                code = _kernel_bootstrap_code(
-                    env, boot_source("etude.launch.provisioner.providers.watchdog")
-                )
+                code = _kernel_bootstrap_code(self._startup.prepare(bounded_request))
                 with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
                     kernel_id = self._api.execute(proxy, code)
                 self._bucket.put(self._key(request.session, "booted"), b"true")

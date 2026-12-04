@@ -473,6 +473,14 @@ def storage_add(
 
 
 StartupSeconds = Annotated[float, typer.Option(min=0, help="startup allowance; 0 disables it")]
+RentalStartupSeconds = Annotated[
+    float,
+    typer.Option(
+        min=0,
+        help="paid startup reserve and cutoff for an unstarted machine; 0 reserves the "
+        "provider's usual boot time and ends an unstarted machine only at its rental deadline",
+    ),
+]
 DeliverySeconds = Annotated[
     float, typer.Option(min=0, help="final delivery allowance; 0 disables it")
 ]
@@ -543,7 +551,7 @@ def ondemand_add(
         str | None,
         typer.Option(help="where its records go; the provider's storage when omitted"),
     ] = None,
-    startup_seconds: StartupSeconds = 0,
+    startup_seconds: RentalStartupSeconds = 0,
     delivery_seconds: DeliverySeconds = 0,
     log_seconds: LogSeconds = 0,
     slots: Slots = 1,
@@ -587,8 +595,8 @@ def ondemand_max(name: str, maximum: int) -> None:
 
 @ondemand_app.command("startup")
 @kind(Kind.ask)
-def ondemand_startup(name: str, seconds: StartupSeconds = 0) -> None:
-    """Change the startup allowance for an on-demand's future machines."""
+def ondemand_startup(name: str, seconds: RentalStartupSeconds = 0) -> None:
+    """Change the startup reserve and cutoff for an on-demand's future machines."""
     default().set_startup(name, seconds or None)
     ondemands()
 

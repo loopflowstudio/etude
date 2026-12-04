@@ -29,7 +29,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 
 from etude.errors import EtudeError, LauncherError
-from etude.eval.records import Benchmark, RoundRobin
+from etude.eval.records import Benchmark, RoundRobin, TournamentDefinition
 from etude.eval.tournament import played
 from etude.experiment import observe, read_tournament_lines
 from etude.jobs import (
@@ -215,7 +215,7 @@ def _evaluate(
     return steps
 
 
-def _tiny_tournament(tournament: Benchmark | RoundRobin) -> Benchmark | RoundRobin:
+def _tiny_tournament(tournament: TournamentDefinition) -> TournamentDefinition:
     """The tournament with each of its seatings, or itself, at one game per match.
 
     Every condition is kept: a game that breaks under one deal or seating is

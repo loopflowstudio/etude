@@ -123,12 +123,13 @@ Added, replaced and deleted records show up on the next build.
 
 The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
-Each curve can pin its own score. Curves without one use the report score.
-Curves draw training progress; `Matrix(rows=..., columns=...)` and `Ranking(by=...)`
-use your table columns. `Matches(tournament=..., seating=...)` selects a panel's
-matches; `tag=` selects tagged seatings. Omit seating to show scores for any
-player chosen in the report. A composed player remains a whole player, even if
-its leaves share models with another composition.
+Each curve or scorecard can pin its own score; panels without one use the report
+score. Curves draw training progress. `Scorecard(details=...)` uses the
+scenario declaration for categories and items. `Matrix(rows=..., columns=...)`
+and `Ranking(by=...)` use your table columns. `Matches(tournament=..., seating=...)`
+selects a panel's matches; `tag=` selects tagged seatings. Omit seating to show
+scores for any player chosen in the report. A composed player remains a whole
+player, even if its leaves share models with another composition.
 
 ```python
 from etude.report import Curve, Matches
@@ -175,84 +176,150 @@ measurements. See the [report declarations](../src/etude/report.py) for the
 supported panel fields and [record semantics](dev/tracking.md) when developing
 Etude itself.
 
+### Scenario scorecards
+
+In the experiment file that declares `TACTICS`, use `TACTICS.name` to select
+the current [scenario benchmark](evaluation.md#scenarios) for both
+`Curve` and `Scorecard`.
+
+```python
+import etude
+from etude.report import Curve, Matches, Scorecard
+
+
+def report() -> etude.Report:
+    tactics = etude.Score(
+        table="tactics",
+        value="solved",
+        per="trials",
+        range=(0.0, 1.0),
+        unit="trials",
+    )
+    matches = Matches(tournament=TACTICS.name)
+    return etude.Report(
+        score=etude.Score(table="scores", value="won", reference=0.5),
+        evals=(
+            Curve(title="Win rate"),
+            Curve(
+                title="Tactics solve rate",
+                score=tactics,
+                matches=matches,
+            ),
+            Scorecard(
+                title="Tactics competency",
+                details=("reason",),
+                score=tactics,
+                matches=matches,
+            ),
+        ),
+    )
+```
+
+The scorecard ranks jobs and code baselines by Overall score. Category
+headers count items, and each theme uses a sequential colour scale.
+
+- **Policies.** Each job shows its latest checkpoint that every seed scored.
+  The rate averages seed rates and the fraction shows the reported totals.
+  Select **▸** to unfold its history, newest first, followed
+  by individual seeds at the ranked checkpoint. A checkpoint scored by fewer
+  seeds shows “k of n seeds”. Baselines are marked in the rankings. Job visibility
+  and `Report.labels` apply.
+- **Items.** Click a cell or focus it and press Enter to see its solved,
+  partial, missed, unscored and not reported items. The environment's
+  `Scenarios` declaration supplies every expected item, including categories
+  with no reported rows. **Missed** filters to scores of zero or less.
+  `details=` shows extra columns with a value in the visible items.
+- **Missing results.** A policy with a failed match and no delivered results
+  shows the first error line in its row. The full error is on hover and in
+  **Failed matches**. If the selected matches have no scenario declaration for
+  the score's table, the panel names the missing declaration. Missing score
+  columns also appear on the panel.
+  Each checkpoint uses its newest environment with a score, or its newest
+  items if all are unscored. The report lists other environments in the
+  “also played in” note.
+- **Curve.** The curve uses each checkpoint's Overall score against the
+  scripted opponent. For a multi-seed job, it draws the mean once every seed
+  has a score for that checkpoint. Dashed baseline anchors remain visible
+  while the curve is waiting for checkpoint scores.
+
 ## Etude Server
 
 Etude's three roles share the same workflow locally and in a team. The
 controller on your laptop or SSH host launches jobs. Workers on local or
 rented compute run jobs with the base install and push live observations.
 The shared server serves curves, consoles, checkpoint metadata and reports
-from Postgres and registered evaluation tables.
+from evidence pushed to Postgres.
 
 ```text
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
 $ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
 
-# On the server host, install etude-sdk[server] (plus your project for custom report() panels)
+# On the server host, install etude-sdk[server]
 $ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+$ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
-
-# Wherever you train or launch: make a signing key and enroll its public half
-$ (umask 077; uv run etude server key generate > etude-server-key)   # keep it in your secret store
-public key: q3Vd...
-$ uv run --extra server etude server key add --public-key q3Vd... --owner alice --root s3://runs/alice
-enrolled 4a057bd2f577a659 for alice
-$ uv run --extra server etude server run --experiments examples/prototype.py
+$ issuer_key="$(uv run --extra server etude server key create --owner alice)"
+# Save both keys in your secret store. Give the issuer only issuer_key.
+$ uv run --extra server etude server run
 http://127.0.0.1:8765/
 
 # In another terminal, or in a remote `etude controller` environment
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=...   # the private key, injected from your secret store
+$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
 $ uv run etude run examples/prototype.py
 ...
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
-`etude server run [--experiments PATH] [--database-url URL] [--host HOST]
-[--port PORT]` listens on `127.0.0.1:8765` by default and prints its origin.
-`--experiments PATH` is an optional Python file or folder containing
-experiment `report()` declarations; omit it to use the built-in default report.
+`etude server run` listens on `127.0.0.1:8765` by default and prints its origin.
+Use `--host` and `--port` to change the listener. It handles up to eight HTTP
+requests at once (`--request-limit`) and allows ten seconds of socket idle
+time or total evidence body read time (`--request-timeout`).
 Both `server run` and `server upgrade` require a Postgres URL via
 `ETUDE_SERVER_DATABASE_URL` or `--database-url`, failing if absent. Run
-`etude server upgrade` before starting a new release. At startup the server
-checks the schema revision, serves health checks at `/healthz` and reconciles
-chart projections in the background.
+`etude server upgrade` before starting a new release. Before listening, the
+server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
+unwrap all active issuer keys. It then serves health checks at `/healthz`
+and reconciles chart projections in the background.
 
-Install `etude-sdk[server]` on the server host (it brings Postgres, Alembic and
-the S3/R2 client, alongside DuckDB from the base package for evaluation
-reports). When rendering custom experiment reports, install your project beside
-`etude-sdk[server]` in the server's environment. To serve bucket-backed
-evaluation results, supply read-only bucket credentials in the server's
-environment (`AWS_*` and `AWS_REGION`/`AWS_DEFAULT_REGION` for S3, or
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for R2).
+Install `etude-sdk[server]` on the server host. It includes the Postgres
+client and Alembic, with DuckDB from the base package. Keep your project
+checkout where you run or submit experiments. Only the processes that
+write or replay the portable bucket record need bucket credentials.
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments, injecting the private key from your secret store. Each
-issuer, such as a person or a controller, has its own Ed25519 key; the server
-holds only public keys. An enrolled key belongs to an **owner**: a run belongs to
-the owner whose key created it, and only that owner's keys can push to it, so
-rotating a key keeps its runs. `--root` limits the storage roots its grants may
-name (literal bucket-key prefixes, or `*` for any); a key without roots pushes
-only inline evidence. `etude server key revoke KID` refuses a key's grants from
-the next request on, on every server process. `etude server key list` shows
-enrolled keys. Enrollment commands use the database's own credentials; a new
-key is accepted within five seconds.
+launch experiments. Each issuer, such as a person or controller, signs its
+grants with its own 384-bit HMAC-SHA384 key. Run `etude server key create` on
+the server host with `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY` set.
+It prints the issuer key once and stores it in Postgres encrypted with
+AES-256-GCM. Inject the same 256-bit encryption key into every server replica
+and keep it in your secret store alongside your database backup procedures.
+
+A run belongs to the owner whose key created it. To rotate a key, create a
+key with the same owner, switch the issuer to it, then revoke the old key.
+`etude server key list` shows each key's ID, owner and status.
+`etude server key revoke KID` refuses its grants from the next request on,
+across replicas. Allow up to five seconds for a new key to be recognized.
+
+Remote Postgres URLs require `sslmode=verify-full` and a trusted CA.
+Localhost and Unix sockets work with local defaults. See the
+[deployment guide](dev/server.md#deployment) for TLS setup.
 
 Each attempt receives a private grant scoped to its run, attempt and server
 origin, for at most 30 days. A server bound beyond loopback needs
 `ETUDE_SERVER_URL` set to its public HTTPS origin, including behind a reverse
 proxy, and then accepts only grants for that origin; an unpinned loopback server
-accepts only loopback origins. Grants for an HTTPS origin cannot name local file
-roots. Job child processes never receive `ETUDE_SERVER_*`, and publishers refuse
+accepts only loopback origins. Job child processes never receive `ETUDE_SERVER_*`, and pushes refuse
 HTTP redirects. Protect the UI with an authentication proxy or private network
 when sharing it beyond loopback.
 
-With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run publishes
+With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run pushes
 and prints a `server:` link:
 
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
-  grant in the parent process and stream state, curves and file metadata.
-  Evaluation uses files in the run directory when the server URL and bind
-  address are both loopback. A remote server reads objects in the supplied bucket.
+  grant in the parent process and stream state, curves and run files.
+  Local evaluations push their scores directly from the run directory to a
+  loopback or remote server, with or without a bucket.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
   `etude queue`, `etude continue` and `etude status RUN` inherit the
   controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
@@ -267,41 +334,33 @@ that predate the server or were missed during an outage.
 The link names your run by its UID, which it keeps across retries and
 resumes, even after moving to another bucket. Runs with the same address from
 different checkouts or records directories are separate runs on the server:
-the experiment lists each under its address with its first publication time
+the experiment lists each under its address with its first push time
 and machine, and each link opens its own run. A run whose link has received no
 evidence yet says so. The controller's attempt number orders launched retries
 even when pushes arrive out of order. For local CLI runs, the server numbers
 attempts in the order it first sees them. Once a replacement pushes, earlier
-attempts stop publishing.
+attempts stop pushing.
 
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
-| `/?observe=1` | Current card status and the version of the charts shown on `/` |
-| `/status` | The experiment list with its charts |
 | `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
-| `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
-| `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
 | `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
-| `/runs/UID?observe=1` | Current push/progress ages and the version of the run shown in the tab |
 | `/reports` | Experiment states and the reports built on this server |
-| `/reports/status` | The rows used to refresh the reports index |
-| `/machines` | Joined machines and hosts observed from active runs, with hardware, liveness state and active run links |
-| `/machines/status` | The machine table and rail used to refresh `/machines` |
-| `/machines?observe=1` | Live poll fragment for `/machines` |
+| `/machines` | Joined machines and hosts running active jobs, with hardware, liveness and run links |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
 The side rail switches between Experiments, Reports and Machines and lists open
 experiments. Below 700 px it becomes a scrollable top row; printing omits it.
-Rental billing and controller inventory stay on the controller (`etude machines`
-and `etude limits`); the server never reads `launcher.sqlite`.
+Use `etude machines` and `etude limits` on the controller for rentals and spending.
 
-**Experiments.** Each card at `/` shows the primary evaluation curve once its
-report builds. Until then it shows the first drawable ML series in report order,
-or each run's first drawable ungrouped metric when no authored series has data.
+**Experiments.** Each card at `/` updates its primary evaluation curve as
+each evaluation block seals, about every 5 minutes per writer. Until the curve is available it shows the first drawable ML
+series in report order, or each run's first drawable ungrouped metric when no
+authored series has data.
 Cards include hover readouts and run-state dots showing push and progress ages.
 Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
 **Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
@@ -316,75 +375,63 @@ displayed clock between the first and latest sealed training rows of the
 current process by their elapsed seconds, so a resumed run's pace excludes the
 time between its attempts. A continued run (`etude continue`) shows
 **Continued from PARENT at CLOCK VALUE**, linked to the exact parent run once
-that run has published (another run sharing its name never takes the link); both runs
+that run has pushed (another run sharing its name never takes the link); both runs
 belong to one learner line while the child adds its own sealed points toward
 its target. Reports count learner lines as runs, so two independent
 repetitions of seed 0 count as two runs. **Charts** shows all recorded series,
 counters and diagnostics in `ml` then `perf` order, followed by ungrouped metrics.
-**Console** shows the
-last 500 lines of retained output for launched runs (plain `etude train` writes
-its console to your terminal). **Files** lists committed run records, metric
-blocks, checkpoint descriptors, JSON row tables and registered evaluation
-Parquet tables and `blobs.zip` packs, refreshing as evidence commits. Changing
+**Console** shows up to 500 lines of retained output for launched runs. Live
+pushes retain up to 1 MiB of text. Stored-run replay reads the last
+1 MiB of log bytes. Plain `etude train` writes its console to your terminal.
+**Files** lists committed run records, metric blocks, checkpoint descriptors,
+JSON row tables and evaluation Parquet tables, refreshing as evidence commits. Changing
 a clock or smoothing preserves the choice in the URL across refreshes.
 
-**Reports.** Open **Report** on an experiment (or browse `/reports`) to view
-the experiment report. The first visit and visits after new evidence arrives
-build from a Postgres snapshot and registered evaluation tables fetched from
-storage by exact key, including baselines named by `Report(include=...)`. The
-server verifies each table's byte length and SHA256 before caching it, with
-zero bucket `LIST` calls. The server renders the experiment declarations
-installed with it (`--experiments PATH`), not your local copy: an edit to
-`report()` reaches the server when you redeploy or update that path, after which
-**Refresh report** rebuilds at once. Unchanged
-tables stay cached, and the last successful report survives declaration errors,
-storage faults and server restarts.
+**Reports.** Open **Report** on an experiment or browse `/reports`. The server
+updates the report and home card in the background when evaluation blocks or
+report edits arrive. Reports include baselines named by `Report(include=...)`.
+The Reports index summarizes the primary curve or scorecard at each job's or
+external line's latest evaluated checkpoint. Different values appear as a range.
+To update a finished experiment after editing its Python file, run:
 
-**Machines.** Run `etude machine join NAME` on a machine you own to announce it
-outbound to the server. The joining host needs only outbound access, so it can
-sit behind NAT. The command runs locally even when you have an SSH controller
-selected. Use the machine's name on the controller so launched runs attach to
-the same row:
-
-```text
-$ uv run etude machine add mini me@mini.local                    # on the controller
-$ (umask 077; uv run etude server key generate > mini-key)       # a key for this machine
-public key: 9fKe...
-$ uv run --extra server etude server key add --public-key 9fKe... --owner alice  # on the server host
-$ export ETUDE_SERVER_URL=https://etude.example.com              # on mini
-$ export ETUDE_SERVER_KEY=...                                    # on mini, the private key
-$ uv run etude machine join mini
-server: https://etude.example.com/machines
+```bash
+etude push experiment prototype.py
 ```
 
-Enroll each machine's key under its owner's name so you can revoke its
-announcements independently. A key used only for joining needs no storage
-roots. Rented machines receive attempt grants and appear through their runs.
+Use `--name` if the experiment was run under a different name, and `--source`
+if `eval_jobs(state)` needs runs from an explicit directory or bucket.
+The command sends the report settings from your current checkout and waits for
+the server to acknowledge them. Use `--timeout SECONDS` to bound the wait.
+An SSH controller that holds the server key sends the update even when its
+loop is stopped. If delivery fails, the controller retries when its loop runs.
 
-`join` announces CPUs, host memory, CUDA GPUs or Apple Silicon Metal over
-HTTPS or loopback HTTP. It signs each heartbeat with `ETUDE_SERVER_KEY` and
-sends one every 30 seconds by default (`--heartbeat-seconds SECONDS`).
-Use `--label TAG` for each label you want to display.
-On `SIGINT` or `SIGTERM`, the process has 5 seconds to send its final
-announcement and record the end time. During an outage, `join` logs one
-sanitized error per failure streak and retries with exponential backoff up to
-30 seconds. The next successful heartbeat registers the machine again if its
-row is gone.
-Any enrolled issuer can announce a name, and hosts using the same name share
-one row. To remove a joined machine, stop `join` and run
-`DELETE FROM machines WHERE name = 'mini'` in the server's Postgres database.
+```python
+from etude import push_experiment
 
-Open `/machines` (or **Machines** in the left rail) to see state, detected
-hardware, labels, heartbeat age and links to active runs and their experiments.
-A machine is `busy` while a run pushes from its name, even if `join` has stopped.
-Otherwise a joined machine is `online`, `stale` after 120 seconds without a
-heartbeat, or `offline` after a clean stop. Hosts that push runs without
-joining, such as rented machines, show `busy`, `—` for hardware and labels, and
-**seen through its runs** under **Heartbeat**.
+experiment = push_experiment("prototype.py", timeout=30)
+```
+
+Local `etude run`, `etude train` and `etude eval` try once from the parent before
+starting work, and again before playing new matches so the report wants the
+checkpoints they evaluate. Work continues if delivery fails. `etude launch` and `etude queue`
+save the report settings with the submission. The controller retries failed
+pushes even after jobs finish. A continuation uses the experiment's current
+settings.
+
+Everyone pushing to the same experiment name shares a report. The settings
+prepared most recently win, whoever sent them. Retrying an older push preserves
+newer settings.
+The server also redraws affected training charts. The run list and run pages
+show each run's owner. **Report from** on `/reports` shows who sent the current
+settings and when they prepared them. Opening a report brings it up to date
+with new data. **Refresh report** forces a rebuild. The server uses the
+default report when you supply no settings and keeps the last successful
+report through build errors and restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
-timestamps in place. A run page reloads when its details or chart inputs
-change; the experiment cards redraw in place.
+timestamps in place. Charts update in the background after the server accepts
+evidence. A run page reloads when its pushed details or charts change, and
+the experiment cards redraw in place.
 The run page waits for the first push. The latest accepted attempt owns the
 live stream, and the server rejects pushes from superseded attempts. A
 successful exit reads **finished**. A failed or stopped outcome from the
@@ -397,54 +444,89 @@ same attempt can refine the process exit.
   Open; setup, non-tracking scripts and console output alone do not trigger or
   clear `stalled`. After 10 minutes without any push, an unfinished attempt
   reads **no end recorded** and stops holding its experiment Open.
-- **Bring your own bucket.** Each inline file can be up to 32 MiB. Model
-  weights and `out/` stay in canonical storage. Evaluation `*.parquet` tables
-  and `blobs.zip` stay in the run's bucket (or local run directory on a
-  loopback server) without a 32 MiB cap and are registered by exact key, byte
-  length and SHA256. Training metric blocks are pushed inline. The server
-  reads 1 byte of each evaluation object directly from storage
-  before committing the seal. If storage cannot be read, the run notes
-  the error until the current attempt publishes a block whose objects pass
-  the storage probe or a newer attempt starts. A run without a shared bucket
-  pushing to an HTTPS server publishes curves, console and state and notes
-  that its evaluation tables remain on its machine.
+- **Inline evaluation results.** Each pushed file can be up to 32 MiB.
+  Runs send Parquet tables before their block index. If a file is
+  oversized, the run logs the skipped file and leaves that block out
+  of the hosted report. The complete portable record, including replay packs
+  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for
-  up to 5 seconds within its remaining delivery allowance. If a machine exits
-  before a push succeeds, use `etude server publish` to catch up from the
-  retained run. Read that record offline with `etude report`. Projection errors keep the last complete
-  chart visible beside the error. Use **Refresh report** to redraw the
-  experiment's charts after editing or repairing `report()`.
+  up to 5 seconds within its remaining delivery allowance. When the controller
+  settles an attempt, it sends the recorded exit, even if the machine was lost.
+  If a machine exits before a push succeeds, use `etude push run` to
+  catch up from the retained run. Read that record offline with `etude report`.
+  Projection errors keep the last complete chart visible beside the error.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
 
+### Machines
+
+```bash
+# On the controller, use the name assigned to runs on this host.
+etude machine add mini me@mini.local
+
+# On mini, inject the issuer key from your secret store.
+export ETUDE_SERVER_URL=https://etude.example.com
+export ETUDE_SERVER_KEY=etudekey_...:...
+etude machine join mini --label apple-silicon
+```
+
+Run `etude machine join` on a host you own. It uses only outbound HTTPS
+or loopback HTTP and runs locally even with an SSH controller selected.
+Use `etude server key create --owner OWNER` on the server to give each machine
+its own issuer key so you can revoke it independently. A machine can announce
+any name with an active issuer key. Hosts using the same name share a row.
+
+Open **Machines** to see detected CPU, memory and GPU hardware, labels,
+heartbeat age and active run links. A machine is **busy** while a run is
+active under its name. Otherwise it is **online** while heartbeats arrive,
+**stale** after 120 seconds without a heartbeat, or **offline** after a clean
+stop. Rented hosts appear as **seen through its runs** while they have active runs.
+
+`join` sends a heartbeat every 30 seconds by default. Use `--heartbeat-seconds`
+to change the interval and repeat `--label` to add more labels. It retries
+outages with exponential backoff up to 30 seconds and re-registers if its row
+is missing. On `SIGINT` or `SIGTERM` it has 5 seconds to record the end time.
+To remove a joined machine, stop its process and run
+`DELETE FROM machines WHERE name = 'mini'` in the server's Postgres database.
+
 ### Recover a run after a server outage
 
 ```bash
-# On the controller, including an SSH controller, use the run's canonical bucket folder.
-etude server publish s3://runs/alice/prototype/prototype@0 --run prototype/prototype@0
+# On the controller, use the bucket or local pool folder recorded for this run.
+etude push run prototype/prototype@0
+
+# For a run that wrote to an SSH host's disk, supply its retained directory.
+etude push run prototype/prototype@0 --root /path/to/run
 
 # For a standalone local run, use the directory containing its run.json.
-etude server publish ~/.etude/track/prototype
+etude push run --root ~/.etude/track/prototype
 ```
 
-Use the original owner's signing key or a newly enrolled key for that owner.
-Enroll the storage prefix under which that key can publish.
-For launched runs, `--run` uses the latest allocation in this controller's
-`launcher.sqlite`. Supply its configured bucket folder or, for a machine
-that writes to disk, a retained copy of its run directory. Publication checks
-the UID in any retained `run.json` before sending evidence. The controller's exit
-and the bucket's delivery receipt are separate facts, so the server can show
-that a job ended even if delivery stopped early. A newer hosted attempt
-fences the repair. You can repeat the command as more files arrive.
-If the job exited before writing `run.json`, publication can record the
-controller's retained exit alone.
+Use a server key for the original run owner. For a launched run,
+the controller looks up the last attempt for that address and finds its
+files in the configured bucket or local pool folder. If you supply
+`--root`, use the location recorded for that attempt. The command checks
+that any retained `run.json` belongs to the selected run.
 
-Standalone publication uses the attempt identity saved by the local CLI, or
-imports a previously unpublished run with a UID. Its tracking files describe
-the job's results. For evaluation, use a bucket the server can read or a
-directory accessible at the same path on a loopback server. Publication
-lists just the selected root and leaves weights and outputs in canonical
-storage. Use `--timeout SECONDS` to bound the wait.
+The controller can send the recorded exit even if the run ended before
+writing `run.json`. When available, the push also sends the start time and
+console tail. The server refuses a replay of an older attempt once it has
+accepted a newer one. You can repeat the command as more files arrive. To restore
+the report settings from your current checkout, run `etude push experiment FILE`.
+
+For a standalone run, pass the directory containing `run.json`. The command
+uses the attempt saved by the local CLI or imports the run identified by
+its UID. It sends tracking files and evaluation tables. Weights and outputs
+stay in the bucket or run directory. Use `--timeout SECONDS` to bound the wait.
+
+```python
+from etude import push_run
+
+uid = push_run("prototype/prototype@0", timeout=30)
+```
+
+See the [server architecture reference](dev/server.md#push-protocol) for how
+the controller retries pushes and the server orders attempts.

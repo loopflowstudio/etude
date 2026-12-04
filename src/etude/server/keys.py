@@ -1,80 +1,111 @@
-"""Enroll, revoke and list the issuers' public keys an Etude Server accepts.
+"""Store issuer keys encrypted under the server's encryption key and manage their lifetime.
 
-Operators run these with the database's own credentials; the serving process
-only reads `signing_keys`. Private keys never reach the server.
+The operator creates issuer keys on the server host. Servers unwrap the keys
+for verification. A revoked key retains its owner.
 """
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime
 
 import psycopg
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from psycopg.rows import class_row
 
 from etude.errors import LauncherError
-from etude.push import decode_key, key_id, validate_storage_root
+from etude.push import IssuerKey, decode_base64url, encode_base64url
+from etude.server.postgres import connection_string
+from etude.server.schema import check
 from etude.spec import Record
 
+_ENCRYPTION_KEY_PREFIX = "etudeenc_"
+_ENCRYPTION_KEY_BYTES = 32
+_NONCE_BYTES = 12
 
-class EnrolledKey(Record):
+
+class IssuerKeyInfo(Record):
+    """An issuer key's database metadata, safe to list once the secret is stored."""
+
     kid: str
     owner: str
-    allowed_roots: tuple[str, ...]
     created_at: datetime
     revoked_at: datetime | None
 
 
-def add_key(url: str, public: str, *, owner: str, roots: tuple[str, ...]) -> EnrolledKey:
-    """Enroll a public key for `owner`. `roots` are storage-root prefixes, or `*` for any."""
+def generate_encryption_key() -> str:
+    return _ENCRYPTION_KEY_PREFIX + encode_base64url(os.urandom(_ENCRYPTION_KEY_BYTES))
+
+
+def configured_encryption_key() -> AESGCM:
+    text = os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY", "")
+    if text.startswith(_ENCRYPTION_KEY_PREFIX):
+        try:
+            key = decode_base64url(text.removeprefix(_ENCRYPTION_KEY_PREFIX))
+            if len(key) == _ENCRYPTION_KEY_BYTES:
+                return AESGCM(key)
+        except ValueError:
+            pass
+    raise LauncherError(
+        "set ETUDE_SERVER_ENCRYPTION_KEY to the 256-bit key from etude server encryption-key generate"
+    )
+
+
+def _key_context(kid: str, owner: str) -> bytes:
+    # The tuple keeps boundaries unambiguous even for owners containing punctuation.
+    return json.dumps((kid, owner)).encode()
+
+
+def unwrap_key(encryption_key: AESGCM, kid: str, owner: str, wrapped: bytes) -> IssuerKey:
+    nonce, ciphertext = wrapped[:_NONCE_BYTES], wrapped[_NONCE_BYTES:]
     try:
-        key = decode_key(public)
-        if len(key) != 32:
-            raise ValueError
-        for root in roots:
-            if root != "*":
-                validate_storage_root(root)
-    except ValueError:
+        secret = encryption_key.decrypt(nonce, ciphertext, _key_context(kid, owner))
+        return IssuerKey(kid, secret)
+    except (InvalidTag, ValueError):
         raise LauncherError(
-            "pass the public key etude server key generate printed and storage roots "
-            "such as s3://bucket/prefix, or *"
+            "could not unwrap issuer key. Check ETUDE_SERVER_ENCRYPTION_KEY and the issuer key record."
         ) from None
+
+
+def create_key(url: str, key: IssuerKey, *, owner: str) -> None:
+    encryption_key = configured_encryption_key()
     if not owner:
         raise LauncherError("name the key's owner")
-    with psycopg.connect(url) as db:
-        row = db.execute(
-            """INSERT INTO signing_keys(key_id,owner,public_key,allowed_roots)
-               VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING
-               RETURNING key_id,owner,allowed_roots,created_at,revoked_at""",
-            (key_id(key), owner, key, list(roots)),
-        ).fetchone()
-    if row is None:
-        raise LauncherError(f"key {key_id(key)} is already enrolled")
-    return _enrolled(row)
+    nonce = os.urandom(_NONCE_BYTES)
+    wrapped = nonce + encryption_key.encrypt(nonce, key.secret, _key_context(key.kid, owner))
+    with psycopg.connect(connection_string(url)) as db:
+        check(db)
+        db.execute(
+            """INSERT INTO issuer_keys(key_id,owner,wrapped_key)
+               VALUES (%s,%s,%s)""",
+            (key.kid, owner, wrapped),
+        )
 
 
-def revoke_key(url: str, kid: str) -> EnrolledKey:
-    """Refuse the key's grants from the next request; its runs keep their owner."""
-    with psycopg.connect(url) as db:
-        row = db.execute(
-            """UPDATE signing_keys SET revoked_at=coalesce(revoked_at,now()) WHERE key_id=%s
-               RETURNING key_id,owner,allowed_roots,created_at,revoked_at""",
+def revoke_key(url: str, kid: str) -> str:
+    """Revoke the key and return its owner."""
+    with psycopg.connect(connection_string(url)) as db:
+        check(db)
+        row: tuple[str] | None = db.execute(
+            """UPDATE issuer_keys SET revoked_at=coalesce(revoked_at,now()) WHERE key_id=%s
+               RETURNING owner""",
             (kid,),
         ).fetchone()
     if row is None:
-        raise LauncherError(f"no enrolled key {kid}")
-    return _enrolled(row)
+        raise LauncherError(f"no issuer key {kid}")
+    return row[0]
 
 
-def list_keys(url: str) -> list[EnrolledKey]:
-    with psycopg.connect(url) as db:
-        rows = db.execute(
-            """SELECT key_id,owner,allowed_roots,created_at,revoked_at FROM signing_keys
+def list_keys(url: str) -> list[IssuerKeyInfo]:
+    with psycopg.connect(connection_string(url)) as db:
+        check(db)
+        return (
+            db.cursor(row_factory=class_row(IssuerKeyInfo))
+            .execute(
+                """SELECT key_id AS kid,owner,created_at,revoked_at FROM issuer_keys
                ORDER BY owner,created_at"""
-        ).fetchall()
-    return [_enrolled(row) for row in rows]
-
-
-def _enrolled(row: tuple[str, str, list[str], datetime, datetime | None]) -> EnrolledKey:
-    kid, owner, roots, created, revoked = row
-    return EnrolledKey(
-        kid=kid, owner=owner, allowed_roots=tuple(roots), created_at=created, revoked_at=revoked
-    )
+            )
+            .fetchall()
+        )

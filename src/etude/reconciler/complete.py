@@ -273,6 +273,7 @@ def _complete_here(
                 retry_failed=retry_failed,
                 scoped=source is None,
                 retained=(),
+                declare_local=not trains,
             )
         except Stopped:
             remaining()

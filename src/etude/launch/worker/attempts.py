@@ -43,7 +43,6 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -56,10 +55,10 @@ from urllib.parse import unquote, urlsplit
 
 from etude.cache import Cache, Content
 from etude.errors import explain, sanitize
-from etude.launch.logging import LIMIT, TRUNCATED, Console, log_to
+from etude.launch.logging import LIMIT, Console, log_to
 from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
-from etude.launch.schemas import Finished, Packet, Work, read_progress
+from etude.launch.schemas import ConsoleTail, Finished, Packet, Work, read_progress
 from etude.launch.storage.files import append_usage, digest, write
 from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
@@ -629,67 +628,31 @@ def _commands(
     return result
 
 
-_CONSOLE_LINES = 500
-
-
-class _JobConsole:
-    """Byte cursor in the local job log. Only whole sanitized lines leave the machine."""
-
-    def __init__(self) -> None:
-        self.position = 0
-        self.lines: deque[str] = deque()
-        self.size = 0
-        self.gaps = False
-        self._skip_partial = False
-        self.console = Console("job", retain=self._retain)
-
-    def _retain(self, line: str) -> None:
-        self.lines.append(line)
-        self.size += len(line.encode()) + 1
-        self.gaps |= TRUNCATED in line
-        while self.size > LIMIT or len(self.lines) > _CONSOLE_LINES:
-            self.size -= len(self.lines.popleft().encode()) + 1
-            self.gaps = True
-
-    def collect(self, path: Path, finished: bool) -> ConsoleObservation | None:
-        try:
-            stream = path.open("rb")
-        except FileNotFoundError:
-            return None
-        with stream:
-            # Snapshot the end so a noisy producer cannot monopolize publication.
-            end = os.fstat(stream.fileno()).st_size
-            if end - self.position > LIMIT:
-                self.position = end - LIMIT
-                self.lines.clear()
-                self.size = 0
-                self.gaps = self._skip_partial = True
-                self.console = Console("job", retain=self._retain)
-            stream.seek(self.position)
-            while self.position < end:
-                chunk = stream.read(min(end - self.position, 65536))
-                if not chunk:
-                    break
-                self.position += len(chunk)
-                if self._skip_partial:
-                    # Starting inside a line could expose the rest of a credential.
-                    _, newline, chunk = chunk.partition(b"\n")
-                    self._skip_partial = not newline
-                self.console.write(chunk)
-        complete = finished and self.position == end
-        if complete:
-            self.console.write(b"", final=True)
-        return ConsoleObservation(
-            position=self.position, body="\n".join(self.lines), gaps=self.gaps, complete=complete
-        )
-
-
 class AttemptJournal:
     """Translate a session journal into samples for one publisher."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.console = _JobConsole()
+        self._tail = ConsoleTail()
+
+    def _console(self, finished: bool) -> ConsoleObservation | None:
+        try:
+            stream = (self.path / "log").open("rb")
+        except FileNotFoundError:
+            return None
+        with stream:
+            # Snapshot the end so a noisy producer cannot monopolize publication.
+            end = os.fstat(stream.fileno()).st_size
+            if end - self._tail.position > LIMIT:
+                self._tail = ConsoleTail(end - LIMIT)
+            tail = self._tail
+            stream.seek(tail.position)
+            while tail.position < end:
+                chunk = stream.read(min(end - tail.position, 65536))
+                if not chunk:
+                    break
+                tail.write(chunk)
+        return tail.observation(complete=finished and tail.position == end)
 
     def read(self) -> AttemptState:
         state = read_progress(self.path)
@@ -700,7 +663,7 @@ class AttemptJournal:
             outcome=state.outcome,
             cause=state.cause,
             exit_code=state.exit_code,
-            console=self.console.collect(self.path / "log", state.finished_at is not None),
+            console=self._console(state.finished_at is not None),
         )
 
 
@@ -831,17 +794,12 @@ def _run_attempt(session: Path, home: Path, stop: Path, packet: Packet, work: Wo
     if result.stopped == "cancelled" or stop.exists():
         outcome = "cancelled"
     elif result.stopped == "deadline":
-        outcome = (
-            "lost"
-            if packet.deadline is not None
-            and packet.deadline < started + timedelta(seconds=work.limit_seconds)
-            else work.limit_kind
-        )
+        outcome = "out_of_time"  # The scheduler classifies this stop using the stored attempt.
     elif result.stopped == "planned":
         outcome = "stopped"
     else:
         outcome = "succeeded" if result.code == 0 else "failed"
-    _finish(home, outcome, "machine_lost" if outcome == "lost" else None, code=result.code)
+    _finish(home, outcome, code=result.code)
 
 
 def _check_halt(stop: Path | None) -> None:

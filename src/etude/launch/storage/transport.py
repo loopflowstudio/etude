@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -18,12 +19,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http.client import HTTPResponse
 from uuid import uuid4
 
 from etude.deadline import call, remaining
 from etude.errors import sanitize
 from etude.launch.logging import write_log
-from etude.storage_timeout import socket_timeout
+from etude.launch.tls import describe_tls_error, open_http
+from etude.storage_timeout import StorageUnavailable, socket_timeout
 
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("transfer_sink", default=None)
 _context: ContextVar[dict[str, str]] = ContextVar("transfer_context", default={})
@@ -39,8 +42,9 @@ class HTTPReply:
     headers: dict[str, str] = field(default_factory=dict)
 
 
-# Sends one request and returns its reply; raises OSError when no reply came.
-# Custom transports share the enclosing deadline, as the default ones do.
+# Sends one request within the enclosing deadline. I/O failures raise OSError.
+# TLS connection failures raise StorageUnavailable for storage requests and
+# ProviderUnavailable for provider requests.
 Send = Callable[[str, str, bytes | None, dict[str, str]], HTTPReply]
 
 
@@ -159,18 +163,21 @@ def request(
         outgoing = urllib.request.Request(
             url, data=body, headers={"User-Agent": "etude-sdk", **headers}, method=method
         )
+        reply: HTTPResponse | urllib.error.HTTPError
         try:
-            reply = urllib.request.urlopen(
-                outgoing, timeout=remaining(socket_timeout(len(body or b"")))
-            )  # noqa: S310
+            reply = open_http(outgoing, timeout=remaining(socket_timeout(len(body or b""))))
         except urllib.error.HTTPError as error:
             reply = error
+            status = error.code
+        except ssl.SSLError as error:
+            raise StorageUnavailable(describe_tls_error(error)) from None
         except urllib.error.URLError as error:
             if isinstance(error.reason, TimeoutError):
                 raise TimeoutError("storage socket timed out") from None
             raise
-        with reply:
+        else:
             status = reply.status
+        with reply:
             request_id = reply.headers.get("x-amz-request-id")
             if accept is not None:
                 accept(status, {k.lower(): v for k, v in reply.headers.items()})

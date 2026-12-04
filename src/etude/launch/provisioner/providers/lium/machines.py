@@ -6,7 +6,6 @@ only confirmed deletion releases ownership. No account credential leaves here.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import shlex
@@ -16,6 +15,8 @@ from decimal import Decimal
 from uuid import UUID
 
 from etude.deadline import limit_time, remaining
+from etude.errors import sanitize
+from etude.home import home
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.machines import (
@@ -26,7 +27,7 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
@@ -62,39 +63,59 @@ exec(payload['code'])
 """
 
 
-def _start(pod: Pod, env: dict[str, str]) -> None:
+def _start(session: str, pod: Pod, boot: Boot) -> None:
     address = pod.address
     if address is None:
         raise ProviderUnavailable("running Lium pod has no SSH address")
+    # Lium publishes no host key. Remember the first key only for this pod.
+    known_hosts = (home() / "sessions" / session / "known_hosts").absolute()
     try:
+        known_hosts.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        known_hosts.touch(mode=0o600)
+        # A fresh connection checks the session key without forwarding the agent.
+        argv = ssh_command(
+            address,
+            "python3.12 -c " + shlex.quote(_START),
+            batch=True,
+            options=(
+                "-a",
+                "-S",
+                "none",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                f'UserKnownHostsFile="{known_hosts}"',
+            ),
+        )
         result = subprocess.run(
-            ssh_command(address, "python3.12 -c " + shlex.quote(_START), batch=True),
-            input=json.dumps(
-                {"env": env, "code": boot_source("etude.launch.provisioner.providers.watchdog")}
-            ).encode(),
+            argv,
+            input=boot.model_dump_json().encode(),
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=remaining(),
         )
     except (OSError, subprocess.SubprocessError):
         raise ProviderUnavailable("Lium SSH bootstrap reply unconfirmed") from None
     if result.returncode:
-        raise ProviderUnavailable("Lium SSH bootstrap failed; check server SSH configuration")
+        detail = " ".join(sanitize(result.stderr.decode(errors="replace")).split())
+        raise ProviderUnavailable(
+            f"Lium SSH bootstrap failed: {detail[:2048] or f'exit status {result.returncode}'}"
+        )
 
 
 class LiumMachines:
     safeguards = Safeguards(lifetime=True, reservation_hours=1)
+    startup_seconds = 1800
     owned = False
 
     def __init__(
         self, template: MachineTemplate, api: LiumAPI, bucket: Bucket, prefix: str
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
-        self._program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
 
     def offer(self) -> Offer:
-        offers = self._api.offers(self._template)
-        selected = offers[0] if offers else None
+        selected = self._api.offer(self._template)
         return Offer(
             hardware=None if selected is None else selected.hardware,
             usd_per_hour=Decimal(0) if selected is None else selected.price,
@@ -125,16 +146,15 @@ class LiumMachines:
                 raise ProviderUnavailable("Lium accepted creation; pod not yet visible")
             return found
         public_key = os.environ.get("LIUM_SSH_PUBLIC_KEY", "").strip()
-        if (
-            not public_key.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-"))
-            or "\n" in public_key
-        ):
-            raise Refused("LIUM_SSH_PUBLIC_KEY must contain the server's public SSH key")
-        offers = self._api.offers(self._template)  # revalidate current stock, resources and price
-        if not offers:
+        if not public_key.startswith(("ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in public_key:
+            raise Refused(
+                "LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "
+                "ssh-rsa is not accepted"
+            )
+        offer = self._api.offer(self._template)  # revalidate current stock, resources and price
+        if offer is None:
             raise Refused("no compatible Lium allocation")
-        offer = offers[0]
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         now = datetime.now(UTC)
         hours = math.ceil((request.deadline - now).total_seconds() / 3600)
         if now >= cutoff or not 1 <= hours <= 720:
@@ -171,7 +191,7 @@ class LiumMachines:
         if pod.executor_id != intent.offer.node.id or pod.gpu_count != intent.offer.quote.gpu_count:
             self._api.delete(pod.id)
             raise ProviderUnavailable("Lium allocated a different node or GPU count")
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if datetime.now(UTC) < cutoff:
             if pod.removal_scheduled_at is None or pod.removal_scheduled_at > request.deadline:
                 pod = self._api.schedule(pod.id, request.deadline)
@@ -185,12 +205,21 @@ class LiumMachines:
                     self._api.delete(pod.id)
                     raise ProviderUnavailable("Lium allocated above the admitted hourly price")
                 with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
-                    _start(pod, self._program.prepare(request, self._template.image or STOCK_IMAGE))
+                    _start(
+                        request.session,
+                        pod,
+                        self._startup.prepare(request, self._template.image or STOCK_IMAGE),
+                    )
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)
 
     @staticmethod
     def _allocation(intent: Intent, pod: Pod) -> Allocation:
+        readiness = None
+        if pod.status in {"PENDING", "REBOOT_PENDING"}:
+            readiness = f"Lium pod {pod.status}"
+            if pod.phase is not None:
+                readiness += f": {pod.phase}"
         # Retain the admitted tolerance until billing supplies actual charges.
         # Lowering the rate here would also lower downstream budget reservations.
         return Allocation(
@@ -199,6 +228,7 @@ class LiumMachines:
             usd_per_hour=intent.offer.price,
             created_at=pod.created_at,
             hardware=intent.offer.hardware,
+            readiness=readiness,
         )
 
     def _receipt(self, session_id: str) -> Receipt | None:

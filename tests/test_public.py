@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from etude.report import Scorecard
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Changing support is a deliberate API decision, separate from adding a definition.
@@ -13,10 +15,12 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
         "Arena Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
         "Code Composition Emit Environment Estimate EvalJob Experiment ExperimentState "
-        "Match MatchScore Record Report Result RetryRequested RoundRobin "
+        "Match MatchScore Record Report Result RetryRequested RoundRobin Scenario Scenarios "
         "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
-        "Until checkpoint_player compare compose continue_from environment restore statsdb track".split()
+        "Until checkpoint_player compare compose continue_from environment push_experiment "
+        "push_run restore statsdb track".split()
     ),
+    "etude.reconciler.declarations": ("push_experiment",),
     "etude.reconciler.inline": ("Experiment", "Arena", "MatchScore"),
     "etude.jobs": tuple(
         "TrainingJob EvalJob ExperimentState continue_from TrainingRunSummary "
@@ -36,14 +40,14 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.deadline": ("limit_time",),
     "etude.eval.records": tuple(
         "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
-        "Fraction At Final Aligned Match Environment Player Rollup".split()
+        "Fraction At Final Aligned Match Environment Scenario Scenarios Player Rollup".split()
     ),
     "etude.eval.match": ("environment",),
     "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
     "etude.eval.tournament": tuple("evaluating scores ScorePoint Scores".split()),
     "etude.eval.query": tuple("statsdb read_blobs estimate compare Estimate Comparison".split()),
     "etude.report": tuple(
-        "Report Include Score Matches Curve Matrix Ranking Anchors ML Crosstable "
+        "Report Include Score Matches Curve Matrix Scorecard Ranking Anchors ML Crosstable "
         "Series Counters Flame Pace Elapsed Attempts".split()
     ),
     "etude.spec": tuple(
@@ -59,7 +63,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.launch.database": tuple("Database inspect upgrade Schema Upgrade".split()),
     "etude.launch.provisioner.images": ("resolve_image",),
     "etude.launch.usage": tuple("Usage Transfer".split()),
-    "etude.server.recovery": ("publish",),
+    "etude.recovery": ("push_run",),
 }
 
 
@@ -134,6 +138,10 @@ for module, names in {SURFACE!r}.items():
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_scorecard_fields() -> None:
+    assert set(Scorecard.model_fields) == {"kind", "details", "title", "score", "matches"}
 
 
 def _authored_imports(source: str) -> list[ast.ImportFrom]:

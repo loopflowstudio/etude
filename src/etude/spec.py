@@ -227,7 +227,7 @@ class Job(Record):
     # Run by sh in the source checkout; reads the ETUDE_* environment. A typed job's
     # (`etude.jobs`) is Etude's own; written by hand only for work that is not Python.
     command: str
-    max_hours: float | None = None  # direct train and eval need no machine allowance
+    max_hours: float | None = None  # optional for direct execution and rentals with max_usd
     max_usd: Decimal | None = None  # required when the run may rent
     name: str = ""
     seeds: tuple[int, ...] = (0,)  # launch repetitions; excluded from job identity
@@ -256,8 +256,13 @@ class Job(Record):
         """The serialized parent handed to this job, if it continues a run."""
         return next((v.value for v in self.environment if v.name == CONTINUATION_ENV), None)
 
+    def require_budget(self) -> None:
+        """A job prepared for submission needs a time limit or a dollar cap."""
+        if self.max_usd is None:
+            self.require_hours()
+
     def require_hours(self) -> float:
-        """The machine allowance required for launch, queue, smoke and check."""
+        """Return the time allowance required on owned machines, which lack a rental deadline."""
         if self.max_hours is None:
             job = f"job {self.name!r}" if self.name else "a job"
             raise LauncherError(

@@ -1,14 +1,38 @@
 # Etude Server
 
 ```bash
+export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-uv run --extra server etude server run --experiments examples/prototype.py
+issuer_key="$(uv run --extra server etude server key create --owner alice)"
+uv run --extra server etude server run
 ```
 
-Set the Postgres URL and enroll each issuer's public key
-(`etude server key add`) before starting the server. The
-[tracking guide](../tracking.md#etude-server) covers deployment settings and
-the live pages.
+Run these commands on the server host with `ETUDE_SERVER_DATABASE_URL` set.
+The `key create` command uses the database URL and `ETUDE_SERVER_ENCRYPTION_KEY`.
+Save the server's `etudeenc_` encryption key and pass the issuer key to the
+controller as `ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server)
+covers the full local setup and the live pages.
+
+## Deployment
+
+- Pin `ETUDE_SERVER_URL` to the public HTTPS origin. On Fly or another cloud,
+  use a Cloudflare proxy or verify that your TLS 1.3 edge negotiates
+  `X25519MLKEM768`. Verify the proxy-to-origin hop separately when it uses
+  TLS. See [Cloudflare's post-quantum settings](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-cloudflare-products/).
+- Use Debian Trixie or newer with OpenSSL 3.5+ for hosted containers. Verify
+  that the Python HTTPS client and libpq actually use a TLS stack with
+  `X25519MLKEM768` enabled for Postgres and outbound HTTPS to WorkOS. Both
+  peers must support the group to negotiate it. Use `PSYCOPG_IMPL=python` with
+  system libpq when the bundled wheel's libraries do not offer the required group.
+  See the [OpenSSL group defaults](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/)
+  and [Psycopg installation modes](https://www.psycopg.org/psycopg3/docs/basic/install.html).
+- For remote Postgres, including Neon, set `sslmode=verify-full` on the
+  database URL and configure a trusted CA. Use a libpq build that can
+  enforce TLS 1.3 and verify the negotiated group against the actual endpoint
+  if you require hybrid key agreement. See [libpq's TLS configuration](https://www.postgresql.org/docs/current/libpq-ssl.html).
+- If the authentication proxy uses WorkOS or issues its own session cookies,
+  use at least 256 bits of entropy for operator-generated secrets. Set session
+  cookies `HttpOnly`, `Secure` and `SameSite=Strict`.
 
 ## Roles
 
@@ -17,22 +41,26 @@ the live pages.
   with `etude-sdk[controller]`.
 - The **worker** runs training or evaluation with the base install. It delivers
   the portable record to your bucket and publishes live attempt evidence.
-  `etude machine join` also uses the base install to announce a machine outbound
-  to the server.
 - The **server** uses `etude-sdk[server]` and Postgres to serve run state, curves,
-  console tails, reports and live machine inventory (`/machines`). Shared
-  deployments put the UI behind an authentication proxy or on a private network.
+  console tails, reports and machine inventory. Shared deployments put the UI behind an
+  authentication proxy or on a private network.
 
-The controller signs an Ed25519 grant (`ServerGrant`) for one origin, run UID,
-attempt, issue time and expiration, with an optional storage root, using the
-private key in `ETUDE_SERVER_KEY`. Local CLI runs sign their own grants in the
-parent process. The grant names its key by fingerprint (`kid`). The server
-caches enrolled public keys and rereads `signing_keys` for an unknown `kid` at
-most every five seconds, so unauthenticated requests cannot hold Postgres
-connections. Run writes check revocation, the key's allowed storage roots and
-the run's `owner` in the accepting transaction. Controller grants carry the
-allocation's attempt number.
-Postgres assigns local attempts a number on their first accepted push. The run row lock
+An issuer signs `AttemptGrant`, `ExperimentGrant` and `MachineGrant` with its 384-bit HMAC-SHA384 key in
+`ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
+in the parent process. All grants name one origin, issue time and expiration.
+An attempt grant names a run UID and attempt. An experiment grant names the
+experiment and the SHA256 of the exact declaration bytes and lasts 60 seconds.
+The server uses its 256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key
+with AES-256-GCM.
+The wrapping authenticates the key ID and owner. Before listening, the server
+unwraps every active key and caches them in memory. If startup reports a key
+unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against the key saved for
+this database. The server rereads `issuer_keys` for an unknown `kid` at most
+every five seconds. The accepting transaction checks revocation and enforces
+the run's owner.
+
+Controller grants carry the allocation's attempt number. Postgres assigns
+local attempts a number on their first accepted push. The run row lock
 fences writes to the highest accepted number. A superseded publisher stops on
 `409 superseded_attempt`. Registering a new attempt clears the preceding
 attempt's run and member outcomes. Previous sealed results stay available.
@@ -41,93 +69,158 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 ## Push protocol
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
-publisher, `etude machine join` and the server. Each route requires a bearer grant. Local file roots
-require a loopback grant origin; a server bound beyond loopback must pin its
-HTTPS origin with `ETUDE_SERVER_URL`.
+publisher, `etude machine join` and the server. Each route requires a bearer grant. A server bound
+beyond loopback must pin its HTTPS origin with `ETUDE_SERVER_URL`.
+
+Grants require explicit `v` and `iat` claims and reject unknown claims.
+Version 1 uses HMAC-SHA384.
+Once released, security-sensitive changes to claims require a new protocol version.
+The `repair` claim authorizes a numbered controller exit and prevents an
+unnumbered repair from starting a new attempt on an existing run.
+Only an `ExperimentGrant` authorizes `POST /api/experiments`. Its digest covers
+the capture time `declared_at`, report panels and wanted tournaments,
+including rollup definitions. The server checks the body against the signed
+experiment name and digest. Workers receive attempt grants only.
+Portable `run.json` and `outcome.json` accept additive top-level fields.
+The server retains the submitted bytes and validates the fields it understands.
 
 | Route | Body |
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. |
-| `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, with its recorded exit and separately confirmed delivery. The repair grant signs the body's SHA256. |
-| `POST /api/files` | Bounded binary run files, including declarations, outcomes, sealed metrics and checkpoint descriptors. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/blocks` | `SealedBlock` JSON for evaluation blocks, with the index and every object's exact key, SHA256 and byte length under the grant's storage root. |
-| `PUT /api/machines/{name}` | `MachineAnnouncement` JSON (up to 64 KiB) with labels, `MachineHardware` (from `etude.hardware`) and `ended`, set only by the final announcement of a clean shutdown. |
+| `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
+| `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
+| `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
+| `PUT /api/machines/{name}` | `MachineAnnouncement` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
 
-Attempt routes accept `ServerGrant`. A machine signs a fresh `MachineGrant`
-for its name and server origin on each request. Its signature uses a distinct
-domain. The server returns `401 invalid_server_grant` for an attempt token and
-`403 server_grant_refused` for an expired grant or an origin or name mismatch.
-
-The upsert checks key revocation, replaces the named machine's hardware and
-labels, and records the heartbeat time. A clean stop also records the end
-time. The next live heartbeat clears it and starts a new join. If the row
-was deleted, the heartbeat recreates it.
+Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
+to 60 seconds. The grant must match the decoded route name. The accepting
+transaction checks key revocation and replaces the named machine's labels,
+hardware and heartbeat time. A live heartbeat after a clean stop starts a
+new join. If the row was deleted, the next heartbeat recreates it.
 
 Each attempt has one publisher. Local commands and directory or SSH workers
-publish directly from the run folder. Bucket couriers publish evaluation seals
-and outcomes after successful bucket delivery. The courier clears inherited
-root and group member outcomes after restore, before handing over the attempt.
+publish directly from the run folder. Bucket couriers also publish blocks
+from the run folder and send outcomes after successful bucket delivery. The
+courier clears inherited root and group member outcomes after restore, before
+handing over the attempt.
 Directory and SSH workers clear them before starting. The last push prioritizes
 the terminal observation and root outcome ahead of buffered files, and retries
 within five seconds of the remaining delivery allowance.
 
-`etude server publish ROOT --run RUN` is an explicit wait on the controller.
-It reads the last allocation from `launcher.sqlite`, verifies the canonical
-`run.json` UID, issues a fresh scoped repair grant, and replays retained evidence
-for that allocation. A bucket exit receipt can arrive before the controller
-settles the allocation or the courier finishes delivery. The exit endpoint
-keeps the terminal facts separate from worker sequence and console cursors.
-When a job exits before declaring a run, the same command can record the
-exit retained in the controller ledger.
-Existing ownership and attempt fencing apply to all repair writes. The only
-storage listing happens on the publishing client for its chosen root.
+The submitting CLI captures the experiment's Python declarations. Local commands
+post once from the parent before starting work, and again before an
+evaluation pass plays matches: the wanted tournaments name the checkpoints
+`eval_jobs(state)` saw at capture. For queued and launched runs,
+the controller commits the exact declaration JSON in `experiment_declarations`
+with admission. The scheduler spends up to one second per pass sending
+pending declarations after machine work. It marks a capture sent after
+receiving an acknowledgment, conditional on that capture still being current.
+A failed or unconfirmed push stays pending. The server records the issuer
+key's owner. Experiment names are shared across issuers. A declaration replaces
+the previous one only when its capture time is later. The server rejects capture
+times more than 300 seconds ahead of its clock, using the same allowance as
+grant issuance.
+
+The scheduler posts the ledger exit once after settling an attempt. It gives
+the request up to one second and records failures in the run's diagnostics.
+The exit can be recorded before the worker has published any tracking data.
+
+`etude push run RUN` is an explicit wait on the controller. It uses
+the latest allocation and its configured bucket root from `launcher.sqlite`,
+or the controller's own `track` folder for the local pool. Any `--root` supplied
+must match the recorded location. For an SSH host's disk, pass the retained
+directory with `--root`. The command verifies the canonical `run.json` UID before
+replaying retained files through the regular ingest routes. The ledger supplies
+the exit when the attempt has settled.
+A worker receipt can supply a console tail and start time.
+When the run never wrote `run.json`, the command can still send the ledger
+exit. `etude push experiment FILE` sends a fresh capture from the current
+checkout and waits for delivery. An SSH controller holding the issuer key
+retains the capture, signs and sends it in the same request, and sets `pushed_at`
+after acknowledgment. The HTTP request runs outside the ledger transaction.
+A failed or unconfirmed push leaves the capture pending for the standing loop.
+The exit endpoint preserves the worker sequence and console cursors.
+Ownership and attempt fencing apply to run evidence. Only the explicit
+`etude push run` command lists storage for replay.
 
 ## Storage and reads
 
-The bucket holds the portable scientific record, including checkpoints, raw
-Parquet and replay packs. The server uses the signed root and reads evaluation
-objects by exact key with its own credentials. On ingest it probes each
-object with a one-byte read outside the run lock, then commits the index and
-object locators together. A report verifies each table's SHA256 and byte length
-through the shared cache. These paths make zero bucket listing requests.
+The bucket or run directory holds the portable scientific record, including
+checkpoints, raw Parquet and replay packs. Publishers send Parquet tables
+through `/api/files` before sending their `block.json`. The server verifies
+each file's SHA256 and the block index's prerequisites before accepting it.
+The index makes the block visible to reports. The publisher skips oversized
+files with a diagnostic, and replay packs travel only with the portable record.
+Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 
 | Postgres table | Contents |
 | --- | --- |
+| `issuer_keys` | Each wrapped issuer key with its owner and revocation |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
-| `attempts` | Ordered worker observations and optional repaired controller exits |
-| `run_files` | Validated run files and sealed training metrics |
-| `run_objects` | Evaluation object locators and fingerprints |
+| `attempts` | Ordered worker observations and controller exits |
+| `run_files` | Validated run files, sealed training metrics and evaluation files |
 | `run_charts` | Projected training series |
+| `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
-| `machines` | Each joined machine's latest announcement (labels, hardware) with its join, heartbeat and end times |
+| `machines` | Each joined machine's latest labels, hardware, join, heartbeat and end times |
 
-`http.py` owns the routes. `store.py` owns attempt ingest and snapshots,
-`machines.py` owns machine upsert, snapshots and `/machines` rendering,
-`pages.py` renders the live UI, and `schema.py` applies Alembic revisions from
-`migrations/`. The server derives progress time on its own clock, projects the
-receiving run after ingest and reconciles charts at startup. A custom report
-loads the trusted Python declarations under `--experiments` on the server;
-pushed eval blocks contribute rows, and only the declaration's rollups run as SQL.
-Report builds release the Postgres snapshot before fetching registered tables
-or opening DuckDB. A failed rebuild retains the last successful report.
-Experiment cards read the cached chart from Postgres. Polls read its build
+`http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
+renders the live UI, and `schema.py` applies Alembic revisions from
+`migrations/`. For a database created before the first server release, create
+a fresh database, run `etude server upgrade` and create issuer keys for each
+owner. Replay retained run evidence with `etude push run` and capture the current
+experiment declaration with `etude push experiment FILE`.
+The server derives progress time on its own clock. A successful
+push acknowledges committed evidence. The chart worker coalesces pending
+rebuilds by run UID and experiment. A new declaration triggers a check for
+changed panel definitions across the experiment's training runs.
+The projector reads inputs from a committed snapshot and publishes only if
+the run revision is still current. Startup reconciles unfinished projections.
+An accepted evaluation block index or newer declaration queues its experiment
+on a separate report worker. Pushes arriving during a build can queue one
+follow-up for that experiment. Background refreshes wait for any in-flight
+page build before checking freshness. A report visit can also rebuild an
+outdated report.
+Reports load their declaration and run evidence from
+the same Postgres snapshot. Pushed eval blocks contribute rows, and only the
+issuer-authorized declaration's rollups run as SQL.
+Report builds release the Postgres snapshot before fetching Parquet and row
+table bodies by digest or opening DuckDB. A failed rebuild retains the last
+successful report. Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
-Hardware detection lives in the shared standard-library `etude.hardware` module
-(used by both the eval pool and `etude machine join`, reporting
-accelerators as `cuda`, `metal` or `cpu`). On `/machines`, state is derived on
-read: `busy` (an active run whose `runs.machine` equals the name, whatever the
-heartbeat says) → `offline` (`ended_at` set) → `stale` (`seen_at` ≥ 120s old)
-→ `online`. Active runs
-use the same 10-minute silent window as open experiments. Active runs whose
-host matches no joined name appear in the same table as `busy`, with
-`seen through its runs` under **Heartbeat**.
-`/machines`, `/machines/status` and `/machines?observe=1` each read the snapshot
-clock, open experiment names, machine announcements and active run summaries
-in four `SELECT`s.
+`machines.py` owns inventory writes and reads. `etude machine join` and the
+evaluation pool share the standard-library probes in `etude.hardware`.
+Machine pages read the snapshot clock, open experiments, joined machines and
+active runs in four selects. The active-run query shares the ten-minute
+liveness window used for open experiments. An active run makes a host busy
+regardless of its last heartbeat.
+
+Each connection takes one request slot through response or disconnect. The
+server returns `503` when all slots are occupied (`--request-limit`, default
+8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
+the entire evidence body read, which returns `408` on expiry. Browser pages
+use the deployment's authentication proxy or private network. Responses carry
+`nosniff`, `no-referrer` and `SAMEORIGIN`, with HSTS for HTTPS. Report refresh
+POSTs also require the configured public origin or, on an unpinned local
+server, the printed listener origin. The server uses `Referer` when `Origin`
+is absent.
+
+Pages refresh themselves from these addresses, which are not for reading
+directly:
+
+| Path | Refreshes |
+| --- | --- |
+| `/?observe=1` | Card status and the version of the charts shown on `/` |
+| `/status` | The experiment list with its charts |
+| `/experiments/NAME/status` | The run table and URL-selected detail on Status |
+| `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
+| `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
+| `/reports/status` | The reports index rows |
+| `/machines/status` or `/machines?observe=1` | The machine inventory and rail |
 
 ## Deferred
 
-Pushed report declarations, controller machine, queue and spend updates,
-server-to-worker dispatch, standalone SDK push, evaluation rollup projections
-and replay serving, and workspace authorization are future work.
+Controller queue or spend updates, standalone SDK push, evaluation rollup
+projections and replay serving, and workspace
+authorization are future work.

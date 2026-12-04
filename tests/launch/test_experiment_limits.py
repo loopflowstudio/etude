@@ -12,7 +12,7 @@ from etude.errors import LauncherError
 from etude.launch.client import limit, limits, queue
 from etude.launch.database import launcher_file
 from etude.launch.provisioner.machines import check_creation
-from etude.launch.records import Launch, Offer, OnDemand, Pool
+from etude.launch.records import Launch, Offer, OnDemand, Pool, RunAttempt
 from etude.launch.remote_controller import (
     FailLaunchRequest,
     LaunchInput,
@@ -21,7 +21,7 @@ from etude.launch.remote_controller import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet
-from etude.push import ServerGrantTarget
+from etude.push import ExperimentCapture, ServerGrantTarget
 from etude.records import RunRecord
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts, query_plan
@@ -319,7 +319,7 @@ def test_server_reserves_before_client_publication_and_releases_a_failed_intent(
 def test_abandoned_preparation_expires_and_fences_the_late_ssh_client(tmp_path: Path) -> None:
     b = bench(tmp_path)
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
     run = _request("late")
     launch = b.scheduler.prepare_launch((run,), rent="l4")
     assert launch.expires_at is not None
@@ -413,7 +413,7 @@ def test_staging_renews_admission_between_archives(
     )
     if limited:
         b.scheduler.set_limit("ppo", Decimal(2))
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
     stage = b.service.stage
     expires = upload_seconds > 300
 
@@ -450,7 +450,7 @@ def test_slow_staging_renews_the_reservation_before_placement(
     b = bench(tmp_path)
     repo, _ = repository
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
     offer = b.service.offer
 
     def slow_offer() -> Offer:
@@ -527,15 +527,20 @@ def test_expired_admission_cannot_record_runs(
 ) -> None:
     b = bench(tmp_path)
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
     commit = b.store.launch
 
     def late_commit(
-        records: Sequence[RunRecord], *, launch: str, clock: Callable[[], datetime]
+        runs: Sequence[RunRecord],
+        attempts: Sequence[RunAttempt] = (),
+        *,
+        launch: str,
+        clock: Callable[[], datetime],
+        declaration: ExperimentCapture | None = None,
     ) -> None:
         b.clock.advance(301)
         assert other.queue(_request("replacement"), rent="l4") == ("ppo/replacement",)
-        commit(records, launch=launch, clock=clock)
+        commit(runs, attempts, launch=launch, clock=clock, declaration=declaration)
 
     monkeypatch.setattr(b.store, "launch", late_commit)
     with pytest.raises(LauncherError, match="reservation expired"):
@@ -552,7 +557,7 @@ def test_unknown_create_holds_reservation_until_the_rental_is_reconciled(
     b = bench(tmp_path)
     ceiling = Decimal(first_wave + 1)
     b.scheduler.set_limit("ppo", ceiling)
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
     create = b.service.create
 
     def lose_last_reply(

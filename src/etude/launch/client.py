@@ -70,6 +70,7 @@ from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.s3 import Bucket, _send, open_bucket
 from etude.launch.storage.transport import HTTPReply, Send, observe
 from etude.launch.usage import Usage
+from etude.push import ExperimentCapture
 from etude.spec import Job, RunRequest
 
 __all__ = (
@@ -106,6 +107,7 @@ def _key(name: str) -> str:
 class RentalProvider:
     machines: Callable[[Provider, MachineTemplate, Bucket, Storage, Send], Machines]
     safeguards: Safeguards
+    startup_seconds: int
     required: tuple[str, ...] = ()
     spot: bool = False
     stock_image: bool = True
@@ -131,6 +133,7 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
             account, template, RunPodAPI(_key(_RUNPOD_KEY)), bucket, storage.prefix
         ),
         RunPodMachines.safeguards,
+        RunPodMachines.startup_seconds,
         (_RUNPOD_KEY,),
     ),
     "vast": RentalProvider(
@@ -138,6 +141,7 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
             template, VastAPI(_key(_VAST_KEY)), bucket, storage.prefix
         ),
         VastMachines.safeguards,
+        VastMachines.startup_seconds,
         (_VAST_KEY,),
         spot=True,
     ),
@@ -146,6 +150,7 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
             template, LiumAPI(_key(_LIUM_KEY)), bucket, storage.prefix
         ),
         LiumMachines.safeguards,
+        LiumMachines.startup_seconds,
         (_LIUM_KEY, "LIUM_SSH_PUBLIC_KEY"),
         spot=True,
     ),
@@ -158,14 +163,18 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
             storage.prefix,
         ),
         LambdaMachines.safeguards,
+        LambdaMachines.startup_seconds,
         (_LAMBDA_KEY, _LAMBDA_TERMINATE),
     ),
-    "ec2": RentalProvider(_ec2, EC2Machines.safeguards, AWS_KEYS, spot=True),
+    "ec2": RentalProvider(
+        _ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, AWS_KEYS, spot=True
+    ),
     "colab": RentalProvider(
         lambda _, template, bucket, storage, send: ColabMachines(
             template, ColabAPI(load_credentials()), bucket, storage.prefix
         ),
         ColabMachines.safeguards,
+        ColabMachines.startup_seconds,
         stock_image=False,
         validate=validate_template,
     ),
@@ -200,7 +209,11 @@ def _open(home: Path) -> Scheduler:
             )
 
         return ProviderService(
-            rented, service.safeguards, stock_image=service.stock_image, validate=service.validate
+            rented,
+            service.safeguards,
+            stock_image=service.stock_image,
+            validate=service.validate,
+            startup_seconds=service.startup_seconds,
         )
 
     def ssh(machine: Machine | OnDemand) -> Execution:
@@ -255,8 +268,9 @@ def queue(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    return _client().queue(runs, pool, rent=rent)
+    return _client().queue(runs, pool, rent=rent, declaration=declaration)
 
 
 def launch(
@@ -264,8 +278,9 @@ def launch(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    return _client().launch(runs, pool, rent=rent)
+    return _client().launch(runs, pool, rent=rent, declaration=declaration)
 
 
 def quote(

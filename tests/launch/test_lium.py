@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
+import shutil
 import threading
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -16,20 +18,22 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
+from etude.launch import cli, database
 from etude.launch.aws import Keys
 from etude.launch.client import _open
-from etude.launch.database import Database, launcher_file, upgrade
+from etude.launch.database import Database, launcher_file, migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
-from etude.launch.executor import Execution, Executor
+from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers import bootstrap as bootstrap_module
 from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, Pod
 from etude.launch.provisioner.providers.lium.machines import _START, LiumMachines, Receipt
+from etude.launch.provisioner.providers.startup import Boot
 from etude.launch.provisioner.providers.watchdog import Watchdog
 from etude.launch.provisioner.providers.watchdog import main as pod_main
-from etude.launch.records import GPU, BootstrapLinks, Machine, MachineTemplate, OnDemand, Provider
+from etude.launch.records import GPU, BootstrapLinks, MachineTemplate, OnDemand, Provider
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.storage.bucket import BucketJournal
@@ -37,6 +41,7 @@ from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import run as run_courier
 from etude.spec import Job
+from tests.launch.counting import query_plan
 from tests.launch.fake import claimed_session, open_database
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
@@ -73,6 +78,7 @@ class Marketplace:
                 "ram_gb": 126,
                 "local_volume_gb": 100,
                 "storage_gb": 50,
+                "share": 0.25,
             },
             "lines": [
                 {"item": "compute", "quantity": 1, "amount_usd": 1.5},
@@ -81,6 +87,7 @@ class Marketplace:
                 {"item": "egress", "quantity": 0, "amount_usd": None},
             ],
         }
+        self.quotes = {NODE: self.quote}
         self.pod: dict[str, object] | None = None
         self.created: Create | None = None
         self.counts: Counter[str] = Counter()
@@ -103,8 +110,8 @@ class Marketplace:
                 "count": len(self.nodes),
                 "generated_at": datetime.now(UTC).isoformat(),
             }
-        elif path == f"executors/{NODE}/quote":
-            reply = self.quote
+        elif path.startswith("executors/") and path.endswith("/quote"):
+            reply = self.quotes[path.split("/")[1]]
         elif path == f"executors/{NODE}/rent":
             assert body is not None
             self.created = Create.model_validate_json(body)
@@ -180,6 +187,9 @@ def public_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_quote_counts_gpus_and_only_allocated_resources() -> None:
     market = Marketplace()
+    allocation = market.quote["allocation"]
+    assert isinstance(allocation, dict)
+    del allocation["share"]
     offer = machines(market, Storage()).offer()
     assert offer.available and offer.usd_per_hour == Decimal("1.52")
     assert isinstance(offer.hardware, GPU)
@@ -188,13 +198,64 @@ def test_quote_counts_gpus_and_only_allocated_resources() -> None:
     assert market.counts == {"GET public/v1/nodes": 1, f"GET executors/{NODE}/quote": 1}
 
 
+def test_offer_skips_small_disk_then_stops_at_cheapest_fit() -> None:
+    market = Marketplace()
+    cheap = "09044090-3d31-4c5a-a388-0d0a30aef107"
+    expensive = "99044090-3d31-4c5a-a388-0d0a30aef107"
+    node = market.nodes[0]
+    market.nodes = [
+        {**node, "id": expensive, "price_per_gpu_hour": 1},
+        {**node, "disk_free_gb": 200},
+        {**node, "id": cheap, "disk_free_gb": 150},
+    ]
+    shared = {
+        "cpu_count": 32,
+        "ram_gb": 126,
+        "local_volume_gb": None,
+        "storage_gb": None,
+        "share": 0.25,
+    }
+    market.quote["allocation"] = shared
+    market.quotes[cheap] = {**market.quote, "executor_id": cheap}
+    offer = LiumAPI("fixture", market).offer(TEMPLATE.model_copy(update={"disk_gb": 50}))
+    assert offer is not None
+    assert str(offer.node.id) == NODE
+    assert offer.hardware.disk_gb is None
+    assert market.counts == {
+        "GET public/v1/nodes": 1,
+        f"GET executors/{cheap}/quote": 1,
+        f"GET executors/{NODE}/quote": 1,
+    }
+
+
+@pytest.mark.parametrize("field", ["local_volume_gb", "storage_gb", "share"])
+def test_quote_diagnoses_invalid_allocation_fields_without_values(field: str) -> None:
+    market = Marketplace()
+    allocation = {
+        "cpu_count": 32,
+        "ram_gb": 126,
+        "local_volume_gb": None,
+        "storage_gb": None,
+        "share": 0.25,
+    }
+    market.quote["allocation"] = {**allocation, field: "private provider data"}
+    with pytest.raises(ProviderUnavailable, match=rf"allocation\.{field}$") as error:
+        machines(market, Storage()).offer()
+    assert "private provider data" not in str(error.value)
+    del allocation[field]
+    market.quote["allocation"] = allocation
+    with pytest.raises(ProviderUnavailable, match=rf"allocation\.{field}$"):
+        machines(market, Storage()).offer()
+
+
 def test_spot_template_quotes_only_spot_nodes() -> None:
     market = Marketplace()
     api = LiumAPI("fixture", market)
     spot = TEMPLATE.model_copy(update={"spot": True})
-    assert api.offers(spot) == ()
+    assert api.offer(spot) is None
     market.nodes[0]["tier"] = "spot"
-    (offer,) = api.offers(spot)
+    offer = api.offer(spot)
+    assert offer is not None
     assert offer.node.tier == "spot" and offer.price == Decimal("1.52")
     assert market.counts == {"GET public/v1/nodes": 2, f"GET executors/{NODE}/quote": 1}
 
@@ -221,19 +282,27 @@ def test_explicitly_unavailable_inventory_is_empty(change: dict[str, object]) ->
 def test_unknown_inventory_is_not_empty_stock(field: str) -> None:
     market = Marketplace()
     market.nodes[0].pop(field)
-    with pytest.raises(ProviderUnavailable):
+    with pytest.raises(ProviderUnavailable, match=rf"nodes\.0\.{field}$"):
         machines(market, Storage()).offer()
 
 
 def test_missing_allocation_and_unquoted_storage_are_unknown() -> None:
     market = Marketplace()
     market.quote["allocation"] = None
-    with pytest.raises(ProviderUnavailable):
+    with pytest.raises(ProviderUnavailable, match=r": allocation$"):
         machines(market, Storage()).offer()
     market = Marketplace()
     market.quote["total_usd"] = 2
     with pytest.raises(ProviderUnavailable):
         machines(market, Storage()).offer()
+
+
+def test_pod_inventory_diagnoses_bad_identity_without_values() -> None:
+    market = Marketplace()
+    market.pod = {"id": "private provider data", "pod_name": "etude-session"}
+    with pytest.raises(ProviderUnavailable, match=r"pod inventory is unreadable: 0\.id$") as error:
+        LiumAPI("fixture", market).named("etude-session")
+    assert "private provider data" not in str(error.value)
 
 
 def test_create_revalidates_price_and_reserves_whole_hour() -> None:
@@ -252,6 +321,23 @@ def test_create_revalidates_price_and_reserves_whole_hour() -> None:
         machine.create(request())
     assert market.created is None
     assert market.counts == {"GET public/v1/nodes": 2, f"GET executors/{NODE}/quote": 2}
+
+
+@pytest.mark.parametrize(
+    "key", ["", "ssh-rsa Zml4dHVyZQ==", "ssh-ed25519 Zml4dHVyZQ==\nssh-ed25519 YW5vdGhlcg=="]
+)
+def test_invalid_key_is_refused_before_writing_intent_or_renting(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("LIUM_SSH_PUBLIC_KEY", key)
+    market, storage = Marketplace(), Storage()
+    with pytest.raises(
+        Refused,
+        match="LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "
+        "ssh-rsa is not accepted",
+    ):
+        machines(market, storage).create(request())
+    assert not storage.objects and not market.counts
 
 
 def test_create_acknowledges_timer_and_keeps_secrets_off_provider() -> None:
@@ -280,6 +366,11 @@ def test_lost_create_recovers_without_second_paid_request() -> None:
     market.lost_reply = True
     with pytest.raises(ProviderUnavailable):
         machines(market, storage).create(request())
+    key = "test/sessions/session/intent.json"
+    intent = json.loads(storage.objects[key])
+    # Intents kept by older launchers did not retain the allocation share.
+    del intent["offer"]["quote"]["allocation"]["share"]
+    storage.objects[key] = json.dumps(intent).encode()
     market.visible = False
     with pytest.raises(ProviderUnavailable, match="Lium create has no pod yet; settles"):
         machines(market, storage).find("session")
@@ -384,8 +475,8 @@ def test_ssh_bootstrap_starts_once_after_running(monkeypatch: pytest.MonkeyPatch
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh root@192.0.2.1 -p 2200")
     environments: list[dict[str, str]] = []
 
-    def start(pod: Pod, env: dict[str, str]) -> None:
-        environments.append(env)
+    def start(session: str, pod: Pod, boot: Boot) -> None:
+        environments.append(boot.env)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     machine.allocation("session")
@@ -394,6 +485,52 @@ def test_ssh_bootstrap_starts_once_after_running(monkeypatch: pytest.MonkeyPatch
     assert environments[0]["ETUDE_BOOTSTRAP_URL"] == "https://fixture/bootstrap"
     assert not any("KEY" in name for name in environments[0])
     assert market.counts[f"POST pods/{POD}/schedule-removal"] == 1
+
+
+def test_ssh_bootstrap_uses_private_host_trust_and_retains_sanitized_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_ssh = shutil.which("ssh")
+    assert real_ssh is not None
+    home = tmp_path / "etude home"
+    known_hosts = home / "sessions" / "session" / "known_hosts"
+    user_hosts = tmp_path / "user_hosts"
+    user_hosts.write_text("")
+    config = tmp_path / "ssh_config"
+    config.write_text(
+        f"StrictHostKeyChecking yes\nUserKnownHostsFile {user_hosts}\n"
+        f"ForwardAgent yes\nControlMaster auto\nControlPath {tmp_path}/master\n"
+    )
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = -G ]; then exec {shlex.quote(real_ssh)} -F {shlex.quote(str(config))} "$@"; fi\n'
+        f'{shlex.quote(real_ssh)} -F {shlex.quote(str(config))} -G "$@" </dev/null '
+        "| grep -E '^(stricthostkeychecking|userknownhostsfile|forwardagent|controlpath) ' >&2\n"
+        "echo 'Permission denied https://fixture/signed?secret=private-credential' >&2\n"
+        "exit 255\n"
+    )
+    ssh.chmod(0o700)
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    market, storage = Marketplace(), Storage()
+    machine = machines(market, storage)
+    machine.create(request())
+    assert market.pod is not None
+    market.pod.update(status="RUNNING", ssh_connect_cmd="ssh root@192.0.2.1 -p 2200")
+    with pytest.raises(ProviderUnavailable, match="Lium SSH bootstrap failed") as failed:
+        machine.allocation("session")
+    detail = str(failed.value)
+    assert "stricthostkeychecking accept-new" in detail
+    assert f"userknownhostsfile {known_hosts}" in detail
+    assert "forwardagent no" in detail
+    assert "controlpath " not in detail
+    assert "Permission denied [redacted URL]" in detail
+    assert "private-credential" not in detail
+    assert known_hosts.stat().st_mode & 0o777 == 0o600
+    assert known_hosts.parent.stat().st_mode & 0o777 == 0o700
+    assert user_hosts.read_text() == ""
+    assert "test/sessions/session/booted.json" not in storage.objects
 
 
 def test_delete_requires_absence_and_retries_pending_removal() -> None:
@@ -475,15 +612,44 @@ def _scheduler(store: Database, market: Marketplace, storage: Storage) -> Schedu
     )
     executor = Executor(machines(market, storage), None, BucketJournal(place, bucket))
 
-    def compose(held: Machine | OnDemand) -> Execution:
-        return executor
-
-    compose.safeguards = LiumMachines.safeguards  # type: ignore[attr-defined]
-    scheduler = Scheduler(store, {"lium": compose})
+    provider = ProviderService(
+        lambda _: executor, LiumMachines.safeguards, startup_seconds=LiumMachines.startup_seconds
+    )
+    scheduler = Scheduler(store, {"lium": provider})
     scheduler.add_storage(place)
     scheduler.set_provider(Provider(name="lium", kind="lium", registry="", storage="evidence"))
-    scheduler.add_ondemand(OnDemand(name="5090", template=TEMPLATE, setup_seconds=0))
+    scheduler.add_ondemand(OnDemand(name="5090", template=TEMPLATE))
     return scheduler
+
+
+def test_pending_phase_in_readiness_reuses_pod_detail(tmp_path: Path) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        name = scheduler.rent("5090", hours=0.1, max_usd=Decimal(2))
+        session = store.rented_session(name)
+        key = f"test/sessions/{session.id}/receipt.json"
+        retained = json.loads(storage.objects[key])
+        del retained["pod"]["phase"]
+        retained["pod"]["estimated_ready_seconds"] = 240  # written by an earlier release
+        storage.objects[key] = json.dumps(retained).encode()
+
+        assert market.pod is not None
+        market.pod.update(phase="pulling image", estimated_ready_seconds=240)
+        market.counts.clear()
+        scheduler.tick()
+        assert market.counts == {f"GET pods/{POD}": 2}  # detail and existing health check
+        market.pod.update(estimated_ready_seconds=0)
+        scheduler.tick()
+        readiness = [
+            diagnostic.message
+            for diagnostic in scheduler.diagnostics(machine=name)
+            if diagnostic.operation == "machine readiness" and diagnostic.session == session.id
+        ]
+        assert readiness == ["Lium pod PENDING", "Lium pod PENDING: pulling image"]
+    finally:
+        store.close()
 
 
 def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
@@ -508,6 +674,134 @@ def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("seconds", "minutes", "reserve", "billable_hours", "queued"),
+    [
+        (0, 6, 1800, 1, False),
+        (0, 30, 1800, 1, False),
+        (0, 40, 1800, 2, False),
+        (600, 6, 600, 1, False),
+        (600, 45, 600, 1, True),
+        (2400, 6, 2400, 1, False),
+        (2400, 6, 2400, 1, True),
+    ],
+)
+def test_lium_quotes_and_records_startup_reserve_and_cutoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    seconds: int,
+    minutes: int,
+    reserve: int,
+    billable_hours: int,
+    queued: bool,
+) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        monkeypatch.setattr(cli, "default", lambda: scheduler)
+        assert main(["ondemand", "startup", "5090", "--seconds", str(seconds)]) == 0
+        cap = Decimal("1.52") * billable_hours
+        job = Job(command="true", max_hours=minutes / 60, max_usd=cap)
+        quote = scheduler.quote(job.runs(1), rent="5090")
+        assert quote.machines[0].max_usd == cap
+        submit = scheduler.queue if queued else scheduler.launch
+        (run,) = submit(job.runs(1), rent="5090")
+        if queued:
+            scheduler.tick()
+        (attempt,) = scheduler.attempts(run)
+        session = store.session(attempt.session)
+        rental = store.rental_for(session)
+        assert rental is not None and rental.cap_usd == cap
+        assert rental.deadline - session.planned_at == timedelta(seconds=reserve + minutes * 60)
+        assert session.claimed_at is not None
+        expected = session.claimed_at + timedelta(seconds=seconds) if seconds else None
+        assert session.startup_deadline == expected
+        assert market.created is not None and market.created.termination_hours == billable_hours
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
+def test_lium_dollar_only_window_rounds_down_to_whole_hours(tmp_path: Path, queued: bool) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        job = Job(command="true", max_usd=Decimal("5.00"))
+        quote = scheduler.quote(job.runs(), rent="5090")
+        assert quote.max_usd == Decimal("4.56") and market.created is None
+        submit = scheduler.queue if queued else scheduler.launch
+        (run,) = submit(job, rent="5090")
+        if queued:
+            scheduler.tick()
+        (attempt,) = scheduler.attempts(run)
+        session = store.session(attempt.session)
+        rental = store.rental_for(session)
+        assert attempt.limit_seconds == 3 * 3600
+        assert rental is not None and rental.cap_usd == quote.max_usd
+        assert rental.deadline - session.planned_at == timedelta(hours=3)
+        assert market.created is not None and market.created.termination_hours == 3
+    finally:
+        store.close()
+
+
+def test_lium_dollar_only_job_below_one_hour_is_blocked_before_staging(tmp_path: Path) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        job = Job(command="sh train.sh", repo=str(repository(tmp_path)), max_usd=Decimal("1.00"))
+        reason = "max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)"
+        with pytest.raises(LauncherError) as refused:
+            scheduler.quote(job.runs(), rent="5090")
+        assert reason in str(refused.value)
+        (run,) = scheduler.queue(job, rent="5090")
+        scheduler.tick()
+        status = scheduler.read(run)
+        assert status.blocked and status.reason is not None and reason in status.reason
+        assert scheduler.attempts(run) == ()
+        assert storage.asked == [] and market.created is None
+    finally:
+        store.close()
+
+
+def test_startup_migration_preserves_stored_ondemand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = migrations()
+    migration = "ondemand_startup_allowance"
+    preceding = known[: next(i for i, item in enumerate(known) if item.name == migration)]
+    monkeypatch.setattr(database, "_merged", lambda: {item.name: item.sha256 for item in known})
+    expected = OnDemand(name="5090", template=TEMPLATE, startup_seconds=2400)
+    with monkeypatch.context() as old:
+        old.setattr(database, "migrations", lambda: preceding)
+        upgrade(tmp_path)
+        store = open_home(tmp_path)
+        body = {**expected.model_dump(mode="json"), "setup_seconds": 900}
+        store._db.execute(
+            "INSERT INTO ondemands(name, body) VALUES (?, ?)", (expected.name, json.dumps(body))
+        )
+        store._db.commit()
+        store.close()
+    result = upgrade(tmp_path)
+    assert migration in result.applied
+    (export,) = result.exports
+    saved = json.loads(export.read_text())
+    assert saved["table"] == "ondemands" and json.loads(saved["values"]["body"]) == body
+    store = open_home(tmp_path)
+    try:
+        assert store.ondemand(expected.name) == expected
+        (stored,) = store._db.execute(
+            "SELECT body FROM ondemands WHERE name=?", (expected.name,)
+        ).fetchone()
+        assert json.loads(stored) == expected.model_dump(mode="json")
+        plan = query_plan(store, lambda: store.rental_supply(expected.name))
+        assert len(plan) == 2 and all("SEARCH" in step for step in plan), plan
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_lium_executes_and_retains_outputs_before_server_deletion(
     tmp_path: Path,
@@ -520,8 +814,8 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
     scheduler = _scheduler(store, market, storage)
     environments: list[dict[str, str]] = []
 
-    def start(pod: Pod, env: dict[str, str]) -> None:
-        environments.append(env)
+    def start(session: str, pod: Pod, boot: Boot) -> None:
+        environments.append(boot.env)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     errors: list[Exception] = []
@@ -614,7 +908,7 @@ def test_failed_ssh_reply_can_recover_without_renting_again(
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh -p 2200 root@192.0.2.1")
     attempts = [0]
 
-    def start(pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, boot: Boot) -> None:
         attempts[0] += 1
         if attempts[0] == 1:
             raise ProviderUnavailable("fixture lost SSH reply")
@@ -718,9 +1012,9 @@ def test_replayed_remote_start_cannot_start_a_second_worker(
     monkeypatch.setattr("os.setsid", lambda: None)
     monkeypatch.setattr("os.dup2", lambda source, destination: None)
     output = tmp_path / "starts"
-    payload = json.dumps(
-        {"env": {}, "code": f"pathlib.Path({str(output)!r}).write_text('started')"}
-    )
+    payload = Boot(
+        env={}, code=f"pathlib.Path({str(output)!r}).write_text('started')"
+    ).model_dump_json()
     code = _START.replace("'/run/etude'", repr(str(tmp_path / "run")))
     monkeypatch.setattr("sys.stdin", io.StringIO(payload))
     exec(code, {})
@@ -790,7 +1084,7 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
     clock = [datetime.now(UTC)]
     starts: list[str] = []
 
-    def start(pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, boot: Boot) -> None:
         starts.append(str(pod.id))
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)

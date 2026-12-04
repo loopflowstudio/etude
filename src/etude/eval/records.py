@@ -10,8 +10,7 @@ blocks of them.
 An eval run held for a tournament (`Benchmark` or `RoundRobin`) also stores
 `tournament.json` (`TournamentRun`): the definition it was held with and what
 it added. A tournament is nothing more than the eval runs naming it;
-`assemble` makes one from them, and its schedule follows by
-`Seating.matches` and `RoundRobin.matches` wherever it is read.
+`assemble` makes one from them, and `Tournament.schedule` derives its matches.
 
 A `Seating` is the rule for who meets whom in a benchmark. A relative seat
 (`Earlier`, `Fraction`, `At`, `Final`, `Aligned`) names a checkpoint by where
@@ -42,7 +41,7 @@ from hashlib import sha256
 from itertools import combinations, islice, product
 from math import prod
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Literal, Self
 
 from pydantic import (
     AliasChoices,
@@ -69,7 +68,7 @@ from etude.checkpoints import (
 )
 from etude.errors import EtudeError, LauncherError
 from etude.eval.source import digest_files, source_commit
-from etude.records import BUILT_IN_NAMES, Digest, Name, Record
+from etude.records import BUILT_IN_NAMES, Digest, Name, Record, TableIdentifier
 
 __all__ = (
     "CheckpointPlayer",
@@ -90,6 +89,8 @@ __all__ = (
     "Aligned",
     "Match",
     "Environment",
+    "Scenario",
+    "Scenarios",
     "Player",
     "Rollup",
 )
@@ -106,8 +107,6 @@ COLUMN_TYPES: dict[type, ColumnType] = {
     str: "VARCHAR",
 }
 
-# Author table and column names: plain SQL identifiers. A leading underscore is Etude's.
-IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
 # Columns Etude adds to every row.
 ADDED = ("run", "match")
 # A rollup's count of the rows it summarizes.
@@ -484,6 +483,31 @@ def restore(player: Player) -> object:
     return _restore(player) if isinstance(player, Composition) else player
 
 
+class Scenario(Record):
+    """The name and category of one authored starting position."""
+
+    name: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+
+
+class Scenarios(Record):
+    """The expected items in one result table, at a version of the game's positions."""
+
+    table: TableIdentifier
+    version: str = Field(min_length=1)
+    items: tuple[Scenario, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_items(self) -> Self:
+        if len({item.name for item in self.items}) != len(self.items):
+            raise ValueError("duplicate_scenario_item")
+        return self
+
+    @property
+    def identity(self) -> Digest:
+        return digest(self.model_dump(mode="json"))
+
+
 class Environment(Record):
     """What matches are played in. Results from different identities are never pooled.
 
@@ -495,10 +519,14 @@ class Environment(Record):
     # The digest of the files that define it.
     files: Digest
     config: Config = {}
+    scenarios: Scenarios | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def identity(self) -> Digest:
-        return digest([self.name, self.files, identifying(self.config)])
+        parts = [self.name, self.files, identifying(self.config)]
+        if self.scenarios is not None:
+            parts.append(self.scenarios.identity)
+        return digest(parts)
 
 
 _MatchConfig = TypeVar(
@@ -673,11 +701,11 @@ class Rollup(Record):
     row again.
     """
 
-    name: str = Field(pattern=IDENTIFIER.pattern)
-    table: str = Field(pattern=IDENTIFIER.pattern)
-    join: tuple[Annotated[str, Field(pattern=IDENTIFIER.pattern)], ...] = ()
-    by: tuple[Annotated[str, Field(pattern=IDENTIFIER.pattern)], ...]
-    sums: dict[Annotated[str, Field(pattern=IDENTIFIER.pattern)], str] = {}
+    name: TableIdentifier
+    table: TableIdentifier
+    join: tuple[TableIdentifier, ...] = ()
+    by: tuple[TableIdentifier, ...]
+    sums: dict[TableIdentifier, str] = {}
     where: str | None = None
 
     @property
@@ -1509,6 +1537,7 @@ class Benchmark(Record):
     appear and a batch hold plays those not yet played.
     """
 
+    kind: ClassVar[Literal["benchmark"]] = "benchmark"
     name: str = Field(min_length=1, max_length=200)
     environment: Environment
     rollups: tuple[Rollup, ...] = Field(default=(), exclude_if=lambda rollups: not rollups)
@@ -1548,6 +1577,7 @@ class RoundRobin(Record, Generic[_SeatingConfig]):
     belong inside the author's match.
     """
 
+    kind: ClassVar[Literal["round_robin"]] = "round_robin"
     name: str = Field(min_length=1, max_length=200)
     environment: Environment
     rollups: tuple[Rollup, ...] = Field(default=(), exclude_if=lambda rollups: not rollups)
@@ -1591,6 +1621,10 @@ class RoundRobin(Record, Generic[_SeatingConfig]):
             for (_, a), (_, b) in combinations(ordered, 2)
             for given in self.configs
         ]
+
+
+type TournamentDefinition = Benchmark | RoundRobin
+type TournamentKind = Literal["benchmark", "round_robin"]
 
 
 class Share(Record):
@@ -1658,7 +1692,7 @@ def resolve_player(player: Player, lines: Sequence[Line], *, experiment: str) ->
 class TournamentRun(Record):
     """`RUN/tournament.json`: the tournament an eval run was held for, and what it added."""
 
-    tournament: Benchmark | RoundRobin
+    tournament: TournamentDefinition
     checkpoints: tuple[CheckpointRef, ...] = ()
     entrants: tuple[Player, ...] = ()
     # What relative seats found for the checkpoints it scheduled (`Seating.resolve`).
@@ -1666,6 +1700,14 @@ class TournamentRun(Record):
     # Released runs could play one part of a split hold; new runs play the whole of it.
     # The field stays in the record so stored holds read and run names keep their digests.
     share: Share = Share()
+
+    def as_tournament(self) -> Tournament:
+        return Tournament(
+            definition=self.tournament,
+            checkpoints=self.checkpoints,
+            entrants=self.entrants,
+            seated=self.seated,
+        )
 
     def bind(self, lines: Sequence[Line], *, experiment: str) -> TournamentRun:
         """Resolve author references before comparing or storing their identities."""
@@ -1726,8 +1768,7 @@ class TournamentRun(Record):
 
 
 class Scheduled(Record):
-    """A match a tournament calls for; a benchmark's also names its seating and, for a
-    seating with a held seat, its checkpoint."""
+    """A tournament match with its benchmark seating or held checkpoint, when applicable."""
 
     match: Match
     seating: str | None = None
@@ -1738,15 +1779,17 @@ class Scheduled(Record):
 class Tournament(Record):
     """A tournament as its eval runs hold it: every seating, checkpoint and entrant they added."""
 
-    definition: Benchmark | RoundRobin
+    definition: TournamentDefinition
     checkpoints: tuple[CheckpointRef, ...] = ()
     entrants: tuple[Player, ...] = ()
     seated: tuple[Seated, ...] = ()
 
     def schedule(self) -> list[Scheduled]:
-        """Each seating for each checkpoint, or once when fixed, or each pair of entrants;
-        held or not. A checkpoint plays the pairings `seated` records for it; a relative
-        seating waits for one, and any other plays every game in one pairing until then."""
+        """Schedule the pairs or seatings this tournament calls for.
+
+        A relative seating waits for recorded pairings. Other seatings play
+        every game in one pairing until then.
+        """
         if isinstance(self.definition, RoundRobin):
             return [Scheduled(match=match) for match in self.definition.matches(self.entrants)]
         found = {(each.seating, str(each.checkpoint)): each for each in self.seated}
@@ -1855,12 +1898,33 @@ def _checkpoint_refs(run: TournamentRun) -> Iterable[CheckpointRef]:
     yield from (c for p in players for c in player_checkpoints(p))
 
 
+def _tournament_differences(first: TournamentDefinition, given: TournamentDefinition) -> list[str]:
+    changed = []
+    if first.kind != given.kind:
+        changed.append("kind")
+    if first.environment.identity != given.environment.identity:
+        changed.append("environment")
+    if not isinstance(first, RoundRobin) or not isinstance(given, RoundRobin):
+        return changed
+    excluded = {"environment"}
+    if first.config is not None and given.config is not None:
+        excluded.add("games")  # Indexed round robins can extend their seed panel.
+    before = first.model_dump(mode="json", exclude=excluded)
+    after = given.model_dump(mode="json", exclude=excluded)
+    changed.extend(
+        field
+        for field in sorted(before.keys() | after.keys())
+        if field not in before or field not in after or before[field] != after[field]
+    )
+    return changed
+
+
 def assemble(held: Iterable[TournamentRun]) -> Tournament:
     """The tournament its eval runs make together, from the first of them on.
 
     Raises `EtudeError("tournament_conflict")` when they disagree on its
-    format or environment (its setup aside), or a round robin's config/seed panel, and
-    `EtudeError("seating_conflict")` when they define one seating name two ways.
+    format, environment (its setup aside), or a round robin's config and seed
+    panel. Defining one seating name two ways raises `EtudeError("seating_conflict")`.
     Different contents under one checkpoint key raise `checkpoint_key_conflict`.
     Versions are not definitions: a later run's seating, checkpoint or entrant
     with the same key replaces an earlier one, so what is played next records
@@ -1874,17 +1938,14 @@ def assemble(held: Iterable[TournamentRun]) -> Tournament:
     entrants: dict[str, Player] = {}
     for run in runs:
         given = run.tournament
-        if (
-            type(given) is not type(first)
-            or given.environment.identity != first.environment.identity
-        ):
-            raise EtudeError("tournament_conflict", 409) from ValueError(first.name)
+        if changed := _tournament_differences(first, given):
+            raise EtudeError(
+                "tournament_conflict",
+                409,
+                detail=f"tournament {first.name!r} differs in {', '.join(changed)}",
+                fix="give the changed tournament a new name",
+            )
         if isinstance(given, RoundRobin) and isinstance(first, RoundRobin):
-            comparable = given.model_copy(update={"environment": first.environment})
-            if given.config is not None and first.config is not None:
-                comparable = comparable.model_copy(update={"games": first.games})
-            if comparable.model_dump(mode="json") != first.model_dump(mode="json"):
-                raise EtudeError("tournament_conflict", 409) from ValueError(first.name)
             first = first.model_copy(update={"games": max(first.games, given.games)})
         if isinstance(given, Benchmark):
             for each in given.seatings:

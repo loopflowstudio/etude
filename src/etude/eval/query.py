@@ -78,7 +78,7 @@ import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -113,10 +113,8 @@ from etude.eval.match import KIND
 from etude.eval.records import (
     ADDED,
     COLUMN_TYPES,
-    IDENTIFIER,
     ROLLUP_ROWS,
     TOURNAMENT_FILE,
-    Benchmark,
     ColumnType,
     Environment,
     Player,
@@ -131,7 +129,7 @@ from etude.eval.records import (
 from etude.eval.run import ETUDE_TABLES
 from etude.home import home
 from etude.identity import SAFE_NAME
-from etude.records import Digest, Record, RunOutcome
+from etude.records import TABLE_IDENTIFIER, Digest, Record, RunOutcome
 from etude.run import RunListing, as_storage, run_key
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
@@ -207,6 +205,7 @@ def _open_statsdb(
 
     With `approved`, only rollups of those digests are held or summed: a
     block's other rollups are untrusted SQL and their partial totals are ignored.
+    The projection is scoped to those digests because it remembers which blocks it saw.
     """
     if not SAFE_NAME.match(experiment):
         raise EtudeError("unsafe_run_or_experiment_name", 422)
@@ -216,7 +215,7 @@ def _open_statsdb(
         if isinstance(store, RunListing)
         else RunListing.read(as_storage(default_root() if store is None else store))
     )
-    path = _kept_path(experiment, listing.storage, suffix=cache_suffix)
+    path = _kept_path(experiment, listing.storage, suffix=cache_suffix, approved=approved)
     # Load DuckDB only when opening an evaluation database.
     import duckdb  # noqa: PLC0415
 
@@ -580,8 +579,17 @@ def _where_approved(approved: frozenset[Digest] | None, *, also: str = "") -> st
     return (" where " + " and ".join(terms)) if terms else ""
 
 
-def _kept_path(experiment: str, storage: Storage, *, suffix: str = "") -> Path:
-    store = hashlib.sha256(store_identity(storage).encode()).hexdigest()[:16]
+def _kept_path(
+    experiment: str,
+    storage: Storage,
+    *,
+    suffix: str = "",
+    approved: frozenset[Digest] | None = None,
+) -> Path:
+    identity = store_identity(storage)
+    if approved is not None:
+        identity += "\0" + ",".join(sorted(approved))
+    store = hashlib.sha256(identity.encode()).hexdigest()[:16]
     tail = f".{suffix}" if suffix else ""
     return home() / "statsdb" / f"{experiment}.{store}{tail}.duckdb"
 
@@ -699,6 +707,8 @@ def _map_pool[T, R](
     except BaseException:
         for future in futures:
             future.cancel()
+        # File downloads already running still own paths in the caller's temporary directory.
+        wait(futures)
         raise
 
 
@@ -1480,7 +1490,7 @@ def _stage_rows(
     if refused := sorted(
         column
         for column, kind in columns.items()
-        if not IDENTIFIER.match(column) or kind not in _ARRIVED_TYPES
+        if not TABLE_IDENTIFIER.match(column) or kind not in _ARRIVED_TYPES
     ):
         raise EtudeError("eval_column_refused", 422) from ValueError(f"{path.name}: {refused[:5]}")
     if not players or not db.execute("select 1 from _qualified_players limit 1").fetchone():
@@ -1883,9 +1893,8 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
             conflict, schedule = refused.code, []
         db.execute(
             "insert into tournaments values (?, ?, ?, ?)",
-            [name, "benchmark" if isinstance(first, Benchmark) else "round_robin",
-             first.environment.identity, conflict],
-        )  # fmt: skip
+            [name, first.kind, first.environment.identity, conflict],
+        )
         _put(
             db,
             "schedule",
@@ -2148,7 +2157,7 @@ class _MatchScores:
 
 def _score_columns(table: str, value: str, per: str | None, by: Sequence[str] = ()) -> None:
     for name in (table, value, *([per] if per else []), *by):
-        if not IDENTIFIER.match(name):
+        if not TABLE_IDENTIFIER.match(name):
             raise EtudeError("column_name_refused", 422) from ValueError(name)
     if table in ETUDE_TABLES:
         raise EtudeError("compare_needs_an_author_table", 422)

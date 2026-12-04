@@ -7,8 +7,8 @@ The launcher depends on its public execution protocol, never on SSH or a provide
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -153,7 +153,6 @@ class Journal(Protocol):
         self,
         packet: Packet,
         *,
-        expires_at: datetime | None = None,
         server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> BootstrapLinks | None: ...
     def end(self, session_id: str) -> datetime | None: ...
@@ -194,20 +193,8 @@ class Executor:
     def create(
         self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
     ) -> str:
-        deadline = packet.deadline
-        # Storage needs time to deliver its final evidence before the machine ends.
-        if not self.machines.owned and packet.delivery_seconds is not None:
-            assert deadline is not None
-            life = max(0.0, (deadline - datetime.now(UTC)).total_seconds())
-            packet = packet.model_copy(
-                update={
-                    "deadline": deadline - timedelta(seconds=min(packet.delivery_seconds, life))
-                }
-            )
         try:
-            bootstrap = self.journal.prepare(
-                packet, expires_at=deadline, server_grants=server_grants
-            )
+            bootstrap = self.journal.prepare(packet, server_grants=server_grants)
         except StorageUnavailable as error:
             # Nothing has been asked of the provider: no machine can exist. An R2
             # storage whose keys cannot be granted fails here, before any rental.
@@ -217,7 +204,7 @@ class Executor:
             MachineRequest(
                 session=packet.session,
                 startup_deadline=packet.startup_deadline,
-                deadline=deadline,
+                deadline=packet.deadline,
                 cap_usd=packet.cap_usd,
                 cap_units=packet.cap_units,
                 max_units_per_hour=packet.max_units_per_hour,
@@ -317,6 +304,7 @@ class ProviderService:
     safeguards: Safeguards = Safeguards()
     stock_image: bool = True
     validate: Callable[[MachineTemplate], str | None] | None = None
+    startup_seconds: int = field(kw_only=True)
 
     def __call__(self, held: Machine | OnDemand) -> Execution:
         return self.connect(held)

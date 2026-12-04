@@ -94,7 +94,7 @@ def test_failed_input_delivery_retries_the_whole_initial_directory(tmp_path: Pat
     (run,) = b.scheduler.queue(job(inputs=(seed,)), rent="l4")
     b.scheduler.tick()
     first = b.scheduler.attempts(run)[0]
-    b.store.fail_before_start(first, "input_undelivered", b.clock())
+    b.store.finish(first, b.clock(), "lost", cause="input_undelivered")
     # The worker never claimed the first attempt: the second must still seed out.
     retry = first.model_copy(update={"id": "retry", "number": 2})
     handoff = b.scheduler._work(retry, b.store.session(retry.session))

@@ -390,11 +390,17 @@ def test_a_report_keeps_approved_partials_and_never_runs_a_blocks_other_rollup(
                  directory=tmp_path / "bucket", rollups=[WINS])  # fmt: skip
     secret.unlink()
 
+    with _open_statsdb("cards", tmp_path / "bucket", approved=frozenset()) as undeclared:
+        assert undeclared.sql("select count(*) from matches").fetchone() == (4,)
+        assert undeclared.sql("select name from kept.rollups").fetchall() == []
+
     db = _open_statsdb("cards", tmp_path / "bucket", approved=frozenset({WINS.digest}))
     assert totals(db) == from_rows(db) and db.sql("select sum(rows) from wins").fetchone() == (16,)
     assert db.sql("select name from kept.rollups").fetchall() == [("wins",)]
     assert ("leak",) not in db.sql("show tables").fetchall()
     db.close()
+    with _open_statsdb("cards", tmp_path / "bucket", approved=frozenset()) as undeclared:
+        assert undeclared.sql("select name from kept.rollups").fetchall() == []
 
 
 def test_a_catch_up_cannot_read_files_outside_the_store_and_cache(tmp_path: Path) -> None:

@@ -16,7 +16,7 @@ from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet, Work
-from etude.push import ServerGrantTarget
+from etude.push import IssuerKey, ServerGrantTarget
 from etude.reconciler.declarations import read_training_jobs
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
@@ -193,6 +193,7 @@ def test_launch_refuses_without_recording(tmp_path: Path, reason: str) -> None:
         rent = "cheap"
     elif reason == "job":
         selected = Job(command="train", max_hours=1, max_usd=Decimal(".01"))
+        expected = r"max_usd 0\.01 does not cover the requested rental at \$0\.59/hour"
     elif reason == "provider":
 
         def unavailable() -> Offer:
@@ -272,7 +273,7 @@ def test_cli_continue_waits_without_capacity(
     argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
     monkeypatch.setenv("ETUDE_CONTROLLER_LOCAL", "1")  # A forwarded command.
     monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
     b.scheduler.set_limit("capacity", Decimal(1))
     assert main(argv) == 1
     assert "limited to $1.00" in capsys.readouterr().err

@@ -47,6 +47,7 @@ class AttemptProgress(Record):
 
 class _RunStatus(RunLink):
     experiment: str
+    owner: str
     state: str
     received: datetime
     last_progress_at: datetime | None
@@ -103,8 +104,6 @@ class RunDetail(_RunStatus):
     checkpoints: str | None
     kind: str | None
     files: tuple[str, ...]
-    storage_root: str | None
-    block_error: str | None
 
 
 def _format_position(clocks: dict[str, float], preferred: str | None, target: Until | None) -> str:

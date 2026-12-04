@@ -1,21 +1,58 @@
 """Dollar attribution and the remaining execution budget; no lifecycle state."""
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
+from itertools import groupby
+from math import inf, isinf
 
 from pydantic import Field
 
-from etude.launch.records import Machine, Rental, RentalCost, RunAttempt, Session, Spend
-from etude.spec import Record
+from etude.launch.records import (
+    Limit,
+    Machine,
+    Rental,
+    RentalCost,
+    RunAttempt,
+    Session,
+    Spend,
+    affordable_seconds,
+)
+from etude.spec import Job, Record
 
 
 class Budget(Record):
     """What a run has left across all its attempts."""
 
-    seconds: float  # execution time
+    seconds: float = Field(allow_inf_nan=True)  # unlimited without max_hours
     usd: Decimal = Field(allow_inf_nan=True)  # attributed dollars; unlimited without max_usd
+
+    @classmethod
+    def from_job(cls, job: Job, *, elapsed: float = 0, spent: Decimal = Decimal(0)) -> "Budget":
+        hours, dollars = job.max_hours, job.max_usd
+        return cls(
+            seconds=inf if hours is None else max(0, hours * 3600 - elapsed),
+            usd=Decimal("Infinity") if dollars is None else max(Decimal(0), dollars - spent),
+        )
+
+    def timed_limit(
+        self,
+        price: Decimal,
+        *,
+        reservation_hours: int = 0,
+        startup_reserve: float = 0,
+    ) -> tuple[int, Limit] | None:
+        """Shorten a finite attempt to what its dollars buy at the given rate."""
+        if self.usd <= 0:
+            return None
+        requested = int(self.seconds)
+        paid = affordable_seconds(price, self.usd, reservation_hours) - startup_reserve
+        seconds = int(min(requested, paid))
+        if seconds < 1:
+            return None
+        return seconds, "over_budget" if seconds < requested else "out_of_time"
 
 
 class Place(Record):
@@ -104,20 +141,20 @@ def run_share(run: str, places: Collection[Place], rental: Rental, machine: Mach
 
 
 def group_shares(
-    seconds: Mapping[str, int],
+    seconds: Mapping[str, float],
     price: Decimal,
     now: datetime,
     peers: Collection[Place],
     *,
-    setup_seconds: float = 0,
-    reservation_hours: int = 0,
+    reservation_hours: int,
+    reservation_window: float | None = None,
 ) -> dict[str, Decimal]:
-    """Price the requested limits together, including any earlier place held by a retry."""
+    """Price the overlapping places, prorating any fixed reservation over its window."""
     places = list(peers)
     for run, duration in seconds.items():
-        end = now + timedelta(seconds=setup_seconds + duration)
+        end = now + timedelta(seconds=duration)
         places.append(Place(run=run, start=now, active_until=end, held_until=end))
-    window = setup_seconds + max(seconds.values())
+    window = reservation_window if reservation_window is not None else max(seconds.values())
     billed = rental_cost(price, window, reservation_hours)
     shares = dict.fromkeys(seconds, Decimal(0))
     for start, end, counts in _occupied_intervals(places):
@@ -133,6 +170,60 @@ def group_shares(
         for run in shares.keys() & counts.keys():
             shares[run] += share
     return shares
+
+
+def shared_limits(
+    timed: Mapping[str, float],
+    dollars: Mapping[str, Decimal],
+    price: Decimal,
+    now: datetime,
+    peers: Collection[Place],
+    *,
+    window: float,
+    reservation_hours: int,
+) -> dict[str, int]:
+    """Size dollar-only attempts by what they can afford alongside other places."""
+    timed_end = max(timed.values(), default=0)
+    peer_end = max(((p.held_until - now).total_seconds() for p in peers), default=0)
+    # Beyond other places, only the new dollar-only caps can fund more time.
+    bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
+
+    def fit(end: float, rounding: int = 0) -> dict[str, int]:
+        limits: dict[str, int] = {}
+        previous = 0
+        for cap, runs in groupby(sorted(dollars, key=dollars.__getitem__), dollars.__getitem__):
+            same_cap = tuple(runs)
+            settled = {**timed, **limits}
+            pending = dollars.keys() - limits.keys()
+
+            def exceeds_cap(candidate: int) -> bool:
+                # Larger caps stay beside this run through the candidate limit.
+                occupied = settled | dict.fromkeys(pending, candidate)
+                shares = group_shares(
+                    occupied, price, now, peers, reservation_hours=rounding, reservation_window=end
+                )
+                return any(shares[run] > cap for run in same_cap)
+
+            candidates = range(previous + 1, int(end) + 1)
+            previous += bisect_left(candidates, True, key=exceeds_cap)
+            limits.update(dict.fromkeys(same_cap, previous))
+        return limits
+
+    horizon = min(window, bound)
+    if isinf(horizon):
+        return dict.fromkeys(dollars, 0)
+    limits = fit(horizon)
+    if reservation_hours:
+        end = max(timed_end, max(limits.values()))
+        increment = reservation_hours * 3600
+        reserved = max(timed_end, (end // increment) * increment)
+        if reserved == 0:
+            return dict.fromkeys(dollars, 0)
+        if reserved < end or reserved % increment:
+            # A timed place can still require a partial increment. Spread its
+            # rounded cost across that window, just as admission pricing does.
+            limits = fit(reserved, reservation_hours)
+    return limits
 
 
 def rental_cost(price: Decimal, seconds: float | Decimal, reservation_hours: int) -> Decimal:

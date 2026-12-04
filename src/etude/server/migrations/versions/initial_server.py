@@ -1,23 +1,32 @@
-"""Retain pushed evidence, attempt observations, chart projections and reports."""
+"""Create the Etude Server schema for issuer keys, evidence and projections."""
 
 from alembic import op
 
-revision = "observation_store"
+revision = "initial_server_experiments"
 down_revision = None
 
 
 def upgrade() -> None:
     op.execute("""
+        CREATE TABLE issuer_keys (
+            key_id text PRIMARY KEY,
+            -- Who the runs belong to. An owner can have more than one key.
+            owner text NOT NULL,
+            wrapped_key bytea NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            revoked_at timestamptz
+        )
+    """)
+    op.execute("""
         CREATE TABLE runs (
             uid text PRIMARY KEY,
+            owner text NOT NULL,
             address text NOT NULL,
             experiment text NOT NULL,
             kind text,
             -- Non-NULL once the run declaration has arrived.
             job text,
             latest_attempt_number bigint NOT NULL DEFAULT 0,
-            -- The latest attempt's signed bucket root; NULL when its pool has no shared storage.
-            storage_root text,
             accepted_rev bigint NOT NULL DEFAULT 0,
             projection_rev bigint NOT NULL DEFAULT 0,
             published_rev bigint NOT NULL DEFAULT 0,
@@ -25,8 +34,6 @@ def upgrade() -> None:
             last_push_at timestamptz NOT NULL DEFAULT now(),
             last_progress_at timestamptz,
             projection_error text,
-            -- Why the latest attempt's last evaluation block could not be read from storage.
-            block_error text,
             file_state text,
             attempt_state text,
             state text GENERATED ALWAYS AS (
@@ -70,15 +77,6 @@ def upgrade() -> None:
         WHERE writer IS NOT NULL
     """)
     op.execute("""
-        CREATE TABLE run_objects (
-            run_uid text NOT NULL REFERENCES runs(uid) ON DELETE CASCADE,
-            key text NOT NULL, storage_root text NOT NULL, sha256 text NOT NULL,
-            size_bytes bigint NOT NULL,
-            modified_at timestamptz NOT NULL,
-            PRIMARY KEY (run_uid, key)
-        )
-    """)
-    op.execute("""
         CREATE TABLE run_charts (
             run_uid text PRIMARY KEY REFERENCES runs(uid) ON DELETE CASCADE,
             overview text NOT NULL, payload text NOT NULL, checkpoints text
@@ -94,9 +92,21 @@ def upgrade() -> None:
             console_position bigint NOT NULL DEFAULT -1,
             finished boolean NOT NULL DEFAULT false,
             summary text,
-            observation text,
+            observation jsonb,
+            controller_exit jsonb,
             PRIMARY KEY (run_uid, number),
             UNIQUE (run_uid, attempt_id)
+        )
+    """)
+    op.execute("""
+        CREATE TABLE experiments (
+            experiment text PRIMARY KEY,
+            declared_at timestamptz NOT NULL,
+            owner text NOT NULL,
+            sha256 text NOT NULL,
+            report jsonb,
+            origin text,
+            tournaments jsonb NOT NULL
         )
     """)
     op.execute("""
@@ -104,7 +114,7 @@ def upgrade() -> None:
             experiment text PRIMARY KEY,
             html text NOT NULL,
             built_at timestamptz NOT NULL,
-            declaration text NOT NULL,
+            declaration_sha256 text,
             headline text,
             card_chart text,
             runs_label text NOT NULL,

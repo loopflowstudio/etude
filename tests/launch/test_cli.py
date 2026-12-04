@@ -20,6 +20,7 @@ from etude.experiment import observe
 from etude.launch.client import default
 from etude.launch.database import launcher_file, upgrade
 from etude.launch.schemas import Packet
+from etude.push import IssuerKey
 from etude.reconciler.declarations import read_training_jobs
 from etude.reconciler.local import train
 from etude.spec import Runtime
@@ -269,7 +270,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     )
     with monkeypatch.context() as env:
         env.setenv("ETUDE_SERVER_URL", "http://localhost:1")
-        env.setenv("ETUDE_SERVER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        env.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
         line, link = run(capsys, "launch", str(path))
         assert "new, running" in line
         run_id = line.split()[0]

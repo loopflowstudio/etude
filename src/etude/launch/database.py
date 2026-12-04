@@ -23,6 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cache, partial
@@ -63,6 +64,7 @@ from etude.launch.records import (
     require_spending_limit,
 )
 from etude.launch.usage import Transfer
+from etude.push import ExperimentCapture
 from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.spec import Job, Record, Smoke, SourcePosition
 
@@ -71,6 +73,13 @@ __all__ = ("Database", "inspect", "upgrade", "Schema", "Upgrade")
 
 Fact = str | int | float | None
 _LEASE = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class RentalSupply:
+    ondemand: OnDemand
+    provider_kind: str
+
 
 # The schema is the packaged migrations, applied in order and recorded in this ledger.
 # PRAGMA user_version counts its rows: one pragma tells a process the file moved on.
@@ -977,6 +986,19 @@ class Database:
             raise LauncherError(f"no on-demand named {name!r}")
         return OnDemand.model_validate_json(row[0])
 
+    def rental_supply(self, name: str) -> RentalSupply:
+        """The on-demand with its provider's kind: the one way the scheduler finds its service."""
+        row = self._db.execute(
+            """SELECT o.body, COALESCE(p.kind, json_extract(o.body, '$.template.provider'))
+               FROM ondemands AS o
+               LEFT JOIN providers AS p ON p.name = json_extract(o.body, '$.template.provider')
+               WHERE o.name = ?""",
+            (name,),
+        ).fetchone()
+        if row is None:
+            raise LauncherError(f"no on-demand named {name!r}")
+        return RentalSupply(ondemand=OnDemand.model_validate_json(row[0]), provider_kind=row[1])
+
     def ondemands(self) -> tuple[OnDemand, ...]:
         return tuple(
             OnDemand.model_validate_json(row[0])
@@ -1091,6 +1113,7 @@ class Database:
         *,
         launch: str,
         clock: Callable[[], datetime],
+        declaration: ExperimentCapture | None = None,
     ) -> None:
         with self._together():
             for supply in {self.session(a.session).supply for a in attempts}:
@@ -1144,7 +1167,45 @@ class Database:
                 )
 
             self._place(attempts)
+            if declaration is not None:
+                self.retain_experiment(declaration)
             self._save_launch(evidence.model_copy(update={"state": "admitted"}))
+
+    def retain_experiment(self, declaration: ExperimentCapture) -> bool:
+        """Keep the newest capture, returning whether this one was written."""
+        changed = self._write(
+            """INSERT INTO experiment_declarations (experiment, declared_at, body)
+               VALUES (?, ?, ?)
+               ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
+               body=excluded.body, pushed_at=NULL
+               WHERE experiment_declarations.declared_at < excluded.declared_at""",
+            (
+                declaration.experiment,
+                declaration.declared_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                declaration.body,
+            ),
+        )
+        return changed.rowcount == 1
+
+    def pending_experiment(self, *, after: str) -> ExperimentCapture | None:
+        row = self._db.execute(
+            """SELECT experiment, declared_at, body FROM experiment_declarations
+               WHERE pushed_at IS NULL AND experiment > ? ORDER BY experiment LIMIT 1""",
+            (after,),
+        ).fetchone()
+        return ExperimentCapture.model_validate(dict(row)) if row else None
+
+    def mark_experiment_pushed(self, declaration: ExperimentCapture, at: datetime) -> None:
+        # The request ran outside the transaction. A concurrent capture may have replaced it.
+        self._write(
+            """UPDATE experiment_declarations SET pushed_at=?
+               WHERE experiment=? AND declared_at=? AND pushed_at IS NULL""",
+            (
+                at.isoformat(),
+                declaration.experiment,
+                declaration.declared_at.astimezone(UTC).isoformat(timespec="microseconds"),
+            ),
+        )
 
     def cancel(self, run: RunRecord, at: datetime) -> None:
         self._change("runs", run.id, run.launch.version, cancel_requested_at=at.isoformat())
@@ -1359,7 +1420,10 @@ class Database:
     def record_started(self, session: Session, at: datetime) -> None:
         self._change("sessions", session.id, session.version, started_at=at.isoformat())
 
-    def record_price(self, session: Session, rental: Rental) -> None:
+    def record_price(
+        self, session: Session, rental: Rental, attempts: Sequence[RunAttempt]
+    ) -> None:
+        """Record the window and any revised attempt limits together before delivery."""
         with self._together():
             self._change("sessions", session.id, session.version)
             self._write(
@@ -1372,6 +1436,16 @@ class Database:
                     session.machine,
                 ),
             )
+            for attempt in attempts:
+                self._change(
+                    "attempts",
+                    attempt.id,
+                    attempt.version,
+                    limit_seconds=attempt.limit_seconds,
+                    limit_kind=attempt.limit_kind,
+                    finished_at=_iso(attempt.finished_at),
+                    outcome=attempt.outcome,
+                )
 
     def record_bill(self, session: Session, usd: Decimal, through: datetime) -> None:
         with self._together():
@@ -1546,11 +1620,6 @@ class Database:
             tally=None if tally is None else tally.model_dump_json(),
             writers=_writers_json(attempt, writers),
         )
-
-    def fail_before_start(self, attempt: RunAttempt, cause: Cause, at: datetime) -> None:
-        if attempt.started_at is not None:
-            raise LauncherError(f"attempt {attempt.id} already started")
-        self.finish(attempt, at, "lost", cause=cause)
 
     def session_storage(self, session: Session) -> str | None:
         """The bucket binding for this session, if its records leave the host."""

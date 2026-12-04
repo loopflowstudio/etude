@@ -25,7 +25,7 @@ from etude.launch.commands import Kind, ProviderKind, kind
 from etude.train.cli import checkpoints, sync
 
 app = launch_cli.app
-server_app = launch_cli._app(help="Run the shared Postgres server or publish retained evidence.")
+server_app = launch_cli._app(help="Run and administer the shared Postgres server.")
 app.add_typer(server_app, name="server")
 
 
@@ -478,20 +478,17 @@ def _server_database_url(value: str | None) -> str:
     url = value or os.environ.get("ETUDE_SERVER_DATABASE_URL")
     if not url:
         raise ValueError("set ETUDE_SERVER_DATABASE_URL or pass --database-url")
-    if not url.startswith(("postgresql://", "postgres://")):
-        raise ValueError("the Etude Server requires a PostgreSQL URL")
     return url
 
 
 @server_app.command("run")
 @kind(Kind.wait)
 def server_run(
-    experiments: Annotated[
-        Path | None, typer.Option(exists=True, readable=True, help="an experiment file or folder")
-    ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
+    request_timeout: Annotated[float, typer.Option(help="socket idle and body read seconds")] = 10,
+    request_limit: Annotated[int, typer.Option(min=1, help="simultaneous HTTP requests")] = 8,
 ) -> None:
     """Receive live run evidence and serve charts and reports."""
     url = _server_database_url(database_url)
@@ -507,8 +504,14 @@ def server_run(
         raise ValueError("install etude-sdk[server] to run the Etude Server") from error
 
     with (
-        closing(ServerStore(url, experiments)) as store,
-        EtudeServer((host, port), store, origin) as server,
+        closing(ServerStore(url)) as store,
+        EtudeServer(
+            (host, port),
+            store,
+            origin,
+            request_timeout=request_timeout,
+            request_limit=request_limit,
+        ) as server,
     ):
         serve(server)
 
@@ -529,63 +532,74 @@ def server_upgrade(
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
 
 
-@server_app.command("publish")
+push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
+app.add_typer(push_app, name="push")
+
+
+@push_app.command("experiment")
 @kind(Kind.wait)
-def server_publish(
-    root: Annotated[str, typer.Argument(help="one run's canonical directory or bucket URI")],
-    run: Annotated[
-        str | None, typer.Option(help="run address in this controller's database")
-    ] = None,
+def push_experiment(
+    file: Annotated[Path, typer.Argument(help="the experiment's Python file")],
+    name: ExperimentOption = None,
+    source: SourceOption = None,
     timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
 ) -> None:
-    """Recover a stopped run's evidence and, for a controller run, its recorded exit."""
-    from etude.push import configured_origin, print_server
-    from etude.server.recovery import publish
+    """Capture and send an experiment declaration from this checkout."""
+    # Entry points load only the command being run.
+    from etude.reconciler.declarations import push_experiment as send
 
-    uid = publish(root, run=run, timeout=timeout)
+    experiment = send(file, name=name, source=source, timeout=timeout)
+    print(f"{experiment}  pushed")
+
+
+@push_app.command("run")
+@kind(Kind.wait)
+def push_run(
+    run: Annotated[
+        str | None, typer.Argument(help="run address in this controller's database")
+    ] = None,
+    root: Annotated[str | None, typer.Option(help="one run's directory or bucket URI")] = None,
+    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+) -> None:
+    """Recover one run's retained evidence from this controller or storage."""
+    # Entry points load only the command being run.
+    from etude.push import configured_origin, print_server
+    from etude.recovery import push_run as send
+
+    uid = send(run, root=root, timeout=timeout)
     print_server(uid, origin=configured_origin())
 
 
-key_app = launch_cli._app(help="Generate issuer keys and enroll, revoke or list them.")
+encryption_key_app = launch_cli._app(help="Generate the server's encryption key.")
+server_app.add_typer(encryption_key_app, name="encryption-key")
+
+
+@encryption_key_app.command("generate")
+@kind(Kind.read)
+def encryption_key_generate() -> None:
+    """Print a fresh 256-bit key for ETUDE_SERVER_ENCRYPTION_KEY."""
+    from etude.server.keys import generate_encryption_key
+
+    print(generate_encryption_key())
+
+
+key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
 server_app.add_typer(key_app, name="key")
 
 
-@key_app.command("generate")
-@kind(Kind.read)
-def key_generate() -> None:
-    """Print a new private key for ETUDE_SERVER_KEY; its public key goes to stderr."""
-    from etude.push import SigningKey, encode_key
-
-    key = SigningKey.generate()
-    print(key.text())
-    print(
-        f"public key: {encode_key(key.public)}\n"
-        "keep the private key in ETUDE_SERVER_KEY where you train or launch, and enroll the "
-        "public key with etude server key add --public-key",
-        file=sys.stderr,
-    )
-
-
-@key_app.command("add")
+@key_app.command("create")
 @kind(Kind.wait)
-def key_add(
-    public_key: Annotated[
-        str, typer.Option(help="the public key etude server key generate printed")
-    ],
-    owner: Annotated[str, typer.Option(help="the issuer; its runs stay its own across keys")],
-    root: Annotated[
-        list[str] | None,
-        typer.Option(help="a storage-root prefix its grants may name, or * for any; repeatable"),
-    ] = None,
+def key_create(
+    owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Enroll an issuer's public key."""
-    from etude.server.keys import add_key
+    """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
+    from etude.push import IssuerKey
+    from etude.server.keys import create_key
 
-    added = add_key(
-        _server_database_url(database_url), public_key, owner=owner, roots=tuple(root or ())
-    )
-    print(f"enrolled {added.kid} for {added.owner}")
+    key = IssuerKey.generate()
+    create_key(_server_database_url(database_url), key, owner=owner)
+    print(key.text())
 
 
 @key_app.command("revoke")
@@ -597,8 +611,8 @@ def key_revoke(
     """Refuse a key's grants from the next request on."""
     from etude.server.keys import revoke_key
 
-    revoked = revoke_key(_server_database_url(database_url), kid)
-    print(f"revoked {revoked.kid} of {revoked.owner}")
+    owner = revoke_key(_server_database_url(database_url), kid)
+    print(f"revoked {kid} of {owner}")
 
 
 @key_app.command("list")
@@ -606,13 +620,12 @@ def key_revoke(
 def key_list(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Show enrolled keys, their owners and the storage roots they may name."""
+    """Show issuer keys, their owners and status."""
     from etude.server.keys import list_keys
 
     for key in list_keys(_server_database_url(database_url)):
         state = "revoked" if key.revoked_at else "active"
-        roots = " ".join(key.allowed_roots) or "(no storage)"
-        print(f"{key.kid}  {key.owner}  {state}  {roots}")
+        print(f"{key.kid}  {key.owner}  {state}")
 
 
 @app.command()
@@ -740,13 +753,16 @@ def eval_experiment(
     require_eval(definition)
     storage = open_source(source)
     try:
+        first = True
         while True:
             advance(
                 definition,
                 source=storage,
                 retry_failed=retry_failed,
                 scoped=source is None,
+                declare_local=first,
             ).require_eval_delivery()
+            first = False
             if watch is None:
                 break
             time.sleep(watch)
@@ -897,7 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (
             argv
             and argv[0] not in _HERE
-            and argv[:2] != ["machine", "join"]
+            and argv[:2] not in (["push", "experiment"], ["machine", "join"])
             and not {"--help", "-h"} & set(argv)
         ):
             # Entry points import only the command being run (AGENTS.md).

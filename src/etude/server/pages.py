@@ -3,12 +3,11 @@
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import escape
 from itertools import groupby
-from pathlib import Path
 from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
@@ -64,9 +63,7 @@ class Pages:
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
-        details = json.dumps(
-            (chart.error, chart.block_error, chart.parent.uid if chart.parent else None)
-        )
+        details = json.dumps((chart.error, chart.parent.uid if chart.parent else None))
         token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
         if tab in ("files", "overview", "console", "config"):
             token += f"-{chart.evidence_revision}"
@@ -87,9 +84,7 @@ class Pages:
             + f"<p>{_run_summary(chart, state)}</p>"
         )
         if evaluation:
-            heading += _evaluation_storage(chart, state)
-            if chart.storage_root is not None:
-                heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
+            heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
@@ -143,32 +138,27 @@ class Pages:
         )
         return _live_status(body, version=sha256(inputs.encode()).hexdigest()[:12])
 
-    def reports(self, files: Mapping[str, Path]) -> str:
-        visible = self.snapshot.experiments()
-        served = self.snapshot.report_index()
+    def reports(self) -> str:
         rows = []
-        for name in sorted(visible | files.keys()):
-            report = served.get(name)
-            state = "Completed" if name in visible else "Not started"
-            if name in self.open_experiments:
-                state = "Open"
-            built = (
-                f'<time datetime="{report.built.isoformat()}">{report.built:%Y-%m-%d %H:%M:%S UTC}</time>'
-                if report
-                else "Never"
+        for name, report in self.snapshot.report_index().items():
+            state = "Open" if name in self.open_experiments else "Completed"
+            built = _timestamp(report.built) if report.built else "Never"
+            declared = (
+                f"{_timestamp(report.declared_at)} · {escape(report.owner)}"
+                if report.declared_at is not None and report.owner is not None
+                else "Default"
             )
-            declaration = report.declaration if report else ("—" if name in files else "Default")
-            headline = escape(report.headline) if report and report.headline else "—"
+            headline = escape(report.headline or "—")
             rows.append(
                 f'<tr><td><a href="/experiments/{quote(name)}/report">{escape(name)}</a></td>'
-                f"<td>{state}</td><td>{built}</td><td>{escape(declaration)}</td>"
-                f"<td>{headline}</td><td>{escape(report.runs_label) if report else '—'}</td></tr>"
+                f"<td>{state}</td><td>{built}</td><td>{declared}</td>"
+                f"<td>{headline}</td><td>{escape(report.runs_label or '—')}</td></tr>"
             )
         columns = (
             "Experiment",
             "State",
             "Built at",
-            "Declared at",
+            "Report from",
             "Headline",
             "Runs drawn",
         )
@@ -182,14 +172,13 @@ class Pages:
         self,
         experiment: str,
         *,
-        file: Path | None,
         run: str | None,
         tab: str,
         curves: str | None,
         observe: bool = False,
     ) -> str | None:
         rows = self.snapshot.rows(experiment)
-        if not rows and file is None:
+        if not rows:
             return None
         now = self.snapshot.now
         selected = run or (rows[0].uid if rows else None)
@@ -218,15 +207,14 @@ class Pages:
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
                 f'<small>{escape(label)}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
-                f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td></tr>"
+                f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td>"
+                f"<td>{escape(row.owner)}</td></tr>"
             )
             if row.uid == selected:
                 found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
                 assert found is not None
                 evaluation = found.kind == "evaluation"
-                if tab == "curves" and evaluation and found.storage_root is None:
-                    section = ""
-                elif tab == "curves":
+                if tab == "curves":
                     generation = f"{found.uid}-{found.revision}"
                     section = (
                         _curves_section(found.kind, generation, found.payload)
@@ -235,8 +223,6 @@ class Pages:
                     )
                 else:
                     section = _attempt_panel(found, tab)
-                if evaluation:
-                    section += _evaluation_storage(found, state)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
                 detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
@@ -248,7 +234,6 @@ class Pages:
         self,
         path: str,
         query: dict[str, list[str]],
-        files: Mapping[str, Path],
         *,
         observe: bool,
     ) -> str | None:
@@ -271,7 +256,7 @@ class Pages:
         if route == "/":
             title, status = "Experiments", self.experiments(observe=observe)
         elif route == "/reports":
-            title, status = "Reports", self.reports(files)
+            title, status = "Reports", self.reports()
             section = route
         elif route == "/machines":
             title = "Machines"
@@ -282,7 +267,6 @@ class Pages:
             title = match[1]
             found = self.experiment_status(
                 title,
-                file=files.get(title),
                 run=query.get("run", [""])[0] or None,
                 tab=tab if tab in _DETAIL_TABS else "console",
                 curves=query.get("curves", [None])[0] if fragment else None,
@@ -339,7 +323,7 @@ def _waiting_for_push() -> str:
 
 
 def _experiment_table(rows: list[str], detail: str) -> str:
-    columns = ("Run", "State", "Clock", "Latest metric", "Machine")
+    columns = ("Run", "State", "Clock", "Latest metric", "Machine", "Owner")
     runs = table(columns, rows) if rows else "<p>Waiting for the first push.</p>"
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
 
@@ -531,30 +515,6 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
     return "".join(f"<p><b>{label}</b> {escape(value)}</p>" for label, value in facts)
 
 
-def _block_error(chart: RunDetail, state: str) -> str:
-    if chart.block_error:
-        retry = (
-            " The worker will send it again."
-            if state in ("running", "setting up", "stalled")
-            else ""
-        )
-        return (
-            '<p role="status">The server could not read an evaluation block from storage.'
-            f"{retry} {escape(chart.block_error)}</p>"
-        )
-    return ""
-
-
-def _evaluation_storage(chart: RunDetail, state: str) -> str:
-    """Where an evaluation's tables can be read, or why the server cannot read them."""
-    if chart.storage_root is None:
-        return (
-            '<p role="status">No shared storage is configured for this attempt; '
-            "evaluation tables remain on its machine.</p>"
-        )
-    return _block_error(chart, state)
-
-
 def _attempt_panel(chart: RunDetail, tab: str) -> str:
     attempt = chart.attempt
     if tab == "files":
@@ -615,7 +575,16 @@ def _headline_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
 
 
 def _run_summary(chart: RunDetail, state: str) -> str:
-    facts = (chart.summary or f"Attempt {chart.attempt_number}", chart.position)
+    facts = (
+        chart.summary or f"Attempt {chart.attempt_number}",
+        chart.position,
+        f"Owner {chart.owner}",
+    )
     return " · ".join(
         (f'<span class="pill">{escape(state)}</span>', *(escape(f) for f in facts if f))
     )
+
+
+def _timestamp(at: datetime) -> str:
+    at = at.astimezone(UTC)
+    return f'<time datetime="{at.isoformat()}">{at:%Y-%m-%d %H:%M:%S UTC}</time>'

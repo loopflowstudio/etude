@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from etude.cli import main
 from etude.errors import LauncherError
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.launch.client import (
     _open,
     cancel,
@@ -38,6 +39,7 @@ from etude.launch.logs import snapshot_stream
 from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
 from etude.launch.remote_controller import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
+from etude.push import EvidenceRefused, IssuerKey
 from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage
 from tests.launch.counting import Counting, job_text
@@ -52,6 +54,7 @@ class RemoteLauncher:
     local: Path
     operations: list[str] = field(default_factory=list)
     observations: list[RunObservation] = field(default_factory=list)
+    environment: dict[str, str] = field(default_factory=dict)
 
 
 @pytest.fixture
@@ -64,6 +67,8 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
         with monkeypatch.context() as scope:
             scope.setenv("ETUDE_CONTROLLER_LOCAL", "1")
             scope.setenv("ETUDE_HOME", str(tmp_path / "backend"))
+            for name, value in remote.environment.items():
+                scope.setenv(name, value)
             scope.setattr("etude.launch.cli.default", lambda: remote.backend.scheduler)
             if data := options.get("input"):
                 assert isinstance(data, bytes)
@@ -89,6 +94,64 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
     monkeypatch.setenv("ETUDE_HOME", str(remote.local))
     (remote.local / "server").write_text("fixture")
     return remote
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        OSError("Etude Server rejected the grant for /api/experiments (HTTP 401)"),
+        EvidenceRefused("Etude Server refused /api/experiments (HTTP 422, bad_declaration)"),
+    ],
+    ids=["accepted", "revoked-key", "refused-declaration"],
+)
+def test_ssh_experiment_push_delivers_without_a_controller_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_launcher: RemoteLauncher,
+    failure: Exception | None,
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    remote_launcher.environment.update(
+        ETUDE_SERVER_URL="https://etude.example", ETUDE_SERVER_KEY=IssuerKey.generate().text()
+    )
+    recipe = tmp_path / "report_only.py"
+    recipe.write_text(
+        'from etude.report import Report\n\ndef report() -> Report:\n    return Report(baseline="edited")\n'
+    )
+    backend = remote_launcher.backend
+    sent: list[ExperimentDeclaration] = []
+
+    def receive(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+        sent.append(ExperimentDeclaration.model_validate_json(body))
+        if len(sent) == 1 and failure is not None:
+            raise failure
+
+    monkeypatch.setattr("etude.push._exchange", receive)
+    result = main(["push", "experiment", str(recipe), "--name", "project", "--timeout", "2"])
+    output = capsys.readouterr()
+    assert len(remote_launcher.operations) == 1
+    assert not launcher_file(remote_launcher.local).exists()
+    assert backend.scheduler.runs() == ()
+    (declaration,) = sent
+    assert declaration.experiment == "project"
+    assert declaration.report is not None and declaration.report.baseline == "edited"
+    pending = backend.store.pending_experiment(after="")
+    if failure is None:
+        assert result == 0 and output.out == "project  pushed\n" and not output.err
+        assert pending is None
+        return
+
+    assert result == 1 and not output.out and str(failure) in output.err
+    assert pending == declaration.capture()
+    with monkeypatch.context() as scope:
+        for name, value in remote_launcher.environment.items():
+            scope.setenv(name, value)
+        backend.scheduler.tick()
+    assert sent == [declaration, declaration]
+    assert backend.store.pending_experiment(after="") is None
 
 
 def test_remote_commands_use_one_exchange_without_local_database(
@@ -560,7 +623,9 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     shim.write_text(
         shim.read_text().replace(
             "import json, os, subprocess, sys",
-            "import json, os, subprocess, sys\nos.environ.update(ETUDE_SERVER_URL='https://server.example', ETUDE_SERVER_KEY='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')",
+            "import json, os, subprocess, sys\n"
+            "os.environ.update(ETUDE_SERVER_URL='https://server.example', "
+            f"ETUDE_SERVER_KEY={IssuerKey.generate().text()!r})",
         )
     )
     queued = command("queue", str(path), "--pool", "waiting")

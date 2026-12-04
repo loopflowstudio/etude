@@ -30,15 +30,14 @@ from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
     AttemptObservation,
+    IssuerKey,
     MachineAnnouncement,
     MachineGPU,
     MachineGrant,
     MachineHardware,
-    SigningKey,
-    encode_key,
 )
 from etude.server.schema import _migrations
-from tests.test_server import KEY, _claims, _get, _live_server, _post, _wait_for
+from tests.test_server import KEY, _claims, _experiment_token, _get, _live_server, _post, _wait_for
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
@@ -49,7 +48,8 @@ _HARDWARE = MachineHardware(
 
 
 def _grant(name: str) -> MachineGrant:
-    return MachineGrant(kid=KEY.kid, origin=_ORIGIN, name=name, exp=int(time.time()) + 60)
+    now = int(time.time())
+    return MachineGrant(v=1, kid=KEY.kid, origin=_ORIGIN, name=name, iat=now, exp=now + 60)
 
 
 def _put(
@@ -91,13 +91,13 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
     sql_log = tmp_path / "sql.log"
     name = "mini <home>"
     announcement = MachineAnnouncement(labels=("apple-silicon", "<test>"), hardware=_HARDWARE)
-    with _live_server(postgres, None, audience=_ORIGIN) as url:
+    with _live_server(postgres, audience=_ORIGIN) as url:
         page = url + "/machines"
         assert "No machines yet." in _get(page)
         assert '<a href="/machines">Machines</a>' in _get(url + "/")
 
         def push(uid: str, host: str, *, done: bool = False) -> None:
-            grant = _claims(KEY, _ORIGIN, run_uid=uid)
+            grant = _claims(_ORIGIN, run_uid=uid)
             now = datetime.now(UTC)
             update = AttemptObservation(
                 producer_seq=1,
@@ -207,23 +207,27 @@ def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) ->
         with engine.begin() as connection:
             cfg = _migrations()
             cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "attempt_exit")
+            command.upgrade(cfg, "initial_server_experiments")
     finally:
         engine.dispose()
 
     with psycopg.connect(postgres_database) as db:
-        db.execute("INSERT INTO runs (uid, address, experiment) VALUES ('one','lab/train@0','lab')")
-    assert (
-        main(["server", "key", "add", "--public-key", encode_key(KEY.public), "--owner", "fixture"])
-        == 0
-    )
+        db.execute(
+            "INSERT INTO runs (uid,address,experiment,owner) VALUES ('one','lab/train@0','lab','fixture')"
+        )
+        db.execute(
+            "INSERT INTO issuer_keys (key_id,owner,wrapped_key) VALUES (%s,%s,%s)",
+            (KEY.kid, "fixture", b"wrapped fixture key"),
+        )
     assert main(["server", "upgrade"]) == 0
     with psycopg.connect(postgres_database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "machine_registry",
         )
         assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
-        assert db.execute("SELECT key_id FROM signing_keys").fetchall() == [(KEY.kid,)]
+        assert db.execute("SELECT key_id,owner,wrapped_key FROM issuer_keys").fetchall() == [
+            (KEY.kid, "fixture", b"wrapped fixture key")
+        ]
         assert db.execute("SELECT name FROM machines").fetchall() == []
 
 
@@ -241,7 +245,7 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
         return rows.fetchall()
 
     first = datetime(2000, 1, 1, tzinfo=UTC)
-    with _live_server(postgres, None, audience=_ORIGIN) as url:
+    with _live_server(postgres, audience=_ORIGIN) as url:
         _announce(url, name, announcement)
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT name,labels,hardware,ended_at FROM machines").fetchall() == [
@@ -272,12 +276,12 @@ def test_machine_upsert_replaces_the_announcement_and_recovers_after_deletion(
 
 def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
     grant = _grant("mini")
-    attempt = _claims(KEY, _ORIGIN)
+    attempt = _claims(_ORIGIN)
     body = MachineAnnouncement(hardware=MachineHardware()).model_dump_json().encode()
     size = str(len(body))
     token = grant.sign(KEY)
-    unknown = SigningKey.generate()
-    with _live_server(postgres, None, audience=_ORIGIN) as url:
+    unknown = IssuerKey.generate()
+    with _live_server(postgres, audience=_ORIGIN) as url:
         for signed, machine, expected in (
             (None, "mini", (401, "missing_server_grant")),
             (
@@ -287,6 +291,7 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
             ),
             (token.partition(".")[0] + ".é", "mini", (401, "invalid_server_grant")),
             (attempt.sign(KEY), "mini", (401, "invalid_server_grant")),
+            (_experiment_token(_ORIGIN, "lab", body), "mini", (401, "invalid_server_grant")),
             (token, "another", (403, "server_grant_refused")),
             (
                 grant.model_copy(update={"exp": 0}).sign(KEY),
@@ -312,7 +317,7 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
         )
         assert _put(url, "mini", token, b"{}", length="2") == (422, "invalid_server_machine")
         assert _post(url, token, None, body) == 401
-        # Verify revocation after the server has cached the signing key.
+        # Verify revocation after the server has cached the issuer key.
         assert main(["server", "key", "revoke", KEY.kid]) == 0
         assert _put(url, "mini", token, body, length=size) == (401, "server_key_revoked")
     with psycopg.connect(postgres) as db:
@@ -337,7 +342,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
                 FOR EACH ROW EXECUTE FUNCTION record_machine_change();
             """)
         server = scope.enter_context(ExitStack())
-        url = server.enter_context(_live_server(postgres, None))
+        url = server.enter_context(_live_server(postgres))
         process = scope.enter_context(
             subprocess.Popen(
                 [
@@ -390,7 +395,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
         db.execute("DELETE FROM machines WHERE name = %s", (name,))
         port = urlsplit(url).port
         assert port is not None
-        with _live_server(postgres, None, port=port) as restarted:
+        with _live_server(postgres, port=port) as restarted:
             assert restarted == url
 
             def recovered() -> bool:

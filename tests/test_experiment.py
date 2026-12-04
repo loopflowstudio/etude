@@ -28,6 +28,7 @@ from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_g
 from etude.launch.records import Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
+from etude.push import ExperimentCapture
 from etude.reconciler.advance import advance
 from etude.reconciler.experiment import ExperimentFile, read_experiment, require_jobs
 from etude.reconciler.local import _place_inputs
@@ -457,13 +458,23 @@ class _Launcher:
         self.queued = False
 
     def launch(
-        self, runs: list[RunRequest], pool: str | None = None, *, rent: str | None = None
+        self,
+        runs: list[RunRequest],
+        pool: str | None = None,
+        *,
+        rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         self.launched.extend(runs)
         return tuple(str(run.id) for run in runs)
 
     def queue(
-        self, runs: list[RunRequest], pool: str | None = None, *, rent: str | None = None
+        self,
+        runs: list[RunRequest],
+        pool: str | None = None,
+        *,
+        rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         self.queued = True
         self.launched.extend(runs)

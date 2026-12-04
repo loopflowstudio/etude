@@ -40,7 +40,9 @@ from etude.launch.target import LaunchTarget
 from etude.push import ServerSigner, print_server
 from etude.reconciler.declarations import (
     asked,
+    capture_for_submission,
     format_known_run,
+    publish_local_experiment,
     read_training_jobs,
     require_checkout,
     select_runs,
@@ -137,11 +139,14 @@ def advance(
     until: Until | None = None,
     scoped: bool = False,
     retained: tuple[Standing, ...] | None = None,
+    declare_local: bool = True,
 ) -> Pass:
     """One pass. Existing addresses stay put; explicit retries preserve delivered matches.
 
     `scoped` lists only this experiment, and any other its tournament lines
     name: only for a source in Etude's own layout, such as derived delivery storage.
+    A configured server receives the experiment's declaration when `declare_local`
+    asks for it or when this pass plays matches here.
     """
     listing = RunListing.read(source, experiments=(experiment.name,) if scoped else None)
     state = observe(listing, experiment.name, retained=retained)
@@ -321,7 +326,13 @@ def advance(
             )
             for match in pending:
                 claims.owners[match.key] = {name}
-    server = ServerSigner.configured() if target is None and (groups or to_record) else None
+    server = ServerSigner.configured() if target is None and not quote else None
+    # Hosted reports draw the wanted tournaments as captured: matches to play here
+    # mean `eval_jobs(state)` now wants checkpoints an earlier capture lacked.
+    if server is not None and (declare_local or groups):
+        publish_local_experiment(
+            server, experiment, state, experiment=experiment.name, tournaments=tournaments
+        )
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
@@ -359,6 +370,7 @@ def advance(
             each.decision.launched = identity if reason is None else None
     quoted = None
     submitted: tuple[str, ...] = ()
+    origin = None
     if planned:
         assert target is not None
         if quote:
@@ -372,7 +384,15 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            submitted = target.submit(planned, experiment.name, queued=queued)
+            origin = server_url()
+            captured = (
+                capture_for_submission(
+                    experiment, state, tournaments=tournaments if evaluate else None
+                )
+                if origin
+                else None
+            )
+            submitted = target.submit(planned, experiment.name, queued=queued, declaration=captured)
             placed: dict[str | None, Standing] = {
                 item.record.id: item for item in client.standing(experiment.name)
             }
@@ -394,7 +414,8 @@ def advance(
             any(address is not None for _, address in lines.values())
             or any(d.launched is not None for d in decisions)
         )
-        origin = server_url() if target is not None and has_links else None
+        if target is not None and has_links and not planned:
+            origin = server_url()
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:

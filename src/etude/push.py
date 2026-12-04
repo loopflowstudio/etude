@@ -1,51 +1,46 @@
-"""Etude Server push protocol: grants, evidence keys and request bodies.
+"""Etude Server push protocol: grants, evidence bodies and HTTP delivery.
 
-Issuers hold an Ed25519 `SigningKey` in `ETUDE_SERVER_KEY` and sign grants for
-attempts or machine announcements. The server enrolls public keys
-(`etude server key add`) with an owner and allowed storage roots.
+An issuer signs grants for attempts, experiment declarations and machine
+announcements with its HMAC key from `ETUDE_SERVER_KEY`. Only attempt grants
+go to workers.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import os
 import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cached_property
+from datetime import datetime
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Self, TextIO
-from urllib.parse import quote, unquote, urlsplit
+from typing import Annotated, ClassVar, Literal, Self, TextIO
+from urllib.parse import quote, urlsplit
 
-from pydantic import AfterValidator, AwareDatetime, Field, model_validator
+from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_validator
 
 from etude.block_file import NAME
-from etude.cache import Content
-from etude.carriage import within
-from etude.deadline import remaining
+from etude.deadline import call, limit_time, remaining
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Digest, Outcome, RunUid, Tally
 from etude.spec import Record, Until
 
-if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
-# A block request carries its index as JSON text, which escaping can enlarge.
-MAX_BLOCK_REQUEST_BYTES = 2 * MAX_FILE_BYTES
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
+MACHINE_GRANT_SECONDS = 60
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
-_EVAL_OBJECT = re.compile(_BLOCK + r"(?:[A-Za-z0-9_]+\.parquet|blobs\.zip)")
+_EVAL_TABLE = re.compile(_BLOCK + r"[A-Za-z0-9_]+\.parquet")
 _ARTIFACT = re.compile(r"artifacts/[0-9a-f]{64}\.json")
 
 
@@ -58,12 +53,12 @@ def member_folder(name: str) -> bool:
 
 def evaluation_file(key: str) -> bool:
     return key in ("run.json", "outcome.json", "tournament.json", "environment.json") or bool(
-        _WRITER_RECORD.fullmatch(key) or _EVAL_INDEX.fullmatch(key)
+        _WRITER_RECORD.fullmatch(key) or _EVAL_INDEX.fullmatch(key) or evaluation_table(key)
     )
 
 
-def evaluation_object(key: str) -> bool:
-    return bool(_EVAL_OBJECT.fullmatch(key))
+def evaluation_table(key: str) -> bool:
+    return bool(_EVAL_TABLE.fullmatch(key))
 
 
 def run_file(key: str) -> bool:
@@ -75,16 +70,14 @@ def run_file(key: str) -> bool:
     )
 
 
-def split_run_key(key: str, *, object_key: bool = False) -> tuple[str, str]:
+def split_run_key(key: str) -> tuple[str, str]:
     """Split a group-relative key. The receiver checks membership against the root declaration."""
-    root_file = evaluation_object if object_key else run_file
-    member_file = evaluation_object if object_key else evaluation_file
-    if root_file(key):
+    if run_file(key):
         return "", key
     parts = key.split("/")
     for count in (1, 2):
         folder, name = "/".join(parts[:count]), "/".join(parts[count:])
-        if member_folder(folder) and member_file(name):
+        if member_folder(folder) and evaluation_file(name):
             return folder, name
     raise ValueError("invalid server evidence key")
 
@@ -113,62 +106,19 @@ def _origin(value: str) -> str:
 ServerOrigin = Annotated[str, AfterValidator(_origin)]
 
 
-@contextmanager
-def send_push(
-    method: Literal["POST", "PUT"],
-    *,
-    origin: str,
-    route: str,
-    token: str,
-    body: bytes,
-    headers: dict[str, str],
-) -> Iterator[HTTPResponse]:
-    """Exchange one signed request at a validated origin without following redirects."""
-    url = urlsplit(origin)
-    assert url.hostname is not None
-    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-    client = connection(url.hostname, url.port, timeout=remaining())
-    try:
-        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
-        with client.getresponse() as response:
-            yield response
-    finally:
-        client.close()
-
-
-def validate_storage_root(value: str) -> str:
-    scheme, _, location = value.partition("://")
-    if scheme in ("s3", "r2"):
-        # Bucket locators carry literal object keys, including URL punctuation.
-        bucket, _, key = location.partition("/")
-        if re.fullmatch(r"[a-z0-9][a-z0-9.\-]*", bucket) and within(key):
-            return value
-    if scheme == "file":
-        url = urlsplit(value)
-        path = unquote(url.path)
-        if (
-            not (url.netloc or url.query or url.fragment)
-            and path.startswith("/")
-            and within(path[1:])
-        ):
-            return value
-    raise ValueError("invalid server storage root")
-
-
-StorageRoot = Annotated[str, AfterValidator(validate_storage_root)]
-
-
 # A grant names its attempt's deadline; longer windows are reissued, never trusted.
 MAX_GRANT_SECONDS = 30 * 24 * 3600
-# Issuer and server clocks may disagree by this much about when a grant was issued.
-_CLOCK_SKEW_SECONDS = 300
+_EXPERIMENT_GRANT_SECONDS = 60
+# Issuer and server clocks may disagree by this much about signed timestamps.
+CLOCK_SKEW_SECONDS = 300
+_KEY_PREFIX = "etudekey_"
 
 
-def encode_key(data: bytes) -> str:
+def encode_base64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def decode_key(text: str) -> bytes:
+def decode_base64url(text: str) -> bytes:
     if not re.fullmatch(r"[A-Za-z0-9_-]*", text):
         raise ValueError("expected unpadded base64url")
     try:
@@ -177,100 +127,68 @@ def decode_key(text: str) -> bytes:
         raise ValueError("expected unpadded base64url") from None
 
 
-def key_id(public: bytes) -> str:
-    """The key's fingerprint, so issuer and server agree on it without configuration."""
-    return sha256(public).hexdigest()[:16]
-
-
-def verify_signature(public: bytes, signature: bytes, message: bytes) -> bool:
-    # The worker imports this module for its grant target but never signs or
-    # verifies; cryptography loads only where grants are signed or checked.
-    from cryptography.exceptions import InvalidSignature  # noqa: PLC0415
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
-        Ed25519PublicKey,
-    )
-
-    try:
-        Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
-    except (InvalidSignature, ValueError):
-        return False
-    return True
-
-
 @dataclass(frozen=True)
-class SigningKey:
-    """An issuer's Ed25519 private key. Only its public half is enrolled on the server."""
+class IssuerKey:
+    """An issuer's 384-bit HMAC key, identified by a random public id."""
 
-    seed: bytes = field(repr=False)
+    kid: str
+    secret: bytes = field(repr=False)
 
     def __post_init__(self) -> None:
-        if len(self.seed) != 32:
-            raise ValueError("an Ed25519 private key is 32 bytes")
+        if not re.fullmatch(_KEY_PREFIX + r"[0-9a-f]{32}", self.kid) or len(self.secret) != 48:
+            raise ValueError("expected the issuer key from etude server key create")
 
     @classmethod
-    def generate(cls) -> SigningKey:
-        return cls(os.urandom(32))
+    def generate(cls) -> IssuerKey:
+        return cls(_KEY_PREFIX + os.urandom(16).hex(), os.urandom(48))
 
     @classmethod
-    def parse(cls, text: str) -> SigningKey:
-        return cls(decode_key(text))
+    def parse(cls, text: str) -> IssuerKey:
+        kid, _, secret = text.partition(":")
+        try:
+            return cls(kid, decode_base64url(secret))
+        except ValueError:
+            raise ValueError("expected the issuer key from etude server key create") from None
 
     def text(self) -> str:
-        """The private key as `ETUDE_SERVER_KEY` holds it."""
-        return encode_key(self.seed)
-
-    @cached_property
-    def _private(self) -> Ed25519PrivateKey:
-        # Issuers only; see verify_signature.
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
-            Ed25519PrivateKey,
-        )
-
-        return Ed25519PrivateKey.from_private_bytes(self.seed)
-
-    @cached_property
-    def public(self) -> bytes:
-        from cryptography.hazmat.primitives.serialization import (  # noqa: PLC0415
-            Encoding,
-            PublicFormat,
-        )
-
-        return self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-
-    @property
-    def kid(self) -> str:
-        return key_id(self.public)
+        """The key as `ETUDE_SERVER_KEY` holds it."""
+        return self.kid + ":" + encode_base64url(self.secret)
 
     def sign(self, message: bytes) -> bytes:
-        return self._private.sign(message)
+        return hmac.digest(self.secret, message, "sha384")
 
 
-class _PushGrant(Record):
-    _domain: ClassVar[bytes] = b""
+class _Grant(Record):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    _max_seconds: ClassVar[int]
 
-    v: Literal[1] = 1
+    v: Literal[1]
     kid: str
     origin: ServerOrigin
-    iat: int = Field(default_factory=lambda: int(time.time()))
+    iat: int
     exp: int
 
-    def sign(self, key: SigningKey) -> str:
+    def sign(self, key: IssuerKey) -> str:
         if key.kid != self.kid:
-            raise ValueError("the grant names a different signing key")
-        payload = encode_key(self.model_dump_json().encode())
-        return payload + "." + encode_key(key.sign(self._domain + payload.encode()))
+            raise ValueError("the grant names a different issuer key")
+        payload = encode_base64url(self.model_dump_json().encode())
+        return payload + "." + encode_base64url(key.sign(payload.encode()))
 
     @classmethod
-    def _verify(
-        cls, token: str, public: Callable[[str], bytes | None], audience: str | None
+    def verify(
+        cls, token: str, find_key: Callable[[str], IssuerKey | None], audience: str | None
     ) -> Self:
-        """Check signature, lifetime and audience before looking up current permissions."""
+        """Check the signature, lifetime and audience. Unpinned servers accept only loopback.
+
+        `find_key` returns an issuer key or None; its own failures propagate.
+        Ingest checks revocation and ownership.
+        """
         try:
             payload, signature = token.split(".")
-            grant = cls.model_validate_json(decode_key(payload))
-            key = public(grant.kid)
-            if key is None or not verify_signature(
-                key, decode_key(signature), cls._domain + payload.encode()
+            grant = cls.model_validate_json(decode_base64url(payload))
+            key = find_key(grant.kid)
+            if key is None or not hmac.compare_digest(
+                key.sign(payload.encode()), decode_base64url(signature)
             ):
                 raise ValueError
         except ValueError:
@@ -278,46 +196,40 @@ class _PushGrant(Record):
         now = time.time()
         if (
             grant.exp <= now
-            or grant.iat > now + _CLOCK_SKEW_SECONDS
-            or grant.exp - grant.iat > MAX_GRANT_SECONDS
+            or grant.iat > now + CLOCK_SKEW_SECONDS
+            or not 0 < grant.exp - grant.iat <= cls._max_seconds
             or (grant.origin != audience if audience else not loopback(grant.origin))
         ):
             raise EtudeError("server_grant_refused", 403)
         return grant
 
 
-class ServerGrant(_PushGrant):
-    """The claims an issuer signs for one attempt; `origin` is the server it is meant for."""
+class AttemptGrant(_Grant):
+    """Authority to send evidence for one run attempt."""
 
+    _max_seconds = MAX_GRANT_SECONDS
     run: str
     run_uid: RunUid
     attempt: str
     attempt_number: int | None = Field(
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
-    storage_root: StorageRoot | None = None
-    # Repair either publishes files alone or binds the exact controller exit body.
-    repair: Literal["files"] | Digest | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    # Authorize numbered controller exits and prevent unnumbered repairs from
+    # starting a new attempt on an existing run.
+    repair: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def experiment(self) -> str:
         """Experiment inferred from the address before its run record arrives."""
         return self.run.partition("/")[0].partition("@")[0]
 
-    @classmethod
-    def verify(
-        cls, token: str, public: Callable[[str], bytes | None], audience: str | None
-    ) -> ServerGrant:
-        grant = cls._verify(token, public, audience)
-        if (
-            grant.storage_root
-            and grant.storage_root.startswith("file://")
-            and not loopback(grant.origin)
-        ):
-            raise EtudeError("server_file_root_refused", 403)
-        return grant
+
+class ExperimentGrant(_Grant):
+    """Short-lived authority to deliver one exact experiment declaration."""
+
+    _max_seconds = _EXPERIMENT_GRANT_SECONDS
+    experiment: str = Field(pattern=SAFE_NAME.pattern)
+    sha256: Digest
 
 
 _MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
@@ -326,19 +238,11 @@ _MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/
 _Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
-class MachineGrant(_PushGrant):
-    # The signature domain distinguishes this grant from an attempt grant.
-    _domain = b"machine\0"
-    name: _MachineName
+class MachineGrant(_Grant):
+    """Short-lived authority to announce one machine at the server origin."""
 
-    @classmethod
-    def verify(
-        cls, token: str, public: Callable[[str], bytes | None], audience: str | None, name: str
-    ) -> MachineGrant:
-        grant = cls._verify(token, public, audience)
-        if grant.name != name:
-            raise EtudeError("server_grant_refused", 403)
-        return grant
+    _max_seconds = MACHINE_GRANT_SECONDS
+    name: _MachineName
 
 
 class MachineGPU(Record):
@@ -364,6 +268,14 @@ class MachineAnnouncement(Record):
     ended: bool = False
 
 
+class ExperimentCapture(Record):
+    """Serialized declaration with the fields the issuer uses to order and sign it."""
+
+    experiment: str = Field(pattern=SAFE_NAME.pattern)
+    declared_at: AwareDatetime
+    body: str = Field(repr=False, max_length=MAX_FILE_BYTES)
+
+
 def configured_origin() -> str | None:
     origin = os.environ.get("ETUDE_SERVER_URL")
     try:
@@ -386,7 +298,7 @@ def print_server(uid: str | None, *, origin: str | None, file: TextIO | None = N
 @dataclass(frozen=True)
 class ServerSigner:
     origin: str
-    key: SigningKey
+    key: IssuerKey
 
     @classmethod
     def configured(cls) -> Self | None:
@@ -394,11 +306,9 @@ class ServerSigner:
         text = os.environ.get("ETUDE_SERVER_KEY")
         if origin and text:
             try:
-                return cls(origin, SigningKey.parse(text))
-            except ValueError:
-                raise LauncherError(
-                    "ETUDE_SERVER_KEY must be a key from etude server key generate"
-                ) from None
+                return cls(origin, IssuerKey.parse(text))
+            except ValueError as error:
+                raise LauncherError(f"ETUDE_SERVER_KEY: {error}") from None
         if origin or text:
             raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY together")
         return None
@@ -412,11 +322,11 @@ class ServerSigner:
         attempt_number: int | None = None,
         expires: int,
         context: AttemptContext,
-        storage_root: StorageRoot | None,
-        repair: Literal["files"] | Digest | None = None,
+        repair: bool = False,
     ) -> ServerGrantTarget:
         now = int(time.time())
-        grant = ServerGrant(
+        grant = AttemptGrant(
+            v=1,
             kid=self.key.kid,
             origin=self.origin,
             iat=now,
@@ -425,14 +335,12 @@ class ServerSigner:
             attempt=attempt,
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
-            storage_root=storage_root,
             repair=repair,
         )
         return ServerGrantTarget(
             origin=self.origin,
             token=grant.sign(self.key),
             context=context,
-            storage_root=storage_root,
         )
 
 
@@ -452,25 +360,6 @@ class ConsoleObservation(Record):
     complete: bool
 
 
-class BlockObject(Content):
-    """An evaluation object at the signed storage root."""
-
-    key: str
-    size_bytes: int = Field(ge=1, le=2**63 - 1)
-    modified_at: AwareDatetime
-
-
-class SealedBlock(Record):
-    """A sealed evaluation block: its `block.json` and every object it names, committed together."""
-
-    key: str
-    sha256: str
-    modified_at: AwareDatetime
-    body: str = Field(max_length=MAX_FILE_BYTES)
-    objects: tuple[BlockObject, ...]
-    requires_tournament: bool = False
-
-
 class AttemptStatus(Record):
     phase: Literal["setting_up", "running", "done"]
     started_at: AwareDatetime | None
@@ -485,12 +374,11 @@ class AttemptStatus(Record):
 
 
 class AttemptExit(AttemptStatus):
-    """Execution known to the controller, with optional canonical delivery evidence."""
+    """Execution known to the controller, with an optional retained console tail."""
 
     phase: Literal["done"] = "done"
     finished_at: AwareDatetime
     outcome: Outcome
-    delivered: bool | None
 
 
 class AttemptObservation(AttemptStatus):
@@ -513,7 +401,6 @@ class ServerGrantTarget(Record):
     origin: ServerOrigin
     token: str = Field(repr=False)
     context: AttemptContext
-    storage_root: StorageRoot | None = None
 
     def place(self, session: Path, attempt: str) -> None:
         folder = session / ".server"
@@ -522,3 +409,150 @@ class ServerGrantTarget(Record):
         with NamedTemporaryFile(dir=folder, delete=False) as staged:
             staged.write(self.model_dump_json().encode())
         Path(staged.name).replace(folder / (attempt + ".json"))
+
+
+class EvidencePending(ValueError):
+    """The server needs more evidence before it can accept this delivery."""
+
+
+class SupersededAttempt(Exception):
+    """The server has accepted a newer attempt for this run."""
+
+
+class EvidenceRefused(ValueError):
+    """The server refused this file version and may accept a rewrite."""
+
+
+def post_file(
+    target: ServerGrantTarget,
+    key: str,
+    body: bytes,
+    modified: datetime,
+    *,
+    seconds: float | None = 5,
+) -> None:
+    _post(
+        target.origin,
+        target.token,
+        "/api/files",
+        body,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Etude-Key": key,
+            "X-Etude-Sha256": sha256(body).hexdigest(),
+            "X-Etude-Modified-At": modified.isoformat(),
+        },
+        seconds=seconds,
+    )
+
+
+def post_observation(
+    target: ServerGrantTarget, observation: AttemptObservation, *, seconds: float | None = 5
+) -> None:
+    _post(
+        target.origin,
+        target.token,
+        "/api/attempts",
+        observation.model_dump_json().encode(),
+        seconds=seconds,
+    )
+
+
+def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
+    """Send one controller exit on the attempt's repair grant."""
+    _post(
+        target.origin,
+        target.token,
+        "/api/attempts/exit",
+        exited.model_dump_json().encode(),
+        seconds=seconds,
+    )
+
+
+def post_experiment(
+    signer: ServerSigner, capture: ExperimentCapture, *, seconds: float | None
+) -> None:
+    """Sign and send the declaration while the issuer holds the key."""
+    data = capture.body.encode()
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("experiment declaration exceeds the server's file limit")
+    now = int(time.time())
+    grant = ExperimentGrant(
+        v=1,
+        kid=signer.key.kid,
+        origin=signer.origin,
+        iat=now,
+        exp=now + _EXPERIMENT_GRANT_SECONDS,
+        experiment=capture.experiment,
+        sha256=sha256(data).hexdigest(),
+    )
+    _post(grant.origin, grant.sign(signer.key), "/api/experiments", data, seconds=seconds)
+
+
+def _post(
+    origin: str,
+    token: str,
+    route: str,
+    body: bytes,
+    *,
+    seconds: float | None,
+    headers: dict[str, str] | None = None,
+) -> None:
+    content_headers = headers or {"Content-Type": "application/json"}
+    # Even a peer that slowly drips bytes cannot hold up final delivery.
+    with limit_time(seconds):
+        call(lambda: _exchange(origin, token, route, body, content_headers))
+
+
+@contextmanager
+def send_push(
+    method: Literal["POST", "PUT"],
+    *,
+    origin: str,
+    token: str,
+    route: str,
+    body: bytes,
+    headers: dict[str, str],
+) -> Iterator[HTTPResponse]:
+    url = urlsplit(origin)
+    assert url.hostname is not None
+    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    # A single exchange never follows a redirect carrying the grant.
+    client = connection(url.hostname, url.port, timeout=remaining())
+    try:
+        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
+        with client.getresponse() as response:
+            yield response
+    finally:
+        client.close()
+
+
+def _exchange(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+    try:
+        with send_push(
+            "POST", origin=origin, token=token, route=route, body=body, headers=headers
+        ) as response:
+            if response.status == 200:
+                return
+            code = response.read(128).decode("ascii", errors="replace")
+            if response.status == 409 and code == "server_block_prerequisites_pending":
+                raise EvidencePending(code)
+            if response.status == 409 and code == "superseded_attempt":
+                raise SupersededAttempt
+            if response.status in (403, 409, 413, 422):
+                suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
+                raise EvidenceRefused(
+                    f"Etude Server refused {route} (HTTP {response.status}{suffix})"
+                )
+            if response.status == 401:
+                raise OSError(
+                    f"Etude Server rejected the grant for {route} (HTTP 401). "
+                    "Check that ETUDE_SERVER_KEY names an active issuer key."
+                )
+            if response.status == 503 and code == "server_keys_unavailable":
+                raise OSError(
+                    "Etude Server could not load issuer keys (HTTP 503). Check the server logs."
+                )
+            raise OSError(f"Etude Server returned HTTP {response.status}")
+    except HTTPException as error:
+        raise OSError(f"Invalid HTTP response from Etude Server: {error}") from None
