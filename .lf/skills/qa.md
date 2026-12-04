@@ -169,15 +169,21 @@ the getting-started guide and give
 file flags are not reserved. `etude run FILE --pool local` after no setup
 initializes the home's database and drives the launched path on this Mac.
 
-For a script that owns `main()`, copy `examples/curriculum.py` (it imports
-`prototype`, so copy that too) and run `uv run python curriculum.py` twice:
-64 played, then `played=0 reused=64` at the same value. Report it with
-`etude report curriculum.py --experiment coin`; the header must count the
-arena-scored final as evaluated. Ctrl-C a paced `experiment.train(...)` script
-with the same subprocess driver: it raises `Stopped` naming the run address and
-"run the script again", and the unedited rerun resumes. Exercise wrong input
-from a script: `vs="fair"`, a misspelled `Score` table or column (matches stay
-reusable), and `etude.Misspelt`.
+Training is file-only; a script owns only its evaluation loop. In a lab with
+`examples/prototype.py` and `coin_model.py`, `etude train prototype.py`, then
+write the `docs/evaluation.md#owning-the-loop` example as `script.py` (define
+`PANEL` from the same page; import `Rules` and `play` from `prototype`). Two
+`uv run python script.py` runs print `played=100 skipped=0`, then
+`played=0 skipped=100`, both with `[(0, 0.55), (1, 0.43)]`; `etude report
+--experiment prototype` draws it. For a returning user, write runs with the
+removed `etude.Experiment`/`Arena` API from `git archive 4a7f0b3d src`
+(`PYTHONPATH=OLD/src uv run python curriculum.py`, using that commit's
+`examples/`): this branch's `etude report --experiment coin` must match that
+commit's render of the same home (compare the embedded `id="data"` JSON).
+
+Ctrl-C through `uv run` signals the wrapper's group: depending on the phase
+it lands, `etude eval` exits 75, 130 or a `Query interrupted` traceback (also
+on 4a7f0b3d). Drive `.venv/bin/etude` directly to check the 75 stop.
 
 To check block selection, copy the run folder on every poll while it writes.
 The copies hold level-1 blocks and tails that the final fold replaces with a
