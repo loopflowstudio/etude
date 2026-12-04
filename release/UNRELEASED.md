@@ -766,10 +766,11 @@ and print `server:` links.
   heartbeats and one-time join tokens. Create a token on the server with
   `etude server token create --owner OWNER [--machine NAME] [--pool POOL] [--hours 1]`
   (Postgres stores only its SHA-384 digest) and exchange it once on an owned
-  host with `ETUDE_SERVER_URL=... etude machine join --token TOKEN`. That mints
-  a `machine`-scoped HMAC-SHA384 key pinned to that host and saves
-  `$ETUDE_HOME/machine.json` (mode `0600`), so later `etude machine join` runs
-  and boot services need no token or `ETUDE_SERVER_*` variables. Set
+  host with `ETUDE_SERVER_URL=... etude machine join --token TOKEN`. A pinned
+  token supplies the machine name. The command prints `joined as NAME` and
+  saves the machine's HMAC-SHA384 key in `$ETUDE_HOME/machine.json` (mode
+  `0600`), so later `etude machine join` runs and boot services need no token
+  or `ETUDE_SERVER_*` variables. Set
   `ETUDE_MACHINE` on local runs when the joined name differs from the hostname
   so they share a row. The server's **Machines** page shows hardware, heartbeat
   age and active run links. After 14 days without a heartbeat, a host appears

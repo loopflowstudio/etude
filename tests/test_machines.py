@@ -559,10 +559,6 @@ def test_join_token_states_and_atomic_exchange(
             413,
             "server_file_too_large",
         )
-        assert _join_request(url, bearer, MachineJoinRequest(name="other", explicit=True)) == (
-            403,
-            "join_token_machine_mismatch",
-        )
         # An insert conflict happens after the token update. Its rollback must leave the token usable.
         with monkeypatch.context() as failure:
             failure.setattr(IssuerKey, "generate", classmethod(lambda cls: KEY))
@@ -656,8 +652,11 @@ def test_machine_join_saves_restarts_and_replaces_membership(
             return HTTPConnection(loopback, address.port, timeout=timeout)
 
         monkeypatch.setattr("etude.push.HTTPSConnection", proxy)
-        assert main(["machine", "join", "--token", token]) == 0
-        assert capsys.readouterr().out.strip() == f"server: {_ORIGIN}/machines"
+        assert main(["machine", "join", "other", "--token", token]) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "joined as mini",
+            f"server: {_ORIGIN}/machines",
+        ]
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         saved = join.Membership.model_validate_json(path.read_bytes())
         assert (saved.origin, saved.name) == (_ORIGIN, "mini")
@@ -689,13 +688,16 @@ def test_machine_join_saves_restarts_and_replaces_membership(
             assert not rejected.out and "HTTP 401" in rejected.err
             assert db.execute("SELECT name FROM machines").fetchall() == []
 
-            monkeypatch.setenv("ETUDE_MACHINE", "mini")
+            monkeypatch.setenv("ETUDE_MACHINE", "renamed")
             assert main(["machine", "join", "--token", replacement]) == 0
-            assert capsys.readouterr().out.strip() == f"server: {_ORIGIN}/machines"
+            assert capsys.readouterr().out.splitlines() == [
+                "joined as renamed",
+                f"server: {_ORIGIN}/machines",
+            ]
             replaced = join.Membership.model_validate_json(path.read_bytes())
-            assert (replaced.origin, replaced.name) == (_ORIGIN, "mini")
+            assert (replaced.origin, replaced.name) == (_ORIGIN, "renamed")
             assert replaced != saved and stat.S_IMODE(path.stat().st_mode) == 0o600
-            assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
+            assert db.execute("SELECT name FROM machines").fetchall() == [("renamed",)]
             assert not list(path.parent.glob(".machine-*"))
 
 

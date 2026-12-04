@@ -140,11 +140,9 @@ inserts the minted `machine`-scoped key wrapped under the first encryption key,
 commits, and populates the in-memory key cache immediately. Missing or
 non-Bearer headers return `401 missing_join_token`; unknown or malformed tokens
 return `401 invalid_join_token`; expired rows return `401 join_token_expired`;
-already-used rows return `401 join_token_used`. If the token is pinned to a
-`machine_name`, that name wins unless the caller explicitly passes a different
-name, which returns `403 join_token_machine_mismatch` and rolls back so the
-token stays unused. `post_machine_join` in `etude.push` enforces TLS 1.3
-minimum (for HTTPS) and refuses HTTP redirects.
+already-used rows return `401 join_token_used`. A token's `machine_name` takes
+precedence over the name in `MachineJoinRequest`. `post_machine_join` in
+`etude.push` enforces TLS 1.3 minimum (for HTTPS) and refuses HTTP redirects.
 
 `etude.join` stores a host's membership as a frozen Pydantic
 `Membership(origin, name, key)` at `$ETUDE_HOME/machine.json`, written via a

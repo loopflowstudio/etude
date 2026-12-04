@@ -74,7 +74,7 @@ def _enroll(path: Path, token: str, name: str | None) -> Membership:
     if origin is None:
         raise LauncherError("set ETUDE_SERVER_URL to exchange a join token")
     try:
-        request = MachineJoinRequest(name=machine_name(name), explicit=name is not None)
+        request = MachineJoinRequest(name=machine_name(name))
     except ValidationError:
         raise LauncherError(
             "machine name must be 1-255 characters without '/' or controls"
@@ -166,6 +166,8 @@ def join_machine(
 ) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
     signer, local_name = _join_credentials(name, token)
+    if token is not None:
+        print(f"joined as {local_name}", flush=True)
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:

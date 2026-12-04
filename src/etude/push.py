@@ -255,12 +255,11 @@ class MachineGrant(_Grant):
 
 
 class MachineJoinRequest(Record):
-    """The host's name and whether it came from the positional argument."""
+    """The host's proposed name for an unpinned token."""
 
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
     name: MachineName
-    explicit: bool = False
 
 
 class MachineJoinResponse(Record):
@@ -582,7 +581,6 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
             (401, "invalid_join_token"): "use a join token from etude server token create",
             (401, "join_token_expired"): "create a fresh join token",
             (401, "join_token_used"): "create a fresh join token",
-            (403, "join_token_machine_mismatch"): "omit NAME to join under the token's pinned name",
         }
         if fix := messages.get((response.status, code)):
             raise EtudeError(code, response.status, fix=fix)

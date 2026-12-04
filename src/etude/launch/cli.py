@@ -673,7 +673,10 @@ def machine_add(
 @kind(Kind.wait)
 def machine_join(
     name: Annotated[
-        str | None, typer.Argument(help="Name to claim, defaulting to ETUDE_MACHINE or hostname.")
+        str | None,
+        typer.Argument(
+            help="Defaults to ETUDE_MACHINE or the hostname. A token pin takes precedence."
+        ),
     ] = None,
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
     token: Annotated[

@@ -520,8 +520,8 @@ etude machine add mini me@mini.local
 # On the server host, create a one-time join token (default lifetime: 1 hour).
 join_token="$(uv run --extra server etude server token create --owner alice --machine mini)"
 
-# On mini, exchange the token once. It saves ~/.etude/machine.json (mode 0600)
-# and starts heartbeating.
+# On mini, exchange the token once. It saves ~/.etude/machine.json (mode 0600),
+# prints "joined as mini" and starts heartbeating.
 ETUDE_SERVER_URL=https://etude.example.com \
   etude machine join --token "$join_token"
 
@@ -556,12 +556,11 @@ heartbeats for other names are refused (`403`).
 3. Otherwise, `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` from the environment
    work directly (with an `operator` key or a `--role machine --machine NAME` key).
 
-A pinned token names the machine even when its hostname differs; passing a
-different explicit `NAME` is refused (`403`) without burning the token. An
-unpinned token takes the explicit `NAME`, `ETUDE_MACHINE`, or the host's
-hostname. Replaying a used token fails (`401`); when `$ETUDE_HOME/machine.json`
-is already present, `etude machine join` reports the joined name and tells you
-to run without `--token`.
+A pinned token supplies the machine name. An unpinned token uses the positional
+`NAME`, `ETUDE_MACHINE`, or the hostname, in that order. After saving the
+membership, the command prints `joined as NAME`. Replaying a used token fails
+(`401`). If `$ETUDE_HOME/machine.json` is already present for that server, the
+command reports the joined name and tells you to run without `--token`.
 
 Controller-launched runs use the machine name assigned by the controller.
 Local `etude run` invocations still identify the host with `ETUDE_MACHINE` or

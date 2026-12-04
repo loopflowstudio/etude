@@ -254,8 +254,6 @@ def redeem_join_token(
         is None
     ):
         raise EtudeError("join_token_expired", 401)
-    if row.machine_name is not None and request.explicit and request.name != row.machine_name:
-        raise EtudeError("join_token_machine_mismatch", 403)
     key = IssuerKey.generate()
     issuer = Issuer(
         key,
