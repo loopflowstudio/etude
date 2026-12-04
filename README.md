@@ -41,8 +41,9 @@ def train(config: Config) -> None:
 Replace the logged example with your learning step. Add `eval_jobs(state)`
 to play matches with `uv run etude eval experiment.py`. Etude supplies run
 identity, checkpoints, deterministic match seeds and storage. Your code
-supplies models and games. When you want to own `main()` for a curriculum,
-a self-play loop or a notebook, use `etude.Experiment` and `Arena` from Python.
+supplies models and games. When a script owns its evaluation loop, open
+`evaluating(...)` from `etude.eval.tournament`; see
+[Owning the loop](docs/evaluation.md#owning-the-loop).
 
 Etude has three roles. The **controller** launches jobs from your laptop or an
 SSH host (`etude-sdk[controller]` adds Colab support; S3 and R2 bucket access

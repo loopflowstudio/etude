@@ -331,47 +331,32 @@ Use `etude.environment(play)` to keep the short benchmark's environment when
 expanding it to an explicit `Benchmark`.
 Use `environment=` on the job to set process variables.
 
-## Local training and evaluation from Python
+## Imperative `Experiment` and `Arena` API removed
 
-```python
-import etude
+`etude.Experiment`, `etude.Arena`, `etude.MatchScore`, and
+`etude.reconciler.inline` are removed, along with `examples/curriculum.py`.
 
-
-if __name__ == "__main__":
-    experiment = etude.Experiment("coin")
-    run = experiment.train(train, Config())
-    assert run.final is not None
-    arena = experiment.arena(
-        play=play,
-        measure=etude.Score(table="scores", value="won"),
-        games=64,
-    )
-    scored = arena.score(run.final, vs=etude.Code(name="fair"))
-    print(scored.value, scored.interval, scored.played, scored.reused)
-```
-
-`Experiment.train` resumes stopped stages on re-run and returns finished
-stages at the same identity. `with experiment.track(config, job=...) as run:`
-exposes the same addressing, parent staging, and stop/resume rules for inline
-loops without a callback function. Supply the original `start=` and any named
-`parents={"teacher": checkpoint}` checkpoints (also supported on `TrainingJob`,
-read with `run.input(role)`) when resuming or reusing a stage. Use `resume=True`
-for failed stages or to extend a finished stage to a later target. Ctrl-C during
-an arena score preserves completed matches and stops the eval run and any
-enclosing training run. Calling `arena.score` inside a launched training job for
-the same experiment nests its eval run under the launched run so the worker
-courier delivers it. `Arena.score` reuses delivered matches in the same
-environment and replays retryable failures. Give `measure=` per call or set a
-default on the arena. Run `etude report --experiment NAME` to render a default
-report without an experiment file.
-`etude.TrainingRunSummary`, `etude.Environment`, `etude.Composition` and
-`etude.Seat` are available from the author import.
-See [the curriculum example](../examples/curriculum.py).
+- **Training.** Declare training in an experiment file (`train(config)` or
+  `training_jobs()`) and run it with `etude train`, `etude run`, or
+  `etude launch`. `TrainingJob` accepts `start=` and named
+  `parents={"teacher": checkpoint}` checkpoints, read via `run.input(role)`.
+- **Script-driven evaluation.** Replace `Arena.score` with `evaluating(...)`
+  from `etude.eval.tournament` — `run.play` and `run.play_batch` return
+  `played` and `skipped` counts in place of `MatchScore`. Query results with
+  `etude.statsdb(NAME)` and `etude.compare`, and render a default report
+  without an experiment file via `etude report --experiment NAME`. Reports
+  still include stored matches outside tournaments. With `checkpoint=` or
+  `enter=`, pass `resume=True` to reuse matches in the same run. Batch
+  benchmarks with `checkpoints=` also reuse deliveries from other runs in
+  the environment.
+  See [Owning the loop](../docs/evaluation.md#owning-the-loop).
+- **Author exports.** `etude.TrainingRunSummary`, `etude.Environment`,
+  `etude.Composition` and `etude.Seat` are available from `import etude`.
 
 **Checkpoint return type change.** `run.checkpoint(...)` returns a
-`CheckpointRecord` that can be seated in `arena.score` during training or passed
-to `run.tag`. Replace `ref.uri` with `ref.artifact.uri` to read the byte location.
-The returned URI points to the local copy when available. Check for `None` when
+`CheckpointRecord` that can be passed to `run.tag` or seated in a tournament.
+Replace `ref.uri` with `ref.artifact.uri` to read the byte location. The
+returned URI points to the local copy when available. Check for `None` when
 recording can fail in non-strict mode.
 
 Ctrl-C during `etude eval` now exits 75 and keeps completed matches available

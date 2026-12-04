@@ -86,7 +86,7 @@ from etude.eval.run import (
     _terminable,
     play_together,
 )
-from etude.eval.tournament import _open_play
+from etude.eval.tournament import _open_evaluation
 from etude.eval.worker import _BATCH_FIX, _PLAY_FIX, Play, PlayBatch, _match_type, game_config
 from etude.experiment_file import git_checkout
 from etude.identity import SAFE_NAME, run_address, stored_owner
@@ -638,7 +638,7 @@ class TrainingJob[C: BaseModel](Job):
         if not self.name:
             raise LauncherError("TrainingJob requires name=", fix='name="base"')
         options = _options(self)
-        parent_inputs, parent_env = parent_checkpoints(self.start, self.parents)
+        parent_inputs, parent_env = _parent_checkpoints(self.start, self.parents)
         if parent_inputs:
             seen = {item.name for item in self.inputs}
             for item in parent_inputs:
@@ -1056,21 +1056,23 @@ def _hold_group(
             if spec.experiment is None:
                 raise EtudeError("evaluation_names_no_experiment", 422)
             member = lifetime.enter_context(ExitStack())
+            active = member.enter_context(
+                _open_evaluation(
+                    spec.tournament,
+                    experiment=spec.experiment,
+                    matches=spec.matches,
+                    run=spec.address,
+                    directory=base,
+                    storages=() if launched else storages,
+                    resume=True,
+                    assigned=assigned,
+                    progress=progress,
+                    server=server,
+                )
+            )
             plays.append(
-                member.enter_context(
-                    _open_play(
-                        spec.tournament,
-                        experiment=spec.experiment,
-                        matches=spec.matches,
-                        run=spec.address,
-                        play=spec.play,
-                        batch=spec.batch,
-                        directory=base,
-                        storages=() if launched else storages,
-                        assigned=assigned,
-                        progress=progress,
-                        server=server,
-                    )
+                Playing(
+                    run=active, play=spec.play, batch=spec.batch, tournament=spec.definition.name
                 )
             )
             members.append(member)
@@ -1149,18 +1151,17 @@ def _input_checkpoint(given: Input) -> CheckpointRef:
     )
 
 
-def parent_checkpoints(
+def _parent_checkpoints(
     start: CheckpointRecord | CheckpointRef | None,
-    parents: Mapping[str, CheckpointRecord | CheckpointRef] | None = None,
+    parents: Mapping[str, CheckpointRecord | CheckpointRef],
 ) -> tuple[tuple[Input, ...], tuple[Variable, ...]]:
     """Stage and record named parent checkpoints as verified inputs and lineage env."""
-    roles = dict(parents) if parents else {}
-    if start is not None and "start" in roles:
+    if start is not None and "start" in parents:
         raise LauncherError(
             "pass start= or parents['start'], not both",
             fix="keep only one of start= and parents={'start': ...}",
         )
-    for role in roles:
+    for role in parents:
         if not SAFE_NAME.fullmatch(role):
             raise LauncherError(
                 f"invalid parent role {role!r}",
@@ -1171,9 +1172,9 @@ def parent_checkpoints(
     if start is not None:
         inputs.extend(checkpoint_inputs_for(start, "start"))
         environment.append(Variable(name="ETUDE_START", value=start.key))
-    if roles:
+    if parents:
         recorded: dict[str, str] = {}
-        for role, checkpoint in sorted(roles.items()):
+        for role, checkpoint in sorted(parents.items()):
             inputs.extend(checkpoint_inputs_for(checkpoint, role))
             recorded[role] = checkpoint.key
         environment.append(

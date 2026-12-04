@@ -70,30 +70,6 @@ prototype reads each checkpoint's local `checkpoint.path` (cached in module
 state) and plays the `Code` baseline directly. See [evaluation](evaluation.md)
 for wrappers, vectorized `play_batch` engines and model libraries.
 
-## Own the loop from Python
-
-When you want to control training and evaluation from your own script—for a
-curriculum, a self-play loop or a notebook—hold an `etude.Experiment` and an
-`Arena`:
-
-```sh
-ETUDE_TRACK_DIR=/tmp/demo uv run python examples/curriculum.py
-ETUDE_TRACK_DIR=/tmp/demo uv run python examples/curriculum.py
-```
-
-```text
-# first run: trains each stage and plays 64 matches against fair
-win_rate=0.484375 interval=(0.359375, 0.609375) played=64 reused=0
-
-# second run: finished runs and delivered matches are reused
-win_rate=0.484375 interval=(0.359375, 0.609375) played=0 reused=64
-```
-
-`experiment.train` resumes stopped stages on re-run and reuses finished
-stages. `arena.score` reuses delivered matches in the game's environment and
-returns a `MatchScore`. See
-[Owning the loop with Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena).
-
 ## Rent a GPU for the same experiment
 
 To run the prototype on a rental, add the declaration below to

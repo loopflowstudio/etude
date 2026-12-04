@@ -558,34 +558,30 @@ before an abrupt exit. If delivery fails, `etude sync` can upload the local bloc
 
 [Limits](limits.md) covers process isolation and API side effects.
 
-## Owning the loop with Experiment and Arena
+## Owning the loop
 
-When your script owns `main()`—for a curriculum, a self-play promotion loop or
-a notebook—use `etude.Experiment` and `Arena` directly:
+Run `uv run etude train examples/prototype.py` to save a checkpoint. In a
+script beside `prototype.py`, import `Rules` and `play` from `prototype`
+and define the `PANEL` benchmark shown above. Open `evaluating(...)` to
+play and store the matches from your script.
 
 ```python
 import etude
-
+from etude.eval.tournament import evaluating
+from etude.storage import default_root
+from etude.train.read import read
 
 if __name__ == "__main__":
-    experiment = etude.Experiment("coin")
-    stage1 = experiment.train(train, Config(updates=20), job="stage1")
-    assert stage1.final is not None
-    stage2 = experiment.train(
-        train_from_start,
-        Config(updates=40),
-        job="stage2",
-        start=stage1.final,
-    )
-    assert stage2.final is not None
-    arena = experiment.arena(
-        play=play,
-        measure=etude.Score(table="scores", value="won"),
-        games=64,
-    )
-    scored = arena.score(stage2.final, vs=etude.Code(name="fair"))
-    print(scored.value, scored.interval, scored.played, scored.reused)
-    with experiment.db() as db:
+    trained = read(default_root(), "prototype", "prototype")
+    with evaluating(
+        PANEL,
+        experiment="prototype",
+        checkpoint=trained.checkpoints[-1].ref,
+        resume=True,
+    ) as run:
+        result = run.play(play)
+    print(f"played={result.played} skipped={result.skipped}")
+    with etude.statsdb("prototype") as db:
         print(
             db.sql("select seat, avg(won::int) from scores group by seat order by seat").fetchall()
         )
@@ -593,75 +589,32 @@ if __name__ == "__main__":
 
 ```text
 # first run
-0.484375 (0.359375, 0.609375) 64 0
-[(0, 0.484375), (1, 0.515625)]
+played=100 skipped=0
+[(0, 0.55), (1, 0.43)]
 
-# second run: finished runs and delivered matches are reused without spawning
-0.484375 (0.359375, 0.609375) 0 64
-[(0, 0.484375), (1, 0.515625)]
+# second run: delivered matches in this run are skipped
+played=0 skipped=100
+[(0, 0.55), (1, 0.43)]
 ```
 
-- **`etude.Experiment(name, *, directory=None)`** binds an experiment to local
-  storage (`directory` defaults to `~/.etude/track` / `ETUDE_TRACK_DIR`). It
-  runs locally and never launches or queues remote machines; use `etude launch`
-  or `etude.launch.client` for remote runs.
-- **`experiment.train(fn, config, *, seed=0, job=None, start=None, parents=None, resume=False, until=None)`**
-  assigns run address `NAME/JOB@SEED` (`job` defaults to `fn.__name__`) and
-  returns an `etude.TrainingRunSummary`. Re-running the script resumes a
-  stopped run and reuses a finished run at the same address and config.
-  Ctrl-C propagates `etude.Stopped`. A failed run requires `resume=True`,
-  as does extending a finished run with a later `until=`. `resume=True`
-  also works when a stage starts for the first time. Pass
-  `start=checkpoint` for `run.input("start")` or `parents={"teacher": checkpoint}`
-  for named parent checkpoints read via `run.input("teacher")`. Keep the same
-  parent checkpoints when resuming or reusing a stage. After a stage runs,
-  the experiment refreshes its listing so its arenas can reuse matches played
-  by the training recipe.
-- **`with experiment.track(config=None, *, job, seed=0, start=None, parents=None, resume=False, until=None, clocks=None, strict=False) as run:`**
-  opens an `etude.TrainingRun` directly in your own training loop without
-  wrapping it in a callback function. It shares the same `NAME/JOB@SEED`
-  addressing, parent staging, and Ctrl-C stop/resume rules as
-  `experiment.train`, but raises `run_already_finished` instead of silently
-  skipping a finished run (pass `resume=True` with a later `until=` to extend).
-- **`experiment.state()`** refreshes the local listing and returns the current `ExperimentState`.
-  **`experiment.db()`** opens the DuckDB match database reusing the
-  experiment's listing. Use `.fetchall()` (or `.fetchone()`); `pandas` is not
-  installed by default for `.df()`.
-- **`experiment.arena(*, play=... | play_batch=..., workers=None, measure=None, config=..., games=..., base_seed=0, environment=None)`**
-  binds the game and an `etude.Environment` (default `etude.environment(play)`)
-  to the experiment. `config` defaults to the default instance of `play`'s
-  `Match[Rules]` annotation. All arenas in an experiment share its listing
-  and add their completed runs to it.
-- **`arena.score(player, vs, *, games=None, measure=None, retry_failed=False)`**
-  takes a checkpoint, `Code` or composed player in either seat. Give one opponent
-  or a sequence with `vs=`. For each pair it requests indices `0..games-1` and
-  reuses matches already delivered in the environment, including tournament
-  matches. It plays missing matches in a standalone eval run. When all are
-  available, it returns with `played=0` and starts no eval workers.
+Render the default report without an experiment file:
 
-  The returned `MatchScore` counts `matches`, `played` and `reused`. Its
-  `value` measures seat 0 and groups containing that seat. Its `interval`
-  resamples whole matches. Set `measure=` on the arena or the call. A missing
-  table or column error lists the available names. Correct the measure and
-  call again to score the same results.
+```sh
+uv run etude report --experiment prototype --open
+```
 
-  Ctrl-C raises `etude.Stopped` after in-flight matches finish. Re-run the
-  script to continue. Retryable failures replay automatically. Other failures
-  report their count and first error and require `retry_failed=True` to replay.
-  Standalone results appear under matches outside tournaments in `etude report`.
-- **Inside `with etude.track()`:** calling `arena.score` during a training
-  run writes an independent eval run with its own identity and progress. Pass
-  the checkpoint from `run.checkpoint(path)` directly to `arena.score` after
-  checking that it is present. Ctrl-C during scoring stops both runs. Re-running the script
-  resumes training and reuses any matches that finished before the stop.
-  Inside a launched remote training job for the same experiment, the eval run
-  nests beneath the launched run's folder so the worker courier delivers it.
-- **Scripts and notebooks:** eval workers run in fresh spawned processes, so
-  guard `arena.score` under `if __name__ == "__main__":`. In a notebook or
-  interactive session, put `play`, `play_batch` and wrapper records in a `.py`
-  module imported by the notebook; Etude refuses cell-defined play functions
-  before spawning. `experiment.train` runs in process, so a cell-defined
-  `train` works.
+Use `checkpoint=` for one benchmark checkpoint or `enter=` for round-robin
+entrants. These calls plan from the supplied players. With `resume=True`,
+the run skips its previously delivered matches. A batch benchmark with
+`checkpoints=` also consults other stored runs in the same environment.
+
+For matches outside a tournament, use
+`evaluating(environment, experiment=NAME, matches=matches)`. The default report
+includes these matches. Pass `storages=[...]` for bucket delivery.
+
+Workers import game code in fresh interpreters. Define `play`, `play_batch`
+and wrapper records at module level in a `.py` file, and call `run.play` or
+`run.play_batch` under `if __name__ == "__main__":`.
 
 ## Querying
 
@@ -682,10 +635,3 @@ compositions. `compare` and `estimate` resample whole matches for intervals;
 rows within one match are correlated. Define `Rollup` for additive summaries
 of large raw tables. [Tracking](tracking.md#reports) covers report declarations;
 [the developer reference](dev/evaluation.md) owns table schemas and persistence.
-
-For explicit match lists outside declarations, open
-`evaluating(environment, experiment=..., matches=matches)` and call
-`run.play(play, workers=...)` or `run.play_batch(play_batch, workers=...)`
-under `if __name__ == "__main__":`. Each eval worker starts a fresh interpreter
-and imports the play function's module. Define `play`, `play_batch` and wrapper
-records at module level.

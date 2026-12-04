@@ -34,7 +34,6 @@ if TYPE_CHECKING:
         continue_from,
     )
     from etude.reconciler.declarations import push_experiment
-    from etude.reconciler.inline import Arena, Experiment, MatchScore
     from etude.records import Record
     from etude.recovery import push_run
     from etude.report import Report, Score
@@ -43,7 +42,6 @@ if TYPE_CHECKING:
     from etude.train.tracking import track
 
 __all__ = (
-    "Arena",
     "Benchmark",
     "CheckpointPlayer",
     "CheckpointRecord",
@@ -55,10 +53,8 @@ __all__ = (
     "Environment",
     "Estimate",
     "EvalJob",
-    "Experiment",
     "ExperimentState",
     "Match",
-    "MatchScore",
     "Record",
     "Report",
     "Result",
@@ -87,7 +83,6 @@ __all__ = (
 )
 
 _EXPORTS = {
-    "Arena": "etude.reconciler.inline",
     "Benchmark": "etude.eval.records",
     "CheckpointPlayer": "etude.eval.records",
     "CheckpointRecord": "etude.checkpoints",
@@ -99,10 +94,8 @@ _EXPORTS = {
     "Environment": "etude.eval.records",
     "Estimate": "etude.eval.query",
     "EvalJob": "etude.jobs",
-    "Experiment": "etude.reconciler.inline",
     "ExperimentState": "etude.jobs",
     "Match": "etude.eval.records",
-    "MatchScore": "etude.reconciler.inline",
     "Record": "etude.records",
     "Report": "etude.report",
     "Result": "etude.eval.result",

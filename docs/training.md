@@ -58,18 +58,9 @@ use and register random state when continuation must preserve a random stream.
 
 `etude train FILE.py --job base --seed 0` runs here. `etude launch FILE.py`
 reconciles every declaration with retained results and allocates machines; see
-[the launcher](launcher.md). To drive training from your own local Python
-script or notebook, call `etude.Experiment("experiment").train(train, Config(),
-job="base", seed=0)` or open `with etude.Experiment("experiment").track(Config(),
-job="base", seed=0) as run:` directly around your loop (see
-[Experiment and Arena](evaluation.md#owning-the-loop-with-experiment-and-arena)).
-Re-run the script after Ctrl-C to pick up the stopped stage and proceed to the
-next one. Pass `resume=True` to retry a failed stage or extend a finished stage
-to a later `until=`. Config, seed and any
-`start=` or `parents=` checkpoints identify a script stage, including when it has already
-finished. Config and seed must also agree when resuming through
-`etude train --resume`. Changing the target with `--until` (or `until=`)
-preserves absolute coordinates.
+[the launcher](launcher.md). Config and seed must agree when resuming through
+`etude train --resume`. Changing the target with `--until` preserves absolute
+coordinates.
 
 ## Carrying on
 
@@ -160,8 +151,8 @@ or another run. Named objects use the framework's own files in a folder with
 An external file is copied; a file inside `run.out` is recorded in place and
 must not be changed after publication. For a custom directory export, pass a
 callable that writes into the provided empty folder.
-The returned `CheckpointRecord` can go directly into `arena.score` or a
-tournament seat. In non-strict mode, a recording failure warns and returns `None`.
+The returned `CheckpointRecord` can go directly into a tournament seat or
+`run.tag`. In non-strict mode, a recording failure warns and returns `None`.
 
 A checkpoint records every clock's current coordinate. Roles distinguish
 policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`.
@@ -171,10 +162,9 @@ policies from one training run: `run.checkpoint(role="drafter", policy=drafter)`
 ## Starting from another run
 
 A declaration can use `TrainingJob(start=checkpoint, ...)` or
-`parents={"teacher": checkpoint}` (and locally, `experiment.train(..., start=..., parents=...)`
-or `experiment.track(..., start=..., parents=...)`); each entry stages the
-verified checkpoint under its role name and records lineage on the run. Read
-staged checkpoints with `run.input("start")` or `run.input("teacher")`.
+`parents={"teacher": checkpoint}`; each entry stages the verified checkpoint
+under its role name and records lineage on the run. Read staged checkpoints
+with `run.input("start")` or `run.input("teacher")`.
 Declare other files through `Input` on the job, including their SHA256 and byte
 length; an `Input.run` names the producer for relay, while `uri` locates bytes.
 Do not hardcode another machine's local path.
