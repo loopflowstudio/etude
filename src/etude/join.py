@@ -25,6 +25,7 @@ from etude.home import home
 from etude.identity import machine_name
 from etude.push import (
     IssuerKey,
+    KeyRefused,
     MachineCredential,
     MachineGPU,
     MachineHardware,
@@ -99,12 +100,13 @@ def _enroll(path: Path, token: str, name: str | None) -> Membership:
     return membership
 
 
-def _join_credentials(name: str | None, token: str | None) -> tuple[ServerSigner, str]:
+def _join_credentials(name: str | None, token: str | None) -> tuple[ServerSigner, str, bool]:
+    """Return the signer, the machine name and whether both come from this host's membership."""
     path = home() / "machine.json"
     if token is not None:
         joined = _enroll(path, token, name)
         print(f"joined as {joined.name}", flush=True)
-        return joined.signer(), joined.name
+        return joined.signer(), joined.name, True
     membership = Membership.read(path)
     if membership is not None:
         if name is not None and name != membership.name:
@@ -112,13 +114,13 @@ def _join_credentials(name: str | None, token: str | None) -> tuple[ServerSigner
                 f"this host is already joined as {membership.name}",
                 fix="omit NAME to heartbeat as that machine, or rejoin with a fresh --token",
             )
-        return membership.signer(), membership.name
+        return membership.signer(), membership.name, True
     signer = ServerSigner.configured()
     if signer is None:
         raise LauncherError(
             "use --token, a saved machine membership, or set ETUDE_SERVER_URL and ETUDE_SERVER_KEY"
         )
-    return signer, machine_name(name)
+    return signer, machine_name(name), False
 
 
 def _probe_hardware() -> MachineHardware:
@@ -160,7 +162,7 @@ def join_machine(
     *, name: str | None = None, labels: tuple[str, ...] = (), token: str | None = None
 ) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
-    signer, local_name = _join_credentials(name, token)
+    signer, local_name, joined = _join_credentials(name, token)
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:
@@ -168,7 +170,14 @@ def join_machine(
             put_heartbeat(signer, local_name, update, seconds=_EXCHANGE_SECONDS)
         except OSError as error:
             if report_failure:
-                detail = sanitize(" ".join(str(error).splitlines()))
+                if joined and isinstance(error, KeyRefused):
+                    # The generic hint names ETUDE_SERVER_KEY, which a joined host does not read.
+                    detail = (
+                        f"refused the machine key for {local_name} (HTTP 401). "
+                        "Rejoin with a fresh --token from etude server token create"
+                    )
+                else:
+                    detail = sanitize(" ".join(str(error).splitlines()))
                 print("Etude Server: " + detail, file=sys.stderr, flush=True)
             return False
         return True

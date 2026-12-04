@@ -446,6 +446,10 @@ class EvidenceRefused(ValueError):
     """The server refused this file version and may accept a rewrite."""
 
 
+class KeyRefused(OSError):
+    """The server does not accept the signing issuer key: revoked, or unknown to it."""
+
+
 def post_file(
     target: ServerGrantTarget,
     key: str,
@@ -612,7 +616,7 @@ def _exchange(
         if response.status == 200:
             return
         if response.status == 401:
-            raise OSError(
+            raise KeyRefused(
                 f"Etude Server rejected the grant for {route} (HTTP 401). "
                 "Check that ETUDE_SERVER_KEY names an active issuer key."
             )
@@ -633,6 +637,11 @@ def _exchange(
             raise EvidencePending(code)
         if response.status == 409 and code == "superseded_attempt":
             raise SupersededAttempt
+        if response.status == 403 and code == "server_key_role_refused":
+            raise EvidenceRefused(
+                f"Etude Server refused {route} (HTTP 403, {code}). "
+                "ETUDE_SERVER_KEY is a machine key; push runs with an operator key"
+            )
         if response.status in (403, 409, 413, 422):
             suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
             raise EvidenceRefused(f"Etude Server refused {route} (HTTP {response.status}{suffix})")

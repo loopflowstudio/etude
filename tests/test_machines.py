@@ -679,6 +679,8 @@ def test_machine_join_saves_restarts_and_replaces_membership(
             assert main(["machine", "join"]) == 0
             rejected = capsys.readouterr()
             assert not rejected.out and "HTTP 401" in rejected.err
+            assert "machine key for mini" in rejected.err and "fresh --token" in rejected.err
+            assert "ETUDE_SERVER_KEY" not in rejected.err
             assert db.execute("SELECT name FROM machines").fetchall() == []
 
             monkeypatch.setenv("ETUDE_MACHINE", "renamed")
