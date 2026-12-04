@@ -232,7 +232,7 @@ class ExperimentGrant(_Grant):
 
 _MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
 # A machine's name is its key and one URL path segment.
-_MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
+MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
 _Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -240,7 +240,7 @@ class MachineGrant(_Grant):
     """Short-lived authority to send heartbeats for one machine."""
 
     _max_seconds = _PUSH_GRANT_SECONDS
-    name: _MachineName
+    name: MachineName
 
 
 class MachineGPU(Record):

@@ -2161,7 +2161,7 @@ def test_server_key_creation_prints_the_issuer_key_once(
     assert not created.err
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
-    assert f"{key.kid}  alice  active" in listed and key.text() not in listed
+    assert f"{key.kid}  alice  operator  —  active" in listed and key.text() not in listed
 
     binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
     dump = subprocess.run(
@@ -2189,8 +2189,15 @@ def test_server_key_creation_prints_the_issuer_key_once(
 
 @pytest.mark.parametrize(
     "value",
-    [None, encode_base64url(bytes(32)), "etudeenc_" + encode_base64url(bytes(31)), "etudeenc_!"],
-    ids=["missing", "unprefixed", "wrong-length", "invalid-encoding"],
+    [
+        None,
+        encode_base64url(bytes(32)),
+        "etudeenc_" + encode_base64url(bytes(31)),
+        "etudeenc_!",
+        generate_encryption_key() + ",",
+        generate_encryption_key() + ",etudeenc_!",
+    ],
+    ids=["missing", "unprefixed", "wrong-length", "invalid-encoding", "empty-tail", "invalid-tail"],
 )
 def test_server_requires_a_valid_encryption_key(
     value: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -2199,14 +2206,23 @@ def test_server_requires_a_valid_encryption_key(
     monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY", raising=False)
     if value is not None:
         monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", value)
-    for command in (["run"], ["key", "create", "--owner", "alice"]):
+    for command in (["run"], ["key", "create", "--owner", "alice"], ["encryption-key", "rewrap"]):
         assert main(["server", *command, "--database-url", "postgresql://127.0.0.1/db"]) == 1
         rejected = capsys.readouterr()
         assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err
         assert not rejected.out
 
 
-@pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id"])
+def test_server_sanitizes_keys_and_join_tokens_outside_the_environment() -> None:
+    key = IssuerKey.generate()
+    encryption_keys = ",".join(generate_encryption_key() for _ in range(2))
+    join_token = "etudejoin_" + encode_base64url(os.urandom(48))
+    assert sanitize(f"values {key.text()} {encryption_keys} {join_token}") == (
+        f"values {key.kid}:[redacted] [redacted],[redacted] [redacted]"
+    )
+
+
+@pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id", "role", "machine_pin"])
 def test_server_refuses_to_start_with_an_active_key_it_cannot_unwrap(
     change: str,
     postgres: str,
@@ -2219,10 +2235,17 @@ def test_server_refuses_to_start_with_an_active_key_it_cannot_unwrap(
     monkeypatch.setattr(server_http, "serve", listen)
     if change == "encryption_key":
         monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    elif change == "machine_pin":
+        key = IssuerKey.generate()
+        create_key(postgres, key, owner="fixture", role="machine", machine_name="mini")
+        with psycopg.connect(postgres) as db:
+            db.execute("UPDATE issuer_keys SET machine_name='other' WHERE key_id=%s", (key.kid,))
     else:
         with psycopg.connect(postgres) as db:
             if change == "owner":
                 db.execute("UPDATE issuer_keys SET owner='other' WHERE key_id=%s", (KEY.kid,))
+            elif change == "role":
+                db.execute("UPDATE issuer_keys SET role='attempt' WHERE key_id=%s", (KEY.kid,))
             else:
                 db.execute(
                     "UPDATE issuer_keys SET key_id=%s WHERE key_id=%s",
@@ -2246,6 +2269,39 @@ def test_server_starts_without_unwrapping_revoked_keys(
         assert _post(origin, _claims(origin).sign(KEY), "run.json", _DECLARATION.encode()) == 401
         grant = _claims(origin, key=active).sign(active)
         assert _post(origin, grant, "run.json", _DECLARATION.encode()) == 200
+
+
+def test_server_rewrap_is_atomic_and_skips_revoked_keys(
+    postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Sort the unreadable row after the readable row so a partial rotation would change evidence.
+    unreadable = IssuerKey("etudekey_" + "f" * 32, os.urandom(48))
+    old = os.environ["ETUDE_SERVER_ENCRYPTION_KEY"]
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    create_key(postgres, unreadable, owner="unknown wrapping key")
+    new = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+    with psycopg.connect(postgres) as db:
+        query = "SELECT key_id,wrapped_key FROM issuer_keys ORDER BY key_id"
+        before: dict[str, bytes] = dict(db.execute(query).fetchall())
+        assert main(["server", "encryption-key", "rewrap"]) == 1
+        rejected = capsys.readouterr()
+        assert unreadable.kid in rejected.err and not rejected.out
+        assert dict(db.execute(query).fetchall()) == before
+
+        late = _create_issuer_key("created during rotation")
+        assert main(["server", "key", "revoke", unreadable.kid]) == 0
+        assert main(["server", "encryption-key", "rewrap"]) == 0
+        assert "Rewrapped 2 active issuer keys." in capsys.readouterr().out
+        after: dict[str, bytes] = dict(db.execute(query).fetchall())
+        assert after[unreadable.kid] == before[unreadable.kid]
+        assert after[KEY.kid] != before[KEY.kid]
+
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
+    with _live_server(postgres) as origin:
+        for uid, key in (("original", KEY), ("created-during-rotation", late)):
+            token = _claims(origin, key=key, run_uid=uid).sign(key)
+            assert _post(origin, token, "run.json", _DECLARATION.encode()) == 200
 
 
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()

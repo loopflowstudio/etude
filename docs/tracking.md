@@ -316,8 +316,9 @@ recognized.
 
 To rotate `ETUDE_SERVER_ENCRYPTION_KEY` without downtime, set a comma-separated
 list with the new key first (`NEW_ENC,OLD_ENC`). New issuer keys wrap under the
-first key; unwrapping tries each key in order. Once every server replica runs
-with both keys, re-encrypt active rows in one transaction and drop the old key:
+first key. Unwrapping tries each key in order. Switch every replica and any
+command that creates issuer keys to the new list before rewrapping active rows
+and dropping the old key.
 
 ```bash
 export NEW_ENC="$(uv run --extra server etude server encryption-key generate)"

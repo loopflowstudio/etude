@@ -57,7 +57,7 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
-from etude.server.keys import configured_encryption_key, unwrap_key
+from etude.server.keys import configured_encryption_keyring, read_issuers
 from etude.server.machines import MachineRow, read_machines
 from etude.server.postgres import connection_string
 from etude.server.projection import (
@@ -489,15 +489,9 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
         raise EtudeError("server_declaration_conflict", 409)
 
 
-@dataclass(frozen=True)
-class _Issuer:
-    key: IssuerKey
-    owner: str
-
-
 class ServerStore:
     def __init__(self, url: str) -> None:
-        self._encryption_key = configured_encryption_key()
+        self._keyring = configured_encryption_keyring()
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             connection_string(url), min_size=0, max_size=8, open=True
         )
@@ -515,7 +509,7 @@ class ServerStore:
         try:
             with self.pool.connection() as db:
                 check(db)
-                self._keys = self._read_issuer_keys(db)
+                self._keys = read_issuers(db, self._keyring)
                 self._keys_read_at = time.monotonic()
             self._reports = ReportBuilds()
             self._projector.submit(self._reconcile_projections)
@@ -544,7 +538,7 @@ class ServerStore:
                 self._keys_read_at = time.monotonic()
                 try:
                     with self.pool.connection() as db:
-                        keys = self._read_issuer_keys(db)
+                        keys = read_issuers(db, self._keyring)
                 except Exception as error:
                     self._keys_unavailable = True
                     print(
@@ -560,31 +554,30 @@ class ServerStore:
                 raise EtudeError("server_keys_unavailable", 503)
             return issuer.key if issuer else None
 
-    def _read_issuer_keys(self, db: Connection) -> dict[str, _Issuer]:
-        rows: list[tuple[str, str, bytes]] = db.execute(
-            """SELECT key_id,owner,wrapped_key FROM issuer_keys WHERE revoked_at IS NULL"""
-        ).fetchall()
-        return {
-            kid: _Issuer(unwrap_key(self._encryption_key, kid, owner, wrapped), owner)
-            for kid, owner, wrapped in rows
-        }
-
-    def _authorize(self, db: Connection, kid: str) -> str:
-        # A key row's only update is revocation. Check it in the accepting transaction.
+    def _authorize(self, db: Connection, kid: str, *, machine: str | None = None) -> str:
+        # The cached scope was authenticated when unwrapped. Check revocation on every write.
         issuer = self._keys.get(kid)
-        if issuer is not None:
-            row: tuple[int] | None = db.execute(
-                """SELECT 1 FROM issuer_keys
-                   WHERE key_id=%s AND revoked_at IS NULL""",
+        if (
+            issuer is None
+            or db.execute(
+                """SELECT 1 FROM issuer_keys WHERE key_id=%s AND revoked_at IS NULL""",
                 (kid,),
             ).fetchone()
-            if row is not None:
-                return issuer.owner
-        raise EtudeError("server_key_revoked", 401)
+            is None
+        ):
+            raise EtudeError("server_key_revoked", 401)
+        scope = issuer.scope
+        if scope.role == "operator":
+            return scope.owner
+        if scope.role != "machine" or machine is None:
+            raise EtudeError("server_key_role_refused", 403)
+        if machine != scope.machine_name:
+            raise EtudeError("server_machine_scope_refused", 403)
+        return scope.owner
 
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
         with self.pool.connection() as db:
-            self._authorize(db, grant.kid)
+            self._authorize(db, grant.kid, machine=grant.name)
             db.execute(
                 """INSERT INTO machines (name, labels, hardware, ended_at)
                    VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)

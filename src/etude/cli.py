@@ -570,7 +570,7 @@ def push_run(
     print_server(uid, origin=configured_origin())
 
 
-encryption_key_app = launch_cli._app(help="Generate the server's encryption key.")
+encryption_key_app = launch_cli._app(help="Generate or rotate the server's encryption key.")
 server_app.add_typer(encryption_key_app, name="encryption-key")
 
 
@@ -578,9 +578,23 @@ server_app.add_typer(encryption_key_app, name="encryption-key")
 @kind(Kind.read)
 def encryption_key_generate() -> None:
     """Print a fresh 256-bit key for ETUDE_SERVER_ENCRYPTION_KEY."""
+    # Entry points load only the command being run.
     from etude.server.keys import generate_encryption_key
 
     print(generate_encryption_key())
+
+
+@encryption_key_app.command("rewrap")
+@kind(Kind.wait)
+def encryption_key_rewrap(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Re-encrypt active issuer keys with the first configured encryption key."""
+    # Entry points load only the command being run.
+    from etude.server.keys import rewrap_keys
+
+    count = rewrap_keys(_server_database_url(database_url))
+    print(f"Rewrapped {count} active issuer {'key' if count == 1 else 'keys'}.")
 
 
 key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
@@ -591,14 +605,21 @@ server_app.add_typer(key_app, name="key")
 @kind(Kind.wait)
 def key_create(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
+    role: Annotated[Literal["operator", "machine"], typer.Option(help="issuer role")] = "operator",
+    machine: Annotated[
+        str | None, typer.Option(help="the name a machine key can heartbeat")
+    ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
     """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
+    # Entry points load only the command being run.
     from etude.push import IssuerKey
     from etude.server.keys import create_key
 
     key = IssuerKey.generate()
-    create_key(_server_database_url(database_url), key, owner=owner)
+    create_key(
+        _server_database_url(database_url), key, owner=owner, role=role, machine_name=machine
+    )
     print(key.text())
 
 
@@ -620,12 +641,12 @@ def key_revoke(
 def key_list(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Show issuer keys, their owners and status."""
+    """Show issuer keys, their owners, roles, machine pins and status."""
     from etude.server.keys import list_keys
 
     for key in list_keys(_server_database_url(database_url)):
         state = "revoked" if key.revoked_at else "active"
-        print(f"{key.kid}  {key.owner}  {state}")
+        print(f"{key.kid}  {key.owner}  {key.role}  {key.machine_name or '—'}  {state}")
 
 
 @app.command()

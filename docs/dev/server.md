@@ -73,8 +73,8 @@ Each `issuer_keys` row carries a `role` (`operator`, `machine`, or `attempt`,
 reserved for future attempt-scoped key minting) and a nullable `machine_name`
 enforced by `issuer_keys_machine_scope` (`machine` rows must carry a non-empty
 `machine_name`; other roles must leave it `NULL`). `operator` keys authorize
-every route. `machine` keys authorize only `PUT /api/machines/{name}` for their
-pinned `machine_name`. Authorization checks revocation first (`401`), then role
+all evidence writes. `machine` keys authorize only `PUT /api/machines/{name}`
+for their pinned `machine_name`. Authorization checks revocation first (`401`), then role
 and machine scope (`403 server_key_role_refused` on non-heartbeat routes,
 `403 server_machine_scope_refused` on another machine's heartbeat).
 
@@ -89,7 +89,8 @@ branch while tampering with a row's role or machine pin breaks the tag. Before
 listening, the server unwraps every active key and caches them in memory. If
 startup reports a key unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against
 the keys saved for this database. To rotate encryption keys without downtime,
-roll replicas onto `NEW_ENC,OLD_ENC`, run `etude server encryption-key rewrap`
+switch replicas and issuer key creation to `NEW_ENC,OLD_ENC`, run
+`etude server encryption-key rewrap`
 (which re-wraps every active row under the first key in one transaction under
 `FOR UPDATE`, skips revoked rows, and aborts atomically on any unreadable active
 row), then drop `OLD_ENC`. The server rereads `issuer_keys` for an unknown `kid`

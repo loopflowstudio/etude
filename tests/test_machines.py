@@ -1,5 +1,6 @@
 """Verify outbound registration and live inventory against the served Postgres registry."""
 
+import json
 import os
 import platform
 import re
@@ -20,16 +21,19 @@ from urllib.parse import quote, urlsplit
 import psycopg
 import pytest
 from alembic import command
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
 from etude import hardware, join
 from etude.cli import main
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
 from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
+    AttemptExit,
     AttemptObservation,
     IssuerKey,
     MachineGPU,
@@ -37,10 +41,21 @@ from etude.push import (
     MachineHardware,
     MachineHeartbeat,
     ServerSigner,
+    decode_base64url,
     put_heartbeat,
 )
-from etude.server.schema import _migrations
-from tests.test_server import KEY, _claims, _experiment_token, _get, _live_server, _post, _wait_for
+from etude.server.keys import generate_encryption_key
+from etude.server.schema import _migrations, head
+from tests.test_server import (
+    _DECLARATION,
+    KEY,
+    _claims,
+    _experiment_token,
+    _get,
+    _live_server,
+    _post,
+    _wait_for,
+)
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
@@ -229,32 +244,55 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
         assert "s ago</time>" in returned and "/runs/" not in returned
 
 
-def test_machines_upgrade_preserves_existing_evidence(postgres_database: str) -> None:
+def test_machines_upgrade_preserves_existing_evidence_and_key(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
     try:
         with engine.begin() as connection:
             cfg = _migrations()
             cfg.attributes["connection"] = connection
-            command.upgrade(cfg, "unified_card_charts")
+            command.upgrade(cfg, "machines")
     finally:
         engine.dispose()
 
+    old = os.environ["ETUDE_SERVER_ENCRYPTION_KEY"]
+    owner = 'a fixture with "quotes"'
+    nonce = os.urandom(12)
+    # Produce a key exactly as the preceding release did, independently of current wrapping.
+    encryption_key = AESGCM(decode_base64url(old.removeprefix("etudeenc_")))
+    wrapped = nonce + encryption_key.encrypt(
+        nonce, KEY.secret, json.dumps((KEY.kid, owner)).encode()
+    )
     with psycopg.connect(postgres_database) as db:
         db.execute(
             "INSERT INTO runs (uid,address,experiment,owner) VALUES ('one','lab/train@0','lab','fixture')"
         )
         db.execute(
             "INSERT INTO issuer_keys (key_id,owner,wrapped_key) VALUES (%s,%s,%s)",
-            (KEY.kid, "fixture", b"wrapped fixture key"),
+            (KEY.kid, owner, wrapped),
         )
+        db.execute("INSERT INTO machines (name) VALUES ('mini')")
     assert main(["server", "upgrade"]) == 0
     with psycopg.connect(postgres_database) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("machines",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (head(),)
         assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
-        assert db.execute("SELECT key_id,owner,wrapped_key FROM issuer_keys").fetchall() == [
-            (KEY.kid, "fixture", b"wrapped fixture key")
-        ]
-        assert db.execute("SELECT name FROM machines").fetchall() == []
+        assert db.execute(
+            "SELECT key_id,owner,role,machine_name,wrapped_key FROM issuer_keys"
+        ).fetchall() == [(KEY.kid, owner, "operator", None, wrapped)]
+        assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
+
+    new = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+    with _live_server(postgres_database) as url:
+        token = _claims(url).sign(KEY)
+        assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
+        assert main(["server", "encryption-key", "rewrap"]) == 0
+        assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
+
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
+    with _live_server(postgres_database) as url:
+        assert _post(url, _claims(url).sign(KEY), "run.json", _DECLARATION.encode()) == 200
 
 
 def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
@@ -348,6 +386,100 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
         assert _put(url, "mini", token, body, length=size) == (401, "server_key_revoked")
     with psycopg.connect(postgres) as db:
         assert db.execute("SELECT name FROM machines").fetchall() == []
+
+
+def test_machine_key_only_accepts_heartbeats_for_its_pin(
+    postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for flags, message in (
+        (["--role", "machine"], "--role machine requires --machine NAME"),
+        (["--machine", "mini"], "--machine requires --role machine"),
+        (["--role", "machine", "--machine", "parent/mini"], "use a valid machine name"),
+    ):
+        assert main(["server", "key", "create", "--owner", "alice", *flags]) == 1
+        rejected = capsys.readouterr()
+        assert not rejected.out and message in rejected.err
+    assert (
+        main(
+            [
+                "server",
+                "key",
+                "create",
+                "--owner",
+                "alice",
+                "--role",
+                "machine",
+                "--machine",
+                "mini",
+            ]
+        )
+        == 0
+    )
+    key = IssuerKey.parse(capsys.readouterr().out.strip())
+    assert main(["server", "key", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert f"{key.kid}  alice  machine  mini  active" in listed and key.text() not in listed
+
+    now = datetime.now(UTC)
+    heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+    experiment = ExperimentDeclaration(experiment="lab", declared_at=now).model_dump_json().encode()
+    exited = AttemptExit(
+        started_at=now,
+        finished_at=now,
+        outcome="succeeded",
+        cause=None,
+        exit_code=0,
+        clocks={},
+        tally=None,
+        context=AttemptContext(
+            machine="mini", hardware=None, max_attempts=None, until=None, source=None, config=None
+        ),
+        console=None,
+    )
+    observation = AttemptObservation.model_validate(exited.model_dump() | {"producer_seq": 1})
+    pinned = _grant("mini").model_copy(update={"kid": key.kid}).sign(key)
+    other = _grant("other").model_copy(update={"kid": key.kid}).sign(key)
+    with _live_server(postgres, audience=_ORIGIN) as url:
+        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
+        assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
+            403,
+            "server_machine_scope_refused",
+        )
+
+        grant = _claims(_ORIGIN, key=key, repair=True).sign(key)
+        assert _post(url, grant, "run.json", _DECLARATION.encode()) == 403
+        assert _post(url, grant, None, observation.model_dump_json().encode()) == 403
+        assert (
+            _post(url, grant, None, exited.model_dump_json().encode(), route="/api/attempts/exit")
+            == 403
+        )
+        assert (
+            _post(
+                url,
+                _experiment_token(_ORIGIN, "lab", experiment, key=key),
+                None,
+                experiment,
+                route="/api/experiments",
+            )
+            == 403
+        )
+
+    old = os.environ["ETUDE_SERVER_ENCRYPTION_KEY"]
+    new = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+    assert main(["server", "encryption-key", "rewrap"]) == 0
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
+    with _live_server(postgres, audience=_ORIGIN) as url:
+        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
+        assert main(["server", "key", "revoke", key.kid]) == 0
+        assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
+            401,
+            "server_key_revoked",
+        )
+    with psycopg.connect(postgres) as db:
+        assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
+        assert db.execute("SELECT uid FROM runs").fetchall() == []
+        assert db.execute("SELECT experiment FROM experiments").fetchall() == []
 
 
 def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
