@@ -37,7 +37,6 @@ EVAL_READERS = tuple(
             ["report", "{directory}/pilot.py", "--source", "{directory}"],
             41,  # experiment reader, page assets and four shared bucket modules
             (
-                "boto3",
                 "duckdb",
                 "psycopg",
                 *EVAL_READERS,
@@ -49,7 +48,7 @@ EVAL_READERS = tuple(
         (
             ["sync", "--directory", "{directory}"],
             24,  # run and job specification, out membership, home and shared bucket modules
-            ("boto3", "numpy", "etude.page", "etude.train.report"),
+            ("numpy", "etude.page", "etude.train.report"),
         ),
         (
             ["sync", "--directory", "{directory}", "--seal"],
@@ -57,7 +56,7 @@ EVAL_READERS = tuple(
             # etude.checkpoints for the records a run publishes, and
             # etude.identity for config and seed validation shared with the launcher.
             31,
-            ("boto3", "etude.page", "etude.train.report"),
+            ("etude.page", "etude.train.report"),
         ),
     ],
 )

@@ -370,11 +370,12 @@ Controlled faults, all on the real path:
   script that sleeps 60 s on `--no-editable` while `LAB/remote/slow-sync` exists.
   `boot-claim` holds the boot PID; kill its process group to simulate death.
 - Bucket-backed host: `machine add qa-r2 qa-host --storage r2` with the R2
-  storage of the RunPod section (lab needs `etude-sdk[controller]`). Freeze the
-  courier with SIGSTOP from a driver polling `SESSION/courier-pid`, but only
-  after its ppid is 1: stopping it while its parent lives makes the parent's
-  exit SIGHUP the orphaned group. Edit stored objects with boto3 against
-  `https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com`; purge the prefix after.
+  storage of the RunPod section. Freeze the courier with SIGSTOP from a driver
+  polling `SESSION/courier-pid` after its parent PID becomes 1. If the original
+  parent exits while the courier is stopped, the orphaned group gets SIGHUP.
+  Open the `r2://` storage with
+  `etude.storage.storage_from_uri` and use `put` to edit objects. Purge the
+  prefix afterward.
 - Late flush: give the lab an append-only out file (a `flush` job appending a
   line per update), delete the host's `track/experiment/RUN` folder, freeze the
   resume's courier, append to the stored object, continue. Do not append to
@@ -467,8 +468,8 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `etude server upgrade` (silent) and `(umask 077; etude server key create --owner qa > issuer)`.
 Start `etude server run --port PORT` in the background from a folder outside the
 lab with no AWS variables: the server takes no checkout, flags or bucket credentials, and
-`sys.modules` in a server driver (`from etude.cli import main` on a thread) should hold no
-`boto3` or lab module after serving a report. A different encryption key must stop
+`sys.modules` in a server driver (`from etude.cli import main` on a thread) should
+hold no lab module after serving a report. A different encryption key must stop
 `server run` before it listens. Set `ETUDE_SERVER_URL`, `ETUDE_SERVER_KEY="$(cat issuer)"` and
 `ETUDE_MACHINE=lab` for the clients. Start `etude machine join` in the background
 and open its `/machines` link. Run `etude run experiment.py`, check that the same

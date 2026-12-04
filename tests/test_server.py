@@ -3715,8 +3715,6 @@ import sys
 def offline(event: str, args: tuple[object, ...]) -> None:
     if event in ("sqlite3.connect", "socket.connect", "subprocess.Popen"):
         raise RuntimeError("hosted reports must use Postgres evidence")
-    if event == "import" and args[0] == "boto3":
-        raise RuntimeError("hosted reports must start without a bucket client")
 
 sys.addaudithook(offline)
 """)
@@ -3869,8 +3867,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
     )
 """
     )
-    with monkeypatch.context() as without_s3, _live_server(postgres) as origin:
-        without_s3.setitem(sys.modules, "boto3", None)
+    with _live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_MACHINE", "owned-mini")
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())

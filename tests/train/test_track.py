@@ -400,7 +400,7 @@ def test_logging_from_training_code_imports_no_command_line_library() -> None:
             sys.executable,
             "-c",
             "import sys, etude.train.tracking, etude.train.read, etude.train.report; "
-            "print(sorted(name for name in ('typer', 'rich', 'boto3') if name in sys.modules))",
+            "print(sorted(name for name in ('typer', 'rich') if name in sys.modules))",
         ],
         capture_output=True,
         text=True,

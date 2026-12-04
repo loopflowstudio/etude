@@ -431,9 +431,9 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     # Nothing is installed on the stand-in server: the client sends its own code.
     monkeypatch.setenv("ETUDE_REMOTE_PYTHON", sys.executable)
     monkeypatch.setenv("PATH", str(scripts) + os.pathsep + os.environ["PATH"])
-    # The installer owns its deadline and child cleanup; an outer CLI timeout
-    # can expire during cold imports and leave the remote installation running.
-    assert main(["controller", "set", "server-alias", "--startup-seconds", "15"]) == 0
+    # Allow a cold offline install on a shared runner. The installer owns the
+    # deadline and child cleanup.
+    assert main(["controller", "set", "server-alias", "--startup-seconds", "60"]) == 0
     assert not launcher_file(client).exists()
     upgrade(remote, development=True)
     return client, remote
@@ -712,7 +712,15 @@ def test_controller_installs_its_extra_and_recovers_if_the_program_goes_missing(
         [
             installed / ".venv/bin/python",
             "-c",
-            "from importlib.metadata import version; version('duckdb'); version('boto3'); version('websockets')",
+            """
+from importlib.metadata import version
+from importlib.util import find_spec
+
+version("duckdb")
+version("websockets")
+for name in ("boto3", "botocore", "s3transfer", "moto"):
+    assert find_spec(name) is None, name
+""",
         ],
         check=True,
         timeout=20,
