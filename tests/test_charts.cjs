@@ -363,8 +363,8 @@ function scenarioPage() {
     unplaced("broken"), player("saved", "outside", 30), unplaced("scripted"),
   ], [[0, 7, 0.5], [1, 7, 0], [2, 7, 0.25], [3, 7, 1], [4, 7, 0.75], [6, 7, 0.2]], {
     jobs: [
-      {name: "small", launch: "small", label: "small", runs: ["small@0"]},
-      {name: "large", launch: "large", label: "large", runs: ["large@0"]},
+      {name: "small", launch: "small", label: "small · 1 run", runs: ["small@0"]},
+      {name: "large", launch: "large", label: "large · 1 run", runs: ["large@0"]},
     ],
     runs: [{name: "small@0"}, {name: "large@0"}],
     checkpoints: [small1, small2, large].map(p => ({run: p.run, ordinal: p.ordinal, at: p.at, align: p.at.updates})),
@@ -414,16 +414,16 @@ test("Scorecard ranks jobs and baselines at the latest position and unfolds hist
   const bodies = grid.children.slice(1);
   const policies = () => bodies.flatMap(body => body.children.map(tr => tr.children[0].textContent));
   assert.deepEqual(policies(), [
-    "heuristicbaseline", "▸  Small net · 1 seed updates 20", "largeupdates 50",
+    "heuristicbaseline", "▸  Small net · 1 run updates 20", "large · 1 runupdates 50",
     "External policyupdates 30", "randombaseline", "brokenbaseline Failed · <bad & broken>",
   ]);
   const error = descendants(grid).find(e => e.className === "score-failure");
   assert.equal(error.title, "<bad & broken>\nFull failure details");
   assert.match(view.element("failures").textContent, /Full failure details/);
 
-  const cell = buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 1 seed · updates 20 · Overall"));
+  const cell = buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 1 run · updates 20 · Overall"));
   assert.match(cell.textContent, /0\.50.*3 \/ 6.*1 unscored.*1 not reported/);
-  const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 seed")];
+  const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 run")];
   assert.deepEqual(Array.from(checkpoints).filter(v => v != null), [1, Number(cell.children[0].textContent)]);
 
   const toggle = buttons(grid).find(b => b.className === "score-toggle");
@@ -441,6 +441,7 @@ test("Scorecard ranks jobs and baselines at the latest position and unfolds hist
 test("Scorecard averages complete seed rates and marks checkpoints scored by fewer seeds", () => {
   const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards;
   job.runs.push("small@1");
+  job.label = "small · 2 runs";
   d.training.runs.push({name: "small@1"});
   const second = player("first", "small@1", 10, "small@1", 1);
   const subject = d.players.push(second) - 1;
@@ -450,9 +451,9 @@ test("Scorecard averages complete seed rates and marks checkpoints scored by few
     ...card.matches[3], subject, columns: {solved: [2], trials: [10]},
   }) - 1);
   const view = renderPage(d), body = view.element("evals-body");
-  const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 seeds · updates 10 · Overall"));
+  const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 runs · updates 10 · Overall"));
   assert.match(score.textContent, /0\.60.*4 \/ 12/);
-  const points = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 2 seeds")];
+  const points = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 2 runs")];
   assert.deepEqual(Array.from(points).filter(v => v != null), [0.6]);
 
   const toggle = buttons(body).find(b => b.className === "score-toggle");
