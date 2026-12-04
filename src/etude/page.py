@@ -90,7 +90,6 @@ from pydantic import JsonValue, ValidationError
 
 from etude.errors import EtudeError, explain
 from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
-from etude.experiment_declaration import ExperimentDeclaration
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
@@ -125,6 +124,7 @@ if TYPE_CHECKING:
 
     from etude.eval.query import _SeatedMatch
     from etude.eval.tournament import Played
+    from etude.experiment_declaration import ExperimentDeclaration
     from etude.jobs import ExperimentState
     from etude.launch.records import Standing
 
@@ -984,7 +984,12 @@ def _build_page(
     storage = source.storage
     report = (loaded.report if loaded else None) or DEFAULT_REPORT
     origin = loaded.origin if loaded else None
-    local = loaded if isinstance(loaded, _ReportFile) else None
+    local = None
+    wanted: Sequence[Tournament] = ()
+    if isinstance(loaded, _ReportFile):
+        local = loaded
+    elif loaded is not None:
+        wanted = loaded.tournaments
     file = local.path if local else None
     notes = local.notes if local else ()
     cache_path = _page_cache_path(experiment, storage) if local else None
@@ -1011,9 +1016,6 @@ def _build_page(
         trained = [*trained, *(run for run in included_trained if run.key not in existing_keys)]
     offsets = _start_offsets(source, trained) if report.displace_starts else {}
     state = None
-    wanted: Sequence[Tournament] = (
-        loaded.tournaments if isinstance(loaded, ExperimentDeclaration) else ()
-    )
     has_included_evals = any(inc.tournaments for inc in report.include)
     if (
         (local is not None and local.eval_jobs is not None)
