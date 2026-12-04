@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -336,6 +336,7 @@ def _prepare(
         "ETUDE_EXPERIMENT": label,
         "ETUDE_RUN": identity.rsplit("/", 1)[-1],
         "ETUDE_RUN_ADDRESS": address,
+        "ETUDE_RUN_UID": (prior.uid if prior else None) or uid or secrets.token_hex(16),
         "ETUDE_JOB_NAME": job,
         "ETUDE_TRACK_DIR": str(base),
         "ETUDE_OUT": str(root / "out"),
@@ -364,7 +365,6 @@ def _prepare(
         settings=settings,
         values=values,
         address=address,
-        uid=(prior.uid if prior else None) or uid,
         experiment=label,
         seconds=seconds,
         until=until,
@@ -387,7 +387,6 @@ class _Training:
     settings: BaseModel
     values: dict[str, str]
     address: str
-    uid: str | None
     experiment: str
     seconds: float | None
     until: Until | None
@@ -454,14 +453,12 @@ def _train(
     attempt: _Training, *, server: ServerSigner | None, json_output: bool, complete: bool
 ) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
-    recipe, settings = attempt.recipe, attempt.settings
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
     publishing: AbstractContextManager[Path | None] = nullcontext()
-    uid = attempt.uid or secrets.token_hex(16)
+    uid = attempt.values["ETUDE_RUN_UID"]
     if attempt.values["ETUDE_RESUME"] == "1" and (prior := RunRecord.read(root)) is not None:
         clear_outcomes(root.resolve(), prior)
-    attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
     if server is not None:
         publishing = publish_local(
             server,
@@ -470,7 +467,7 @@ def _train(
             run_uid=uid,
             until=attempt.until,
             source=attempt.values.get("ETUDE_COMMIT"),
-            config=settings.model_dump_json(),
+            config=attempt.settings.model_dump_json(),
             stops=(Stopped,),
         )
     if not json_output:
@@ -486,7 +483,7 @@ def _train(
         with publishing as outputs, _training_attempt(attempt, outputs):
             try:
                 with redirect_stdout(sys.stderr) if json_output else nullcontext():
-                    recipe(settings)
+                    attempt.recipe(attempt.settings)
             except Stopped:
                 raise
             except Exception as error:  # noqa: BLE001 - the recipe is authored code
@@ -588,7 +585,7 @@ def _resume_target(
 
 
 @contextmanager
-def _training_attempt(attempt: _Training, outputs: Path | None = None) -> Iterator[None]:
+def _training_attempt(attempt: _Training, outputs: Path | None) -> Iterator[None]:
     values = {
         key: value for key, value in attempt.values.items() if not key.startswith("ETUDE_SERVER_")
     }

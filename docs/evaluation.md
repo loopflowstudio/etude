@@ -569,10 +569,10 @@ play and store the matches from your script.
 import etude
 from etude.eval.tournament import evaluating
 from etude.storage import default_root
-from etude.train.read import read_all
+from etude.train.read import read
 
 if __name__ == "__main__":
-    (trained,) = read_all(default_root(), "prototype")
+    trained = read(default_root(), "prototype", "prototype")
     with evaluating(
         PANEL,
         experiment="prototype",
@@ -603,19 +603,18 @@ Render the default report without an experiment file:
 uv run etude report --experiment prototype --open
 ```
 
-`evaluating` fills `CheckpointSlot()` with `checkpoint=` (a `CheckpointRef`,
-such as `checkpoint.ref`), accepts `checkpoints=` for a batch benchmark or
-`enter=` for a `RoundRobin`, and takes `storages=[...]` for bucket delivery.
-Pass `resume=True` to skip already-stored matches in the run on re-run;
-`run.play(play, workers=...)` and `run.play_batch(play_batch, workers=...)`
-return `played` and `skipped` counts. For explicit match lists outside a
-tournament, pass an `etude.Environment` with `matches=matches`
-(`evaluating(environment, experiment=..., matches=matches)`); those runs
-render under matches outside tournaments in `etude report --experiment NAME`.
-Eval workers start fresh interpreters and import the play function's module, so
-guard `run.play` and `run.play_batch` under `if __name__ == "__main__":` and
-define `play`, `play_batch` and wrapper records at module level in a `.py`
-file.
+Use `checkpoint=` for one benchmark checkpoint or `enter=` for round-robin
+entrants. These calls plan from the supplied players. With `resume=True`,
+the run skips its previously delivered matches. A batch benchmark with
+`checkpoints=` also consults other stored runs in the same environment.
+
+For matches outside a tournament, use
+`evaluating(environment, experiment=NAME, matches=matches)`. The default report
+includes these matches. Pass `storages=[...]` for bucket delivery.
+
+Workers import game code in fresh interpreters. Define `play`, `play_batch`
+and wrapper records at module level in a `.py` file, and call `run.play` or
+`run.play_batch` under `if __name__ == "__main__":`.
 
 ## Querying
 
