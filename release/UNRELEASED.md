@@ -721,16 +721,13 @@ and print `server:` links.
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
   `etude report --source`). Install `etude-sdk[server]` on the server host
   (Postgres and Alembic, with DuckDB from base). The old
-  `s3`, `eval`, `hosted`, `train` and `hanabi` extras are removed; supply
+  `s3`, `eval`, `train` and `hanabi` extras are removed. Supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
-- **One server path; `etude view` removed.** The local SQLite bucket-scanning
-  view (`etude view`, `etude view-upgrade`, `ETUDE_HOME/view` advertisement) is
-  removed. `uv add etude-sdk` alone gives terminal progress and static
-  `etude report` HTML; use `etude report` to read stored runs that predate the
+- **Etude Server replaces `etude view`.** `uv add etude-sdk` gives terminal
+  progress and static HTML reports. Use `etude report` to read runs that predate the
   server or were missed during an outage. Machine inventory and spend live on
-  the controller (`etude machines`, `etude limits`); the server's Machines page
-  is removed until controller push lands.
+  the controller (`etude machines`, `etude limits`).
 - **Inline evaluation tables.** Local and launched evaluations push Parquet
   tables and block indexes directly to Postgres, up to 32 MiB per file.
   Oversized files produce a diagnostic and their block stays in the portable
@@ -768,12 +765,14 @@ and print `server:` links.
 | --- | --- |
 | `etude-sdk[eval]` | `etude-sdk` (DuckDB is in base) |
 | `etude-sdk[s3]` | `etude-sdk[controller]` (launcher + S3/R2 bucket access) |
-| `etude-sdk[hosted]` | `etude-sdk[server]` |
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
-| `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run`, `etude server upgrade` (or `etude report` for offline/stored runs) |
-| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_KEY` (one HMAC key per issuer), `ETUDE_SERVER_ENCRYPTION_KEY` (server only), `ETUDE_SERVER_URL` |
+| `etude view` | `etude server run` (or `etude report` for offline runs) |
+
+If you ran a Postgres preview with `etude-sdk[hosted]`, install
+`etude-sdk[server]` and follow the setup above with a fresh database and new
+issuer keys. Use `etude push run` to replay retained runs from the preview.
 
 Existing launchers need `etude controller upgrade` for run identities, machine
 inventory indexes and experiment spending limits. See the
