@@ -145,6 +145,8 @@ def advance(
 
     `scoped` lists only this experiment, and any other its tournament lines
     name: only for a source in Etude's own layout, such as derived delivery storage.
+    A configured server receives the experiment's declaration when `declare_local`
+    asks for it or when this pass plays matches here.
     """
     listing = RunListing.read(source, experiments=(experiment.name,) if scoped else None)
     state = observe(listing, experiment.name, retained=retained)
@@ -325,7 +327,9 @@ def advance(
             for match in pending:
                 claims.owners[match.key] = {name}
     server = ServerSigner.configured() if target is None and not quote else None
-    if server is not None and declare_local:
+    # Hosted reports draw the wanted tournaments as captured: matches to play here
+    # mean `eval_jobs(state)` now wants checkpoints an earlier capture lacked.
+    if server is not None and (declare_local or groups):
         publish_local_experiment(
             server, experiment, state, experiment=experiment.name, tournaments=tournaments
         )

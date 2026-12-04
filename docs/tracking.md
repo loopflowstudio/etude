@@ -344,7 +344,8 @@ experiment = push_experiment("prototype.py", timeout=30)
 ```
 
 Local `etude run`, `etude train` and `etude eval` try once from the parent before
-starting work and continue if delivery fails. `etude launch` and `etude queue`
+starting work, and again before playing new matches so the report wants the
+checkpoints they evaluate. Work continues if delivery fails. `etude launch` and `etude queue`
 save the report settings with the submission. The controller retries failed
 pushes even after jobs finish. A continuation uses the experiment's current
 settings.

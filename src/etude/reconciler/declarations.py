@@ -22,7 +22,7 @@ import typer
 from typer.main import get_command
 
 from etude.deadline import limit_time
-from etude.errors import EtudeError, LauncherError, explain
+from etude.errors import EtudeError, LauncherError, display_path, explain
 from etude.eval.records import TournamentRun
 from etude.experiment import observe
 from etude.experiment_declaration import ExperimentDeclaration
@@ -413,7 +413,8 @@ def push_experiment(
 def _declaration_failed(
     definition: ExperimentFile, error: BaseException, *, experiment: str | None = None
 ) -> None:
-    args = ["etude", "push", "experiment", str(definition.file or "FILE")]
+    file = display_path(definition.file) if definition.file is not None else "FILE"
+    args = ["etude", "push", "experiment", str(file)]
     label = experiment or definition.name
     if definition.file is not None and label != definition.file.stem:
         args += ["--name", label]

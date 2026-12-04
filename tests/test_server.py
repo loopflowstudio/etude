@@ -4620,6 +4620,47 @@ def train(config: Config) -> None:
             )
 
 
+def test_local_run_reports_scores_for_checkpoints_trained_in_the_same_command(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recipe = tmp_path / "trained_then_scored.py"
+    recipe.write_text("""
+from pydantic import BaseModel
+import etude
+
+class Config(BaseModel):
+    pass
+
+def train(config: Config) -> None:
+    with etude.track(config=config) as run:
+        for update in run.steps("updates", to=2):
+            run.log({"loss": 1.0})
+        path = run.out / "model.txt"
+        path.write_text("model")
+        run.checkpoint(path)
+
+def play(match: etude.Match[Config]) -> etude.Tables:
+    return {"scores": [{"seat": seat, "won": seat == 0} for seat in range(2)]}
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        play=play, checkpoints=state.checkpoints, vs=etude.Code(name="fair"), games=2
+    )
+""")
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+    with _live_server(postgres) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        assert main(["run", str(recipe)]) == 0
+        capsys.readouterr()
+        # The declaration pushed before training wanted no checkpoints yet.
+        page = _training(_get(f"{origin}/experiments/{recipe.stem}/report"))
+        assert [(each.played, each.unplayed) for each in page.coverage] == [(2, 0)]
+
+
 def test_only_the_local_process_that_declares_the_run_can_publish(
     postgres: str,
     tmp_path: Path,

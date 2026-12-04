@@ -443,13 +443,15 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
 (a short socket folder fits Darwin's path limit). Set
-`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, run
-`etude server upgrade`, `etude server key generate > key.txt 2>pub.txt` (the private
-`etudekey_` goes to stdout; never print it) and `etude server key add etudepub_… --owner qa
---root '*'`, then `etude server run --experiments . --host 127.0.0.1 --port PORT` in the
-background (`.` serves every lab file's `report()`). Pick a free port. With
-`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY="$(cat key.txt)"`, run `etude run experiment.py`
-and follow its `server:` link. zsh does not word-split a `$PSQL` variable: put
+`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, then
+`etude server encryption-key generate > enc`, export it as `ETUDE_SERVER_ENCRYPTION_KEY`,
+`etude server upgrade` (silent) and `etude server key create --owner qa > issuer` (never
+print it). Start `etude server run --port PORT` in the background from a folder outside the
+lab with no AWS variables: the server takes no checkout, flags or bucket credentials, and
+`sys.modules` in a server driver (`from etude.cli import main` on a thread) should hold no
+`boto3` or lab module after serving a report. A different encryption key must stop
+`server run` before it listens. Pick a free port. With `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY="$(cat issuer)"`, run `etude run experiment.py` and follow its `server:` link. zsh does not word-split a `$PSQL` variable: put
 `exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
@@ -471,15 +473,21 @@ To test an outage at the job's end, poll the attempt's `log` for the last update
 stop the server and restart it on the same port at once: the run must read
 `succeeded` with its last point. The session's `session.log` holds the one
 `Etude Server:` diagnostic. `psql` from the same `$BIN` inspects `runs`,
-`run_files`, `attempts`, `reports` and `signing_keys`.
-For a run the server never saw, stop the server, `etude continue` and `etude wait` to
-the end, restart the server: the run reads `setting up` until `etude server publish
---run ADDRESS` replays it (local pool runs need no directory). Local pool consoles live
+`run_files`, `attempts`, `reports`, `experiments` and `issuer_keys`.
+A hosted report must match `etude report` for the same file: compare **Checkpoints N of
+M evaluated**. The declaration (`experiments.tournaments`) holds the checkpoints
+`eval_jobs(state)` saw at capture; after `etude run` it must list the trained ones. To
+race training against `etude eval FILE --watch 3`, start both from a Python driver and
+SIGINT the eval (exit 130). With the server stopped, `etude run` still exits 0 and prints
+`Retry with etude push experiment FILE`; after a restart, `etude push experiment FILE` and
+`etude push run --root home/track/RUN` (no address: a standalone run) restore the page.
+For a launched run the server never saw, `etude push run ADDRESS` replays it (local pool
+runs need no `--root`). Local pool consoles live
 in `home/sessions/*/attempts/*/log`, which recovery does not read.
 `etude server key revoke KID` mid-run (a paced `etude train FILE --experiment NEW`
 driven from Python): the next push prints one `HTTP 401` diagnostic, training still
 exits 0, and the run reads `running`. Enroll a new key for the same owner and
-`etude server publish home/track/NEW/JOB@SEED` with it to finish the page; the revoked
+`etude push run --root home/track/NEW/JOB@SEED` with it to finish the page; the revoked
 key keeps getting 401. Grants on disk signed by a revoked key also get 401, so make a
 fresh run under the new key before replay checks.
 

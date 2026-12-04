@@ -101,7 +101,9 @@ the terminal observation and root outcome ahead of buffered files, and retries
 within five seconds of the remaining delivery allowance.
 
 The submitting CLI captures the experiment's Python declarations. Local commands
-post once from the parent before starting work. For queued and launched runs,
+post once from the parent before starting work, and again before an
+evaluation pass plays matches: the wanted tournaments name the checkpoints
+`eval_jobs(state)` saw at capture. For queued and launched runs,
 the controller commits the exact declaration JSON in `experiment_declarations`
 with admission. The scheduler spends up to one second per pass sending
 pending declarations after machine work. It marks a capture sent after
