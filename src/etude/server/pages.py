@@ -21,7 +21,8 @@ from etude.page import (
     render_run,
 )
 from etude.push import AttemptStatus, run_path
-from etude.server.markup import table
+from etude.server.machines import render_machines
+from etude.server.markup import age, table
 from etude.server.projection import RunDetail, RunLink, RunRow
 from etude.server.reports import ReportCard
 from etude.server.store import Snapshot
@@ -51,6 +52,7 @@ class Pages:
         for path, label in (
             ("/", "Experiments"),
             ("/reports", "Reports"),
+            ("/machines", "Machines"),
         ):
             current = ' aria-current="location"' if path == section else ""
             nav.append(f'<a href="{path}"{current}>{label}</a>')
@@ -261,6 +263,10 @@ class Pages:
         elif route == "/reports":
             title, status = "Reports", self.reports()
             section = route
+        elif route == "/machines":
+            title = "Machines"
+            status = _live_status(render_machines(self.snapshot.machines(), self.snapshot.now))
+            section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
             fragment = observe or match[2] == "/status"
             title = match[1]
@@ -450,9 +456,8 @@ def _card(
             f'<i class="state-dot" aria-hidden="true" data-state="{escape(state)}"></i></a>'
         )
     totals = " · ".join(f"{count} {escape(state)}" for state, count in sorted(counts.items()))
-    age = _age(max(r.received for r in runs), now)
     link = f"/experiments/{quote(name, safe='')}"
-    footer = f"Last push {age}"
+    footer = f"Last push {age(max(r.received for r in runs), now)}"
     if report and report.evaluated_at:
         built = report.evaluated_at.astimezone(UTC)
         fmt = "%H:%M UTC" if built.date() == now.astimezone(UTC).date() else "%Y-%m-%d %H:%M UTC"
@@ -492,14 +497,6 @@ def _retained_output(body: str, gaps: bool) -> str:
         f"{escape(body)}</pre>"
     )
     return html + ("<p>Some console output is missing from retention.</p>" if gaps else "")
-
-
-def _age(at: datetime, now: datetime) -> str:
-    seconds = max(0, int((now - at).total_seconds()))
-    for unit, scale in (("d", 86400), ("h", 3600), ("min", 60)):
-        if seconds >= scale:
-            return f"{seconds // scale} {unit} ago"
-    return f"{seconds} s ago"
 
 
 def _observation(page: str, token: str, message: str) -> str:
@@ -636,11 +633,11 @@ def _attempt_console(attempt: AttemptStatus | None) -> str:
 
 
 def _freshness(received: datetime, last_progress_at: datetime | None, now: datetime) -> str:
-    push = "Last push " + _age(received, now)
+    push = "Last push " + age(received, now)
     return (
         push
         if last_progress_at is None
-        else push + " · Last progress " + _age(last_progress_at, now)
+        else push + " · Last progress " + age(last_progress_at, now)
     )
 
 

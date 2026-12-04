@@ -36,13 +36,18 @@ uv run etude run experiment.py --open
 - Etude's three roles are controller, server and worker. Workers run jobs on
   local or rented compute with the base install.
 - `etude server upgrade` and `etude server run` run the
-  Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
-  and reports. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
+  Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
+  reports and `/machines`. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
   `etude server key create` there to create an issuer key. Set `ETUDE_SERVER_URL`
   and that `ETUDE_SERVER_KEY` where you train or launch. Jobs push experiment
   declarations and run evidence. The server shows run and report owners.
   Use `etude push experiment FILE` to update a declaration and
   `etude push run RUN` to replay a run after an outage.
+- On a machine you own, set `ETUDE_SERVER_URL` and its issuer key in
+  `ETUDE_SERVER_KEY`. Set `ETUDE_MACHINE` to the name from `etude machine add`
+  for both local runs and `etude machine join`, then run `etude machine join`
+  to keep the host visible on `/machines` while idle.
+  Rented machines appear through their active runs.
 - `etude controller` manages this computer or a remote SSH controller
   (`controller set`, `unset`, `run`, `upgrade`).
 - Every command is one of three kinds: **read** (answers locally, never waits

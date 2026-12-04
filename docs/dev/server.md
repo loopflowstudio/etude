@@ -42,12 +42,12 @@ covers the full local setup and the live pages.
 - The **worker** runs training or evaluation with the base install. It delivers
   the portable record to your bucket and publishes live attempt evidence.
 - The **server** uses `etude-sdk[server]` and Postgres to serve run state, curves,
-  console tails and reports. Shared deployments put the UI behind an
+  console tails, reports and the Machines page. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 
-An issuer signs `AttemptGrant` and `ExperimentGrant` with its 384-bit HMAC-SHA384 key in
+An issuer signs `AttemptGrant`, `ExperimentGrant` and `MachineGrant` with its 384-bit HMAC-SHA384 key in
 `ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
-in the parent process. Both grants name one origin, issue time and expiration.
+in the parent process. All grants name one origin, issue time and expiration.
 An attempt grant names a run UID and attempt. An experiment grant names the
 experiment and the SHA256 of the exact declaration bytes and lasts 60 seconds.
 The server uses its 256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key
@@ -69,7 +69,7 @@ The run UID keeps `/runs/UID` stable across attempts and storage roots.
 ## Push protocol
 
 `etude.push` defines the grants, evidence keys and request bodies shared by the
-publisher and server. Each route requires a bearer grant. A server bound
+publisher, `etude machine join` and the server. Each route requires a bearer grant. A server bound
 beyond loopback must pin its HTTPS origin with `ETUDE_SERVER_URL`.
 
 Grants require explicit `v` and `iat` claims and reject unknown claims.
@@ -90,6 +90,13 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
+
+Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
+to 60 seconds. The grant must match the decoded route name. The accepting
+transaction checks key revocation and replaces the named machine's labels,
+hardware and heartbeat time. A live heartbeat after a clean stop starts a
+new join. If the row was deleted, the next heartbeat recreates it.
 
 Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers also publish blocks
@@ -155,6 +162,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `run_charts` | Projected training series |
 | `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
+| `machines` | Each joined machine's latest labels, hardware, join, heartbeat and end times |
 
 `http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, and `schema.py` applies Alembic revisions from
@@ -190,6 +198,15 @@ dependencies independently of the plotted data. Upgrading a database with
 cached evaluation cards clears those charts. The next evaluation block or
 report visit rebuilds them from retained evidence.
 
+The Machines page joins recent heartbeats to active runs in `machines.py`.
+Join and the evaluation pool share the standard-library probes in `etude.hardware`.
+Join and local publishers resolve the same machine name in `etude.identity`.
+Machine pages read the snapshot clock, open experiments, joined machines and
+active runs in four selects. The machine query reads heartbeats from the last
+14 days and leaves older rows in Postgres. The active-run query shares the
+ten-minute liveness window used for open experiments. An active run makes a
+host busy regardless of its last heartbeat.
+
 Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
 8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
@@ -211,6 +228,7 @@ directly:
 | `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
 | `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
 | `/reports/status` | The reports index rows |
+| `/machines/status` or `/machines?observe=1` | The Machines table and experiment rail |
 
 ## Deferred
 

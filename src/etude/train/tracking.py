@@ -41,7 +41,6 @@ import queue
 import re
 import secrets
 import shutil
-import socket
 import sys
 import threading
 import time
@@ -64,6 +63,7 @@ from etude.carriage import OUT_PRESENT, checkpoint_key, note_retired, publishabl
 from etude.checkpoints import CheckpointRecord
 from etude.deadline import limit_time
 from etude.errors import EtudeError
+from etude.identity import machine_name
 from etude.records import (
     BUILT_IN_NAMES,
     HOURS_SINCE_START,
@@ -326,7 +326,7 @@ class TrainingRun(Run):
             writer=self._writer_id,
             run=self.address,
             started_ms=started_ms,
-            host=socket.gethostname(),
+            host=machine_name(),
             attempt=os.environ.get("ETUDE_ATTEMPT"),
             first_row=True,
             pod=os.environ.get("RUNPOD_POD_ID"),

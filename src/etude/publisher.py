@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import socket
 import sys
 import threading
 import time
@@ -22,6 +21,7 @@ from etude.block_file import parse, select
 from etude.carriage import EVAL_BLOCK_INDEX, Publication, open_directory, open_regular_file
 from etude.deadline import limit_time, remaining
 from etude.errors import explain, sanitize
+from etude.identity import machine_name
 from etude.push import (
     MAX_FILE_BYTES,
     AttemptContext,
@@ -382,7 +382,7 @@ def publish_local(
     attempt = secrets.token_hex(16)
     started_at = datetime.now(UTC)
     context = AttemptContext(
-        machine=socket.gethostname(),
+        machine=machine_name(),
         hardware=None,
         max_attempts=None,
         until=until,

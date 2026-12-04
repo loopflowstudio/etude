@@ -199,6 +199,19 @@ body:has(> #experiment-rail) { display: grid; grid-template-columns: 12rem minma
 .reports-index tbody tr:hover, .reports-index tbody tr:focus-within { background: var(--wash); }
 .reports-index td a::after { content: ""; position: absolute; inset: 0; }
 .reports-index th, .reports-index time { white-space: nowrap; }
+/* Polling preserves the scroll position of the status fragment. */
+#experiment-status:has(> .machines) { overflow-x: auto; }
+.machines .scroll { overflow: visible; }
+.machines table { min-width: 740px; }
+.machines th, .machines td { padding-block: 8px; overflow-wrap: anywhere; }
+.machines th[scope=row] { color: var(--ink); font-weight: 600; }
+.machines time { white-space: nowrap; }
+.machines ul { list-style: none; margin: 0; padding: 0; }
+.machines li + li { margin-top: 6px; }
+.machines small { display: block; }
+.machines a { color: inherit; text-underline-offset: 2px; }
+.machines .state-dot[data-state=busy] { color: var(--j1); background: currentColor; }
+.machines .state-dot[data-state=stale] { color: var(--warn); }
 .run-dots { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .run-dot { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); }
 .run-dot .state-dot { margin: 0; }

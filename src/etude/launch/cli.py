@@ -46,7 +46,7 @@ app = _app(help="Launch runs on your own or rented machines, and track what they
 pool_app = _app(help="Add a pool of machines you own, or change whether it takes runs.")
 ondemand_app = _app(help="Add an on-demand to rent from: a machine template and a budget.")
 limit_app = _app(help="Set or remove a stored spending limit for an experiment label.")
-machine_app = _app(help="Add a machine you own.")
+machine_app = _app(help="Add a machine you own or join it to the Etude Server.")
 controller_app = _app(
     help="Show or choose the machine that holds the database, or run its loop.",
     invoke_without_command=True,
@@ -667,6 +667,20 @@ def machine_add(
         expires_at=None if expires_at is None else expires_at.replace(tzinfo=UTC),
     )
     pools()
+
+
+@machine_app.command("join")
+@kind(Kind.wait)
+def machine_join(
+    name: Annotated[
+        str | None, typer.Argument(help="Override ETUDE_MACHINE or the local hostname.")
+    ] = None,
+    label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
+) -> None:
+    """Join the Etude Server from a machine you own and send heartbeats."""
+    from etude.join import join_machine
+
+    join_machine(name=name, labels=tuple(label or ()))
 
 
 @controller_app.callback()

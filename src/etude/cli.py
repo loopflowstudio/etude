@@ -913,7 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (
             argv
             and argv[0] not in _HERE
-            and argv[:2] != ["push", "experiment"]
+            and argv[:2] not in (["push", "experiment"], ["machine", "join"])
             and not {"--help", "-h"} & set(argv)
         ):
             # Entry points import only the command being run (AGENTS.md).

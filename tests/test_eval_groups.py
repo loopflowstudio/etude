@@ -34,10 +34,10 @@ from etude.eval.records import (
     Seating,
     TournamentRun,
 )
-from etude.eval.resources import available_cpus, memory_bytes
 from etude.eval.result import Emit, Tables
 from etude.eval.tournament import StoredRuns, evaluating, played, scores
 from etude.experiment import observe, state_of
+from etude.hardware import available_cpus, memory_bytes
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
@@ -1415,7 +1415,7 @@ def test_container_limits_include_ancestor_cpu_and_leaf_memory(
     def affinity(pid: int) -> set[int]:
         return set(range(32))
 
-    monkeypatch.setattr("etude.eval.resources.Path", fixture_path)
+    monkeypatch.setattr("etude.hardware.Path", fixture_path)
     monkeypatch.setattr(os, "sched_getaffinity", affinity, raising=False)
     assert available_cpus() == 2
     assert memory_bytes() == 1024**3

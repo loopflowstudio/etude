@@ -124,7 +124,9 @@ def test_ssh_experiment_push_delivers_without_a_controller_loop(
     backend = remote_launcher.backend
     sent: list[ExperimentDeclaration] = []
 
-    def receive(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+    def receive(
+        method: str, origin: str, token: str, route: str, body: bytes, headers: dict[str, str]
+    ) -> None:
         sent.append(ExperimentDeclaration.model_validate_json(body))
         if len(sent) == 1 and failure is not None:
             raise failure

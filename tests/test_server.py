@@ -124,7 +124,7 @@ from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import Builder, encode
-from etude.train.read import RunData, read, read_all
+from etude.train.read import RunData, read, read_all, writer_name
 from etude.train.records import RowTable, TablePoint
 from tests.eval.games import play_with_evidence
 from tests.eval.playing import play_tournament
@@ -181,7 +181,7 @@ def _experiment_token(origin: str, experiment: str, body: bytes, *, key: IssuerK
 
 
 @pytest.fixture
-def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+def postgres_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     # The test wheel supplies PostgreSQL locally even when the host has only libpq.
     binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
     data = tmp_path / "postgres"
@@ -223,8 +223,6 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             monkeypatch.setenv("ETUDE_SERVER_DATABASE_URL", url)
             monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
             monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
-            assert main(["server", "upgrade"]) == 0
-            create_key(url, KEY, owner="fixture")
             yield url
         finally:
             subprocess.run(
@@ -232,6 +230,13 @@ def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
                 check=True,
                 capture_output=True,
             )
+
+
+@pytest.fixture
+def postgres(postgres_database: str) -> str:
+    assert main(["server", "upgrade"]) == 0
+    create_key(postgres_database, KEY, owner="fixture")
+    return postgres_database
 
 
 @contextmanager
@@ -286,7 +291,8 @@ def _run_uid(root: Path) -> str:
 
 
 def _wait_for(predicate: Callable[[], bool]) -> None:
-    until = time.monotonic() + 5
+    # Real servers and processes share a loaded host; the wait ends as soon as the condition holds.
+    until = time.monotonic() + 30
     while time.monotonic() < until:
         if predicate():
             return
@@ -382,6 +388,7 @@ def _live_server(
     postgres: str,
     *,
     audience: str | None = None,
+    port: int = 0,
     request_timeout: float = 10,
     request_limit: int = 8,
 ) -> Iterator[str]:
@@ -389,7 +396,7 @@ def _live_server(
     store = ServerStore(postgres)
     try:
         with EtudeServer(
-            ("127.0.0.1", 0),
+            ("127.0.0.1", port),
             store,
             audience,
             request_timeout=request_timeout,
@@ -3060,11 +3067,6 @@ while not Path({str(finish)!r}).exists():
         assert port
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         assert _get(origin + "/healthz") == "ok"
-        with pytest.raises(HTTPError) as retired:
-            _get(origin + "/machines")
-        with retired.value as response:
-            assert response.code == 404
-        assert 'href="/machines"' not in _get(origin + "/")
         with urlopen(origin + "/favicon.ico", timeout=5) as favicon:
             assert favicon.status == 204 and not favicon.read()
         with pytest.raises(HTTPError) as absent:
@@ -3875,6 +3877,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
     )
     with monkeypatch.context() as without_s3, _live_server(postgres) as origin:
         without_s3.setitem(sys.modules, "boto3", None)
+        monkeypatch.setenv("ETUDE_MACHINE", "owned-mini")
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         args = [command, str(recipe), "--source", str(source)]
@@ -3920,6 +3923,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                 )
                 observation = AttemptObservation.model_validate(body)
                 assert observation.outcome == "succeeded"
+                assert observation.context.machine == "owned-mini"
                 assert observation.console is None
                 assert KEY.text() not in json.dumps(body)
                 link = f"{origin}/runs/{uid}"
@@ -3928,6 +3932,12 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                     in (capture.err if command == "train" else capture.out).splitlines()
                 )
                 if kind != "evaluation":
+                    writers = {
+                        RunWriter.model_validate_json(path.read_bytes()).host
+                        for path in (source / address / "metrics").glob("*.json")
+                        if writer_name(f"metrics/{path.name}") is not None
+                    }
+                    assert writers == {"owned-mini"}
                     assert observation.clocks["steps"] == 1
                     _wait_projection(postgres, uid)
                     chart = _get(f"{link}?tab=charts")

@@ -1,0 +1,534 @@
+"""Verify outbound registration and live inventory against the served Postgres registry."""
+
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from html import escape
+from http.client import HTTPConnection
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote, urlsplit
+
+import psycopg
+import pytest
+from alembic import command
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+
+from etude import hardware, join
+from etude.cli import main
+from etude.home import CONTROLLER_FILE, home
+from etude.launch import remote_controller
+from etude.push import (
+    MAX_MACHINE_REQUEST_BYTES,
+    AttemptContext,
+    AttemptObservation,
+    IssuerKey,
+    MachineGPU,
+    MachineGrant,
+    MachineHardware,
+    MachineHeartbeat,
+    ServerSigner,
+    put_heartbeat,
+)
+from etude.server.schema import _migrations
+from tests.test_server import KEY, _claims, _experiment_token, _get, _live_server, _post, _wait_for
+from tests.test_server import postgres as postgres
+from tests.test_server import postgres_database as postgres_database
+
+_ORIGIN = "https://etude.example"
+_HARDWARE = MachineHardware(
+    cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
+)
+
+
+def _grant(name: str) -> MachineGrant:
+    now = int(time.time())
+    return MachineGrant(v=1, kid=KEY.kid, origin=_ORIGIN, name=name, iat=now, exp=now + 60)
+
+
+def _put(
+    origin: str,
+    name: str,
+    token: str | None,
+    body: bytes,
+    *,
+    length: str | None,
+    content_type: str = "application/json",
+) -> tuple[int, str]:
+    url = urlsplit(origin)
+    assert url.hostname is not None
+    client = HTTPConnection(url.hostname, url.port, timeout=5)
+    try:
+        client.putrequest("PUT", "/api/machines/" + quote(name, safe=""))
+        if token is not None:
+            client.putheader("Authorization", "Bearer " + token)
+        if length is not None:
+            client.putheader("Content-Length", length)
+        client.putheader("Content-Type", content_type)
+        client.endheaders(body)
+        with client.getresponse() as response:
+            return response.status, response.read().decode()
+    finally:
+        client.close()
+
+
+def _send_heartbeat(url: str, name: str, heartbeat: MachineHeartbeat) -> None:
+    put_heartbeat(ServerSigner(url, KEY), name, heartbeat, seconds=5)
+
+
+def _machine_row(html: str, name: str) -> str:
+    return html.split(f'<tr><th scope="row">{escape(name)}</th>', 1)[1].split("</tr>", 1)[0]
+
+
+def _stop_process(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: Path) -> None:
+    sql_log = tmp_path / "sql.log"
+    name = "mini <home>"
+    heartbeat = MachineHeartbeat(labels=("apple-silicon", "<test>"), hardware=_HARDWARE)
+    with _live_server(postgres) as url:
+        page = url + "/machines"
+        assert "No machines yet." in _get(page)
+        assert '<a href="/machines">Machines</a>' in _get(url + "/")
+
+        def push(uid: str, host: str, *, done: bool = False) -> None:
+            grant = _claims(url, run_uid=uid)
+            now = datetime.now(UTC)
+            update = AttemptObservation(
+                producer_seq=1,
+                phase="done" if done else "running",
+                started_at=now,
+                finished_at=now if done else None,
+                outcome="succeeded" if done else None,
+                cause=None,
+                exit_code=None,
+                clocks={},
+                tally=None,
+                context=AttemptContext(
+                    machine=host,
+                    hardware=None,
+                    max_attempts=None,
+                    until=None,
+                    source=None,
+                    config=None,
+                ),
+                console=None,
+            )
+            assert _post(url, grant.sign(KEY), None, update.model_dump_json().encode()) == 200
+
+        _send_heartbeat(url, name, heartbeat)
+        assert ">online</span>" in _machine_row(_get(page), name)
+        for uid, host in (
+            ("first", name),
+            ("second", name),
+            ("push-only", "other-host"),
+            ("silent", "silent-host"),
+        ):
+            push(uid, host)
+        push("finished", "finished-host", done=True)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE uid='silent'"
+            )
+        _send_heartbeat(url, "other-joined", MachineHeartbeat(hardware=MachineHardware()))
+
+        for path in ("", "/status", "?observe=1"):
+            mark = sql_log.stat().st_size
+            html = _get(page + path)
+            statements = sql_log.read_bytes()[mark:].decode()
+            assert (
+                len(re.findall(r"LOG: +(?:execute [^:\n]+|statement):\s*SELECT\b", statements)) == 4
+            )
+            assert all(
+                word not in statements
+                for word in (
+                    "run_files",
+                    "run_charts",
+                    "run_objects",
+                    "reports",
+                    "attempts",
+                    "observation",
+                )
+            )
+            assert '<a href="/machines" aria-current="location">Machines</a>' in html
+            assert '<div id="experiment-status" data-refresh="5000">' in html
+            assert "<th>Heartbeat</th>" in html
+            if path:
+                assert html.startswith('<div id="experiment-status"')
+                assert '</div><nav id="experiment-rail"' in html
+            else:
+                assert "<h1>Machines</h1>" in html
+            mini = _machine_row(html, name)
+            assert ">busy</span>" in mini
+            assert "1× Apple M4 Max (Metal) · 16 CPUs · 128 GB" in mini
+            assert "<td>apple-silicon, &lt;test&gt;</td>" in mini and "s ago</time>" in mini
+            for uid in ("first", "second"):
+                assert mini.count(f'href="/runs/{uid}"') == 1
+            assert '<a href="/experiments/lab">lab</a>' in mini
+            assert ">online</span>" in _machine_row(html, "other-joined")
+            pushing = _machine_row(html, "other-host")
+            assert ">busy</span></td><td>—</td><td>—</td><td>seen through its runs</td>" in pushing
+            assert '<a href="/runs/push-only">' in pushing
+            assert '<a href="/experiments/lab">lab</a>' in pushing
+            assert all(f"/runs/{uid}" not in html for uid in ("silent", "finished"))
+            assert all(f">{host}</th>" not in html for host in ("silent-host", "finished-host"))
+
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE machines SET seen_at=now()-interval '120 seconds' WHERE name=%s", (name,)
+            )
+        busy = _machine_row(_get(page + "/status"), name)
+        assert ">busy</span>" in busy and "2 min ago</time>" in busy
+        _send_heartbeat(url, name, heartbeat.model_copy(update={"ended": True}))
+        assert ">busy</span>" in _machine_row(_get(page + "?observe=1"), name)
+
+        _send_heartbeat(url, name, heartbeat)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE machines SET seen_at=now()-interval '120 seconds' WHERE name=%s", (name,)
+            )
+            db.execute(
+                "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE machine=%s", (name,)
+            )
+        stale = _machine_row(_get(page + "/status"), name)
+        assert ">stale</span>" in stale and "2 min ago</time>" in stale and "/runs/" not in stale
+        _send_heartbeat(url, name, heartbeat.model_copy(update={"ended": True}))
+        assert ">offline</span>" in _machine_row(_get(page + "?observe=1"), name)
+
+        push("returning-run", name)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE machines SET seen_at=now()-interval '15 days' WHERE name=%s", (name,)
+            )
+        through_runs = _machine_row(_get(page + "/status"), name)
+        assert ">busy</span></td><td>—</td><td>—</td><td>seen through its runs</td>" in through_runs
+        assert '<a href="/runs/returning-run">' in through_runs
+
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE uid='returning-run'"
+            )
+        assert f">{escape(name)}</th>" not in _get(page + "/status")
+
+        _send_heartbeat(url, name, heartbeat)
+        returned = _machine_row(_get(page + "/status"), name)
+        assert ">online</span>" in returned and "Apple M4 Max (Metal)" in returned
+        assert "s ago</time>" in returned and "/runs/" not in returned
+
+
+def test_machines_upgrade_preserves_existing_evidence(postgres_database: str) -> None:
+    engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
+    try:
+        with engine.begin() as connection:
+            cfg = _migrations()
+            cfg.attributes["connection"] = connection
+            command.upgrade(cfg, "unified_card_charts")
+    finally:
+        engine.dispose()
+
+    with psycopg.connect(postgres_database) as db:
+        db.execute(
+            "INSERT INTO runs (uid,address,experiment,owner) VALUES ('one','lab/train@0','lab','fixture')"
+        )
+        db.execute(
+            "INSERT INTO issuer_keys (key_id,owner,wrapped_key) VALUES (%s,%s,%s)",
+            (KEY.kid, "fixture", b"wrapped fixture key"),
+        )
+    assert main(["server", "upgrade"]) == 0
+    with psycopg.connect(postgres_database) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("machines",)
+        assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
+        assert db.execute("SELECT key_id,owner,wrapped_key FROM issuer_keys").fetchall() == [
+            (KEY.kid, "fixture", b"wrapped fixture key")
+        ]
+        assert db.execute("SELECT name FROM machines").fetchall() == []
+
+
+def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
+    postgres: str, tmp_path: Path
+) -> None:
+    name = "mini at home"
+    heartbeat = MachineHeartbeat(labels=("apple", "owned"), hardware=_HARDWARE)
+    ended = MachineHeartbeat(hardware=MachineHardware(), ended=True)
+
+    def times(db: psycopg.Connection) -> list[tuple[bool, bool, bool | None]]:
+        rows = db.execute(
+            "SELECT joined_at=%s, seen_at>%s, ended_at=seen_at FROM machines", (first, first)
+        )
+        return rows.fetchall()
+
+    first = datetime(2000, 1, 1, tzinfo=UTC)
+    with _live_server(postgres) as url:
+        _send_heartbeat(url, name, heartbeat)
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT name,labels,hardware,ended_at FROM machines").fetchall() == [
+                (name, ["apple", "owned"], heartbeat.hardware.model_dump(mode="json"), None)
+            ]
+            db.execute("UPDATE machines SET joined_at=%s,seen_at=%s", (first, first))
+        _send_heartbeat(url, name, heartbeat)
+        with psycopg.connect(postgres) as db:
+            assert times(db) == [(True, True, None)]
+        _send_heartbeat(url, name, ended)
+        _send_heartbeat(url, name, ended)
+        with psycopg.connect(postgres) as db:
+            assert times(db) == [(True, True, True)]
+            assert db.execute("SELECT labels,hardware FROM machines").fetchone() == (
+                [],
+                ended.hardware.model_dump(mode="json"),
+            )
+        # A heartbeat after a clean end is a new join.
+        _send_heartbeat(url, name, heartbeat)
+        with psycopg.connect(postgres) as db:
+            assert times(db) == [(False, True, None)]
+            db.execute("DELETE FROM machines")
+        _send_heartbeat(url, name, heartbeat)
+        with psycopg.connect(postgres) as db:
+            assert db.execute("SELECT name,ended_at FROM machines").fetchall() == [(name, None)]
+    assert (tmp_path / "sql.log").read_text().count("INSERT INTO machines") == 6
+
+
+def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
+    grant = _grant("mini")
+    attempt = _claims(_ORIGIN)
+    body = MachineHeartbeat(hardware=MachineHardware()).model_dump_json().encode()
+    size = str(len(body))
+    token = grant.sign(KEY)
+    unknown = IssuerKey.generate()
+    with _live_server(postgres, audience=_ORIGIN) as url:
+        for signed, machine, expected in (
+            (None, "mini", (401, "missing_server_grant")),
+            (
+                grant.model_copy(update={"kid": unknown.kid}).sign(unknown),
+                "mini",
+                (401, "invalid_server_grant"),
+            ),
+            (token.partition(".")[0] + ".é", "mini", (401, "invalid_server_grant")),
+            (attempt.sign(KEY), "mini", (401, "invalid_server_grant")),
+            (_experiment_token(_ORIGIN, "lab", body), "mini", (401, "invalid_server_grant")),
+            (token, "another", (403, "server_grant_refused")),
+            (
+                grant.model_copy(update={"exp": 0}).sign(KEY),
+                "mini",
+                (403, "server_grant_refused"),
+            ),
+            (
+                grant.model_copy(update={"origin": "https://wrong.example"}).sign(KEY),
+                "mini",
+                (403, "server_grant_refused"),
+            ),
+        ):
+            assert _put(url, machine, signed, body, length=size) == expected
+        for length in (None, "-1"):
+            assert _put(url, "mini", token, b"", length=length) == (411, "content_length_required")
+        assert _put(url, "mini", token, b"", length=str(MAX_MACHINE_REQUEST_BYTES + 1)) == (
+            413,
+            "server_file_too_large",
+        )
+        assert _put(url, "mini", token, b"", length="0", content_type="text/plain") == (
+            415,
+            "expected_json",
+        )
+        assert _put(url, "mini", token, b"{}", length="2") == (422, "invalid_server_machine")
+        assert _post(url, token, None, body) == 401
+        # Verify revocation after the server has cached the issuer key.
+        assert main(["server", "key", "revoke", KEY.kid]) == 0
+        assert _put(url, "mini", token, body, length=size) == (401, "server_key_revoked")
+    with psycopg.connect(postgres) as db:
+        assert db.execute("SELECT name FROM machines").fetchall() == []
+
+
+def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
+    postgres: str, tmp_path: Path
+) -> None:
+    errors = tmp_path / "stderr"
+    name = "mini at home"
+    with ExitStack() as scope, psycopg.connect(postgres, autocommit=True) as db:
+        # Record committed writes so the test can count clean stops.
+        db.execute("""
+            CREATE TABLE machine_changes (ended boolean);
+            CREATE FUNCTION record_machine_change() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO machine_changes (ended) VALUES (NEW.ended_at IS NOT NULL);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER machine_change AFTER INSERT OR UPDATE ON machines
+                FOR EACH ROW EXECUTE FUNCTION record_machine_change();
+            """)
+        server = scope.enter_context(ExitStack())
+        url = server.enter_context(_live_server(postgres))
+        process = scope.enter_context(
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "from etude import join; from etude.cli import main; "
+                    "join._HEARTBEAT_SECONDS = 0.25; raise SystemExit(main())",
+                    "machine",
+                    "join",
+                    name,
+                    "--label",
+                    "one",
+                    "--label",
+                    "two",
+                ],
+                env={
+                    **os.environ,
+                    "ETUDE_MACHINE": "configured-name",
+                    "ETUDE_SERVER_URL": url,
+                    "ETUDE_SERVER_KEY": KEY.text(),
+                },
+                stdout=subprocess.PIPE,
+                stderr=scope.enter_context(errors.open("w")),
+                text=True,
+            )
+        )
+
+        def has_updates() -> bool:
+            return (
+                db.execute("SELECT 1 FROM machine_changes OFFSET 1 LIMIT 1").fetchone() is not None
+            )
+
+        scope.callback(_stop_process, process)
+        _wait_for(has_updates)
+        row = db.execute(
+            "SELECT name, labels, ended_at, seen_at > joined_at, hardware FROM machines"
+        ).fetchone()
+        assert row is not None
+        assert row[:-1] == (name, ["one", "two"], None, True)
+        inventory = MachineHardware.model_validate(row[-1])
+        assert inventory.cpus and inventory.memory_gb
+        assert inventory.platform == platform.system() and inventory.arch == platform.machine()
+        assert ">online</span>" in _machine_row(_get(url + "/machines"), name)
+
+        server.close()
+        _wait_for(lambda: bool(errors.read_text()))
+        db.execute("DELETE FROM machines WHERE name = %s", (name,))
+        port = urlsplit(url).port
+        assert port is not None
+        with _live_server(postgres, port=port) as restarted:
+            assert restarted == url
+
+            def recovered() -> bool:
+                return db.execute("SELECT ended_at FROM machines").fetchone() == (None,)
+
+            _wait_for(recovered)
+            process.send_signal(signal.SIGTERM)
+            output, _ = process.communicate(timeout=5)
+            assert ">offline</span>" in _machine_row(_get(url + "/machines/status"), name)
+        assert process.returncode == 0
+        assert output.splitlines() == [f"server: {url}/machines"]
+        diagnostics = errors.read_text().splitlines()
+        assert len(diagnostics) == 1 and diagnostics[0].startswith("Etude Server: ")
+        assert db.execute("SELECT ended_at=seen_at FROM machines").fetchall() == [(True,)]
+        assert db.execute("SELECT count(*) FROM machine_changes WHERE ended").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("configured_name", ["mini", None])
+def test_machine_join_and_local_run_share_one_machine(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_name: str | None,
+) -> None:
+    name = configured_name or socket.gethostname()
+    etude = Path(sys.executable).with_name("etude")
+    recipe = tmp_path / "machine_inventory_run.py"
+    source = tmp_path / "track"
+    source.mkdir()
+    with _live_server(postgres) as url, ExitStack() as scope:
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        if configured_name is not None:
+            monkeypatch.setenv("ETUDE_MACHINE", configured_name)
+        else:
+            monkeypatch.delenv("ETUDE_MACHINE", raising=False)
+        join_process = scope.enter_context(subprocess.Popen([etude, "machine", "join"], text=True))
+        scope.callback(_stop_process, join_process)
+        page = url + "/machines"
+        _wait_for(lambda: ">online</span>" in _get(page))
+        recipe.write_text(
+            f"""
+from pydantic import BaseModel
+
+from etude import track
+from tests.test_machines import _assert_busy_machine
+
+class Config(BaseModel):
+    pass
+
+def train(config: Config) -> None:
+    with track(config=config):
+        _assert_busy_machine({page!r}, {name!r})
+"""
+        )
+        assert main(["run", str(recipe), "--source", str(source)]) == 0
+        join_process.send_signal(signal.SIGTERM)
+        assert join_process.wait(timeout=10) == 0
+
+
+def _assert_busy_machine(page: str, name: str) -> None:
+    _wait_for(lambda: ">busy</span>" in _get(page))
+    html = _get(page)
+    row = _machine_row(html, name)
+    assert html.count('<tr><th scope="row">') == 1
+    assert ">busy</span>" in row and " CPU" in row
+    assert "/runs/" in row and "machine_inventory_run" in row
+
+
+def test_machine_join_rejects_an_oversized_live_heartbeat(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    monkeypatch.setattr("etude.push._exchange", lambda *args: pytest.fail("unexpected push"))
+    # JSON false takes one more byte than true. Only the clean stop fits.
+    sample = MachineHeartbeat(labels=("x",), hardware=_HARDWARE, ended=True)
+    label = "x" * (MAX_MACHINE_REQUEST_BYTES - len(sample.model_dump_json().encode()) + 1)
+    assert main(["machine", "join", "mini", "--label", label]) == 1
+    assert "machine heartbeat exceeds 64 KiB" in capsys.readouterr().err
+
+
+def test_machine_join_uses_local_server_configuration_with_a_remote_controller(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (home() / CONTROLLER_FILE).write_text("user@controller")
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
+    monkeypatch.setattr(remote_controller, "forward", lambda address, argv: 0)
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
+    assert main(["machine", "join", "mini"]) == 1
+    assert "set ETUDE_SERVER_URL and ETUDE_SERVER_KEY" in capsys.readouterr().err
+
+
+def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gpu_output(args: list[str], *, text: bool, stderr: int, timeout: float | None) -> str:
+        return "Example GPU, 24576\nExample GPU, 24576\nOther GPU, [N/A]\n"
+
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(shutil, "which", lambda command: "/fixture/nvidia-smi")
+    monkeypatch.setattr(subprocess, "check_output", gpu_output)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert hardware.detect_accelerator() == hardware.Accelerator(
+        "cuda",
+        (
+            hardware.GPU("Example GPU", 24576),
+            hardware.GPU("Example GPU", 24576),
+            hardware.GPU("Other GPU"),
+        ),
+    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert hardware.detect_accelerator() == "CUDA_VISIBLE_DEVICES hides GPUs"
