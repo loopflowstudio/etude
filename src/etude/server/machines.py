@@ -84,7 +84,7 @@ def render_machines(rows: list[MachineRow], now: datetime) -> str:
     if not rows:
         return (
             "<p>No machines yet. Hosts appear here while they push a run. "
-            "Run <code>etude machine join NAME</code> on a machine you own to list it when idle.</p>"
+            "Run <code>etude machine join</code> on a machine you own to list it when idle.</p>"
         )
     columns = ("Machine", "State", "Hardware", "Labels", "Heartbeat", "Active runs")
     return f'<div class="machine-inventory">{table(columns, [_render_row(row, now) for row in rows])}</div>'

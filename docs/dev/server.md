@@ -191,6 +191,7 @@ timestamp with the run summaries and load the chart when that version changes.
 
 `machines.py` owns inventory writes and reads. `etude machine join` and the
 evaluation pool share the standard-library probes in `etude.hardware`.
+Join and local publishers resolve the same machine name in `etude.identity`.
 Machine pages read the snapshot clock, open experiments, joined machines and
 active runs in four selects. The active-run query shares the ten-minute
 liveness window used for open experiments. An active run makes a host busy

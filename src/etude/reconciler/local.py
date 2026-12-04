@@ -30,7 +30,7 @@ from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
-from etude.identity import run_address
+from etude.identity import machine_name, run_address
 from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
 from etude.launch import client
 from etude.publisher import publish_local
@@ -365,6 +365,7 @@ def _prepare(
         "ETUDE_RUN": identity.rsplit("/", 1)[-1],
         "ETUDE_RUN_ADDRESS": address,
         "ETUDE_JOB_NAME": job,
+        "ETUDE_MACHINE": machine_name(),
         "ETUDE_TRACK_DIR": str(base),
         "ETUDE_OUT": str(root / "out"),
         "ETUDE_RESUME": "1" if resume else "0",

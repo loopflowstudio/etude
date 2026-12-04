@@ -468,9 +468,10 @@ protocols and roadmap.
 etude machine add mini me@mini.local
 
 # On mini, inject the issuer key from your secret store.
+export ETUDE_MACHINE=mini
 export ETUDE_SERVER_URL=https://etude.example.com
 export ETUDE_SERVER_KEY=etudekey_...:...
-etude machine join mini --label apple-silicon
+etude machine join --label apple-silicon
 ```
 
 Run `etude machine join` on a host you own. It uses only outbound HTTPS
@@ -478,6 +479,11 @@ or loopback HTTP and runs locally even with an SSH controller selected.
 Use `etude server key create --owner OWNER` on the server to give each machine
 its own issuer key so you can revoke it independently. A machine can announce
 any name with an active issuer key. Hosts using the same name share a row.
+
+Set `ETUDE_MACHINE` in the environment of both `join` and local Etude runs
+so they share a row. Both use the hostname when the variable is unset.
+Use `etude machine join NAME` to override the name for that process.
+Controller-launched runs use the machine name assigned by the controller.
 
 Open **Machines** to see detected CPU, memory and GPU hardware, labels,
 heartbeat age and active run links. A machine is **busy** while a run is
@@ -491,6 +497,66 @@ outages with exponential backoff up to 30 seconds and re-registers if its row
 is missing. On `SIGINT` or `SIGTERM` it has 5 seconds to record the end time.
 To remove a joined machine, stop its process and run
 `DELETE FROM machines WHERE name = 'mini'` in the server's Postgres database.
+
+#### Start join at boot
+
+Put the three environment assignments from the example above in
+`/etc/etude/machine.env`, without `export`. Inject the issuer key from your
+secret store and restrict the file to its owner with mode `0600`. Substitute
+your service account for `me` and the absolute path of your installed Etude
+executable for `/opt/etude/bin/etude` in the examples below.
+
+On macOS, make the environment file readable by `me` and save the following
+as `/Library/LaunchDaemons/com.etude.machine-join.plist`, owned by `root:wheel`
+with mode `0644`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.etude.machine-join</string>
+  <key>UserName</key>
+  <string>me</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -ae; . /etc/etude/machine.env; exec /opt/etude/bin/etude machine join</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+```
+
+```bash
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.etude.machine-join.plist
+```
+
+On Linux with systemd, save this as `/etc/systemd/system/etude-machine-join.service`.
+
+```ini
+[Unit]
+Description=Etude machine registration
+After=network.target
+
+[Service]
+User=me
+EnvironmentFile=/etc/etude/machine.env
+ExecStart=/opt/etude/bin/etude machine join
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now etude-machine-join.service
+```
 
 ### Recover a run after a server outage
 

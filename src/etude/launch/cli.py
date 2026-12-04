@@ -672,7 +672,9 @@ def machine_add(
 @machine_app.command("join")
 @kind(Kind.wait)
 def machine_join(
-    name: Annotated[str, typer.Argument(help="Use the name from etude machine add.")],
+    name: Annotated[
+        str | None, typer.Argument(help="Override ETUDE_MACHINE or the local hostname.")
+    ] = None,
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
     heartbeat_seconds: Annotated[
         float, typer.Option(help="Seconds between heartbeats. Use under 120 to stay online.")

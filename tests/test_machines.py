@@ -5,6 +5,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -85,6 +86,12 @@ def _announce(url: str, name: str, announcement: MachineAnnouncement) -> None:
 
 def _machine_row(html: str, name: str) -> str:
     return html.split(f'<tr><th scope="row">{escape(name)}</th>', 1)[1].split("</tr>", 1)[0]
+
+
+def _stop_process(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
 
 
 def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: Path) -> None:
@@ -324,7 +331,7 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
         assert db.execute("SELECT name FROM machines").fetchall() == []
 
 
-def test_machine_join_heartbeats_through_restart_and_ends_on_term(
+def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
     postgres: str, tmp_path: Path
 ) -> None:
     errors = tmp_path / "stderr"
@@ -359,6 +366,7 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
                 ],
                 env={
                     **os.environ,
+                    "ETUDE_MACHINE": "configured-name",
                     "ETUDE_SERVER_URL": url,
                     "ETUDE_SERVER_KEY": KEY.text(),
                 },
@@ -368,17 +376,12 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
             )
         )
 
-        def stop_process() -> None:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
-
         def has_updates() -> bool:
             return (
                 db.execute("SELECT 1 FROM machine_changes OFFSET 1 LIMIT 1").fetchone() is not None
             )
 
-        scope.callback(stop_process)
+        scope.callback(_stop_process, process)
         _wait_for(has_updates)
         row = db.execute(
             "SELECT name, labels, ended_at, seen_at > joined_at, hardware FROM machines"
@@ -413,9 +416,56 @@ def test_machine_join_heartbeats_through_restart_and_ends_on_term(
         assert db.execute("SELECT count(*) FROM machine_changes WHERE ended").fetchone() == (1,)
 
 
-def test_machine_join_requires_name(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["machine", "join"]) == 1
-    assert "Missing argument 'name'" in capsys.readouterr().err
+@pytest.mark.parametrize("configured_name", ["mini", None])
+def test_machine_join_and_local_run_share_one_machine(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_name: str | None,
+) -> None:
+    name = configured_name or socket.gethostname()
+    etude = Path(sys.executable).with_name("etude")
+    recipe = tmp_path / "machine_inventory_run.py"
+    source = tmp_path / "track"
+    source.mkdir()
+    with _live_server(postgres) as url, ExitStack() as scope:
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        if configured_name is not None:
+            monkeypatch.setenv("ETUDE_MACHINE", configured_name)
+        else:
+            monkeypatch.delenv("ETUDE_MACHINE", raising=False)
+        join_process = scope.enter_context(subprocess.Popen([etude, "machine", "join"], text=True))
+        scope.callback(_stop_process, join_process)
+        page = url + "/machines"
+        _wait_for(lambda: ">online</span>" in _get(page))
+        recipe.write_text(
+            f"""
+from pydantic import BaseModel
+
+from etude import track
+from tests.test_machines import _assert_busy_machine
+
+class Config(BaseModel):
+    pass
+
+def train(config: Config) -> None:
+    with track(config=config):
+        _assert_busy_machine({page!r}, {name!r})
+"""
+        )
+        assert main(["run", str(recipe), "--source", str(source)]) == 0
+        join_process.send_signal(signal.SIGTERM)
+        assert join_process.wait(timeout=10) == 0
+
+
+def _assert_busy_machine(page: str, name: str) -> None:
+    _wait_for(lambda: ">busy</span>" in _get(page))
+    html = _get(page)
+    row = _machine_row(html, name)
+    assert html.count('<tr><th scope="row">') == 1
+    assert ">busy</span>" in row and " CPU" in row
+    assert "/runs/" in row and "machine_inventory_run" in row
 
 
 def test_machine_join_rejects_an_oversized_live_announcement(

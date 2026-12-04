@@ -769,7 +769,9 @@ and print `server:` links.
   server or were missed during an outage. Rental management and spend live
   on the controller (`etude machines`, `etude limits`).
 - **Server machine inventory.** Run `etude server upgrade` to add the registry.
-  On a host you own, configure its issuer key and run `etude machine join mini`.
+  On a host you own, configure its issuer key and run `etude machine join`.
+  Set `ETUDE_MACHINE` to give join and local runs a shared name. Both default
+  to the hostname.
   The server's **Machines** page shows hardware, heartbeat age and active run
   links. Rented hosts appear while their runs are active. [Machine setup](../docs/tracking.md#machines)
 - **Inline evaluation tables.** Local and launched evaluations push Parquet

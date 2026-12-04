@@ -17,6 +17,7 @@ from urllib.parse import quote
 from etude.deadline import call, limit_time, remaining
 from etude.errors import LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
+from etude.identity import machine_name
 from etude.push import (
     MACHINE_GRANT_SECONDS,
     MAX_MACHINE_REQUEST_BYTES,
@@ -90,13 +91,16 @@ def _announce(signer: ServerSigner, grant: MachineGrant, body: bytes) -> None:
             raise LauncherError(f"HTTP {response.status} while announcing this machine")
 
 
-def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float) -> None:
+def join_machine(
+    *, name: str | None = None, labels: tuple[str, ...], heartbeat_seconds: float
+) -> None:
     """Heartbeat on the main thread and give a clean stop one bounded final announcement."""
     if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
         raise LauncherError("--heartbeat-seconds must be positive and finite")
     signer = ServerSigner.configured()
     if signer is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to join a machine")
+    name = machine_name(name)
     announcement = MachineAnnouncement(labels=labels, hardware=_probe_hardware())
     online = announcement.model_dump_json().encode()
     ended = announcement.model_copy(update={"ended": True}).model_dump_json().encode()
@@ -115,7 +119,9 @@ def join_machine(*, name: str, labels: tuple[str, ...], heartbeat_seconds: float
                 exp=now + MACHINE_GRANT_SECONDS,
             )
         except ValueError:
-            raise LauncherError("NAME must be 1-255 characters without '/' or controls") from None
+            raise LauncherError(
+                "The machine name must be 1-255 characters without '/' or controls"
+            ) from None
         try:
             with limit_time(_EXCHANGE_SECONDS):
                 call(lambda: _announce(signer, grant, body))

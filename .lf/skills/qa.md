@@ -471,10 +471,10 @@ lab with no AWS variables: the server takes no checkout, flags or bucket credent
 `boto3` or lab module after serving a report. A different encryption key must stop
 `server run` before it listens. Pick a free port. With `ETUDE_SERVER_URL` and
 `ETUDE_SERVER_KEY="$(cat issuer)"`, run `etude run experiment.py` and follow its `server:` link.
-Run `etude machine join NAME --heartbeat-seconds 5` in the background to see its
-heartbeats at `/machines`. Local runs use `socket.gethostname()` as their machine
-name; join under that name to see the row turn busy. Stop the join process with
-`SIGTERM` to see the end time recorded. zsh does not word-split a `$PSQL` variable: put
+Set `ETUDE_MACHINE=lab` for both commands. Run `etude machine join --heartbeat-seconds 5`
+in the background to see its heartbeats at `/machines`, then run `etude run experiment.py`
+to see the same row turn busy. Stop the join process with `SIGTERM` to see the end
+time recorded. zsh does not word-split a `$PSQL` variable: put
 `exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
