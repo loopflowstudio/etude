@@ -377,18 +377,21 @@ attempts stop pushing.
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with one chart per experiment, run states and freshness |
-| `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
+| `/experiments/NAME` | Run table (including queued runs), spending limit banner, Cancel controls and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
-| `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
+| `/runs/UID` | Training Overview (with Cancel control for managed runs), or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
 | `/reports` | Experiment states and the reports built on this server |
-| `/machines` | Joined machines and hosts running active jobs, with hardware, liveness and run links |
+| `/machines` | Joined machines, active cloud rentals and hosts running active jobs, with pool, hardware, liveness, Terminate controls and run links |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
 The side rail switches between Experiments, Reports and Machines and lists open
 experiments. Below 700 px it becomes a scrollable top row; printing omits it.
-Use `etude machines` and `etude limits` on the controller for rentals and spending.
+Local or SSH controller runs keep their rentals and spending in
+`launcher.sqlite` (`etude machines`, `etude limits`); server-managed spending
+limits, queued runs and rentals appear directly on `/experiments/NAME`,
+`/runs/UID` and `/machines`.
 
 **Experiments.** A card on `/` shows one metric, its current value or range
 (such as `0.42–0.61 nats`), its clock and any log scale. Its tag tells you
@@ -511,6 +514,60 @@ same attempt can refine the process exit.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
+
+### Control plane
+
+Run the server as two separate processes when it manages shared spending
+limits, queued runs and cloud rentals. The internet-facing web process holds no
+cloud provider or bucket credentials; a separate headless provisioner process
+reads those secrets from files and talks to cloud providers and Postgres.
+
+```text
+# Process 1 — Web/API/UI (etude-sdk[server]; zero cloud or bucket keys)
+$ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ uv run --extra server etude server upgrade
+$ uv run --extra server etude server run
+http://127.0.0.1:8765/  (Postgres: db.example/etude)
+
+# Process 2 — Provisioner (separate container or shell; etude-sdk[server,controller]; no HTTP port)
+$ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ export ETUDE_SERVER_URL="https://etude.example.com"
+$ export ETUDE_SECRETS_DIR="/run/secrets/etude"   # e.g. RUNPOD_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+$ uv run --extra server --extra controller etude server provisioner
+```
+
+`etude server provisioner` binds no HTTP listener and polls Postgres
+(`--poll-seconds` sets the interval; `--once` runs a single pass). It loads
+cloud provider and bucket keys from `<NAME>_FILE`, `$ETUDE_SECRETS_DIR/<NAME>`,
+environment variables, or AWS OIDC/IAM roles, and never stores them in
+Postgres. Replace a mounted secret file or send `SIGHUP` to rotate keys on the
+next pass without restarting.
+
+Operators configure storages, pools and spending limits, request quotes, launch
+runs and inspect status through the `/api/*` control-plane routes authenticated
+by short-lived `OperatorGrant` tokens from an `operator` key; see the
+[control-plane API reference](dev/server.md#control-plane-api).
+
+What appears in the browser:
+
+- **`/experiments/NAME` (Status tab)** shows the experiment's spending limit
+  banner (`$3.00 of $5.00 committed ($3.00 in flight)`), lists queued runs
+  before any worker pushes evidence, and provides a **Cancel** button on each
+  managed run.
+- **`/runs/UID`** provides a **Cancel** button for a managed run.
+- **`/machines`** lists each machine's pool assignment and active cloud rentals
+  alongside joined hosts, with a **Terminate** button on each active rental.
+- **Provisioner liveness.** When queued or active work is waiting and no
+  provisioner pass has completed in 30 seconds, `/experiments/NAME` and
+  `/machines` display a warning (`work is waiting and no pass has completed in
+  30 seconds`).
+
+Browser **Cancel** and **Terminate** buttons check same-origin headers and rely
+on the deployment's authentication proxy or private network: on a shared
+deployment, anyone who passes the proxy can cancel runs and terminate rentals
+from the UI, while `/api/*` routes require an `operator` issuer key.
 
 ### Machines
 
