@@ -66,21 +66,29 @@ uv run etude run experiment.py --open
 - **Training.** `train(config: Config) -> None` takes a Pydantic config model
   and opens `with etude.track(config=config) as run:`. Call `run.resume(...)`
   and `run.save()` to survive retries and spot preemption, and
-  `run.checkpoint(...)` to publish immutable models for evaluation. Give every
-  launched job a finite `max_hours` (and `max_usd` for rentals) and a `smoke=`
-  config for `etude smoke`.
+  `run.checkpoint(...)` to publish immutable models for evaluation. Set a finite
+  `max_hours` for owned pools and `max_usd` for rentals. For a dollar-only rental
+  job, omit `max_hours` and let `max_usd` cover boot and execution. Add a
+  `smoke=` config for `etude smoke`.
 - **Evaluation.** Write a plain synchronous `def play(match: etude.Match[Rules]) -> etude.Tables`
   (or `def play_batch(matches: Sequence[etude.Match[Rules]], emit: etude.Emit[Rules]) -> None`
   for vectorized engines), never `async def play`. Use
   `etude.EvalJob(play=..., checkpoints=state.checkpoints, vs=..., games=...)`
-  for a short benchmark. Use an explicit `etude.Benchmark(environment=etude.environment(...))`
-  to share an environment across evaluations or include the game's source files in its
-  identity. When expanding a short job, use `etude.environment(play)` and keep
+  for a short benchmark. For scenarios, load the authored starting positions
+  once and include their content identity in the benchmark's environment
+  and name. Seat the checkpoint or code baseline first and the scripted
+  opponent second. Declare the versioned items with
+  `etude.environment(..., scenarios=etude.Scenarios(...))` and return
+  rows named by their items. Etude supplies seat 0 and the declared category.
+  Use `etude.Benchmark(environment=...)` to set a custom paired environment.
+  When expanding a short job, use `etude.environment(play)` and keep
   the tournament name, seating name, players and base seed to reuse completed
-  matches. Set `etude.Seating(..., config=Rules())` if the short job took its
+  matches. Set `etude.Seating(..., config=Rules())` if a short benchmark took its
   defaults from `Match[Rules]`, or pass the config the short job supplied.
-  `vs=etude.CheckpointSlot()` creates a `self` seating. Ctrl-C during `etude eval`
-  exits 75 and keeps completed matches. Eval workers are persistent spawned
+  `vs=etude.CheckpointSlot()` creates a `self` seating. Show scenario outcomes with
+  `etude.report.Scorecard(details=...)` and `Curve` in
+  `report()` using `Matches(tournament=TACTICS.name)` for both. Ctrl-C during
+  `etude eval` exits 75 and keeps completed matches. Eval workers are persistent spawned
   processes, so `play`, `play_batch` and player wrapper records must be
   importable top-level definitions in a `.py` module. Cache loaded models in
   module state keyed by `checkpoint.key`, and call `etude.restore(player)` for

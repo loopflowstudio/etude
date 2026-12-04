@@ -68,6 +68,7 @@ from etude.eval.records import (
     RoundRobin,
     Seat,
     Seating,
+    TournamentDefinition,
     TournamentRun,
     as_opponents,
     assemble,
@@ -480,7 +481,7 @@ class Evaluation(Record):
             return value
         # Released queued payloads named a generator and checkpoint/entrants.
         # Normalize those at the JSON boundary, retaining original match keys.
-        tournament = TypeAdapter(Benchmark | RoundRobin).validate_python(definition)
+        tournament = TypeAdapter(TournamentDefinition).validate_python(definition)
         experiment = value.get("experiment")
         checkpoints = TypeAdapter(tuple[CheckpointRecord, ...]).validate_python(
             value.get("checkpoints", ())
@@ -539,7 +540,7 @@ class Evaluation(Record):
         )
 
     @property
-    def definition(self) -> Benchmark | RoundRobin:
+    def definition(self) -> TournamentDefinition:
         return self.tournament.tournament
 
     @property
@@ -644,7 +645,7 @@ class EvalJob(Job):
     play: Play | None = Field(default=None, exclude=True)
     play_batch: PlayBatch | None = Field(default=None, exclude=True)
     workers: int | None = Field(default=None, gt=0, exclude=True)
-    tournament: Benchmark | RoundRobin | None = Field(default=None, exclude=True)
+    tournament: TournamentDefinition | None = Field(default=None, exclude=True)
     checkpoint: CheckpointRecord | Input | None = Field(default=None, exclude=True)
     checkpoints: Sequence[CheckpointRecord] = Field(default=(), exclude=True)
     enter: Sequence[Player] = Field(default=(), exclude=True)
@@ -662,7 +663,7 @@ class EvalJob(Job):
             play: Play | None = None,
             play_batch: PlayBatch | None = None,
             workers: int | None = None,
-            tournament: Benchmark | RoundRobin | None = None,
+            tournament: TournamentDefinition | None = None,
             vs: Opponent | Sequence[Opponent] | None = None,
             games: int | None = None,
             config: BaseModel | Mapping[str, object] | None = None,
@@ -1084,6 +1085,8 @@ def group_evaluations(jobs: Sequence[Job], evaluations: Sequence[Evaluation]) ->
     """One compatible machine job, with checkpoint inputs deduplicated by key."""
     first = jobs[0].plain()
     inputs: dict[str, Input] = {}
+    hours = [job.max_hours for job in jobs if job.max_hours is not None]
+    dollars = [job.max_usd for job in jobs if job.max_usd is not None]
     for job in jobs:
         for given in job.inputs:
             if given.name in inputs and inputs[given.name] != given:
@@ -1094,10 +1097,8 @@ def group_evaluations(jobs: Sequence[Job], evaluations: Sequence[Evaluation]) ->
             "name": "evals",
             "config": EvalGroup(evaluations=tuple(evaluations)).model_dump_json(),
             "inputs": tuple(inputs.values()),
-            "max_hours": sum(job.require_hours() for job in jobs),
-            "max_usd": None
-            if any(job.max_usd is None for job in jobs)
-            else sum((job.max_usd or Decimal(0) for job in jobs), Decimal(0)),
+            "max_hours": sum(hours) if len(hours) == len(jobs) else None,
+            "max_usd": sum(dollars, Decimal(0)) if len(dollars) == len(jobs) else None,
         }
     )
 

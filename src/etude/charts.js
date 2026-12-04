@@ -29,7 +29,13 @@ const ago = (ms, now) => { const s = Math.max(0, (now - ms) / 1000); return s < 
 const splitKey = o => JSON.stringify(Object.keys(o).sort().map(k => [k, o[k]]));
 const show = v => typeof v === "boolean" ? (v ? "yes" : "no") : String(v);
 const mixHex = (a, b, t) => { const h = x => x.replace("#", "").match(/../g).map(v => parseInt(v, 16)); const pa = h(a), pb = h(b); return `rgb(${pa.map((c, i) => Math.round(c + (pb[i] - c) * t)).join(",")})`; };
-const inkOn = c => { const [r, g, b] = c.match(/\d+/g).map(Number); return 0.299 * r + 0.587 * g + 0.114 * b > 150 ? "#0b0b0b" : "#ffffff"; };
+function inkOn(color) {
+  const [r, g, b] = color.match(/\d+/g).map(v => {
+    const s = Number(v) / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? "#000000" : "#ffffff";
+}
 const alpha = (hex, a) => { const [r, g, b] = hex.replace("#", "").match(/../g).map(v => parseInt(v, 16)); return `rgba(${r},${g},${b},${a})`; };
 
 // Tick labels as `format` writes them, unless two ticks would read the same ("0.51" twice
@@ -112,11 +118,18 @@ function line(host, series, o = {}) {
       const reasons = new Set(s.points.filter(p => p.missing && p.meta).map(p => p.meta));
       return [...reasons].map(reason => `${s.label}: ${reason}`);
     });
-    for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", "na chart-empty", text));
-    return false;
+    // With anchor lines still to draw, the reasons sit above them as captions.
+    const kind = o.refs?.length ? "na chart-withheld" : "na chart-empty";
+    for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", kind, text));
+    if (!o.refs?.length) return;
   }
   const positions = new Set(series.flatMap(s => s.points.filter(p => p.x != null).map(p => p.x)));
   if (o.checkpoint != null) positions.add(o.checkpoint);
+  // A reference needs a segment even when every run saved at the same position.
+  if (positions.size < 2 && o.refs?.length) {
+    positions.add(0);
+    if (positions.size === 1) positions.add(1);
+  }
   const xs = [...positions].sort((a, b) => a - b);
   const maps = series.map(s => new Map(s.points.filter(p => p.x != null).map(p => [p.x, p])));
   const column = (m, f) => breakBeside(xs.map(x => { const p = m.get(x); if (!p || p.skip) return undefined; return drawn(p) ? f(p) : null; }));
@@ -136,7 +149,7 @@ function line(host, series, o = {}) {
       bands.push({series: [spec.length - 2, spec.length - 1], fill: alpha(s.color, 0.13)});
     } else if (banded) whiskers.push([i, s.color]);
   });
-  // Reference lines are flat series: the score's even value, and anchors' scores.
+  // Draw the score's even value and reference policies as flat series.
   const refs = [...(o.ref != null ? [{y: o.ref, label: null}] : []), ...(o.refs || [])];
   for (const r of refs) { data.push(xs.map(() => r.y)); spec.push({label: r.label || "reference", stroke: r.label ? ink2 : muted, width: 1, dash: r.label ? [6, 3] : [2, 3], points: {show: false}}); }
   const yf = o.yFormat || fmt, xf = o.xFormat || num;
@@ -180,8 +193,7 @@ function line(host, series, o = {}) {
           else { c.strokeStyle = muted; c.lineWidth = toPx(1); c.moveTo(x, base - r); c.lineTo(x, base + r); }
           c.stroke(); c.lineWidth = toPx(1.5);
         } });
-        // Anchor labels at the right end, each on the page's colour and stacked upward from
-        // the lowest, so close anchors never cover one another or each other's lines.
+        // Stack reference labels upward so nearby values stay legible.
         if (!o.compact) {
           c.font = `${toPx(11)}px ui-sans-serif, -apple-system, sans-serif`; c.textAlign = "right"; c.textBaseline = "bottom";
           const right = u.bbox.left + u.bbox.width - toPx(2), step = toPx(15), surface = css("--surface");
@@ -205,7 +217,7 @@ function line(host, series, o = {}) {
           const meta = pointMeta(p, yf);
           return [{color: s.color, dotted: s.dotted, label: s.label + (meta ? " · " + meta : ""), value: !drawn(p) ? "—" : pointText(p, yf), y: drawn(p) ? p.y : -Infinity}];
         })
-          .concat((o.refs || []).map(r => ({value: yf(r.y), label: r.label + " (anchor)", y: r.y})))
+          .concat((o.refs || []).map(r => ({value: yf(r.y), label: `${r.label} (anchor)`, y: r.y})))
           .sort((a, b) => b.y - a.y);
         showTip({clientX: box.left + u.cursor.left, clientY: box.top + u.cursor.top}, rows.length ? rows : [{value: "no point here", label: ""}], (o.xLabel || "x") + " " + xf(xv));
       }],
@@ -214,7 +226,6 @@ function line(host, series, o = {}) {
   const u = new uPlot(opts, data, host);
   u.over.addEventListener("pointerleave", hideTip);
   charts.push(u);
-  return true;
 }
 
 // ---------------------------------------------------------------- an experiment's page data
@@ -339,7 +350,8 @@ function model(D) {
   const unplacedPlayers = indices.filter(i => !placed(i));
   const isAnchorCell = c => c.subject !== c.opponent && (c.fixed || (!placed(c.subject) && c.opponent != null && !placed(c.opponent)));
   const coverage = new Map(D.coverage.map(c => [`${c.run}|${c.ordinal}|${c.tournament}`, c]));
-  const jobOfRun = run => JOBS.find(j => j.runs.includes(run));
+  const memberJobs = new Map(JOBS.flatMap(job => job.members.map(member => [member.key, job])));
+  const jobOfRun = run => memberJobs.get(runMember(run).key);
   // The players a curve draws: its runs' checkpoints, or its line's.
   const curvePlayers = j => j.line != null ? positioned.filter(i => lineOf(i) === j.line) : indices.filter(i => j.runs.includes(D.players[i].run));
   // The lines a curve's checkpoints belong to: a job's seeds, or a line curve's own.
@@ -358,9 +370,13 @@ function model(D) {
     if (!variants.has(a.name)) variants.set(a.name, new Set());
     variants.get(a.name).add(a.config);
   }
+  const playerLabel = i => {
+    const a = D.players[i];
+    return variants.get(a.name).size > 1 ? `${a.name} ${a.config}` : a.name;
+  };
   const playerName = i => {
-    const a = D.players[i], name = variants.get(a.name).size > 1 ? `${a.name} ${a.config}` : a.name;
-    return a.run != null ? `${a.run} ${name}` : a.line != null ? `${a.line} ${name}` : name;
+    const a = D.players[i], prefix = a.run ?? a.line, name = playerLabel(i);
+    return prefix != null ? `${prefix} ${name}` : name;
   };
   function subjectAt(m, played) {
     const candidates = bound.get(m.key) || [];
@@ -401,8 +417,11 @@ function model(D) {
   };
   const usesSelection = (D.panel_selections || []).some(p => p.control);
   // Offer the unplaced players checkpoints met, in name order.
-  function opponents(score, sel) {
-    const seen = new Set(D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed && placed(c.subject)).map(c => c.opponent));
+  function opponents(score, sel, allowed = null) {
+    const cells = D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed);
+    const seen = new Set(cells.filter(c => placed(c.subject) && (allowed == null || allowed.has(c.subject))).map(c => c.opponent));
+    if (!seen.size && allowed == null)
+      for (const c of cells) if (isAnchorCell(c)) seen.add(c.opponent);
     // Use the same name order as the served headline, independent of browser locale.
     const names = i => D.players[i].name.toLowerCase();
     const unplaced = [...seen].filter(o => o != null && !placed(o)).sort((a, b) =>
@@ -431,6 +450,12 @@ function model(D) {
     else scored.set(`${p.selection}|${p.score}|${splitKey(p.split)}|${where(p)}`, p);
   }
   const seated = sel => sel != null && !!D.drawn[sel]?.seated;
+  function references(score, sel, opp, split) {
+    if (sel == null || seated(sel) || opp === "") return [];
+    return unplacedPlayers.map(i => cellOf(sel, score, i, +opp, false, split))
+      .filter(c => c && isAnchorCell(c))
+      .map(c => ({y: c.value, label: D.players[c.subject].name}));
+  }
   function seatedValue(score, sel, split) {
     return m => {
       const p = scored.get(`${sel}|${score}|${splitKey(split)}|${m.key}`);
@@ -457,44 +482,193 @@ function model(D) {
   // Each checkpoint's value in the requested matches: as seated, for a selection of seatings;
   // else against the opponent given, an unplaced player's index or "" for all. Scientific variants are
   // selected by their results, never averaged together behind a curve.
-  const evalValue = (score, sel, split, opponent) => {
+  const evalValue = (score, sel, split, opponent, allowed = null) => {
     if (seated(sel)) return seatedValue(score, sel, split);
+    const o = opponent === "" ? null : +opponent;
+    const lookup = i => allowed == null || allowed.has(i) ? cellOf(sel, score, i, o, false, split) : undefined;
     return m => {
-      const o = opponent === "" ? null : +opponent;
-      const subject = subjectAt(m, i => !!cellOf(sel, score, i, o, false, split));
+      const subject = subjectAt(m, i => !!lookup(i));
       if (subject.gap) return {missing: true, gap: "none", at: subject.at, meta: subject.gap};
       const i = subject.index;
       if (i == null || sel == null) return gapOf(sel, m);
-      const a = D.players[i], c = cellOf(sel, score, i, o, false, split);
+      const a = D.players[i], c = lookup(i);
       if (!c) return gapOf(sel, m);
       return {y: c.value, lo: c.interval?.[0], hi: c.interval?.[1], at: a.at, inference: JSON.stringify([a.config, o == null ? null : D.players[o].config]), meta: scoreCount(c, D.scores?.[score])};
     };
   };
   const evaluated = pts => pts.filter(p => !p.missing && !p.skip);
-  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, coverage, jobOfRun, linesOf, lineMembers, playerName, selName, choices, opponents, evalValue, evaluated};
+  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, references, coverage, memberJobs, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
 }
 
-function curveScore(D, panel, selected) {
+function panelScore(D, panel, selected) {
   if (!panel?.score) return selected;
   // Fields such as range are arrays, so compare values, not identities.
   return D.scores.findIndex(s => Object.keys(panel.score).every(k => JSON.stringify(s[k]) === JSON.stringify(panel.score[k])));
 }
-function headlinePanel(D) {
-  const panels = D.report.evals || [];
-  const inherited = panels.findIndex(p => p.kind === "curve" && !p.score);
-  return inherited >= 0 ? inherited : panels.findIndex(p => p.kind === "curve");
+
+// Within a checkpoint, pool opportunities as compare does. A job gives its seeds equal weight.
+const itemStatus = ({value, per, missing}) => missing ? "not reported" : value == null ? "unscored" : value <= 0 ? "missed" : per > 0 && value >= per ? "solved" : "partial";
+class ScorecardCell {
+  items = [];
+  value = 0;
+  opportunities = 0;
+  unscored = 0;
+  missing = 0;
+
+  add(item) {
+    this.items.push(item);
+    if (item.missing) this.missing++;
+    else if (item.value == null) this.unscored++;
+    else {
+      this.value += item.value;
+      this.opportunities += item.per ?? 0;
+    }
+  }
+
+  get rate() { return this.opportunities ? this.value / this.opportunities : null; }
 }
-function headline(D, M) {
-  const panel = headlinePanel(D), score = curveScore(D, D.report.evals?.[panel], 0);
-  const sel = M.panelSelection(panel, M.choices.length ? +M.choices[0][0] : null);
-  const seated = M.seated(sel);
-  const opp = seated || sel == null ? "" : (M.opponents(score, sel)[0] || [""])[0];
-  const clock = M.alignClock || "hours_since_start";
-  return M.JOBS.map(j => {
-    const pts = panel < 0 || sel == null || !D.scores.length ? [] : M.jobPoints(j, clock, M.evalValue(score, sel, {}, opp));
-    const done = M.evaluated(pts);
-    return {job: j, points: pts, latest: done.length ? done[done.length - 1] : null, against: seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
+
+function meanScorecardCell(cells) {
+  const rates = cells.map(c => c.rate).filter(rate => rate != null);
+  return {
+    rate: rates.length ? mean(rates) : null,
+    items: cells.flatMap(c => c.items),
+    value: cells.reduce((n, c) => n + c.value, 0),
+    opportunities: cells.reduce((n, c) => n + c.opportunities, 0),
+    unscored: cells.reduce((n, c) => n + c.unscored, 0),
+    missing: cells.reduce((n, c) => n + c.missing, 0),
+  };
+}
+
+function scorecardPositions(rows, group, clock) {
+  const byPosition = new Map();
+  for (const row of rows) {
+    // Keep environment versions and inference variants separate when averaging seeds.
+    const position = row.align ?? [row.member, row.ordinal];
+    const key = JSON.stringify([position, row.environment, row.config]);
+    if (!byPosition.has(key)) byPosition.set(key, []);
+    byPosition.get(key).push(row);
+  }
+  const positions = [...byPosition.values()].map(seeds => {
+    const first = seeds[0], at = seeds.map(s => s.at).filter(x => x != null);
+    const position = at.length ? `${clock} ${num(mean(at))}` : first.position;
+    const scored = seeds.filter(s => s.overall.rate != null);
+    const count = new Set(scored.map(s => s.member)).size;
+    const complete = count === group.size && count === scored.length;
+    const seedNote = group.size === 1 ? "" : complete ? `mean of ${count} seeds` : `${count} of ${group.size} seeds`;
+    const split = [...seeds].sort((a, b) => a.member.localeCompare(b.member) || a.name.localeCompare(b.name));
+    if (seeds.length === 1) return {...first, position, seedNote, complete, split};
+    // Every seed at this position played the same declared inventory.
+    return {
+      ...first, name: group.label, position, seedNote, complete, split,
+      overall: meanScorecardCell(seeds.map(s => s.overall)),
+      cells: new Map([...first.cells.keys()].map(category => [category,
+        meanScorecardCell(seeds.map(s => s.cells.get(category)))])),
+      failure: seeds.find(s => s.failure)?.failure,
+    };
   });
+  const coordinate = row => row.align ?? row.ordinal ?? -Infinity;
+  return positions.sort((a, b) => coordinate(b) - coordinate(a) || (a.environment ?? Infinity) - (b.environment ?? Infinity));
+}
+
+function scorecardRows(D, M, score, view, clock, visible) {
+  const groups = new Map(), policies = new Map(), environments = new Set();
+  function policy(subject, environment) {
+    if (policies.has(subject)) return policies.get(subject);
+    const player = D.players[subject], name = M.playerLabel(subject);
+    const member = player.run != null ? runMember(player.run) : lineMember(player.line ?? "");
+    const job = player.placed ? M.memberJobs.get(member.key) : null;
+    if (job && !visible.has(job.key)) return null;
+    const baseline = !player.placed;
+    const key = job?.key ?? (baseline ? `baseline:${subject}` : member.key);
+    if (!groups.has(key)) {
+      groups.set(key, {key, label: job?.label ?? (baseline ? name : member.name || name),
+        size: job?.members.length ?? 1, baseline: baseline || job?.baseline, rows: []});
+    }
+    const mark = player.run != null ? M.markOf(player.run, player.ordinal) : null;
+    const at = player.at[clock] ?? mark?.at[clock], align = mark?.align ?? player.at[M.alignClock];
+    const position = at != null ? `${clock} ${num(at)}` : align != null ? `${M.alignClock} ${num(align)}` : "";
+    const row = {name, position, at, align, ordinal: player.ordinal, environment, config: player.config,
+      member: member.name, overall: new ScorecardCell(), cells: new Map()};
+    policies.set(subject, row);
+    groups.get(key).rows.push(row);
+    return row;
+  }
+  function add(row, id, result) {
+    const {category, name} = D.scorecards.items[row.environment][id];
+    const item = {name, category, member: row.member, ...result};
+    row.overall.add(item);
+    if (!row.cells.has(category)) row.cells.set(category, new ScorecardCell());
+    row.cells.get(category).add(item);
+  }
+  function addMissing(row, reported) {
+    environments.add(row.environment);
+    for (const id of D.scorecards.items[row.environment].keys())
+      if (!reported?.has(id)) add(row, id, {missing: true, details: {}});
+  }
+  for (const i of view.failures) {
+    const failure = D.failures[i], row = policy(failure.players[0], failure.environment);
+    if (row) {
+      row.failure ??= failure;
+      addMissing(row);
+    }
+  }
+  for (const i of view.matches) {
+    const match = D.scorecards.matches[i], row = policy(match.subject, match.environment);
+    if (!row) continue;
+    const number = (column, index) => {
+      const value = match.columns[column]?.[index];
+      if (value == null) return null;
+      // DuckDB accepts digit separators in numeric text. Keep the original text for the drawer.
+      return Number(typeof value === "string" ? value.replaceAll("_", "") : value);
+    };
+    match.items.forEach((id, i) => add(row, id, {
+      value: number(score.value, i), per: score.per == null ? 1 : number(score.per, i),
+      details: match.columns, index: i,
+    }));
+    addMissing(row, new Set(match.items));
+  }
+  const ranked = [...groups.values()].map(group => {
+    const positions = scorecardPositions(group.rows, group, clock);
+    const latest = positions.find(p => p.complete);
+    const current = latest ?? (group.size === 1 && positions[0].overall.rate == null ? positions[0] : {
+      overall: new ScorecardCell(), cells: new Map(), position: "", seedNote: "No checkpoint scored across all seeds",
+      failure: positions.find(p => p.failure)?.failure,
+    });
+    const history = positions.filter(p => p !== current);
+    if (current.split?.length > 1)
+      history.push(...current.split.map(seed => ({...seed, seedNote: current.position})));
+    return {...group, current, history};
+  }).sort((a, b) => (b.current.overall.rate ?? -Infinity) - (a.current.overall.rate ?? -Infinity)
+      || a.label.localeCompare(b.label));
+  const categories = new Map();
+  for (const env of environments) {
+    for (const {category, name} of D.scorecards.items[env]) {
+      if (!categories.has(category)) categories.set(category, new Set());
+      categories.get(category).add(name);
+    }
+  }
+  const columns = [...categories].map(([category, names]) => ({label: category, count: names.size}))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return {ranked, columns};
+}
+
+function headline(D, M, panels) {
+  for (const {score, selection: sel, subjects} of panels) {
+    if (sel == null || subjects?.length === 0) continue;
+    const info = D.scores[score], seated = M.seated(sel);
+    const allowed = subjects == null ? null : new Set(subjects);
+    const opp = seated ? "" : (M.opponents(score, sel, allowed)[0] || [""])[0];
+    const clock = M.alignClock || "hours_since_start";
+    const value = M.evalValue(score, sel, {}, opp, allowed);
+    const heads = M.JOBS.map(j => {
+      const pts = M.jobPoints(j, clock, value);
+      const latest = M.evaluated(pts).at(-1) ?? null;
+      return {job: j, points: pts, latest, info, against: subjects != null ? null : seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
+    });
+    if (heads.some(h => h.latest)) return heads;
+  }
+  return M.JOBS.map(job => ({job, points: [], latest: null}));
 }
 
 // How far an experiment's evaluation has got, by checkpoint, and its failed matches. Without

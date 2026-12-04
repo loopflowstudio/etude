@@ -721,6 +721,50 @@ def test_lium_quotes_and_records_startup_reserve_and_cutoff(
         store.close()
 
 
+@pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
+def test_lium_dollar_only_window_rounds_down_to_whole_hours(tmp_path: Path, queued: bool) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        job = Job(command="true", max_usd=Decimal("5.00"))
+        quote = scheduler.quote(job.runs(), rent="5090")
+        assert quote.max_usd == Decimal("4.56") and market.created is None
+        submit = scheduler.queue if queued else scheduler.launch
+        (run,) = submit(job, rent="5090")
+        if queued:
+            scheduler.tick()
+        (attempt,) = scheduler.attempts(run)
+        session = store.session(attempt.session)
+        rental = store.rental_for(session)
+        assert attempt.limit_seconds == 3 * 3600
+        assert rental is not None and rental.cap_usd == quote.max_usd
+        assert rental.deadline - session.planned_at == timedelta(hours=3)
+        assert market.created is not None and market.created.termination_hours == 3
+    finally:
+        store.close()
+
+
+def test_lium_dollar_only_job_below_one_hour_is_blocked_before_staging(tmp_path: Path) -> None:
+    market, storage = Marketplace(), Storage()
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage)
+        job = Job(command="sh train.sh", repo=str(repository(tmp_path)), max_usd=Decimal("1.00"))
+        reason = "max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)"
+        with pytest.raises(LauncherError) as refused:
+            scheduler.quote(job.runs(), rent="5090")
+        assert reason in str(refused.value)
+        (run,) = scheduler.queue(job, rent="5090")
+        scheduler.tick()
+        status = scheduler.read(run)
+        assert status.blocked and status.reason is not None and reason in status.reason
+        assert scheduler.attempts(run) == ()
+        assert storage.asked == [] and market.created is None
+    finally:
+        store.close()
+
+
 def test_startup_migration_preserves_stored_ondemand(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

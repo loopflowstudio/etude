@@ -25,8 +25,8 @@ tag of it, by the names `eval_jobs(state)` gives them. A curve of seatings draws
 each held checkpoint's seating value where that checkpoint stood. Matches
 held outside any tournament are offered by the Evals section's Matches control.
 Metric panels name logged metric keys. The defaults are reinforcement learning's:
-override `perf` or `ml` to name an experiment's own keys. This module imports only Pydantic and Etude's run records, so an
-experiment file can import it at no cost.
+override `perf` or `ml` to name an experiment's own keys. The declarations
+can be imported without opening an evaluation database.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from etude.records import Record
+from etude.records import Record, TableIdentifier
 
 __all__ = (
     "Report",
@@ -44,6 +44,7 @@ __all__ = (
     "Matches",
     "Curve",
     "Matrix",
+    "Scorecard",
     "Ranking",
     "Anchors",
     "ML",
@@ -149,6 +150,20 @@ class Matrix(Record):
     matches: Matches | None = None
 
 
+class Scorecard(Record):
+    """Rank policies on the score table's declared scenarios.
+
+    Open a cell for its expected items, including those without rows.
+    `details` names extra columns to show there.
+    """
+
+    kind: Literal["scorecard"] = "scorecard"
+    details: tuple[TableIdentifier, ...] = ()
+    title: str | None = None
+    score: Score | None = None
+    matches: Matches | None = None
+
+
 class Ranking(Record):
     """The score for each value of the column `by`, one bar per job; a row filters the page."""
 
@@ -237,7 +252,7 @@ class Attempts(Record):
 
 
 type EvalPanel = Annotated[
-    Curve | Matrix | Ranking | Crosstable | Anchors, Field(discriminator="kind")
+    Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors, Field(discriminator="kind")
 ]
 type MetricPanel = Annotated[
     Series | Counters | Flame | Pace | Elapsed | Attempts, Field(discriminator="kind")
@@ -283,9 +298,11 @@ class Report(Record):
     ml: tuple[MetricPanel, ...] = ML
 
     def scores(self, discovered: tuple[Score, ...] = ()) -> tuple[Score, ...]:
-        """Page score order, with the section default first and each curve's measure once."""
+        """Page score order, with defaults first and each pinned measure once."""
         defaults = (self.score,) if self.score is not None else discovered
-        pinned = (p.score for p in self.evals if isinstance(p, Curve) and p.score is not None)
+        pinned = (
+            p.score for p in self.evals if isinstance(p, Curve | Scorecard) and p.score is not None
+        )
         return tuple(dict.fromkeys((*defaults, *pinned)))
 
     def columns(self) -> tuple[str, ...]:

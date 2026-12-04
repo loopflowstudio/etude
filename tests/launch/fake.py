@@ -21,7 +21,7 @@ from etude.launch.database import Database, launcher_file, upgrade
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
-from etude.launch.provisioner.machines import Allocation, Bill
+from etude.launch.provisioner.machines import Allocation, Bill, Safeguards
 from etude.launch.records import (
     GPU,
     Image,
@@ -269,12 +269,12 @@ class FakeService:
                 free[slot] = busy
                 continue
             if end > now:
-                outcome: Outcome = "lost"
+                outcome: Outcome = "out_of_time"
                 end = now
             elif stop is not None and stop <= natural:
                 outcome = "cancelled"
             elif self.seconds > work.limit_seconds:
-                outcome = work.limit_kind
+                outcome = "out_of_time"
             else:
                 outcome = self.outcome(work)
             progress.append(self._finished(work, cursor, end, outcome))
@@ -289,7 +289,7 @@ class FakeService:
                 started_at=started,
                 finished_at=at,
                 outcome=outcome,
-                cause="machine_lost" if outcome == "lost" else None,
+                cause="setup_failed" if outcome == "lost" else None,
                 clocks={},
                 outputs=(),
                 exit_code=1,
@@ -325,7 +325,13 @@ class Bench:
 
 
 def bench(
-    tmp_path: Path, *, max_machines: int = 4, usd_per_hour: str = "0.59", slots: int = 1
+    tmp_path: Path,
+    *,
+    max_machines: int = 4,
+    usd_per_hour: str = "0.59",
+    slots: int = 1,
+    startup_seconds: int = 0,
+    reservation_hours: int = 0,
 ) -> Bench:
     clock = Clock()
     service = FakeService(clock, usd_per_hour)
@@ -334,7 +340,11 @@ def bench(
     scheduler = Scheduler(
         store,
         {
-            "runpod": ProviderService(lambda held: service, startup_seconds=0),
+            "runpod": ProviderService(
+                lambda held: service,
+                Safeguards(reservation_hours=reservation_hours),
+                startup_seconds=startup_seconds,
+            ),
             "ssh": lambda held: free,
         },
         clock=clock,

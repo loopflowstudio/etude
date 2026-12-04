@@ -417,6 +417,30 @@ def test_scheduler_retains_uncertain_acquisition_until_owned_deletion(
         store.close()
 
 
+def test_dollar_only_vast_rental_fits_the_offer_without_extra_startup_time(tmp_path: Path) -> None:
+    market, storage, clock = Marketplace(), Storage(), Clock()
+    clock.now = datetime.now(UTC)
+    market.offers = [{**OFFER, "end_date": clock.now.timestamp() + 1830}]
+    store = open_database(launcher_file(tmp_path))
+    try:
+        scheduler = _scheduler(store, market, storage, clock)
+        job = Job(command="true", max_usd=Decimal("0.30"))
+        quote = scheduler.quote(job.runs(), rent="4090")
+        assert quote.max_usd == Decimal("0.30") and market.created is None
+        (run,) = scheduler.launch(job, rent="4090")
+        (attempt,) = scheduler.attempts(run)
+        rental = store.rental_for(store.session(attempt.session))
+        assert attempt.limit_seconds == 1800
+        assert rental is not None and rental.cap_usd == quote.max_usd
+        assert rental.deadline == clock.now + timedelta(minutes=30)
+        assert (
+            datetime.fromisoformat(market.boot_environment()["ETUDE_DEADLINE"]) == rental.deadline
+        )
+        assert market.counts["PUT"] == 1
+    finally:
+        store.close()
+
+
 def test_scheduler_releases_confirmed_vast_refusal(tmp_path: Path) -> None:
     market, storage, clock = Marketplace(), Storage(), Clock()
     clock.now = datetime.now(UTC)

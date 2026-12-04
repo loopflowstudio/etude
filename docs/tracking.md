@@ -115,12 +115,13 @@ Added, replaced and deleted records show up on the next build.
 
 The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
-Each curve can pin its own score. Curves without one use the report score.
-Curves draw training progress; `Matrix(rows=..., columns=...)` and `Ranking(by=...)`
-use your table columns. `Matches(tournament=..., seating=...)` selects a panel's
-matches; `tag=` selects tagged seatings. Omit seating to show scores for any
-player chosen in the report. A composed player remains a whole player, even if
-its leaves share models with another composition.
+Each curve or scorecard can pin its own score; panels without one use the report
+score. Curves draw training progress. `Scorecard(details=...)` uses the
+scenario declaration for categories and items. `Matrix(rows=..., columns=...)`
+and `Ranking(by=...)` use your table columns. `Matches(tournament=..., seating=...)`
+selects a panel's matches; `tag=` selects tagged seatings. Omit seating to show
+scores for any player chosen in the report. A composed player remains a whole
+player, even if its leaves share models with another composition.
 
 ```python
 from etude.report import Curve, Matches
@@ -166,6 +167,72 @@ Use `perf` and `ml` to choose metric panels for your own learning system.
 measurements. See the [report declarations](../src/etude/report.py) for the
 supported panel fields and [record semantics](dev/tracking.md) when developing
 Etude itself.
+
+### Scenario scorecards
+
+In the experiment file that declares `TACTICS`, use `TACTICS.name` to select
+the current [scenario benchmark](evaluation.md#scenarios) for both
+`Curve` and `Scorecard`.
+
+```python
+import etude
+from etude.report import Curve, Matches, Scorecard
+
+
+def report() -> etude.Report:
+    tactics = etude.Score(
+        table="tactics",
+        value="solved",
+        per="trials",
+        range=(0.0, 1.0),
+        unit="trials",
+    )
+    matches = Matches(tournament=TACTICS.name)
+    return etude.Report(
+        score=etude.Score(table="scores", value="won", reference=0.5),
+        evals=(
+            Curve(title="Win rate"),
+            Curve(
+                title="Tactics solve rate",
+                score=tactics,
+                matches=matches,
+            ),
+            Scorecard(
+                title="Tactics competency",
+                details=("reason",),
+                score=tactics,
+                matches=matches,
+            ),
+        ),
+    )
+```
+
+The scorecard ranks jobs and code baselines by Overall score. Category
+headers count items, and each theme uses a sequential colour scale.
+
+- **Policies.** Each job shows its latest checkpoint that every seed scored.
+  The rate averages seed rates and the fraction shows the reported totals.
+  Select **▸** to unfold its history, newest first, followed
+  by individual seeds at the ranked checkpoint. A checkpoint scored by fewer
+  seeds shows “k of n seeds”. Baselines are marked in the rankings. Job visibility
+  and `Report.labels` apply.
+- **Items.** Click a cell or focus it and press Enter to see its solved,
+  partial, missed, unscored and not reported items. The environment's
+  `Scenarios` declaration supplies every expected item, including categories
+  with no reported rows. **Missed** filters to scores of zero or less.
+  `details=` shows extra columns with a value in the visible items.
+- **Missing results.** A policy with a failed match and no delivered results
+  shows the first error line in its row. The full error is on hover and in
+  **Failed matches**. If the selected matches have no scenario declaration for
+  the score's table, the panel names the missing declaration. Missing score
+  columns also appear on the panel.
+  Each checkpoint uses its newest environment with a score, or its newest
+  items if all are unscored. The report lists other environments in the
+  “also played in” note.
+- **Curve.** The curve uses each checkpoint's Overall score against the
+  scripted opponent. For a multi-seed job, it draws the mean once every seed
+  has a score for that checkpoint. Dashed baseline anchors remain visible
+  while the curve is waiting for checkpoint scores.
 
 ## Live view
 
@@ -239,9 +306,9 @@ listing, then **Not started**. **Never** means this view has yet to build it.
 After a successful build, the row shows its UTC build time, the declaration
 file’s Git revision (**Working tree** for a local version, **Default** for
 the built-in report), and **Runs drawn** (a training run count or **Eval only**).
-**Headline** shows the primary evaluation curve’s score at each job’s or
-external line’s latest evaluated checkpoint. Before there is a score it uses
-the first drawable ML series, including ungrouped metrics. Different latest
+**Headline** shows the primary evaluation curve’s (or scorecard’s) score at each
+job’s or external line’s latest evaluated checkpoint. Before there is a score it
+uses the first drawable ML series, including ungrouped metrics. Different latest
 values appear as a low–high range. These build details stay with the
 served report until a successful refresh. If a run file listing or launcher
 read fails, Reports shows the error above the last known rows. Restarting

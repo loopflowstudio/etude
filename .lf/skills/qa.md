@@ -102,6 +102,24 @@ declaration, so `check` probes its game imports even on a CPU-only host.
 Require one finished training run (the compact address `experiment`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
+Headless route: `uv run --with playwright python SCRIPT.py file://…/experiment.html` with
+`p.chromium.launch(channel="chrome", headless=True)` and `color_scheme="dark"` for the dark theme.
+When a report includes a scorecard, open a cell with `.score-grid button.score-value` (its `aria-label`
+names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
+Its **Missed** segment appears when the cell contains both a score of zero or
+less and an item with another outcome.
+For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a
+`tactics_game.py` beside it. Let `load_positions()` hash its positions. Return a
+null score for one declared item and omit another. Check the drawer for both
+statuses and use the job button to open its history. Change the position set to
+check version isolation. Raise a multiline error for a named baseline and check
+its row, hover title and Failed matches. With two training seeds, `games=1`
+withholds the incomplete checkpoint line and leaves baseline anchors visible.
+`games=2` can draw the seed mean.
+Drive variants from environment toggles in one committed lab and give each a
+`cp -cR` copy of the trained home with its `tactics-*` eval runs removed. An
+unknown item, duplicate row, seat 1, wrong category and missing `"item"` each
+fail their match with a named error; without `Scenarios`, rows must name a seat.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
 print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`
@@ -565,6 +583,17 @@ here. Other sessions' `etude-*` pods may be present; touch only your own.
 zsh does not word-split a `$W` wrapper variable: put the Doppler chain, `ETUDE_HOME`
 and `cd repo` in a small `scratch/qa/e` bash script ending `exec … etude "$@"`.
 
+Dollar-only (`max_usd`, no `max_hours`) checks need a declared `TrainingJob`;
+the prototype is a plain `train()` file. On cpu3c ($0.06/hour) `max_usd=0.006`
+funds a six-minute window: a job sleeping 3 s per update for 400 updates ends
+`over_budget` after ~6 minutes, and two seeds at $0.003 on a two-slot on-demand
+pool one six-minute rental. `etude rent cpu2 --hours 0.1 --max-usd 0.01` then
+`launch --rent cpu2` shows a live join (`up to` the remaining window). Quotes
+print dollars to cents, so sub-cent shares read `$0.00`. `--gpu` takes
+generic names only (T4, L4, A10, 3090, 4090, …); `4090` is usually in stock.
+`launch --pool local --rent R` needs `--source STORAGE` when the pool and the
+on-demand keep records in different storages.
+
 Shared slots cost cents on CPU: `ondemand add cpu3 … --slots 3`, then copy the prototype
 with `seeds=(0, 1, 2)` and `max_usd=Decimal("0.006")` (a share of 0.26 h at $0.06 is
 $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in the clone.
@@ -573,6 +602,23 @@ launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
 completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
 after settlement. The machine total includes idle time. Open the lab
 `launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
+
+## Etude: Colab without spending
+
+Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
+Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, add the `s3` extra (R2 needs boto3),
+and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
+
+```sh
+etude provider set colab --kind colab --storage r2          # $0/CU; add --usd-per-unit 0.10 for a priced account
+etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
+etude availability colab-l4 --timeout 30                    # CU balance and other sessions' active assignments
+etude launch experiment.py --rent colab-l4 --quote
+etude queue experiment.py --rent colab-l4 && etude cancel experiment/coin@0
+```
+
+The account carries other sessions' assignments: never unassign what you did not create.
+After a cancel, the next launch with that experiment label reads `failed`. Use `--experiment NAME` to get a fresh one.
 
 ## Etude: a live Lium check, when a Task authorizes spend
 
