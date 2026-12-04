@@ -71,6 +71,7 @@ from tests.run.storage import MemoryBucket
 class HTTP:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {"/payload": b"abcdefghijkl"}
+        self.redirects: dict[str, str] = {}
         self.uploads: dict[str, bytes] = {}
         self.received = 0
         self.requests = 0
@@ -91,6 +92,11 @@ class HTTP:
                     owner.release.wait()
                     return
                 path = urlsplit(self.path).path
+                if location := owner.redirects.get(path):
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return
                 body = owner.objects.get(path)
                 status = 200 if body is not None else 404
                 body = body or b""
@@ -524,10 +530,12 @@ def test_runtime_bootstrap_failure_reaches_retained_session_usage(
     (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
     session = b.scheduler.attempts(run)[0].session
     monkeypatch.setattr("shutil.which", lambda name: None)
-    monkeypatch.setattr(bootstrap, "UV_URL", http.url + "/payload")
+    http.redirects["/release"] = "/payload"
+    monkeypatch.setattr(bootstrap, "UV_URL", http.url + "/release")
     log = tmp_path / "bootstrap.log"
     with log_to(log), attribute(session=session), pytest.raises(ValueError, match="checksum"):
         bootstrap.ensure_uv()
+    assert (http.requests, http.received) == (2, 12)
     http.objects[f"/p/sessions/{session}/out/bootstrap.log"] = log.read_bytes()
     journal = BucketJournal(
         Storage(name="test", bucket="test", provider="s3", region="r", prefix="p"),

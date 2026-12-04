@@ -223,7 +223,9 @@ def test_stock_boot_requires_guardian_before_download_and_install(
     monkeypatch.setattr(
         bootstrap,
         "send_http",
-        lambda method, url, body, headers: HTTPReply(200, download(url, timeout=60).read()),
+        lambda method, url, body, headers, *, redirect=False: HTTPReply(
+            200, download(url, timeout=60).read()
+        ),
     )
     monkeypatch.setattr(bootstrap, "install", install)
     monkeypatch.setattr(rental.GuardianAPI, "delete_self", delete)
@@ -300,7 +302,7 @@ def test_pinned_uv_checksum_is_checked_before_install(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         bootstrap,
         "send_http",
-        lambda method, url, body, headers: HTTPReply(200, b"changed artifact"),
+        lambda method, url, body, headers, *, redirect=False: HTTPReply(200, b"changed artifact"),
     )
     with pytest.raises(ValueError, match="checksum"):
         bootstrap.ensure_uv()

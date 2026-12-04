@@ -170,6 +170,7 @@ def send_http(
     headers: dict[str, str],
     *,
     proxy: bool = True,
+    redirect: bool = False,
 ) -> HTTPReply:
     """Read incrementally, retaining partial counts even when a read fails.
 
@@ -192,7 +193,7 @@ def send_http(
             reply = open_http(
                 outgoing,
                 timeout=remaining(socket_timeout(len(body or b""))),
-                redirect=False,
+                redirect=redirect,
                 proxy=proxy,
             )
         except urllib.error.HTTPError as error:
