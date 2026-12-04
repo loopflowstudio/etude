@@ -332,9 +332,7 @@ class SSHJournal:
     def __init__(self, ssh: SSH) -> None:
         self.ssh = ssh
 
-    def prepare(
-        self, packet: Packet, *, expires_at: datetime | None = None
-    ) -> BootstrapLinks | None:
+    def prepare(self, packet: Packet) -> BootstrapLinks | None:
         return None
 
     def stage(self, repo: str, commit: str) -> None:

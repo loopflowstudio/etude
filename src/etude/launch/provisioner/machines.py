@@ -69,6 +69,12 @@ class MachineRequest(Record):
     max_units_per_hour: Decimal | None = None
     bootstrap: BootstrapLinks | None = None
 
+    @property
+    def rental_startup_deadline(self) -> datetime:
+        """Rental startup must finish within both the rental and any shorter startup window."""
+        assert self.deadline is not None
+        return min(self.deadline, self.startup_deadline or self.deadline)
+
 
 class Machines(Protocol):
     safeguards: Safeguards

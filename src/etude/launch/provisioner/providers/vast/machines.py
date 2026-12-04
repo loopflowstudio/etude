@@ -27,7 +27,7 @@ from etude.launch.provisioner.machines import (
     Safeguards,
     check_creation,
 )
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.provisioner.providers.vast.api import (
     BidOffer,
     Create,
@@ -70,7 +70,7 @@ class VastMachines(Machines):
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
         self._now = now
         self._offers: tuple[VastOffer, ...] | None = None
-        self._program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix, guardian="vast.instance")
 
     def offer(self) -> Offer:
         self._offers = self._api.offers(self._template)
@@ -128,17 +128,16 @@ class VastMachines(Machines):
         if offer is None:
             raise Refused("no quoted Vast offer covers the requested rental deadline")
         image = self._template.image or STOCK_IMAGE
-        env = self._program.prepare(request, image)
+        boot = self._startup.prepare(request, image)
         # Vast limits the combined environment. Session-token URLs repeat most of
         # their bytes; pack the environment together, keeping the guardian offline.
-        packed = base64.b64encode(lzma.compress(json.dumps(env).encode())).decode()
-        boot = (
+        packed = base64.b64encode(lzma.compress(json.dumps(boot.env).encode())).decode()
+        code = (
             "import base64,json,lzma,os\n"
             "os.environ.update(json.loads(lzma.decompress(base64.b64decode("
-            "os.environ.pop('ETUDE_BOOT')))))\n"
-            + boot_source("etude.launch.provisioner.providers.vast.instance")
+            "os.environ.pop('ETUDE_BOOT')))))\n" + boot.code
         )
-        creation_deadline = min(request.deadline, request.startup_deadline or request.deadline)
+        creation_deadline = request.rental_startup_deadline
         now = datetime.now(UTC)
         if now >= creation_deadline:
             raise Refused("startup or rental deadline expired; no Vast instance created")
@@ -160,7 +159,7 @@ class VastMachines(Machines):
                     disk=self._template.disk_gb or 40,
                     label=f"etude-{request.session}",
                     env={"ETUDE_BOOT": packed},
-                    onstart="exec python3.12 -c " + shlex.quote(boot),
+                    onstart="exec python3.12 -c " + shlex.quote(code),
                 ),
             )
             instance = self._api.instance(id)

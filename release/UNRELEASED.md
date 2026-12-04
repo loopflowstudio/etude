@@ -2,6 +2,46 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## TLS 1.3 floor, Ubuntu 26.04 stock image and SSH hardening
+
+```sh
+# Jobs that relied on PyTorch preinstalled in the old stock image can pin one:
+uv run etude ondemand image gpu runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851
+
+# Use an Ed25519 or ECDSA public key for Lium:
+export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
+```
+
+- **Stock image moved to Ubuntu 26.04 without PyTorch.** Rented machines now
+  default to `runpod/base:2.1.1-ubuntu2604`
+  (`runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`:
+  Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2), replacing
+  `runpod/pytorch`. Typed jobs continue to install their dependencies from
+  `pyproject.toml`/`uv.lock`; jobs that relied on preinstalled system PyTorch
+  via `Runtime(python=...)` or shell commands must declare PyTorch in their
+  project or pin the previous image as shown above. It still meets the TLS
+  1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
+- **TLS 1.3 required across launcher, workers and guardians.** Their HTTPS
+  and WSS clients and EC2/Lambda host `curl` calls require TLS 1.3; tracking
+  and report reads through boto3 keep its defaults. Vast now
+  connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
+  the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
+  selects depends on what both peers support and prefer.
+- **Links and storage grants end with the rental.** Everything a rented
+  machine is handed stops working at the rental deadline. Download links
+  previously lasted a fixed 13 hours. EC2's host boot link expires earlier
+  when the startup window is shorter.
+  Let rentals configured with `--delivery-seconds` finish before upgrading.
+  Work added to those rentals after the upgrade can lose storage access when
+  the delivery window begins.
+- **SSH hardening.** RunPod serves only the Ed25519 host key, including on
+  custom images that configure additional host keys. Lium refuses
+  `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY` before writing session intent. SSH
+  key-exchange preference stays with OpenSSH defaults (OpenSSH 10.2 in the
+  stock image prefers hybrid post-quantum key exchange).
+
+See [rental startup and bucket retention](../docs/dev/providers.md#rental-startup).
+
 ## Scenario scorecards
 
 Seat each checkpoint or code baseline against a scripted opponent in an

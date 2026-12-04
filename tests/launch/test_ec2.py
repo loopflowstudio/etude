@@ -4,12 +4,13 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -24,7 +25,7 @@ from etude.launch.provisioner.providers.host import fetch_boot, user_data
 from etude.launch.records import BootstrapLinks, MachineTemplate
 from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
-from tests.launch.test_runpod_machines import Storage
+from tests.launch.test_runpod_machines import Storage, signed_url_expiry
 
 
 def _product(rate: str, flavor: str | None = None) -> str:
@@ -227,6 +228,7 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     request = MachineRequest(
         session="one",
         deadline=datetime.now(UTC) + timedelta(hours=1),
+        startup_deadline=datetime.now(UTC) + timedelta(minutes=10),
         cap_usd=Decimal("1"),
         bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
@@ -241,8 +243,18 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
         assert launch["InstanceMarketOptions.SpotOptions.MaxPrice"] == [bid]
     assert region.calls["RunInstances"] == 2 and len(region.launches) == 1
     assert len(region.boot.encode()) < 16384
-    (boot,) = [v for k, v in storage.objects.items() if "/boot/" in k]
+    curl = next(line for line in region.boot.splitlines() if line.startswith("curl "))
+    url = shlex.split(curl)[-1]
+    assert request.startup_deadline is not None
+    assert signed_url_expiry(url) == request.startup_deadline.replace(microsecond=0)
+    boot = storage.objects[urlsplit(url).path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
+    package = next(
+        line for line in boot.decode().splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
+    )
+    package_url = shlex.split(package)[-1].partition("=")[2]
+    assert request.deadline is not None
+    assert signed_url_expiry(package_url) == request.deadline.replace(microsecond=0)
     # A process crash between EC2 accepting the launch and receipt publication
     # leaves only the intent and the tagged instance.
     del storage.objects["test/sessions/one/receipt.json"]
@@ -348,6 +360,47 @@ def test_missing_host_image_refuses_before_acquisition() -> None:
     assert region.calls["RunInstances"] == 0
 
 
+def test_startup_window_ending_during_preparation_leaves_no_boot_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    region, storage = Region(), Storage()
+    keys = Keys(access_key="fixture", secret_key="fixture")
+    machine = EC2Machines(
+        MachineTemplate(provider="aws", gpu="L4"),
+        EC2API(keys, "us-west-2", region),
+        None,
+        Bucket("test", "us-west-2", keys, storage),
+        "test",
+    )
+    start = datetime.now(UTC)
+    cutoff = start + timedelta(seconds=60)
+    now = start
+
+    class Clock:
+        @staticmethod
+        def now(tz: tzinfo | None = None) -> datetime:
+            return now
+
+    def prepare() -> bytes:
+        nonlocal now
+        now = cutoff
+        return b"fixture client archive"
+
+    monkeypatch.setattr("etude.launch.provisioner.providers.startup.program_archive", prepare)
+    monkeypatch.setattr("etude.launch.provisioner.providers.ec2.machines.datetime", Clock)
+    request = MachineRequest(
+        session="one",
+        deadline=start + timedelta(hours=1),
+        startup_deadline=cutoff,
+        cap_usd=Decimal("1"),
+        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
+    )
+    with pytest.raises(Refused, match="EC2 create window expired"):
+        machine.create(request)
+    assert region.calls["RunInstances"] == 0
+    assert not any(method == "PUT" and "/sessions/one/" in key for method, key in storage.asked)
+
+
 @pytest.mark.parametrize(
     ("seconds", "intact", "started"), [(60, True, True), (60, False, False), (-1, True, False)]
 )
@@ -363,7 +416,7 @@ def test_host_powers_off_after_work_or_failed_boot(
         "systemd-run": 'for arg do case "$arg" in --on-active=*) echo "$arg" > "$PROOF/armed";; esac; done',
         "systemctl": 'test "$*" = "--no-block poweroff" && touch "$PROOF/off"',
         "mktemp": 'echo "$PROOF"',
-        "curl": 'cp "$PROOF/payload" boot',
+        "curl": 'test "$1" = --tlsv1.3 && cp "$PROOF/payload" boot',
     }.items():
         path = tmp_path / name
         path.write_text("#!/bin/sh\n" + command + "\n")
