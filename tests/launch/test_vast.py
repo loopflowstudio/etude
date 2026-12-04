@@ -265,7 +265,7 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert env["ETUDE_BOOTSTRAP_URL"] == links.url
     assert rental.deadline is not None
     assert env["ETUDE_DEADLINE"] == rental.deadline.isoformat()
-    with zipfile.ZipFile(io.BytesIO(base64.b64decode(env["ETUDE_PROGRAM"]))) as archive:
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(env["ETUDE_GUARDIAN"]))) as archive:
         assert "etude/launch/provisioner/providers/vast/instance.py" in archive.namelist()
         assert "etude/launch/provisioner/providers/runpod/pod.py" not in archive.namelist()
         assert "etude/launch/worker/main.py" not in archive.namelist()

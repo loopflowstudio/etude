@@ -633,8 +633,8 @@ and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
 [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
 
-The launcher signs storage links and issues grants against the rental deadline
-in the journal. S3 session policies enforce the cutoff even when STS issues
+Every link and storage grant a rented machine is handed stops working at the
+rental deadline. S3 session policies enforce the cutoff even when STS issues
 longer-lived credentials. For R2, Etude requests the remaining lifetime in seconds,
 with a minimum of one second. EC2's host boot link expires at the earlier of the startup
 and rental deadlines. If Colab shortens a rental on assignment, the worker
@@ -648,7 +648,7 @@ session logs under it. On versioned S3 buckets, expire noncurrent versions as we
 [R2 temporary credentials](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/)
 
 The provider's `Startup` prepares the rental environment and entrypoint. It
-sends the guardian archive in `ETUDE_PROGRAM` and stores the private client
+sends the guardian archive in `ETUDE_GUARDIAN` and stores the private client
 package in the on-demand's storage under `PREFIX/programs/DIGEST.zip`, once per
 digest. Boot fetches it by a scoped link, checks its digest, installs with
 `uv sync --frozen` into `~/.etude/programs/DIGEST/.venv`, then runs

@@ -27,10 +27,10 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
   selects depends on what both peers support and prefer.
-- **Rental deadlines govern storage access.** The launcher uses the journaled
-  rental deadline for signed links and storage grants. Download links previously
-  lasted a fixed 13 hours. EC2's host boot link expires earlier when the
-  startup window is shorter.
+- **Links and storage grants end with the rental.** Everything a rented
+  machine is handed stops working at the rental deadline. Download links
+  previously lasted a fixed 13 hours. EC2's host boot link expires earlier
+  when the startup window is shorter.
   Let rentals configured with `--delivery-seconds` finish before upgrading.
   Work added to those rentals after the upgrade can lose storage access when
   the delivery window begins.

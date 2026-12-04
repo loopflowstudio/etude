@@ -56,7 +56,7 @@ class Startup:
                 f"{self._prefix}/programs/{self._digest}.zip", request.deadline
             ),
             "ETUDE_PACKAGE_SHA256": self._digest,
-            "ETUDE_PROGRAM": base64.b64encode(guardian_archive(self._guardian)).decode(),
+            "ETUDE_GUARDIAN": base64.b64encode(guardian_archive(self._guardian)).decode(),
         }
         if image is not None:
             env["ETUDE_IMAGE"] = image.model_dump_json()
@@ -67,7 +67,7 @@ class Startup:
         return f"""import base64,io,os,pathlib,sys,zipfile
 root=pathlib.Path('/opt/etude/src')
 root.mkdir(parents=True,exist_ok=True)
-with zipfile.ZipFile(io.BytesIO(base64.b64decode(os.environ.pop('ETUDE_PROGRAM')))) as z:
+with zipfile.ZipFile(io.BytesIO(base64.b64decode(os.environ.pop('ETUDE_GUARDIAN')))) as z:
     z.extractall(root)
 sys.path.insert(0,str(root))
 from etude.launch.provisioner.providers.{self._guardian} import main

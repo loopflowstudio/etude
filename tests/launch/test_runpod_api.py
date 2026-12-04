@@ -420,8 +420,9 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         python, option, boot = payload["entrypoint"]
         assert (python, option) == ("python3.12", "-c")
         assert "from etude.launch.provisioner.providers.runpod.pod import main" in boot
+        assert "os.environ.pop('ETUDE_GUARDIAN')" in boot
         assert len(boot.encode()) < 512  # below the previously accepted small bootstrap
-        assert len(base64.b64decode(payload["env"]["ETUDE_PROGRAM"])) < 32_000
+        assert len(base64.b64decode(payload["env"]["ETUDE_GUARDIAN"])) < 32_000
         assert request.deadline is not None
         assert signed_url_expiry(payload["env"]["ETUDE_PACKAGE_URL"]) == request.deadline.replace(
             microsecond=0
