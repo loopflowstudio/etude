@@ -4189,21 +4189,23 @@ def test_a_report_keeps_eval_members_from_repeated_groups(postgres: str, tmp_pat
 
         assert "east machine" not in _get(f"{origin}/runs/second?tab=console")
         assert "west machine" not in _get(f"{origin}/runs/first?tab=console")
-        with ConnectionPool(postgres, open=False) as connections, connections.connection() as db:
-            evidence = _report_evidence(db, connections, "lab", {"lab"}, set())
+        with ConnectionPool(postgres, open=False) as connections:
+            with connections.connection() as db:
+                evidence = _report_evidence(db, connections, "lab", {"lab"}, set())
+                assert db.execute(
+                    "SELECT count(DISTINCT run_uid) FROM run_files WHERE right(key,8)='.parquet'"
+                ).fetchone() == (2,)
             assert set(evidence.revisions) == {"first", "second"}
             listed = [run for run in evidence.listing.declarations if run.file.members is None]
             assert len(listed) == 2 and listed[0].file.uid != listed[1].file.uid
             assert listed[0].file.id == listed[1].file.id
-            assert db.execute(
-                "SELECT count(DISTINCT run_uid) FROM run_files WHERE right(key,8)='.parquet'"
-            ).fetchone() == (2,)
-        with _open_statsdb("lab", evidence.listing) as stats:
-            expected = {member.key for member in listed}
-            for table in ("matches", "plays"):
-                assert {
-                    run for (run,) in stats.execute(f"SELECT DISTINCT run FROM {table}").fetchall()
-                } == expected
+            with _open_statsdb("lab", evidence.listing) as stats:
+                expected = {member.key for member in listed}
+                for table in ("matches", "plays"):
+                    assert {
+                        run
+                        for (run,) in stats.execute(f"SELECT DISTINCT run FROM {table}").fetchall()
+                    } == expected
 
 
 @pytest.mark.parametrize("replacement_first", [False, True])
