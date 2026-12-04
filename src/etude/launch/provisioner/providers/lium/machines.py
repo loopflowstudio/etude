@@ -6,7 +6,6 @@ only confirmed deletion releases ownership. No account credential leaves here.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import shlex
@@ -28,7 +27,7 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.startup import Startup
+from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
@@ -64,7 +63,7 @@ exec(payload['code'])
 """
 
 
-def _start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
+def _start(session: str, pod: Pod, boot: Boot) -> None:
     address = pod.address
     if address is None:
         raise ProviderUnavailable("running Lium pod has no SSH address")
@@ -90,7 +89,7 @@ def _start(session: str, pod: Pod, env: dict[str, str], code: str) -> None:
         )
         result = subprocess.run(
             argv,
-            input=json.dumps({"env": env, "code": code}).encode(),
+            input=boot.model_dump_json().encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=remaining(),
@@ -210,7 +209,6 @@ class LiumMachines:
                         request.session,
                         pod,
                         self._startup.prepare(request, self._template.image or STOCK_IMAGE),
-                        self._startup.boot_source(),
                     )
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)

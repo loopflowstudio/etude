@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -24,7 +25,7 @@ from uuid import uuid4
 from etude.deadline import call, remaining
 from etude.errors import sanitize
 from etude.launch.logging import write_log
-from etude.launch.tls import TLSFailure, open_http
+from etude.launch.tls import describe_tls_error, open_http
 from etude.storage_timeout import StorageUnavailable, socket_timeout
 
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("transfer_sink", default=None)
@@ -168,8 +169,8 @@ def request(
         except urllib.error.HTTPError as error:
             reply = error
             status = error.code
-        except TLSFailure as error:
-            raise StorageUnavailable(str(error)) from None
+        except ssl.SSLError as error:
+            raise StorageUnavailable(describe_tls_error(error)) from None
         except urllib.error.URLError as error:
             if isinstance(error.reason, TimeoutError):
                 raise TimeoutError("storage socket timed out") from None

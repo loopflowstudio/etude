@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import ssl
 import urllib.error
 import urllib.request
 
 from etude.deadline import remaining
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.storage.transport import HTTPReply
-from etude.launch.tls import TLSFailure, open_http
+from etude.launch.tls import describe_tls_error, open_http
 
 MAX_ERROR_BYTES = 2048
 MAX_REPLY_BYTES = 8 * 1024 * 1024
@@ -30,5 +31,5 @@ def send_to_provider(
     except urllib.error.HTTPError as error:
         with error:
             return HTTPReply(status=error.code, body=error.read(MAX_ERROR_BYTES))
-    except TLSFailure as error:
-        raise ProviderUnavailable(str(error)) from None
+    except ssl.SSLError as error:
+        raise ProviderUnavailable(describe_tls_error(error)) from None

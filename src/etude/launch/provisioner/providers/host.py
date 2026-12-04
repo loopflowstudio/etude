@@ -3,14 +3,16 @@
 import shlex
 from datetime import datetime
 
+from etude.launch.provisioner.providers.startup import Boot
 
-def container_boot(image: str, env: dict[str, str], code: str) -> str:
+
+def container_boot(image: str, boot: Boot) -> str:
     """Pass capabilities through the environment. Docker argv contains only their names."""
-    exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
+    exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in boot.env.items())
     command = ["docker", "run", "--rm", "--init", "--gpus", "all"]
-    for key in env:
+    for key in boot.env:
         command.extend(["--env", key])
-    command.extend(["--entrypoint", "python3.12", image, "-c", code])
+    command.extend(["--entrypoint", "python3.12", image, "-c", boot.code])
     return f"set -eu\n{exports}\nexec {shlex.join(command)}\n"
 
 

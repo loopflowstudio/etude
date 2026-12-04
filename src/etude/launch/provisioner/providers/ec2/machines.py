@@ -88,8 +88,7 @@ class EC2Machines(Machines):
             raise Refused("EC2 deadline or reserved budget does not cover this rental")
 
         image = self.template.image or STOCK_IMAGE
-        env = self._startup.prepare(request, image)
-        boot = container_boot(image.resolved, env, self._startup.boot_source()).encode()
+        boot = container_boot(image.resolved, self._startup.prepare(request, image)).encode()
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
         if datetime.now(UTC) >= cutoff:

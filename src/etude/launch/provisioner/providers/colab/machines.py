@@ -32,7 +32,7 @@ from etude.launch.provisioner.providers.colab.api import (
     RuntimeProxyInfo,
     resolve_template,
 )
-from etude.launch.provisioner.providers.startup import Startup
+from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -78,7 +78,7 @@ def _cap_deadline(
 # for the life of the worker and emits a periodic heartbeat so Jupyter's
 # `last_activity` advances, while `start_new_session=True` isolates the
 # watchdog's `killpg` from the Jupyter server.
-def _kernel_bootstrap_code(env: dict[str, str], code: str) -> str:
+def _kernel_bootstrap_code(boot: Boot) -> str:
     return f"""import os, pathlib, shutil, subprocess, sys
 root = pathlib.Path('/run/etude')
 root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -86,10 +86,10 @@ try:
     (root / 'boot-claim').open('x').close()
 except FileExistsError:
     raise SystemExit(0)
-env = {env!r}
+env = {boot.env!r}
 python = shutil.which('python3.12') or sys.executable
 proc = subprocess.Popen(
-    [python, '-c', {code!r}],
+    [python, '-c', {boot.code!r}],
     env={{**os.environ, **env}},
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
@@ -236,8 +236,7 @@ class ColabMachines(Machines):
             if proxy is None:
                 proxy = self._proxy_for(receipt.endpoint)
             if proxy is not None:
-                env = self._startup.prepare(bounded_request)
-                code = _kernel_bootstrap_code(env, self._startup.boot_source())
+                code = _kernel_bootstrap_code(self._startup.prepare(bounded_request))
                 with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
                     kernel_id = self._api.execute(proxy, code)
                 self._bucket.put(self._key(request.session, "booted"), b"true")
