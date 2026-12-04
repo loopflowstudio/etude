@@ -276,10 +276,13 @@ Use `environment=` on the job to set process variables.
   `played` and `skipped` counts in place of `MatchScore`. Query results with
   `etude.statsdb(NAME)` and `etude.compare`, and render a default report
   without an experiment file via `etude report --experiment NAME`. Reports
-  still include stored matches outside tournaments.
+  still include stored matches outside tournaments. Unlike `Arena.score`,
+  which reused matches delivered anywhere in the environment, `evaluating`
+  skips only matches already stored in its own eval run, and only with
+  `resume=True`.
   See [Owning the loop](../docs/evaluation.md#owning-the-loop).
 - **Author exports.** `etude.TrainingRunSummary`, `etude.Environment`,
-  `etude.Composition` and `etude.Seat` remain available from `import etude`.
+  `etude.Composition` and `etude.Seat` are available from `import etude`.
 
 **Checkpoint return type change.** `run.checkpoint(...)` returns a
 `CheckpointRecord` that can be passed to `run.tag` or seated in a tournament.

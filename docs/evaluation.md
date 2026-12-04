@@ -558,8 +558,6 @@ before an abrupt exit. If delivery fails, `etude sync` can upload the local bloc
 
 [Limits](limits.md) covers process isolation and API side effects.
 
-<a name="owning-the-loop-with-experiment-and-arena"></a>
-
 ## Owning the loop
 
 Run `uv run etude train examples/prototype.py` to save a checkpoint. In a
@@ -574,15 +572,11 @@ from etude.storage import default_root
 from etude.train.read import read_all
 
 if __name__ == "__main__":
-    checkpoints = [
-        checkpoint
-        for run in read_all(default_root(), "prototype")
-        for checkpoint in run.checkpoints
-    ]
+    (trained,) = read_all(default_root(), "prototype")
     with evaluating(
         PANEL,
         experiment="prototype",
-        checkpoint=checkpoints[-1].ref,
+        checkpoint=trained.checkpoints[-1].ref,
         resume=True,
     ) as run:
         result = run.play(play)
