@@ -685,6 +685,9 @@ def _resumed(value: object) -> JsonValue:
     """
     if isinstance(value, CheckpointRef):
         return _JSON.validate_python(value.model_dump(mode="json", exclude={"artifact": {"uri"}}))
+    if isinstance(value, Environment):
+        # Its stored form omits absent scenarios, preserving earlier hold addresses.
+        return _JSON.validate_python(value.model_dump(mode="json"))
     if isinstance(value, Composition):
         return {
             "kind": value.kind,
