@@ -13,8 +13,17 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, Field, TypeAdapter, model_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
+from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.providers.lium.http import LiumHTTP
 from etude.launch.records import GPU, MachineTemplate
@@ -48,6 +57,7 @@ class Node(Record):
     price_per_gpu_hour: Decimal = Field(gt=0, allow_inf_nan=False)
     tier: Literal["secure", "spot"]
     country_code: str
+    disk_free_gb: int | None = Field(default=None, ge=0)
 
 
 class _Nodes(Record):
@@ -58,8 +68,27 @@ class _Nodes(Record):
 class Resources(Record):
     cpu_count: int = Field(gt=0)
     ram_gb: Decimal = Field(gt=0, allow_inf_nan=False)
-    local_volume_gb: int = Field(gt=0)
-    storage_gb: int = Field(gt=0)
+    local_volume_gb: int | None = Field(gt=0)
+    storage_gb: int | None = Field(gt=0)
+    share: Decimal | None = Field(
+        default=None, gt=0, le=1, allow_inf_nan=False, validate_default=True
+    )
+
+    @field_validator("share")
+    @classmethod
+    def _require_uncapped_share(cls, share: Decimal | None, info: ValidationInfo) -> Decimal | None:
+        # Both caps must have validated before their absence can require a share.
+        if share is None and all(
+            name in info.data and info.data[name] is None
+            for name in ("local_volume_gb", "storage_gb")
+        ):
+            raise ValueError("an uncapped allocation needs a share")
+        return share
+
+    @property
+    def disk_gb(self) -> int | None:
+        caps = (self.local_volume_gb, self.storage_gb)
+        return min((cap for cap in caps if cap is not None), default=None)
 
 
 class Line(Record):
@@ -95,7 +124,7 @@ class LiumOffer(Record):
             count=self.quote.gpu_count,
             min_vcpus=self.quote.allocation.cpu_count,
             min_memory_gb=int(self.quote.allocation.ram_gb),
-            disk_gb=min(self.quote.allocation.local_volume_gb, self.quote.allocation.storage_gb),
+            disk_gb=self.quote.allocation.disk_gb,
         )
 
 
@@ -125,6 +154,14 @@ class Pod(Record):
     gpu_count: int = Field(gt=0)
     ssh_connect_cmd: str
     removal_scheduled_at: _Timestamp | None
+    phase: str | None = None
+
+    @field_validator("phase")
+    @classmethod
+    def _sanitize_phase(cls, phase: str | None) -> str | None:
+        if phase is None:
+            return None
+        return "".join(c for c in sanitize(phase) if c.isprintable())[:80] or None
 
     @model_validator(mode="after")
     def _validate_address(self) -> Pod:
@@ -172,24 +209,34 @@ class Statement(Record):
     days: tuple[Charge, ...]
 
 
+def _invalid_reply(message: str, error: ValidationError) -> ProviderUnavailable:
+    paths = dict.fromkeys(
+        ".".join(map(str, item["loc"])) or item["type"]
+        for item in error.errors(include_url=False, include_context=False, include_input=False)
+    )
+    return ProviderUnavailable(f"{message}: {', '.join(list(paths)[:5])}")
+
+
 def _read[T: Record](model: type[T], raw: bytes | None) -> T:
+    message = "Lium reply is missing valid required fields"
+    if raw is None:
+        raise ProviderUnavailable(message)
     try:
-        if raw is None:
-            raise ValueError()
         return model.model_validate_json(raw)
-    except ValueError:
-        raise ProviderUnavailable("Lium reply is missing valid required fields") from None
+    except ValidationError as error:
+        raise _invalid_reply(message, error) from None
 
 
 class LiumAPI(LiumHTTP):
-    def offers(self, template: MachineTemplate) -> tuple[LiumOffer, ...]:
+    def offer(self, template: MachineTemplate) -> LiumOffer | None:
         if template.gpu is None:
             raise ValueError("Lium rentals need a GPU model")
         feed = _read(_Nodes, self.ask("GET", "public/v1/nodes"))
         if feed.count != len(feed.nodes):
             raise ProviderUnavailable("Lium inventory count does not match its nodes")
-        offers: list[LiumOffer] = []
-        for node in feed.nodes:
+        # The quote verifies this price for the requested GPU count, so the
+        # first fitting quote is the cheapest.
+        for node in sorted(feed.nodes, key=lambda node: (node.price_per_gpu_hour, node.id)):
             if (
                 node.gpu_model != template.gpu
                 or node.tier != ("spot" if template.spot else "secure")
@@ -227,14 +274,18 @@ class LiumAPI(LiumHTTP):
                     "Lium quote does not establish a complete compute-only price"
                 )
             allocation = quote.allocation
+            disk_gb = allocation.disk_gb
+            if disk_gb is None:
+                assert allocation.share is not None  # validated for uncapped disk
+                disk_gb = int((node.disk_free_gb or 0) * allocation.share)
             if (
                 allocation.cpu_count < (template.vcpus or 4)
                 or allocation.ram_gb < (template.memory_gb or 16)
-                or min(allocation.local_volume_gb, allocation.storage_gb) < (template.disk_gb or 40)
+                or disk_gb < (template.disk_gb or 40)
             ):
                 continue
-            offers.append(LiumOffer(node=node, quote=quote))
-        return tuple(sorted(offers, key=lambda offer: (offer.price, str(offer.node.id))))
+            return LiumOffer(node=node, quote=quote)
+        return None
 
     def create(self, offer: LiumOffer, request: Create, session: str) -> UUID:
         return _read(
@@ -261,13 +312,14 @@ class LiumAPI(LiumHTTP):
         return None if raw is None else _read(_Status, raw).status
 
     def named(self, name: str) -> UUID | None:
+        raw = self.ask("GET", "pods")
+        message = "Lium pod inventory is unreadable"
+        if raw is None:
+            raise ProviderUnavailable(message)
         try:
-            raw = self.ask("GET", "pods")
-            if raw is None:
-                raise ValueError()
             pods = TypeAdapter(tuple[_Identity, ...]).validate_json(raw)
-        except ValueError:
-            raise ProviderUnavailable("Lium pod inventory is unreadable") from None
+        except ValidationError as error:
+            raise _invalid_reply(message, error) from None
         found = [pod for pod in pods if pod.pod_name == name]
         if len(found) > 1:
             raise ProviderUnavailable("multiple Lium pods have the session name")

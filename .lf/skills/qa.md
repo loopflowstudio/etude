@@ -102,6 +102,25 @@ declaration, so `check` probes its game imports even on a CPU-only host.
 Require one finished training run (the compact address `experiment`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
+Headless route: `uv run --with playwright python SCRIPT.py file://…/experiment.html` with
+`p.chromium.launch(channel="chrome", headless=True)` and `color_scheme="dark"` for the dark theme.
+When a report includes a scorecard, open a cell with `.score-grid button.score-value` (its `aria-label`
+names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
+Its **Missed** segment appears when the cell contains both a score of zero or
+less and an item with another outcome.
+For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a
+`tactics_game.py` beside it. Let `load_positions()` hash its positions. Return a
+null score for one declared item and omit another. Check the drawer for both
+statuses and use the job button to open its history. Change the position set to
+check version isolation. Raise a multiline error for a named baseline and check
+its row, hover title and Failed matches. With two training seeds, `games=1`
+withholds the incomplete checkpoint line and leaves baseline anchors visible.
+`games=2` can draw the seed mean.
+Drive variants from environment toggles in one committed lab and give each a
+`cp -cR` copy of the trained home with its `tactics-*` eval runs removed. An
+unknown item, duplicate row, seat 1, wrong category and missing `"item"` each
+fail their match with a named error; without `Scenarios`, rows must name a seat.
+
 For live tracking, use [the Postgres server lab](#etude-the-postgres-server).
 Start the server before training and follow the `server:` link. Check the run
 Overview and Charts tabs against the static report. With an open experiment
@@ -443,11 +462,16 @@ disposable Postgres taken from the dev group's pgserver wheel (no Docker):
 `$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
 (a short socket folder fits Darwin's path limit). Set
-`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'` and a
-throwaway `ETUDE_SERVER_SECRET`, run `etude server upgrade`, then
-`etude server run --experiments experiment.py --host 127.0.0.1 --port PORT` in the background.
-Pick a free port. With `ETUDE_SERVER_URL` and the same secret, run
-`etude run experiment.py` and follow its `server:` link. For a declared
+`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, then
+`etude server encryption-key generate > enc`, export it as `ETUDE_SERVER_ENCRYPTION_KEY`,
+`etude server upgrade` (silent) and `etude server key create --owner qa > issuer` (never
+print it). Start `etude server run --port PORT` in the background from a folder outside the
+lab with no AWS variables: the server takes no checkout, flags or bucket credentials, and
+`sys.modules` in a server driver (`from etude.cli import main` on a thread) should hold no
+`boto3` or lab module after serving a report. A different encryption key must stop
+`server run` before it listens. Pick a free port. With `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY="$(cat issuer)"`, run `etude run experiment.py` and follow its `server:` link. zsh does not word-split a `$PSQL` variable: put
+`exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
 `examples/prototype.py` imports `coin_model`: copy `examples/coin_model.py` into the
@@ -468,7 +492,23 @@ To test an outage at the job's end, poll the attempt's `log` for the last update
 stop the server and restart it on the same port at once: the run must read
 `succeeded` with its last point. The session's `session.log` holds the one
 `Etude Server:` diagnostic. `psql` from the same `$BIN` inspects `runs`,
-`run_files`, `attempts` and `reports`.
+`run_files`, `attempts`, `reports`, `experiments` and `issuer_keys`.
+A hosted report must match `etude report` for the same file: compare **Checkpoints N of
+M evaluated**. The declaration (`experiments.tournaments`) holds the checkpoints
+`eval_jobs(state)` saw at capture; after `etude run` it must list the trained ones. To
+race training against `etude eval FILE --watch 3`, start both from a Python driver and
+SIGINT the eval (exit 130). With the server stopped, `etude run` still exits 0 and prints
+`Retry with etude push experiment FILE`; after a restart, `etude push experiment FILE` and
+`etude push run --root home/track/RUN` (no address: a standalone run) restore the page.
+For a launched run the server never saw, `etude push run ADDRESS` replays it (local pool
+runs need no `--root`). Local pool consoles live
+in `home/sessions/*/attempts/*/log`, which recovery does not read.
+`etude server key revoke KID` mid-run (a paced `etude train FILE --experiment NEW`
+driven from Python): the next push prints one `HTTP 401` diagnostic, training still
+exits 0, and the run reads `running`. Enroll a new key for the same owner and
+`etude push run --root home/track/NEW/JOB@SEED` with it to finish the page; the revoked
+key keeps getting 401. Grants on disk signed by a revoked key also get 401, so make a
+fresh run under the new key before replay checks.
 
 A continuation gets its own address, not attempt 2. To make a second attempt of
 one run, have the job `raise SystemExit(75)` once at an update (guard it with a
@@ -550,6 +590,17 @@ here. Other sessions' `etude-*` pods may be present; touch only your own.
 zsh does not word-split a `$W` wrapper variable: put the Doppler chain, `ETUDE_HOME`
 and `cd repo` in a small `scratch/qa/e` bash script ending `exec … etude "$@"`.
 
+Dollar-only (`max_usd`, no `max_hours`) checks need a declared `TrainingJob`;
+the prototype is a plain `train()` file. On cpu3c ($0.06/hour) `max_usd=0.006`
+funds a six-minute window: a job sleeping 3 s per update for 400 updates ends
+`over_budget` after ~6 minutes, and two seeds at $0.003 on a two-slot on-demand
+pool one six-minute rental. `etude rent cpu2 --hours 0.1 --max-usd 0.01` then
+`launch --rent cpu2` shows a live join (`up to` the remaining window). Quotes
+print dollars to cents, so sub-cent shares read `$0.00`. `--gpu` takes
+generic names only (T4, L4, A10, 3090, 4090, …); `4090` is usually in stock.
+`launch --pool local --rent R` needs `--source STORAGE` when the pool and the
+on-demand keep records in different storages.
+
 Shared slots cost cents on CPU: `ondemand add cpu3 … --slots 3`, then copy the prototype
 with `seeds=(0, 1, 2)` and `max_usd=Decimal("0.006")` (a share of 0.26 h at $0.06 is
 $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in the clone.
@@ -558,6 +609,23 @@ launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
 completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
 after settlement. The machine total includes idle time. Open the lab
 `launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
+
+## Etude: Colab without spending
+
+Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
+Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, install `etude-sdk[controller]`,
+and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
+
+```sh
+etude provider set colab --kind colab --storage r2          # $0/CU; add --usd-per-unit 0.10 for a priced account
+etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
+etude availability colab-l4 --timeout 30                    # CU balance and other sessions' active assignments
+etude launch experiment.py --rent colab-l4 --quote
+etude queue experiment.py --rent colab-l4 && etude cancel experiment/coin@0
+```
+
+The account carries other sessions' assignments: never unassign what you did not create.
+After a cancel, the next launch with that experiment label reads `failed`. Use `--experiment NAME` to get a fresh one.
 
 ## Etude: a live Lium check, when a Task authorizes spend
 
@@ -568,15 +636,19 @@ Launch from the clone (`examples/prototype.py`), never from a `/tmp` lab whose
 `Distribution not found`. Raise the training job's `max_usd` to 0.60 in the
 clone: Lium reserves a whole hour ($0.36–0.41 on a 4090).
 
-Lium nodes took about fourteen minutes to reach RUNNING, and a launch-rented
-machine lives only job hours + `setup_seconds` (900, not settable from the CLI);
-`ondemand startup --seconds` cannot extend that. For a GPU job that must
-finish, `etude rent ONDEMAND --hours 1 --max-usd 0.60` first, then launch.
-Host keys are unknown before boot: put a QA-only `ssh` shim first on `PATH`
-that adds `-o StrictHostKeyChecking=accept-new`. Executor `4b606116-…` (DE)
-stayed `PENDING / connecting to node` on two rentals; `--data-center GR` is
-the node that booted, when it is in stock. Read the pod inventory with
-`LiumAPI(key).ask("GET", "pods")` inside `limit_time(30)`. A run that loses
+Launch directly with `etude launch examples/prototype.py --rent ONDEMAND`
+and drive it with `etude wait`; no pre-rent and no `ssh` shim. Boot time
+varies by node (7 minutes on 2026-12-03, a 30-minute miss on 2026-12-02):
+`etude logs --run RUN` and the `diagnostics` table show Lium's phase
+(`connecting to node`, `starting container`, `configuring ssh`). Executor
+`4b606116-…` (DE) stayed `PENDING / connecting to node` on two rentals, and an
+unpinned `lium-4090` picks the cheapest node, `71e783bd-…` (SI), which sat in
+`connecting to node` for the whole 30-minute reserve on both 2026-12-02 and
+2026-12-03 (about $0.22 each); pin `--data-center US` or `GR` on the on-demand
+unless the unpinned path is what is under test. `etude status` shows only
+`setting_up` while booting; the phase is in `etude logs`. Read the pod inventory
+with `json.loads(LiumAPI(key).ask("GET", "pods"))` (it returns bytes) inside
+`limit_time(30)`; `executor_id` names the node. A run that loses
 its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 `etude cancel` before finishing, then confirm `GET pods` is `[]`.
 
@@ -584,8 +656,8 @@ its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 
 Rent from the repo clone (as for RunPod), never from a `/tmp` lab whose
 `etude-sdk` source is an editable path on this Mac: the remote job's `uv`
-cannot resolve that path and the run fails after the machine boots. S3 storage
-needs the client's `s3` extra; without it a command says only `s3_requires_boto3`.
+cannot resolve that path and the run fails after the machine boots. Install
+`etude-sdk[controller]` in the lab for S3 access.
 AWS keys come from the SSO role, Lambda keys from Doppler:
 
 ```sh

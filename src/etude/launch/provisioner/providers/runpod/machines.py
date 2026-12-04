@@ -20,8 +20,8 @@ from etude.launch.provisioner.machines import (
     Safeguards,
     check_creation,
 )
-from etude.launch.provisioner.providers.program import Program, boot_source
 from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, RunPodAPI
+from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
 from etude.launch.storage.s3 import Bucket
@@ -31,6 +31,7 @@ _LEDGER_LAG = timedelta(hours=6)
 
 class RunPodMachines:
     safeguards = Safeguards(machine_timer=True)
+    startup_seconds = 900
     owned = False
 
     def __init__(
@@ -43,7 +44,7 @@ class RunPodMachines:
     ) -> None:
         self._provider, self._template, self._api = provider, template, api
         self._bucket, self._prefix = bucket, prefix
-        self._program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix, guardian="runpod.pod")
 
     def offer(self) -> Offer:
         template = self._template
@@ -95,8 +96,8 @@ class RunPodMachines:
         if request.bootstrap is None:
             raise LauncherError("a rented machine needs a storage bootstrap link")
         image = template.image or DEFAULT_IMAGE
-        env = self._program.prepare(request, image)
-        creation_deadline = min(request.deadline, request.startup_deadline or request.deadline)
+        boot = self._startup.prepare(request, image)
+        creation_deadline = request.rental_startup_deadline
         if datetime.now(UTC) >= creation_deadline:
             raise Refused(
                 "startup or rental deadline expired during preparation; no machine created"
@@ -109,12 +110,8 @@ class RunPodMachines:
                 hardware=hardware,
                 image=image.resolved,
                 registry=self._provider.registry if image.resolved != STOCK_IMAGE else "",
-                env=env,
-                entrypoint=(
-                    "python3.12",
-                    "-c",
-                    boot_source("etude.launch.provisioner.providers.runpod.pod"),
-                ),
+                env=boot.env,
+                entrypoint=("python3.12", "-c", boot.code),
                 disk_gb=template.disk_gb or _disk_gb(hardware),
                 data_center=template.data_center,
             )

@@ -2,6 +2,110 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## TLS 1.3 floor, Ubuntu 26.04 stock image and SSH hardening
+
+```sh
+# Jobs that relied on PyTorch preinstalled in the old stock image can pin one:
+uv run etude ondemand image gpu runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851
+
+# Use an Ed25519 or ECDSA public key for Lium:
+export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
+```
+
+- **Stock image moved to Ubuntu 26.04 without PyTorch.** Rented machines now
+  default to `runpod/base:2.1.1-ubuntu2604`
+  (`runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac`:
+  Ubuntu 26.04, Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2), replacing
+  `runpod/pytorch`. Typed jobs continue to install their dependencies from
+  `pyproject.toml`/`uv.lock`; jobs that relied on preinstalled system PyTorch
+  via `Runtime(python=...)` or shell commands must declare PyTorch in their
+  project or pin the previous image as shown above. It still meets the TLS
+  1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
+- **TLS 1.3 required for rental and storage traffic.** Provider APIs, S3/R2
+  storage, log publication, Colab WebSockets and EC2/Lambda host `curl` calls
+  require TLS 1.3. Tracking and report reads through boto3 keep its defaults. Vast now
+  connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
+  the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
+  selects depends on what both peers support and prefer.
+- **Signed storage links and grants end with the rental.** They expire by
+  the rental deadline. Download links
+  previously lasted a fixed 13 hours. EC2's host boot link expires earlier
+  when the startup window is shorter.
+  Let rentals configured with `--delivery-seconds` finish before upgrading.
+  Work added to those rentals after the upgrade can lose storage access when
+  the delivery window begins.
+- **SSH hardening.** RunPod serves only the Ed25519 host key, including on
+  custom images that configure additional host keys. Lium refuses
+  `ssh-rsa` keys in `LIUM_SSH_PUBLIC_KEY` before writing session intent. SSH
+  key-exchange preference stays with OpenSSH defaults (OpenSSH 10.2 in the
+  stock image prefers hybrid post-quantum key exchange).
+
+See [rental startup and bucket retention](../docs/dev/providers.md#rental-startup).
+
+## Scenario scorecards
+
+Seat each checkpoint or code baseline against a scripted opponent in an
+`etude.Benchmark`. Attach an `etude.Scenarios` record to the environment
+with the versioned item names and categories. Etude validates rows against
+the record and supplies seat 0 and the declared category.
+[Scenarios](../docs/evaluation.md#scenarios)
+
+Add `etude.report.Scorecard(details=("reason",))` to rank jobs at their latest
+checkpoint that every seed scored, alongside code baselines. Unfold a job for
+its checkpoint history, or open a cell for the expected items, scores and
+details from the declared scenario table.
+[Scenario scorecards](../docs/tracking.md#scenario-scorecards)
+
+## Direct Lium launches, boot progress and one startup allowance
+
+```text
+$ uv run etude availability lium-4090 --timeout 30
+lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
+$ uv run etude launch examples/prototype.py --rent lium-4090 --quote
+prototype/prototype@0  rent RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour  planned rental cost $0.46
+planned first-wave rental cost: $0.46; nothing rented
+job rental budget: $0.60
+Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+$ uv run etude launch examples/prototype.py --rent lium-4090
+$ uv run etude wait
+prototype/prototype@0  prototype@0  done: succeeded, updates 20, ~$0.05, machine lium-4090-49ec83af8749 (RTX 4090 with at least 23 vCPUs, 111 GB), 1 of 1 attempts used
+```
+
+The live run above used an on-demand configured with `--data-center US` and
+a QA copy of the prototype with one attempt and a $0.60 job budget.
+Two unpinned runs selected the same node and reached their rental deadlines
+before boot. Etude confirmed deletion in both cases.
+
+- **Lium quotes handle uncapped-disk nodes and name bad fields.** Nodes whose
+  allocation quote returns `null` for `local_volume_gb` and `storage_gb` are
+  now admitted when the node's free disk scaled by its allocation share meets
+  `--disk-gb`, instead of aborting availability. Lium quotes matching nodes
+  cheapest-first and stops at the first fit. Truly malformed replies raise
+  `ProviderUnavailable` naming the offending field paths (such as
+  `Lium reply is missing valid required fields: allocation.local_volume_gb`)
+  without echoing raw provider values.
+- **One startup allowance (`OnDemand.setup_seconds` removed).**
+  `etude ondemand startup NAME --seconds SECONDS` sets both the reserve added to
+  the job's paid window and the cutoff for an unstarted machine. With no
+  setting, the reserve defaults to 30 minutes on Lium and 15 minutes on other
+  providers. An unstarted machine then follows its rental deadline. With the
+  reserve, a 40-minute Lium job needs two hours of `max_usd` headroom. Lium
+  bills by the second. Python callers can replace `setup_seconds` with
+  `startup_seconds` to set the reserve and cutoff together. Run
+  `etude controller upgrade` on existing launcher databases to export the
+  previous on-demand records and remove their retired `setup_seconds` fields.
+- **Lium boot progress.** `etude logs --run RUN` shows Lium's startup phase
+  when available, one line per phase.
+- **Per-session SSH host trust for ephemeral Lium pods.** Lium bootstrap always
+  connects with `StrictHostKeyChecking=accept-new` against a private
+  per-session `known_hosts` file under the launcher's session directory.
+  Bootstrap opens a fresh SSH connection with agent forwarding disabled and
+  retains sanitized `ssh` stderr on failure. Owned SSH hosts and
+  `etude controller` keep their normal host-key checking.
+
+See [Lium](../docs/dev/providers.md#lium) and
+[Startup allowance](../docs/dev/launcher.md#startup-allowance).
+
 ## Settled RunPod bills and quieter provider polling
 
 ```text
@@ -586,29 +690,59 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 # Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at a shared Postgres)
 docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
 
-# On the server host, install etude-sdk[server] (plus your project for custom reports)
+# On the server host, install etude-sdk[server]
 export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
-export ETUDE_SERVER_SECRET=...
+export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-uv run --extra server etude server run --experiments examples/prototype.py
+issuer_key="$(uv run --extra server etude server key create --owner alice)"
+# Save the encryption key and issuer_key in your secret store.
+uv run --extra server etude server run
 
 # Submitting terminal or SSH `etude controller` environment
 export ETUDE_SERVER_URL=http://127.0.0.1:8765
-export ETUDE_SERVER_SECRET=...
+export ETUDE_SERVER_KEY=etudekey_...:...  # inject issuer_key from your secret store
 uv run etude run examples/prototype.py
 ```
 
-`etude server run [--experiments PATH]` serves one Postgres-backed Etude Server
+`etude server run` serves one Postgres-backed Etude Server
 for both solo local development and shared team deployments, receiving live
 curves, attempt state, console tails, checkpoint descriptors and evaluation
-block registrations over HTTP with attempt-scoped tokens signed by
-`ETUDE_SERVER_SECRET`. Run `etude server upgrade` to apply its Alembic
-migrations before starting a release. Setting `ETUDE_SERVER_URL` on the server
-host restricts grants to that origin; setting `ETUDE_SERVER_URL` and
-`ETUDE_SERVER_SECRET` where you train or launch makes both local CLI runs
+files over HTTP with attempt-scoped HMAC-SHA384 grants.
+`etude server key create` prints a 384-bit issuer key once for the issuer's
+`ETUDE_SERVER_KEY`. Postgres stores it with AES-256-GCM encryption under
+`ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can unwrap every
+active issuer key before listening. A run belongs to the key's owner.
+Rotate a key by creating one for the same owner and revoking the previous key.
+Run `etude server upgrade` to apply its Alembic migrations
+before starting a release. A server bound beyond loopback requires
+`ETUDE_SERVER_URL`, its public HTTPS origin, and accepts only grants for it;
+setting `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch makes both local CLI runs
 (`etude run`, `etude train`, `etude eval`) and launched workers push live runs
 and print `server:` links.
 
+- **Bounded server requests.** Configure simultaneous requests and read
+  timeouts with `--request-limit` and `--request-timeout`. Browser report
+  refresh uses the server's origin. Charts update in the background after
+  a successful push. Remote Postgres requires `sslmode=verify-full`.
+  HTTPS responses carry HSTS, and all responses include browser security headers.
+- **Push an experiment declaration.** Run `etude push experiment FILE`
+  after editing `report()`, including after every run has finished. The issuer
+  signs the declaration's exact bytes with a short-lived experiment grant.
+  Local commands send a capture before starting work. Launch and queue
+  submissions save it for the controller to retry independently of attempts.
+  An explicit push waits for acknowledgment. An SSH controller holding the
+  issuer key sends it even when its loop is stopped. Use `--timeout SECONDS`
+  to bound the wait, or call `etude.push_experiment(file, timeout=seconds)`.
+  The newest capture wins across issuers and redraws changed training charts.
+  **Report from** shows who captured the declaration and when. The server
+  builds from Postgres with the server extra and encryption key. Your checkout
+  and bucket credentials stay with the processes running, submitting or
+  replaying jobs.
+- **Recover runs after a server outage.** The controller posts each settled
+  attempt's exit. Run `etude push run RUN` on the controller to replay
+  the exit and retained bucket evidence after an outage. For a disk-backed or
+  standalone run, use `--root` to supply its retained directory. The same
+  operation is available as `etude.push_run(run, root=root, timeout=seconds)`.
 - **Shared run addresses.** Each independent run has its own `/runs/UID`
   link, even when several runs use the same experiment, job and seed. A run
   keeps its link across resumes and storage moves. A continued run links to
@@ -626,27 +760,20 @@ and print `server:` links.
   and local reports. Install `etude-sdk[controller]` for launching and any
   S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
   `etude report --source`). Install `etude-sdk[server]` on the server host
-  (Postgres, Alembic and the S3/R2 client, with DuckDB from base). The old
-  `s3`, `eval`, `hosted`, `train` and `hanabi` extras are removed; supply
+  (Postgres and Alembic, with DuckDB from base). The old
+  `s3`, `eval`, `train` and `hanabi` extras are removed. Supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
-- **One server path; `etude view` removed.** The local SQLite bucket-scanning
-  view (`etude view`, `etude view-upgrade`, `ETUDE_HOME/view` advertisement) is
-  removed. `uv add etude-sdk` alone gives terminal progress and static
-  `etude report` HTML; use `etude report` to read stored runs that predate the
+- **Etude Server replaces `etude view`.** `uv add etude-sdk` gives terminal
+  progress and static HTML reports. Use `etude report` to read runs that predate the
   server or were missed during an outage. Machine inventory and spend live on
-  the controller (`etude machines`, `etude limits`); the server's Machines page
-  is removed until controller push lands.
-- **Bring-your-own-bucket eval tables.** Evaluation Parquet tables and
-  `blobs.zip` stay in the run's bucket or, when both the server URL and bind
-  address are loopback, the local run directory. Postgres records their exact
-  keys, byte lengths and SHA256 digests.
-  Each sealed block commits only after the server confirms its objects are
-  readable in storage; reports fetch each table by exact key with SHA256
-  verification and local caching (zero bucket `LIST` calls). A replay keeps
-  the block's original locators.
-  Supply read-only S3/R2 credentials on the server host to serve bucket-backed evaluation
-  reports.
+  the controller (`etude machines`, `etude limits`).
+- **Inline evaluation tables.** Local and launched evaluations push Parquet
+  tables and block indexes directly to Postgres, up to 32 MiB per file.
+  Oversized files produce a diagnostic and their block stays in the portable
+  record. Replay packs (`blobs.zip`) stay in canonical storage. The server
+  updates the report and its evaluation curve on the home page as blocks
+  arrive. Hosted reports use the data in Postgres.
 - **Evaluation SQL.** The `run` columns join by UID, or by the full address
   for historical records. Use `runs.name` for display. When one run seals a
   match twice, success comes first and the latest portable block name breaks
@@ -658,8 +785,7 @@ and print `server:` links.
   accepted number owns the live stream. The server rejects pushes from
   superseded attempts.
   A bucket courier publishes live curves, run metadata, attempt state and
-  console during uploads. Evaluation blocks and outcomes follow bucket
-  delivery. A successful exit reads **finished**. A failed or stopped outcome
+  console during uploads. Outcomes follow bucket delivery. A successful exit reads **finished**. A failed or stopped outcome
   can refine the process exit for the same attempt.
   Once tracking or evaluation reports progress, 10 minutes with unchanged clocks
   or tally while heartbeats continue reads **stalled**; 10 silent minutes with
@@ -682,12 +808,14 @@ and print `server:` links.
 | --- | --- |
 | `etude-sdk[eval]` | `etude-sdk` (DuckDB is in base) |
 | `etude-sdk[s3]` | `etude-sdk[controller]` (launcher + S3/R2 bucket access) |
-| `etude-sdk[hosted]` | `etude-sdk[server]` |
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
-| `etude view`, `etude view --push`, `etude view-upgrade` | `etude server run [--experiments PATH]`, `etude server upgrade` (or `etude report` for offline/stored runs) |
-| `ETUDE_VIEW_DATABASE_URL`, `ETUDE_VIEW_SECRET`, `ETUDE_VIEW_URL`, `ETUDE_VIEW_AUDIENCE` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_SECRET`, `ETUDE_SERVER_URL` |
+| `etude view` | `etude server run` (or `etude report` for offline runs) |
+
+If you ran a Postgres preview with `etude-sdk[hosted]`, install
+`etude-sdk[server]` and follow the setup above with a fresh database and new
+issuer keys. Use `etude push run` to replay retained runs from the preview.
 
 Existing launchers need `etude controller upgrade` for run identities, machine
 inventory indexes and experiment spending limits. See the
@@ -714,10 +842,56 @@ output. Exit `2` means nothing was checked.
 `fix:` lines on declaration refusals. Job-intrinsic limits (`max_hours > 0`,
 `max_usd > 0`, `max_attempts >= 1`) are now enforced on `Job` at declaration
 time when supplied. Both `TrainingJob` and `EvalJob` can omit `max_hours` for
-direct local execution. Set it for `check`, `launch`, `queue` and `smoke`.
+direct local execution and for any rental target (`--gpu` or `--rent`) when
+`max_usd` is set; owned pools still require `max_hours`.
 `etude guide` prints Etude's conventions, workflow, a minimal experiment file
 and the generated command list without touching a database or network. See
 [Checking an experiment](../docs/launcher.md#checking-an-experiment).
+
+## Dollar-only rental jobs
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> etude.TrainingJob:
+    return etude.TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("5.00"))
+```
+
+```text
+$ uv run etude check exp.py
+...
+  exp/base@0  no max_hours: rentals only  max_usd 5.00
+...
+GPU quote: etude run exp.py --gpu NAME --quote
+$ uv run etude run exp.py --gpu L4 --quote
+...
+exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00, up to 11.6 hours
+planned first-wave rental cost: $5.00; nothing rented
+...
+```
+
+`TrainingJob`, `EvalJob` and `Job` can omit `max_hours` on any rental when
+`max_usd` is set. Owned pools still require hours, including with a rental
+fallback. Grouped evaluations keep hours unset if any member omits them.
+
+The cap pays for boot and execution. Each quote shows what the run's share
+buys at the quoted rate, within the storage grant and any whole-hour
+reservation. Queued runs can share the time left on a live rental.
+
+At the attempt limit, a dollar-only run ends `over_budget` if its balance
+cannot fund another second or the provider's minimum reservation. Otherwise
+it can retry from its latest checkpoint. A later join can lower an earlier
+run's cost enough for it to restart on the same machine. Each such stop counts
+toward `max_attempts` (default 3), so allow for retries when sharing a machine
+or spanning rental windows. See [Dollar-only jobs](../docs/launcher.md#dollar-only-jobs).
+
+On Colab the rate can become known at assignment. Status reports
+`CU rate unobserved: max_usd not enforced` while a priced account's rate is
+unknown. At `$0/CU` the CU balance limits renting. See
+[Google Colab](../docs/dev/providers.md#google-colab).
 
 ## Removed commands, options and helpers
 
@@ -741,4 +915,4 @@ names what to use now.
 | `run.checkpoint_due(every)` | compare `run.at("running_hours")` with your own next mark |
 | `rent`, `terminate`, `availability`, `diagnostics` in `etude.launch.client` | the `etude rent`, `terminate` and `availability` commands; `logs(...).diagnostics` |
 | `Planned`, `PlannedPoint` report panels | removed; plot a schedule as a logged metric with `Series` |
-| `etude report PATH --serve [--host] [--port]` | `etude server run [--experiments PATH] [--host HOST] [--port PORT]` (or `etude report PATH --watch SECONDS`) |
+| `etude report PATH --serve [--host] [--port]` | `etude server run [--host HOST] [--port PORT]` (or `etude report PATH --watch SECONDS`) |

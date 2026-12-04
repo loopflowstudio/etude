@@ -13,8 +13,10 @@ etude launch job.py --rent l4
 ```
 
 For Vast.ai, inject `VAST_API_KEY` in the launcher's environment (RunPod uses
-`RUNPOD_API_KEY`). Register an SSH public key in the Vast account before renting.
-Use the same experiment file and storage, with an explicit provider:
+`RUNPOD_API_KEY`). Etude connects to Vast over TLS 1.3 at
+`https://cloud.vast.ai/` (`console.vast.ai` accepts only TLS 1.2). Register an
+SSH public key in the Vast account before renting. Use the same experiment file
+and storage, with an explicit provider:
 
 ```sh
 etude provider set vast --kind vast --storage west
@@ -82,24 +84,35 @@ Vast's instance **Connect** tab.
 
 ### Lium
 
-```sh
+```text
 # Inject LIUM_API_KEY into the launcher's environment through your secret store.
-export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
-etude provider set lium --kind lium --storage west
-etude ondemand add rtx5090 --provider lium --gpu "RTX 5090" --gpu-count 1 \
-    --vcpus 4 --memory-gb 16 --disk-gb 40 --max 1 --max-usd-per-hour 0.80
-etude availability rtx5090 --timeout 30
-etude launch job.py --rent rtx5090 --quote
-etude launch job.py --rent rtx5090
-etude wait
-etude fetch RUN checkpoint.pt out
+$ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
+$ etude provider set lium --kind lium --storage west
+$ etude ondemand add lium-4090 --provider lium --gpu "RTX 4090" --gpu-count 1 \
+    --vcpus 6 --memory-gb 48 --disk-gb 60 --max 1 --max-usd-per-hour 0.80 \
+    --data-center US
+$ etude availability lium-4090 --timeout 30
+lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
+$ etude launch job.py --rent lium-4090 --quote
+$ etude launch job.py --rent lium-4090
+$ etude wait
+$ etude fetch RUN checkpoint.pt out
 ```
 
-Use a funded Lium account with `read` and `rent` permissions. Keep the private SSH
-key in the launcher's OpenSSH agent/configuration, and configure host trust
-there. Etude keeps normal host-key checking enabled. Configuration and retained
-status reads work without keys or network; availability and rental operations
-need the launcher's credentials.
+Use a funded Lium account with `read` and `rent` permissions.
+Set `LIUM_SSH_PUBLIC_KEY` to an Ed25519 or ECDSA public key. Etude refuses
+`ssh-rsa` before writing session intent or renting. Keep the private SSH
+key in the launcher's OpenSSH agent or configuration. Because Lium exposes no SSH
+host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-use
+(`StrictHostKeyChecking=accept-new`) with a private per-session `known_hosts` file
+under the launcher's session directory. Bootstrap opens a fresh SSH connection
+with agent forwarding disabled. The first connection trusts the pod's key, so
+signed bootstrap links go to whoever answers at the address Lium returned.
+Owned SSH hosts and `etude controller` keep their normal host-key checking. If SSH bootstrap
+fails, Etude retries until the startup or rental deadline and retains a sanitized
+stderr excerpt from `ssh` in the diagnostic (`Lium SSH bootstrap failed: ...`).
+Configuration and retained status reads work without keys or network; availability
+and rental operations need the launcher's credentials.
 
 <!-- implementation-reference -->
 ```python
@@ -122,18 +135,34 @@ launcher.add_ondemand(
 
 Lium selects **secure** nodes (**spot** nodes for a [`--spot`](#spot)
 on-demand, never a mix), respects the node's minimum rental count,
-and quotes CPU, RAM and disk allocated to that GPU count. Public feed resources
-describe the whole node; Etude uses the [allocation quote](https://lium.io/api/openapi.json)
-instead. `--data-center US` selects a country code. Missing allocation facts are
-an unavailable observation, not a report of empty stock. Backups are explicitly
-disabled and no separate volume is created, so there is no ongoing Lium storage
-or volume-egress charge in this path. Journal bucket charges remain separate.
+and quotes matching nodes cheapest-first, stopping at the first node that fits.
+Public feed resources describe the whole node; Etude uses the
+[allocation quote](https://lium.io/api/openapi.json) for CPU, RAM and disk
+allocated to that GPU count. When a node caps disk per pod, Etude checks the
+smaller of `local_volume_gb` and `storage_gb` against `--disk-gb`. When a node
+cannot cap disk per pod (both fields `null`), Etude admits it if the node's
+reported `disk_free_gb` scaled by its allocation `share` meets `--disk-gb`, and
+leaves `disk_gb` unset on the offered hardware record. `--data-center US` selects
+a country code. Missing or malformed required fields raise an unavailable error
+naming the offending field paths (such as
+`Lium reply is missing valid required fields: allocation.local_volume_gb`)
+without echoing raw provider values; they never read as empty stock. Backups are
+explicitly disabled and no separate volume is created, so there is no ongoing
+Lium storage or volume-egress charge in this path. Journal bucket charges remain
+separate.
 
-Hourly admission includes Lium's one-cent-per-GPU price-change tolerance. Rental
-budgets reserve whole hours for the initial `termination_hours` timer, even for
-a shorter job. This is a reserve, not Lium's billing minimum: billing is per
-second. A five-minute rental at a quoted $0.76/hour requires a $0.76 reservation.
-The scheduler rechecks stock, allocation and price before sending one create.
+Hourly admission includes Lium's one-cent-per-GPU price-change tolerance. The
+startup reserve is the on-demand's `startup_seconds` when set and 30 minutes
+otherwise (`etude ondemand startup NAME --seconds SECONDS`). Rental budgets
+reserve whole hours for the initial `termination_hours` timer. With
+the 30-minute startup reserve, a job up to 30 minutes (`max_hours=0.5`) reserves
+1 hour, while a 40-minute job crosses into 2 hours of `max_usd` headroom (for
+example, $0.92 at a quoted $0.46/hour). When `max_hours` is omitted, `max_usd`
+pays for boot too and rounds down to whole hours at the quoted rate (capped by
+the storage grant window); a budget below one hour is refused before staging
+(`max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`).
+Lium bills by the second. The scheduler
+rechecks stock, allocation and price before sending one create.
 
 Etude supplies its public pinned image through a Dockerfile, then bootstraps over
 SSH after RUNNING and acknowledged exact scheduled removal. Custom public images
@@ -162,11 +191,21 @@ A live check on 2026-11-17 completed start → GPU job → explicit terminate �
 confirmed absent on an RTX 4090. The job's retained `etude logs` output showed
 `nvidia-smi`, driver 595.84, CUDA 13.2 and 24,564 MiB GPU memory. The machine
 listed as `deleted` at about $0.10 (part billed, part estimated), and the final
-account inventory was empty. This node needed about fourteen minutes to reach
-RUNNING; the check used a twenty-minute startup allowance and configured SSH
-host trust before bootstrap. An earlier node stayed `PENDING` without an SSH
-address for ten minutes and was deleted at its startup deadline, at about
-$0.07 estimated cost.
+account inventory was empty. That pod needed about fourteen minutes to reach
+`RUNNING`.
+
+Boot time depends on the node. In live QA, two unpinned launches selected the
+same node and reached their rental deadlines before boot. Etude confirmed
+deletion in both cases. On 2026-12-03, with `--data-center US` as configured
+above, `etude launch --rent lium-4090` reached `RUNNING` in about seven minutes,
+trained, delivered its output and deleted the pod for about $0.06. During
+startup, `etude logs --run RUN` shows Lium's phase:
+
+```text
+2026-12-03T01:35:53+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: connecting to node
+2026-12-03T01:42:18+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: starting container
+2026-12-03T01:42:32+00:00 session=49ec83af8749 machine readiness: Lium pod PENDING: configuring ssh
+```
 
 #### A pod Etude made is always deletable
 
@@ -181,10 +220,11 @@ $ etude machines --all
 rtx4090-7b0c01e641d4  rtx4090  deleted, rented, ended 2026-11-17 16:04 UTC, ~$0.01
 ```
 
-Left alone, the same machine is deleted by the scheduler's loop at its startup
-deadline: it cannot bootstrap without an address, and its runs end `lost` and
-retry elsewhere. Until then each pass retains a `machine readiness` diagnostic
-naming the session, `Lium reply is missing valid required fields`.
+Without an SSH address, the scheduler requests deletion at the earlier of the
+rental deadline and any explicit startup cutoff. Runs that never start end
+`lost`; a retry can select the same node. Before cleanup, look in
+`etude logs --run RUN` for the readiness diagnostic and any invalid field
+paths.
 
 Etude keeps two things about a pod, and only the first is needed to own it:
 
@@ -286,11 +326,10 @@ deletion. A fresh or missing receipt leaves an empty listing unconfirmed before
 the rental deadline. When the launcher notices a spot reclaim late, its cost
 estimate uses the quoted rate through the time it noticed the loss.
 
-Before downloading the signed, digest-checked
-session boot script, the host schedules that
-power-off for the rental's deadline; it also powers off when the worker exits
-for any reason. No credential that can delete anything is on the machine, and
-neither path needs the launcher. The scheduler's loop terminates by the
+The host schedules power-off for the rental deadline before fetching the signed,
+digest-checked boot script with `curl --tlsv1.3`. The URL expires at the startup
+deadline. The host also powers off when the worker exits. The scheduler can
+terminate the instance by its
 `etude-session` tag as the third path, and `RunInstances` carries the session
 id (with the zone, for a request that names one) as its idempotency token, so a
 lost reply never rents a second instance.
@@ -346,9 +385,14 @@ Supply both role IDs when creating the membership. Omitting them assigns
 Workspace Member, which can launch machines. If the key expires, its expiry
 must follow the rental deadline.
 
-That key reaches the machine, where the job is your own code. It can read and
-terminate every instance in that workspace, so an account shared with other
-work should give Etude a workspace of its own.
+That key reaches the machine. It can read and terminate every instance in its
+workspace, so scope it to `instance-terminate` and `instance-reader` and give
+Etude a workspace of its own when the account is shared with other work. The
+key travels in Lambda `user_data` to root-only host tmpfs
+(`/run/etude-lambda-auth`); it is not written to the bucket, and the job
+container receives it neither in its environment nor through a mount. Whether
+the container can read `user_data` from Lambda's instance metadata is
+unverified.
 
 `--gpu` is Lambda's description of the GPU, quoted, as its instance types list
 it. A name Lambda does not use is answered with the ones it does:
@@ -429,16 +473,65 @@ assignment count. At a positive conversion, quotes leave the dollar cost
 unknown until assignment.
 
 Etude estimates CU/hour from the change in account consumption when the
-assignment count increases by one. Concurrent assignments can leave the rate
-unknown. With an observed rate, Etude checks the hourly ceiling before
-bootstrap and unassigns a runtime that exceeds it. A dollar budget bounds
-the rental and its watchdog. Status and machine listings show the estimated
-CU alongside the converted dollars.
+assignment count increases by one. Before sending work, Etude unassigns a
+runtime above the hourly ceiling and limits each attempt to the time it can
+fund. Status and machine listings show estimated CU and converted dollars.
+Concurrent assignments or a lagged read can leave CU/hour unknown. On a priced
+account, status then reports `CU rate unobserved: max_usd not enforced`.
+
+As on other rental providers ([Dollar-only jobs](../launcher.md#dollar-only-jobs)),
+Colab jobs (`TrainingJob` and `EvalJob`) may omit `max_hours` when `max_usd` is
+set:
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> tuple[etude.TrainingJob, ...]:
+    return (
+        etude.TrainingJob(
+            name="base",
+            train=train,
+            config=Config(),
+            seeds=(0, 1),
+            max_usd=Decimal("2.00"),
+        ),
+    )
+```
+
+```text
+$ uv run etude ondemands
+colab-l4  L4 on colab; up to 1 at once under $0.30/hour; safeguards: provider lifetime, launcher cleanup; records in r2
+$ uv run etude launch exp.py --rent colab-l4
+exp: state from r2://YOUR_BUCKET/etude/launch: 0 training runs, 0 eval runs
+exp/base@0  new, running
+exp/base@1  new, queued
+$ uv run etude status exp/base@0
+exp/base@0  base  running, steps 400, ~1.20 CU (~$0.12), machine colab-l4-41840a01c3b1 (L4), 1 of 3 attempts used
+```
+
+On a `$0/CU` account, `max_usd` is still required and the CU balance limits
+renting; a new rental lasts up to the storage grant window (7 days on R2, 36
+hours on S3). At a positive `--usd-per-unit`, `max_usd` shortens the attempt
+once the CU rate is observed. If the rental window or Colab's runtime lifetime
+ends a dollar-only run with dollars remaining, it spends one of `max_attempts`
+(default 3) and resumes from its checkpoint on a new rental while attempts
+remain. For a job with `max_hours`, a deadline stop records the
+attempt's binding limit (`out_of_time` or `over_budget`), including time
+consumed by provisioning. Automatic rentals retire when the queue drains, while
+a hand-rented VM (`etude rent colab-l4 --hours 24 --max-usd 2`) stays until its
+deadline or `etude terminate`. Owned pools still require `max_hours`.
 
 A stable notebook hash lets Etude recover a lost assignment reply by session
 ID. A Jupyter cell starts the worker and watchdog in a child process group and
 stays busy while they run. To end the rental, the scheduler unassigns the
 endpoint and confirms it has disappeared from the account's assignments.
+`etude ondemands` lists `safeguards: provider lifetime, launcher cleanup` for
+Colab. The watchdog stops work at its deadline. Only the scheduler can
+unassign the endpoint, so an unattended VM stays assigned until a loop resumes
+or Colab reclaims it (typically within 12–24 hours).
 
 ### Spot
 
@@ -518,17 +611,48 @@ allows only machines rented by hand.
 A zero limit still permits an explicit `rent`; a positive limit bounds
 concurrent rented windows. Lowering the limit leaves current windows intact.
 The limit and ceiling belong to the on-demand, so every launch that names it shares them.
-Every provider defaults to the pinned stock image
-`runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851`.
-It needs Python 3.12 on PATH. uv must also be available; when absent, boot
-fetches uv 0.8.22 for Linux x86_64 and verifies its SHA-256
+
+### Rental startup
+
+Rented machines default to `runpod/base:2.1.1-ubuntu2604`, with Ubuntu 26.04,
+Python 3.12, `uv`, OpenSSL 3.5 and OpenSSH 10.2. Jobs install PyTorch and other
+framework dependencies via `uv` or pin a framework image with `--image` or
+`etude ondemand image`. The digest is pinned in
+[`STOCK_IMAGE`](../../src/etude/launch/records.py).
+
+Custom images need Python 3.12 on `PATH`. When `uv` is absent, boot fetches `uv` 0.8.22 for Linux
+`x86_64` and verifies its SHA-256
 `741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf`
 before installing it. The guardian starts before either download.
 
-The launcher stores its private package in the on-demand's storage under
-`PREFIX/programs/DIGEST.zip`, once per digest. Boot fetches it by a scoped link,
-checks its digest, installs with `uv sync --frozen` into
-`~/.etude/programs/DIGEST/.venv`, then runs `etude worker --bootstrap URL`.
+The launcher, its workers and guardians require TLS 1.3 for S3/R2 storage,
+provider APIs, log publication and Colab WebSockets (`etude.launch.tls`);
+`etude.storage` reads through boto3 keep its defaults. Host `curl` calls on EC2 and
+Lambda pass `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
+and the group that the handshake selects depends on both peers. Etude uses
+the OpenSSL linked to the launcher or worker's Python.
+[OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
+
+Signed storage links and grants given to a rented machine expire by the
+rental deadline. S3 session policies enforce the cutoff even when STS issues
+longer-lived credentials. For R2, Etude requests the remaining lifetime in seconds,
+with a minimum of one second. EC2's host boot link expires at the earlier of the startup
+and rental deadlines. If Colab shortens a rental on assignment, the worker
+stops at the new deadline. Previously issued links and grants keep their expiry.
+
+To expire old startup files, use a dedicated bucket or a literal prefix whose entire
+contents can expire after your retention window, including any run outputs and
+session logs under it. On versioned S3 buckets, expire noncurrent versions as well.
+[S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+[R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/),
+[R2 temporary credentials](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/)
+
+The provider's `Startup` prepares the rental environment and entrypoint. It
+sends the guardian archive in `ETUDE_GUARDIAN` and stores the private client
+package in the on-demand's storage under `PREFIX/programs/DIGEST.zip`, once per
+digest. Boot fetches it by a scoped link, checks its digest, installs with
+`uv sync --frozen` into `~/.etude/programs/DIGEST/.venv`, then runs
+`etude worker --bootstrap URL`.
 Etude is never fetched by package name from an index. The client and each job
 use separate environments. RunPod/Vast start commands, Lium's SSH start and the
 EC2/Lambda host script carry or fetch a small standard-library bootstrap; no
@@ -553,12 +677,16 @@ public keys as `PUBLIC_KEY`, using the account context of `RUNPOD_API_KEY`.
 For a team, register each person's public key in that team's RunPod credentials;
 each person keeps their private key. No separate Etude key setting is needed. Boot starts
 key-only OpenSSH after the guardian and before downloading the client, so SSH
-can help inspect installation problems. Custom images need `ssh-keygen` and
-`/usr/sbin/sshd` installed. Missing keys or SSH startup failures are reported in
-the pod logs and do not stop worker startup. Launch and journal access continue
-to work independently of SSH. Etude configures SSH at boot; this change does not
-modify existing pods or synchronize later key changes. SSH access does not extend
-a rental's deadline.
+can help inspect installation problems. Boot generates and serves a single
+Ed25519 host key (`ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''`)
+rather than generating RSA or ECDSA host keys. Etude does not override
+`KexAlgorithms` on SSH clients or servers; hybrid post-quantum key exchange
+preference comes from OpenSSH defaults (OpenSSH 9.0+ prefers
+`sntrup761x25519`, 10.0+ prefers `mlkem768x25519`, and the stock image ships
+10.2). Custom images need `ssh-keygen` and
+`/usr/sbin/sshd` installed. `etude logs` reports missing keys and SSH startup
+failures in the bootstrap log while the worker continues starting. Etude reads
+the account's public keys once at boot. The rental deadline also ends SSH access.
 
 Owned machines and existing rental windows come first. A rented machine
 always needs storage. A launch with `--pool` and `--rent` can still use its
@@ -625,13 +753,18 @@ share its CPUs and GPUs. Each has its own attempt folder, outputs, log and
 delivery. Etude fills free slots before renting another machine. `--max`
 counts machines.
 
-**Admission.** A new rental covers `setup_seconds` plus the longest placed
-attempt. Providers such as Lium round the bill to whole hours. Etude spreads
-that bill over the base window and splits each interval among the runs holding
-a place. Each run must afford its share. If one falls short, Etude replaces
+**Admission.** For runs with `max_hours`, a new rental covers the
+startup reserve plus the longest placed attempt. For dollar-only runs
+(`max_hours=None`), `max_usd` pays for boot too. Etude sizes each attempt on a
+new rental by the share it can fund, up to the storage grant window. The
+reserve uses the on-demand's `startup_seconds` when set and the provider
+default otherwise (30 minutes on Lium, 15 minutes on other providers).
+Providers such as Lium reserve whole hours.
+Etude spreads that reservation over the base window and splits each interval
+among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
 the run with the largest shortfall with the next waiting run and prices the
-group again. If no group fits, launch reports `job dollars do not cover the
-hours` and rents nothing. After placement, waiting runs can fund extra time
+group again. If no group fits, launch refuses with the job's `max_usd`, the
+quoted rate and any whole-hour minimum, and rents nothing. After placement, waiting runs can fund extra time
 on the rental. The quote includes that extension in its first-wave total.
 
 **Accounting.** A place starts at placement or machine claim, whichever is
@@ -641,13 +774,16 @@ all places end. Each occupied interval contributes its cost once, split among
 the distinct runs holding places. A retry on the same machine counts once.
 A resume on another machine must still fund its projected share on the first.
 
-A run that finishes early keeps paying for its place while peers continue.
+A run that finishes early keeps paying for its place while peers continue,
+including when their dollar caps fund the rental together.
 Its peers can use their admitted hours if setup stays within the allowance and
 the provider bills at the quoted rate. Run and experiment budgets use these
 shares. The `shared by K runs` status counts peak concurrent active runs.
-Queued attempts placed by `tick` still size their time limits at the machine's
-full hourly rate and can end `over_budget`. See the [three-seed quote
-example](../launcher.md#sharing-a-machine).
+For queued runs with `max_hours`, `tick` sizes attempts at the full hourly
+rate. For queued dollar-only runs joining a live machine, it sizes each attempt
+by the share it can afford alongside the places held there and the other runs
+joining in that tick, up to the remaining rental window. See the
+[three-seed quote example](../launcher.md#sharing-a-machine).
 
 A group of compatible eval jobs is one run and takes one slot. With
 `--slots 2`, the group can start beside training on its rental. Each group

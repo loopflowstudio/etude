@@ -49,6 +49,14 @@ def test_folder_rules() -> None:
                     "etude.train",
                 )
             ), path
+            if module != "etude.launch.tls":
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module == "urllib.request":
+                        assert all(alias.name != "urlopen" for alias in node.names), path
+                    if isinstance(node, ast.Attribute):
+                        assert node.attr != "urlopen", path
+            if "websockets.sync.client" in imports:
+                assert module == "etude.launch.provisioner.providers.colab.http", path
         assert "etude" not in imports, path
         if module != "etude.cli" and not module.startswith("etude.server."):
             assert not any(

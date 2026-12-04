@@ -208,7 +208,8 @@ bucket inboxes; they never need a reachable address for the controller.
 
 The controller signs each launched attempt's grant for `ETUDE_SERVER_URL`.
 The worker or courier publishes live status, console tails and sealed
-evidence directly to the [Etude Server](server.md). The controller still owns
+evidence directly to the [Etude Server](server.md). The scheduler sends the
+ledger's exit when it settles the attempt. The controller owns
 machine inventory, spending limits and launcher standing. Use `etude machines`,
 `etude limits` and `etude status` to read those records.
 
@@ -315,7 +316,7 @@ rtx5090  RTX 5090 on lium; up to 1 at once under $0.80/hour; safeguards: provide
 | Safeguard | What it is | Providers |
 | --- | --- | --- |
 | machine timer | The machine deletes itself at its deadline, with no launcher alive. | RunPod, Vast, EC2, Lambda |
-| provider lifetime | The provider removes the machine at a time set when it is made. | Lium |
+| provider lifetime | The provider removes the machine at a time set when it is made or by its runtime lifecycle. | Lium, Colab |
 | launcher cleanup | The scheduler's loop deletes it; needs that loop running. | all |
 
 RunPod's timer begins before client installation and ends the pod at the
@@ -1210,24 +1211,35 @@ adds 9. Remote counts are unchanged.
 <!-- implementation-reference -->
 ```python
 OnDemand(name="gpu", template=template, startup_seconds=600)
-OnDemand(name="slow-image", template=template, startup_seconds=None)
+OnDemand(name="slow-image", template=template, startup_seconds=2400)
 Pool(name="lab", startup_seconds=120)
 ```
 
-`startup_seconds` defaults to `None` (no startup cutoff). A session snapshots its deadline when creation
-is claimed. Package delivery, image acquisition and client installation share that
-allowance until the worker's start receipt. Changing a pool or on-demand affects future sessions.
-`None` removes this cutoff; rental time and dollar limits still apply. Arbitrary
-setup inside `Job.command` is part of job execution, outside this startup allowance.
-`setup_seconds` remains the extra rental time reserved for startup, not a timeout.
+`startup_seconds` is how long a session may take to start, on an on-demand or
+pool. A session snapshots its cutoff deadline when creation is claimed. Package
+delivery, image acquisition and client installation share that allowance until
+the worker's start receipt. Changing a pool or on-demand affects future
+sessions. Arbitrary setup inside `Job.command` is part of job execution, outside
+this startup allowance.
+
+On a pool, `None` (the default) means no startup cutoff. On an on-demand, for
+jobs with `max_hours`, `startup_seconds` is also the paid reserve added
+on top of the job's hours; with `None` (the default) the quote reserves the
+provider's usual boot time (30 minutes on Lium, 15 minutes elsewhere) and
+nothing ends an unstarted machine before its rental deadline (that reserve plus
+the job's hours). For dollar-only jobs (`max_hours=None`), `max_usd` pays for boot
+too, so the startup reserve is not added on top of the dollar-funded window (a
+configured `startup_seconds` still enforces the unstarted-machine cutoff).
+Rental time and dollar limits always apply.
 
 ```sh
 etude ondemand add gpu --provider runpod --gpu "NVIDIA L4" --startup-seconds 900
-etude ondemand startup gpu --seconds 0
+etude ondemand startup rtx5090 --seconds 2400   # 40-minute startup reserve and cutoff
+etude ondemand startup gpu --seconds 0          # provider reserve; no cutoff before the deadline
 etude logs --run baseline --follow
 ```
 
-CLI zero means unlimited startup. Install output is retained while it runs; logs
+On the command line, zero means `None`. Install output is retained while it runs; logs
 identify the effective deadline when it expires. SSH startup detaches installation
 and returns pending; a lost reply never authorizes a second installer or worker.
 Image pull occurs before the in-machine guardian starts, so cleanup during that

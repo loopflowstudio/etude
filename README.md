@@ -51,7 +51,7 @@ rented compute with the base install. The **server** uses `etude-sdk[server]`
 and Postgres to share live curves, consoles and reports, in the cloud or locally.
 
 Run `etude server upgrade` and `etude server run` against Postgres, then set
-`ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` where you train or launch. Each run
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch. Each run
 prints a `server:` link to its curves, config, checkpoints and report.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue

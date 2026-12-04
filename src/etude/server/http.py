@@ -5,28 +5,30 @@ from __future__ import annotations
 import signal
 import socket
 import sys
+from contextlib import suppress
 from datetime import datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
+from math import isfinite
+from threading import BoundedSemaphore
 from types import FrameType
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
 
-from etude.cache import ContentMismatch
+from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
-    MAX_BLOCK_REQUEST_BYTES,
     MAX_FILE_BYTES,
     MAX_OBSERVATION_BYTES,
+    AttemptExit,
+    AttemptGrant,
     AttemptObservation,
-    SealedBlock,
-    ServerGrant,
+    ExperimentGrant,
     split_run_key,
 )
 from etude.server.pages import (
-    EXPERIMENT_ROUTE,
     REPORT_ROUTE,
     Pages,
     report_error_page,
@@ -37,6 +39,23 @@ from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_EVIDENCE_ROUTES = {
+    "/api/experiments": ("experiment", MAX_FILE_BYTES),
+    "/api/files": ("file", MAX_FILE_BYTES),
+    "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES),
+    "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES),
+}
+
+
+def _security_headers(https: bool) -> tuple[tuple[str, str], ...]:
+    headers = (
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+    )
+    if https:
+        return (*headers, ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
+    return headers
 
 
 class EtudeServer(ThreadingHTTPServer):
@@ -44,41 +63,100 @@ class EtudeServer(ThreadingHTTPServer):
         self,
         address: tuple[str, int],
         store: ServerStore,
-        secret: bytes,
         origin: str | None,
+        *,
+        request_timeout: float,
+        request_limit: int,
     ) -> None:
+        if not isfinite(request_timeout) or request_timeout <= 0 or request_limit < 1:
+            raise ValueError("server request limits must be positive and finite")
         self.store = store
-        self.secret, self.origin = secret, origin
+        self.origin = origin
+        self.https = bool(origin and urlsplit(origin).scheme == "https")
+        self.request_timeout = request_timeout
+        self._requests = BoundedSemaphore(request_limit)
         super().__init__(address, _ServerHandler)
-        self.allows_file_roots = ip_address(str(self.server_address[0])).is_loopback
+        if not self.https and not ip_address(str(self.server_address[0])).is_loopback:
+            self.server_close()
+            raise ValueError(
+                "set ETUDE_SERVER_URL to the server's public HTTPS origin to bind publicly"
+            )
         host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
         self.listen_origin = f"http://{host}:{self.server_port}"
+
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        assert isinstance(request, socket.socket)
+        if not self._requests.acquire(blocking=False):
+            # Never wait on a client from the accept loop or create a thread to turn it away.
+            request.setblocking(False)
+            with suppress(OSError):
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n"
+                    b"Content-Length: 0\r\n"
+                    + b"".join(
+                        f"{name}: {value}\r\n".encode("ascii")
+                        for name, value in _security_headers(self.https)
+                    )
+                    + b"\r\n"
+                )
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.request_timeout)
+            super().process_request(request, client_address)
+        except BaseException:
+            self._requests.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._requests.release()
 
     def handle_error(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
     ) -> None:
         # A reload, closed tab or cancelled fetch drops its connection mid-reply.
-        if isinstance(sys.exc_info()[1], _DISCONNECTED):
+        if isinstance(sys.exc_info()[1], (*_DISCONNECTED, TimeoutError)):
             return
         super().handle_error(request, client_address)
 
 
 def serve(server: EtudeServer) -> None:
-    def stop_server(signum: int, frame: FrameType | None) -> None:
-        raise KeyboardInterrupt
+    stopping = False
 
-    previous = signal.signal(signal.SIGTERM, stop_server)
+    def stop_server(signum: int, frame: FrameType | None) -> None:
+        # Finish handing off the request before leaving the accept loop.
+        nonlocal stopping
+        stopping = True
+
+    previous = {
+        signum: signal.signal(signum, stop_server) for signum in (signal.SIGTERM, signal.SIGINT)
+    }
+    server.timeout = 0.5
     try:
         print(server.listen_origin + "/", flush=True)
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        while not stopping:
+            server.handle_request()
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 class _ServerHandler(BaseHTTPRequestHandler):
     server: EtudeServer
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        headers = getattr(self, "headers", None)
+        forwarded = headers is not None and headers.get("X-Forwarded-Proto", "").lower() == "https"
+        for name, value in _security_headers(self.server.https or forwarded):
+            self.send_header(name, value)
 
     def do_GET(self) -> None:  # noqa: N802
         if urlsplit(self.path).path == "/favicon.ico":
@@ -99,6 +177,44 @@ class _ServerHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def _same_origin(self) -> bool:
+        # A proxy's public origin comes from configuration, never from forwarded headers.
+        source = self.headers.get_all("Origin")
+        if source is None:
+            source = self.headers.get_all("Referer")
+        if not source or len(source) != 1:
+            return False
+        try:
+            sent = urlsplit(source[0])
+            expected = urlsplit(self.server.origin or self.server.listen_origin)
+            default_port = 443 if expected.scheme == "https" else 80
+            return (
+                sent.scheme == expected.scheme
+                and sent.hostname == expected.hostname
+                and (sent.port if sent.port is not None else default_port)
+                == (expected.port or default_port)
+                and sent.username is None
+            )
+        except ValueError:
+            return False
+
+    def _read_body(self, size: int) -> bytes:
+        body = bytearray()
+        try:
+            with limit_time(self.server.request_timeout):
+                while len(body) < size:
+                    self.connection.settimeout(remaining())
+                    # Each read returns after at most one socket read, even with trickling input.
+                    chunk = self.rfile.read1(min(size - len(body), 64 * 1024))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+        except TimeoutError:
+            raise EtudeError("server_request_timeout", 408) from None
+        finally:
+            self.connection.settimeout(self.server.request_timeout)
+        return bytes(body)
+
     def _respond(self, *, refresh: bool) -> None:
         url = urlsplit(self.path)
         if url.path == "/healthz":
@@ -111,18 +227,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
         rail: str | None = None
         report = REPORT_ROUTE.fullmatch(path)
         try:
-            # A new declaration in the watched folder opens at its URL without visiting /reports.
-            experiment_page = EXPERIMENT_ROUTE.fullmatch(path)
-            if not observe and (
-                report
-                or path == "/reports"
-                or (experiment_page and experiment_page[1] not in store.files)
-            ):
-                store.refresh_files()
             if report:
                 experiment = report[1]
                 with store.snapshot() as snapshot:
-                    ready = snapshot.report_ready(experiment, declared=experiment in store.files)
+                    ready = snapshot.report_ready(experiment)
                     rail = "" if query.get("embed") == ["1"] else Pages(snapshot).rail("/reports")
                 if ready is None:
                     return self._reply(404)
@@ -141,7 +249,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 with store.snapshot() as snapshot:
                     pages = Pages(snapshot)
 
-                    html = pages.browse(path, query, store.files, observe=observe)
+                    html = pages.browse(path, query, observe=observe)
                     code = 200 if html else 404
                     if html is None and path.startswith("/runs/"):
                         html = waiting_run_page(
@@ -153,7 +261,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         except (Exception, SystemExit) as error:
             reason = explain(error)
             print(reason, file=sys.stderr, flush=True)
-            unavailable = isinstance(error, (OperationalError, StorageUnavailable, ContentMismatch))
+            unavailable = isinstance(error, (OperationalError, StorageUnavailable))
             code = 503 if unavailable else 500
             if report and rail is not None and not refresh:
                 return self._reply(code, report_error_page(report[1], reason, rail), "text/html")
@@ -162,23 +270,19 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
+            if not self._same_origin():
+                return self._reply(403, "server_report_origin_refused")
             return self._respond(refresh=True)
-        is_file = self.path == "/api/files"
-        is_block = self.path == "/api/blocks"
-        if not (is_file or is_block) and self.path != "/api/attempts":
+        route = _EVIDENCE_ROUTES.get(self.path)
+        if route is None:
             return self._reply(404)
-        evidence = "file" if is_file else "block" if is_block else "attempt"
+        evidence, limit = route
         try:
             scheme, _, token = self.headers.get("Authorization", "").partition(" ")
             if scheme.lower() != "bearer":
                 raise EtudeError("missing_server_grant", 401)
-            grant = ServerGrant.verify(token, self.server.secret, self.server.origin)
-            if (
-                grant.storage_root
-                and grant.storage_root.startswith("file://")
-                and not self.server.allows_file_roots
-            ):
-                raise EtudeError("server_file_root_refused", 403)
+            kind = ExperimentGrant if evidence == "experiment" else AttemptGrant
+            grant = kind.verify(token, self.server.store.issuer_key, self.server.origin)
             sizes = self.headers.get_all("Content-Length")
             if (
                 not sizes
@@ -189,23 +293,20 @@ class _ServerHandler(BaseHTTPRequestHandler):
             ):
                 raise EtudeError("content_length_required", 411)
             size = int(sizes[0])
-            limit = (
-                MAX_FILE_BYTES
-                if is_file
-                else MAX_BLOCK_REQUEST_BYTES
-                if is_block
-                else MAX_OBSERVATION_BYTES
-            )
             if size > limit:
                 raise EtudeError("server_file_too_large", 413)
-            if not is_file:
+            if evidence != "file":
                 if self.headers.get_content_type() != "application/json":
                     raise EtudeError("expected_json", 415)
-                data = self.rfile.read(size)
+                data = self._read_body(size)
                 if len(data) != size:
                     raise EtudeError(f"incomplete_server_{evidence}", 422)
-                if is_block:
-                    self.server.store.accept_block(grant, SealedBlock.model_validate_json(data))
+                if isinstance(grant, ExperimentGrant):
+                    self.server.store.accept_experiment(grant, data)
+                elif evidence == "exit":
+                    if not grant.repair or grant.attempt_number is None:
+                        raise EtudeError("server_repair_grant_required", 403)
+                    self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)
@@ -219,9 +320,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
             split_run_key(key)
             if modified.utcoffset() is None:
                 raise EtudeError("invalid_server_file", 422)
-            body = self.rfile.read(size)
+            body = self._read_body(size)
             if len(body) != size or sha256(body).hexdigest() != digest:
                 raise EtudeError("server_file_digest_mismatch", 422)
+            assert isinstance(grant, AttemptGrant)
             self.server.store.accept_file(grant, key, digest, modified, body)
         except EtudeError as error:
             return self._reply(error.status, error.code)

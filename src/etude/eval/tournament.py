@@ -1,8 +1,7 @@
 """Tournaments: structures that arrange eval runs to produce a set of matches.
 
 A `Benchmark` (`etude.eval.records`) is named seatings a training run's
-checkpoints are held for; a `RoundRobin` is hand-picked players, every two of
-them once.
+checkpoints are held for; a `RoundRobin` pairs entrants.
 `evaluating` opens one EvalRun for the matches a tournament adds; its
 `play` executes them. `scores` follows each seating over training, reading an
 experiment's database (`etude.eval.query.statsdb`).
@@ -21,13 +20,10 @@ scheduled match that any of the experiment's eval runs in the tournament's
 environment holds counts, once, from the run that recorded it last, whether
 that run was held for this tournament, another, or none.
 
-Holding a checkpoint, or entrants, reads nothing of the tournament: it plays
-the matches those add. Any other hold lists each place once, reads each eval
-run's `run.json` and, for the experiment's, its `tournament.json` (or its
-`environment.json` when it was held for no tournament), and the index of
-each block of those in the tournament's environment, and plays what the
-tournament calls for and no eval run of the experiment in its environment
-delivered.
+Holding a benchmark checkpoint or round robin entrants on the go plays the
+matches they add without reading the tournament. Batch holds list each place
+once and read eval run declarations, tournament definitions and block indexes
+to find the matches still needed in the tournament's environment.
 """
 
 from __future__ import annotations
@@ -52,7 +48,6 @@ from etude.eval.match import KIND
 from etude.eval.pool import Terminated
 from etude.eval.query import _CHECKPOINT_PRODUCERS, estimate
 from etude.eval.records import (
-    IDENTIFIER,
     TOURNAMENT_FILE,
     Benchmark,
     Composition,
@@ -64,6 +59,7 @@ from etude.eval.records import (
     Rollup,
     RoundRobin,
     Seated,
+    TournamentDefinition,
     TournamentRun,
     _map_fields,
     assemble,
@@ -79,10 +75,10 @@ from etude.eval.schedule import ordered
 from etude.identity import run_address
 from etude.publisher import publish_local
 from etude.push import ServerSigner, print_server
-from etude.records import Digest, Record
+from etude.records import TABLE_IDENTIFIER, Digest, Record
 from etude.run import RunListing, declare, destinations, run_key
 from etude.stopping import Stopped
-from etude.storage import DirectoryStorage, S3Storage, Storage, default_root, store_identity
+from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
 __all__ = ("evaluating", "scores", "ScorePoint", "Scores")
 
@@ -98,7 +94,7 @@ _JSON = TypeAdapter(JsonValue)
 
 @contextmanager
 def evaluating(
-    tournament: Benchmark | RoundRobin | Environment,
+    tournament: TournamentDefinition | Environment,
     *,
     experiment: str | None = None,
     checkpoint: CheckpointRef | None = None,
@@ -114,10 +110,9 @@ def evaluating(
     """Open one tournament's eval run, or an environment's explicit matches.
 
     A checkpoint fills benchmark held seats; entrants fill a round robin.
-    With neither, plan every missing match of the stored tournament. Relative
-    seats use the supplied experiment lines; planned jobs carry these in their
-    specification. Explicit matches are checked against the tournament before
-    opening.
+    A batch hold plans every missing match. Relative
+    seats use the supplied experiment lines. Explicit matches must belong to
+    the tournament.
     Outside a launched attempt, resume must be explicit. Environment, rollups
     and tournament definitions must agree with the run already stored.
     """
@@ -239,15 +234,11 @@ def _open_evaluation(
         uid = declared.record.uid
         assert uid is not None
         print_server(uid, origin=server.origin)
-        bucket = next(
-            (place.uri(address) for place in storages if isinstance(place, S3Storage)), None
-        )
         publishing = publish_local(
             server,
             address,
             declared.base.resolve() / declared.root.relative_to(declared.base),
             run_uid=uid,
-            storage_root=bucket,
             stops=(Stopped, Terminated),
         )
     with publishing as outputs:
@@ -356,7 +347,7 @@ class Played(Record):
 
 
 def played(
-    tournament: Benchmark | RoundRobin,
+    tournament: TournamentDefinition,
     *,
     experiment: str,
     checkpoints: Sequence[CheckpointRef] = (),
@@ -635,7 +626,7 @@ def stored_runs(
 
 
 def _added(
-    tournament: Benchmark | RoundRobin,
+    tournament: TournamentDefinition,
     checkpoints: tuple[CheckpointRef, ...],
     enter: Sequence[Player],
 ) -> TournamentRun:
@@ -727,6 +718,9 @@ def _resumed(value: object) -> JsonValue:
     """
     if isinstance(value, CheckpointRef):
         return _JSON.validate_python(value.model_dump(mode="json", exclude={"artifact": {"uri"}}))
+    if isinstance(value, Environment):
+        # Its stored form omits absent scenarios, preserving earlier hold addresses.
+        return _JSON.validate_python(value.model_dump(mode="json"))
     if isinstance(value, Composition):
         return {
             "kind": value.kind,
@@ -791,7 +785,7 @@ class ScorePoint(Record):
 
 
 class Scores(Record):
-    """One seating of a benchmark over one training run's held checkpoints, in training order.
+    """A benchmark seating over one run's held checkpoints, in training order.
 
     Checkpoints no training run recorded follow, by name with numbers in order.
     """
@@ -812,18 +806,18 @@ def scores(
     per: str | None = None,
     where: str | None = None,
 ) -> list[Scores]:
-    """Each seating's first player on `table`'s `value`, per held checkpoint, as `compare`
-    measures it.
+    """The first player on `table`'s `value`, per held checkpoint, as `compare` measures it.
 
     Only the first player's (seat 0's) rows of the benchmark's scheduled
     matches count, so a seating of a checkpoint against itself reads alike,
     and a relative seat's checkpoint is no point of its own. A seating whose
     seat found several checkpoints for one held, such as each line of a
-    job, counts all of their matches in that point.
+    job, counts all of their matches in that point. Use `compare` for scores
+    of any player, including code baselines.
     `per` and `where` are as in `etude.eval.query.compare`.
     """
     for name in (table, value, *([per] if per else [])):
-        if not IDENTIFIER.match(name):
+        if not TABLE_IDENTIFIER.match(name):
             raise EtudeError("column_name_refused", 422) from ValueError(name)
     if table in ETUDE_TABLES:
         raise EtudeError("scores_need_an_author_table", 422)

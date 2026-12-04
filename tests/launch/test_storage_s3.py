@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -89,7 +89,7 @@ def test_a_listing_is_signed_as_amazon_documents_and_follows_pages() -> None:
 
 
 def test_a_reading_link_is_signed_as_amazon_documents() -> None:
-    assert bucket(Storage(replies=[])).get_url("test.txt", 86400) == (
+    assert bucket(Storage(replies=[])).get_url("test.txt", WHEN + timedelta(days=1)) == (
         "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256"
         "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request"
         "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"
@@ -112,7 +112,9 @@ def test_put_once_get_and_absence_mean_what_they_say() -> None:
 
 
 def test_a_writing_form_is_limited_to_its_folder_and_its_time() -> None:
-    form = bucket(Storage(replies=[])).post_form("etude/r1/out/", 3600)
+    held = bucket(Storage([HTTPReply(status=403, body=b"<ErrorResponse/>")]))
+    form = held.grant("etude/r1/out/", WHEN + timedelta(hours=1), "r1").form
+    assert form is not None
     policy = json.loads(base64.b64decode(form.fields["policy"]))
     assert policy["expiration"] == "2013-05-24T01:00:00Z"
     assert ["starts-with", "$key", "etude/r1/out/"] in policy["conditions"]
@@ -132,9 +134,10 @@ GRANTED = (
 )
 
 
-def test_an_s3_grant_asks_sts_for_keys_to_one_folder_and_brings_a_form() -> None:
+def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
     storage = Storage([HTTPReply(status=200, body=GRANTED)])
-    grant = bucket(storage).grant("etude/r1/out/", 13 * 3600, "r1/with spaces")
+    until = WHEN + timedelta(minutes=10)
+    grant = bucket(storage).grant("etude/r1/out/", until, "r1/with spaces")
     assert grant.bucket is not None and grant.form is not None
     assert grant.bucket.keys == Keys(access_key="ASIA", secret_key="secret", session_token="token")
     assert (grant.prefix, grant.bucket.host) == ("etude/r1/out/", "examplebucket.s3.amazonaws.com")
@@ -142,23 +145,63 @@ def test_an_s3_grant_asks_sts_for_keys_to_one_folder_and_brings_a_form() -> None
     assert (method, url) == ("POST", "https://sts.us-east-1.amazonaws.com/")
     assert "/us-east-1/sts/aws4_request" in headers["authorization"]
     form = {name: values[0] for name, values in parse_qs((body or b"").decode()).items()}
-    assert form["Action"] == "GetFederationToken" and form["DurationSeconds"] == "46800"
+    assert form["Action"] == "GetFederationToken" and form["DurationSeconds"] == "900"
     assert form["Name"] == "etude-r1withspaces"
-    (statement,) = json.loads(form["Policy"])["Statement"]
+    statement, cutoff = json.loads(form["Policy"])["Statement"]
     assert statement["Resource"] == "arn:aws:s3:::examplebucket/etude/r1/out/*"
     assert "s3:DeleteObject" in statement["Action"] and "s3:GetObject" not in statement["Action"]
+    assert cutoff == {
+        "Effect": "Deny",
+        "Action": "s3:*",
+        "Resource": "*",
+        "Condition": {
+            "DateGreaterThanEquals": {"aws:CurrentTime": until.isoformat().replace("+00:00", "Z")}
+        },
+    }
+    policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
+    assert datetime.fromisoformat(policy["expiration"]) == until
+
+
+def test_signed_link_expiry_is_relative_to_the_encoded_stamp() -> None:
+    storage = Storage([])
+    held = Bucket("b", "us-east-1", KEYS, storage, clock=lambda: WHEN + timedelta(seconds=0.9))
+    until = WHEN + timedelta(seconds=60, milliseconds=100)
+    query = parse_qs(urlsplit(held.get_url("file", until)).query)
+    assert query["X-Amz-Date"] == ["20130524T000000Z"]
+    assert query["X-Amz-Expires"] == ["60"]
+
+
+def test_a_past_deadline_yields_one_second_links_and_grants() -> None:
+    storage = Storage([HTTPReply(status=200, body=GRANTED)])
+    held = bucket(storage)
+    until = WHEN - timedelta(seconds=1)
+    for sign in (held.get_url, held.put_url):
+        query = parse_qs(urlsplit(sign("p/file", until)).query)
+        assert query["X-Amz-Expires"] == ["1"]
+    grant = held.grant("p/", until, "r")
+    assert grant.form is not None and grant.bucket is not None
+    policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
+    assert policy["expiration"] == "2013-05-24T00:00:01Z"
+    ((_, _, body, _),) = storage.asked
+    sts = json.loads(parse_qs((body or b"").decode())["Policy"][0])
+    cutoff = sts["Statement"][1]["Condition"]["DateGreaterThanEquals"]["aws:CurrentTime"]
+    assert cutoff == policy["expiration"]
 
 
 def test_an_s3_grant_is_a_form_alone_when_sts_refuses_or_the_caller_holds_temporary_keys() -> None:
     refused = bucket(Storage([HTTPReply(status=403, body=b"<ErrorResponse/>")])).grant(
-        "p/", 3600, "r"
+        "p/", WHEN + timedelta(hours=1), "r"
     )
     assert refused.bucket is None and refused.form is not None
     unasked = Storage([])
     borrowed = Bucket(
-        "b", "us-east-1", Keys(access_key="ASIA", secret_key="s", session_token="session"), unasked
+        "b",
+        "us-east-1",
+        Keys(access_key="ASIA", secret_key="s", session_token="session"),
+        unasked,
+        clock=lambda: WHEN,
     )
-    alone = borrowed.grant("p/", 3600, "r")
+    alone = borrowed.grant("p/", WHEN + timedelta(hours=1), "r")
     assert alone.bucket is None and alone.form is not None and unasked.asked == []
 
 
@@ -168,10 +211,11 @@ def r2(storage: Storage, token: str | None = "cloudflare-token") -> Bucket:
     )
 
 
-def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form() -> None:
+@pytest.mark.parametrize(("seconds", "ttl"), [(13 * 3600, 13 * 3600), (-1, 1)])
+def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form(seconds: int, ttl: int) -> None:
     issued = {"accessKeyId": "temp", "secretAccessKey": "s", "sessionToken": "t"}
     storage = Storage([HTTPReply(status=200, body=json.dumps({"result": issued}).encode())])
-    grant = r2(storage).grant("launch/run1/", 13 * 3600, "run1")
+    grant = r2(storage).grant("launch/run1/", WHEN + timedelta(seconds=seconds), "run1")
     assert grant.form is None and grant.bucket is not None
     assert grant.bucket.keys == Keys(access_key="temp", secret_key="s", session_token="t")
     assert (grant.bucket.host, grant.bucket.region) == (
@@ -188,7 +232,7 @@ def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form() -> None:
         "bucket": "manabot",
         "parentAccessKeyId": KEYS.access_key,
         "permission": "object-read-write",
-        "ttlSeconds": 13 * 3600,
+        "ttlSeconds": ttl,
         "prefixes": ["launch/run1/"],
     }
     # The machine's bucket signs for R2's region at R2's host.
@@ -202,11 +246,13 @@ def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form() -> None:
 
 def test_an_r2_grant_that_cannot_be_issued_fails_rather_than_degrading() -> None:
     with pytest.raises(StorageUnavailable, match="R2_API_TOKEN"):
-        r2(Storage([]), token=None).grant("p/", 3600, "r")
+        r2(Storage([]), token=None).grant("p/", WHEN + timedelta(hours=1), "r")
     with pytest.raises(Denied):
-        r2(Storage([HTTPReply(status=403, body=b"{}")])).grant("p/", 3600, "r")
+        r2(Storage([HTTPReply(status=403, body=b"{}")])).grant("p/", WHEN + timedelta(hours=1), "r")
     with pytest.raises(StorageUnavailable, match="unreadable"):
-        r2(Storage([HTTPReply(status=200, body=b'{"result": {}}')])).grant("p/", 3600, "r")
+        r2(Storage([HTTPReply(status=200, body=b'{"result": {}}')])).grant(
+            "p/", WHEN + timedelta(hours=1), "r"
+        )
 
 
 def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
@@ -300,9 +346,10 @@ def test_missing_part_etag_abandons_upload() -> None:
 def test_startup_write_capability_is_method_and_object_specific() -> None:
     storage = Storage(replies=[])
     held = bucket(storage)
-    write_url = held.put_url("sessions/s/out/bootstrap.log", 300)
-    read_url = held.get_url("sessions/s/out/bootstrap.log", 300)
-    other_url = held.put_url("sessions/s/out/worker.log", 300)
+    until = WHEN + timedelta(minutes=5)
+    write_url = held.put_url("sessions/s/out/bootstrap.log", until)
+    read_url = held.get_url("sessions/s/out/bootstrap.log", until)
+    other_url = held.put_url("sessions/s/out/worker.log", until)
     write_query = parse_qs(write_url.split("?", 1)[1])
     assert write_query["X-Amz-Expires"] == ["300"]
     assert write_query["X-Amz-SignedHeaders"] == ["host"]
@@ -345,10 +392,12 @@ def test_a_run_grant_cannot_write_to_another_experiments_same_named_run() -> Non
         ),
         bucket(transport),
     )
-    grant = journal._run_grant("one/baseline-seed-7", 3600)
+    grant = journal._run_grant("one/baseline-seed-7", WHEN + timedelta(hours=1))
     assert grant.prefix == "runs/one/baseline-seed-7/"
     form = parse_qs((transport.asked[0][2] or b"").decode())
-    (statement,) = json.loads(form["Policy"][0])["Statement"]
+    (statement,) = [
+        rule for rule in json.loads(form["Policy"][0])["Statement"] if rule["Effect"] == "Allow"
+    ]
     assert statement["Resource"] == "arn:aws:s3:::examplebucket/runs/one/baseline-seed-7/*"
 
 
@@ -389,7 +438,8 @@ def test_input_links_keep_literal_keys_in_unsigned_source_locators(scheme: str) 
                 run="child",
                 inputs=(given,),
             )
-        ]
+        ],
+        WHEN + timedelta(hours=1),
     )
     (download,) = fetched.inputs
     assert urlsplit(download.url).path == "/etude/physical/r/out/model%2520weights%3F%23.bin"

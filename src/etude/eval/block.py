@@ -59,7 +59,7 @@ from etude.eval.records import (
     MatchRecord,
     Rollup,
 )
-from etude.records import Digest, Name, Record
+from etude.records import Digest, Name, Record, TableIdentifier
 from etude.storage import Storage
 
 if TYPE_CHECKING:
@@ -106,8 +106,8 @@ class Block(Record):
     writer: str
     written_ns: int = Field(ge=0)
     matches: tuple[MatchRecord, ...]
-    # Tables with a `TABLE.parquet` in the block.
-    tables: tuple[Name, ...] = ()
+    # Tables with a `TABLE.parquet` in the block; their names become table names.
+    tables: tuple[TableIdentifier, ...] = ()
     # The pack, `blobs.zip`, when the block keeps blobs; each blob by its SHA256.
     pack: Content | None = None
     blobs: dict[Digest, Span] = {}

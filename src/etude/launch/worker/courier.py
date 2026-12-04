@@ -846,8 +846,9 @@ def _serve(
         packet = bootstrap.packet
         delivery_seconds = packet.delivery_seconds
         if rental_deadline is not None:
-            # Provider-trimmed deadlines (e.g. Colab cap on assign) must also bound attempts.py
-            # so work still stops cleanly before delivery_seconds.
+            # Work stops delivery_seconds before the rental ends, leaving that time
+            # for final delivery. The rental's own deadline is used because a
+            # provider may shorten it after the packet was written (Colab on assign).
             work_deadline = rental_deadline - timedelta(seconds=delivery_seconds or 0)
             if packet.deadline is None or work_deadline < packet.deadline:
                 packet = packet.model_copy(update={"deadline": work_deadline})

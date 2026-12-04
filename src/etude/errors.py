@@ -12,16 +12,20 @@ from typing import NamedTuple
 __all__ = ("EtudeError", "LauncherError", "RetryRequested")
 
 
+def display_path(path: Path) -> Path:
+    """`path` relative to the working directory beneath it, otherwise absolute."""
+    resolved = path.resolve()
+    cwd = Path.cwd().resolve()
+    return resolved.relative_to(cwd) if resolved.is_relative_to(cwd) else resolved
+
+
 class SourceLocation(NamedTuple):
     file: Path
     line: int
 
     @property
     def display_file(self) -> Path:
-        """Show authored paths relative to the working directory when possible."""
-        path = self.file.resolve()
-        cwd = Path.cwd()
-        return path.relative_to(cwd) if path.is_relative_to(cwd) else path
+        return display_path(self.file)
 
     def __str__(self) -> str:
         return f"{self.display_file}:{self.line}"

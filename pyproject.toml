@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "etude-sdk"
-version = "0.5.2"
+version = "0.5.3"
 description = "Launch training runs on your own or rented machines and track what they record"
 readme = "README.md"
 license = "MIT"
@@ -23,7 +23,12 @@ Repository = "https://github.com/loopflowstudio/etude"
 
 [project.optional-dependencies]
 controller = ["boto3>=1.35,<2", "websockets>=15,<17"]
-server = ["psycopg[binary,pool]>=3.2,<4", "alembic>=1.14,<2", "sqlalchemy>=2,<3", "boto3>=1.35,<2"]
+server = [
+    "psycopg[binary,pool]>=3.2,<4",
+    "alembic>=1.14,<2",
+    "sqlalchemy>=2,<3",
+    "cryptography>=44,<52",
+]
 
 [project.scripts]
 etude = "etude.cli:main"

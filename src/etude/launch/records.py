@@ -283,8 +283,8 @@ class Availability(Record):
 
 
 STOCK_IMAGE = Image(
-    requested="runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851",
-    resolved="runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851",
+    requested="runpod/base:2.1.1-ubuntu2604",
+    resolved="runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac",
 )
 
 
@@ -320,10 +320,12 @@ class OnDemand(Record):
     startup_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     delivery_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    setup_seconds: int = 900  # added to a rental's life when its dollar caps allow
     # Where sessions on its machines keep records. Fixed when it is added:
     # None then means the provider's storage at that moment.
     storage: str | None = None
+
+    def startup_reserve(self, provider_seconds: int) -> float:
+        return self.startup_seconds or provider_seconds
 
 
 # Where machines come from: owned ones in a pool, or rented ones from an on-demand.
@@ -455,6 +457,12 @@ class Rental(HourlyRate):
     billed_usd: Decimal = Decimal(0)
     billed_through: datetime | None = None
     kept: bool = False  # stays when idle until its deadline or explicit termination
+
+    @property
+    def unobserved_unit(self) -> str | None:
+        if self.unit != "usd" and self.usd_per_unit > 0 and self.units_per_hour is None:
+            return self.unit
+        return None
 
     @field_validator("unit", mode="before")
     @classmethod
@@ -612,6 +620,7 @@ class Status(Spend):
     machine: str | None = None
     hardware: Hardware | None = None
     estimated: bool = False
+    unobserved_unit: str | None = None  # latest rental has a dollar valuation but no rate
     shared: int = 1  # most runs on the latest attempt's machine at once during it
     tally: Tally | None = None
 
@@ -636,6 +645,8 @@ class Status(Spend):
 
     @property
     def formatted_spend(self) -> str:
+        if self.unobserved_unit is not None:
+            return f"{self.unobserved_unit.upper()} rate unobserved: max_usd not enforced"
         return self.format_cost(estimated=self.estimated)
 
     def facts(self) -> list[str]:
@@ -672,6 +683,7 @@ class QuotedMachine(HourlyRate):
     hardware: Hardware | None  # for a rental, what the provider would be asked for
     # This run's share over its planned time on the machine; None when rate is observed on assign.
     max_usd: Decimal | None
+    funded_seconds: int | None = None  # this dollar-only run's attempt limit
     slots: int = 1  # runs the machine takes at once
     alongside: tuple[str, ...] = ()  # the other first-wave runs placed on the same machine
 

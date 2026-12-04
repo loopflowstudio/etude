@@ -3,24 +3,16 @@
 import shlex
 from datetime import datetime
 
-from etude.launch.provisioner.providers.program import boot_source
+from etude.launch.provisioner.providers.startup import Boot
 
 
-def container_boot(image: str, env: dict[str, str]) -> str:
+def container_boot(image: str, boot: Boot) -> str:
     """Pass capabilities through the environment. Docker argv contains only their names."""
-    exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
+    exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in boot.env.items())
     command = ["docker", "run", "--rm", "--init", "--gpus", "all"]
-    for key in env:
+    for key in boot.env:
         command.extend(["--env", key])
-    command.extend(
-        [
-            "--entrypoint",
-            "python3.12",
-            image,
-            "-c",
-            boot_source("etude.launch.provisioner.providers.watchdog"),
-        ]
-    )
+    command.extend(["--entrypoint", "python3.12", image, "-c", boot.code])
     return f"set -eu\n{exports}\nexec {shlex.join(command)}\n"
 
 
@@ -47,7 +39,7 @@ systemd-run --unit=etude-deadline --on-active="${{seconds}}s" --timer-property=A
 
 def fetch_boot(url: str, sha256: str) -> str:
     return f"""cd "$(mktemp -d /run/etude-boot.XXXXXXXX)"
-curl --fail --silent --show-error --output boot {shlex.quote(url)}
+curl --tlsv1.3 --fail --silent --show-error --output boot {shlex.quote(url)}
 printf '%s  boot\\n' {shlex.quote(sha256)} | sha256sum -c /dev/stdin
 /bin/bash boot
 """

@@ -30,7 +30,8 @@ experiment: $0.31 of $2.00 committed, rented machines deleted
 attached while it does. Validate offline with `etude check` and `etude smoke`
 first; `etude launch --smoke` runs the declared tiny `smoke=` config, eval and
 report locally before launching. No smoke rents compute, though your own game
-code can still call paid APIs.
+code can still call paid APIs. The tiny training run uses the job's
+`max_hours` if set and has a one-hour allowance if omitted.
 
 Install `etude-sdk[controller]` for launching and S3/R2 bucket access. For an
 `r2://` delivery source, supply `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
@@ -119,10 +120,11 @@ file's own training flags.
 An experiment file returns `training_jobs()` and `eval_jobs(state)`; each pass
 returns everything that should exist by now. Launch submits only missing work.
 Later passes see new checkpoints and submit their eval matches. Supply a
-positive, finite `max_hours` on every job for `check`, `launch`, `queue`,
-`smoke` and launched `run`. Jobs that can rent also need `max_usd`. Training
-seeds make independent runs. Eval seeds are indices in the match generator's
-panel.
+positive, finite `max_hours` on every job that can use an owned pool and
+`max_usd` on every job that can rent. Any rental provider accepts
+[dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`, `smoke` and
+launched `run` require at least one of the two limits. Training seeds make
+independent runs. Eval seeds are indices in the match generator's panel.
 
 Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
@@ -180,7 +182,7 @@ renamed declarations, `training_jobs()`, `eval_jobs(state)`, `train(config)`,
 and `report()`. In a file without `training_jobs()`, `check` validates a
 `train(config)` recipe's config type and verifies that a fully defaulted
 config survives a JSON round trip. Both the short `EvalJob(vs=..., games=...)`
-and explicit `tournament=` forms require `max_hours`, even when no
+and explicit `tournament=` forms require `max_hours` or `max_usd`, even when no
 checkpoints are available yet.
 Run `etude check FILE --help` to see the flags defined by `training_jobs()`.
 Pass those flags after `FILE`.
@@ -194,17 +196,21 @@ file for `etude report FILE`.
   runs that are missing from the source. Evaluation counts remaining matches
   for the available checkpoints and entrants, taking delivered results into
   account. If the plan has work, `check` shows how to run it locally and
-  quote a GPU rental.
+  quote a rental (`GPU quote: etude run FILE --gpu NAME --quote`).
 - **Budgets and warnings.** Jobs without `max_usd` are noted as
   `no max_usd: owned pools only` (owned pools and local runs accept them;
-  renting refuses them).
+  renting refuses them). Dollar-only jobs are noted as
+  `no max_hours: rentals only` and omitted from the machine-hours total.
+  Local runs and rental targets (`--gpu` or `--rent`) accept them. Owned pools
+  (`--pool`, including `--pool P --rent R`) require `max_hours`.
 - **JSON and exit codes.** `--format json` prints one JSON object on stdout
   with `file`, `experiment`, `ok`, `issues`, `training`, `evals`, `source`,
   `kind` and `eval_skipped`. `file` keeps the supplied path. Each issue has
   `severity`, `file`, `line`, `message` and `fix`. Issue paths inside the
   working directory are relative, as in text output. `kind` is `experiment`,
   `local_recipe` or `report_only`. `eval_skipped` indicates that evaluation
-  needs training declarations to pass. Dollar caps are decimal strings.
+  needs training declarations to pass. Dollar caps are decimal strings, and
+  omitted `max_hours` or `max_usd` values serialize as `null`.
   Exit status is `0` when there are no errors, `1` when the file has errors,
   and `2` when nothing was checked (unusable file, source or command-line option).
   `launch`, `queue`, `smoke`, `train` and `eval` also exit `2` for unusable
@@ -314,7 +320,7 @@ uv run etude run experiment.py --gpu L4
   is recorded on admission. A new on-demand has `max_machines=1` and is named
   `KIND-GPU[-spot]` (or `KIND-GPU[-spot]-STORAGE` when that name is taken).
   Reusable on-demands must match the default single-GPU template with one
-  slot per machine, default setup and polling allowances, and no hourly
+  slot per machine, default startup and polling allowances, and no hourly
   ceiling. The probe names a matching on-demand when all its machines are
   in use.
 
@@ -387,7 +393,8 @@ $ uv run etude availability pod-spot
 pod-spot  none available: Etude rents no spot machines from RunPod  0 of 1 in use  not rentable now  asked 2026-11-17 19:03:40 UTC
 ```
 
-Each job has its own `max_hours` and `max_usd` cap; use `etude limit set` to
+Each job sets its own `max_usd` cap and optional `max_hours` (required on owned
+pools); use `etude limit set` to
 bound an experiment's total across launches ([Spending limits](#spending-limits)).
 Quotes rent nothing. A rental has an independent deadline guardian, but a
 provider outage can delay deletion and billing can exceed admission estimates.
@@ -418,6 +425,101 @@ admitted or the run is cancelled. A reply that does not settle whether a machine
 was made (a timeout, a dropped connection, a provider error) is not a refusal:
 Etude looks that machine up before asking for another.
 
+### Dollar-only jobs
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> etude.TrainingJob[Config]:
+    return etude.TrainingJob(
+        name="base",
+        train=train,
+        config=Config(),
+        seeds=(0, 1),
+        max_usd=Decimal("5.00"),
+    )
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        name="ladder",
+        play=play,
+        checkpoints=state.checkpoints,
+        vs=etude.Code(name="fair"),
+        games=8,
+        max_usd=Decimal("2.00"),
+    )
+```
+
+```text
+$ uv run etude check exp.py
+exp.py: ok, as a first launch sees it (no stored runs)
+training  2 runs, $10.00
+  exp/base@0  no max_hours: rentals only  max_usd 5.00
+  exp/base@1  no max_hours: rentals only  max_usd 5.00
+eval
+  ladder  benchmark  0 checkpoints  0 matches  (none stored yet)  no max_hours: rentals only  max_usd 2.00
+next: etude run exp.py
+GPU quote: etude run exp.py --gpu NAME --quote
+$ uv run etude run exp.py --gpu L4 --quote
+...
+gpu L4
+  runpod  NVIDIA L4  $0.43/hour  rentable now
+  ...
+exp/base@0  new, would launch
+exp/base@1  new, would queue
+exp/base@0  rent NVIDIA L4 at $0.43/hour  planned rental cost $5.00, up to 11.6 hours
+planned first-wave rental cost: $10.00; nothing rented
+job rental budget: $10.00
+Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
+eval ladder: nothing to play
+```
+
+`TrainingJob`, `EvalJob` and `Job` can omit `max_hours` whenever `max_usd` is
+set and the target is a rental (`--gpu` or `--rent` across RunPod, Vast, Lium,
+EC2, Lambda and Colab). Owned pools (`--pool`, including combined `--pool P
+--rent R`) still refuse them with `needs max_hours` because an owned machine
+has no rental deadline. Manual holds (`etude rent NAME --hours H`) still
+require `--hours`.
+
+Etude derives the rental window and attempt time limit from `max_usd`, the
+quoted hourly rate, any whole-hour reservation (such as Lium), and the storage
+grant window (36 hours on S3, 7 days on R2). The quote shows each run's funded
+attempt limit alongside its cost. A dollar-only job's `max_usd` pays for boot
+too. A job with `max_hours` gets its hours after boot. Seeds sharing a new
+rental pool their dollars, so two seeds with `max_usd=Decimal("10")` each can
+fund one ten-hour rental at $2/hour. A seed that finishes or is cancelled early
+keeps paying its share while the others run, so its status can show its whole
+cap spent; the total is always the machine's real bill.
+
+A new rental needs funding for at least one second at the quoted rate or a
+full reservation increment where required. Insufficient funding blocks `queue`
+before source staging. Launch and `--quote` show the same reason, for example
+`max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
+
+At the attempt limit, Etude checks the remaining dollars. If work stopped for
+final delivery at the end of the rental, the check includes the rest of that
+paid window.
+
+- If the remaining dollars cannot fund a second at the rental's rate or its
+  required reservation increment, the run ends `over_budget`.
+- If the remaining dollars can fund another attempt, the attempt ends as
+  `lost` and the run can resume from its latest delivered save while attempts
+  remain. It needs a fresh rental when the previous window ends, such as at a
+  storage-grant limit.
+
+Every attempt that ends with dollars left uses one of `max_attempts`
+(default 3). A later join can lower an earlier run's share, so the earlier
+run can reach its original limit with dollars left and restart on the same
+machine. Raise `max_attempts` for runs that share machines with later joins or
+span multiple rental windows. On a live rental, a dollar-only run can take a
+free slot for as much of the remaining window as its dollars cover, splitting
+the cost with the other runs that hold places there. Automatic rentals retire
+once the queue drains.
+
 ### Sharing a machine
 
 ```text
@@ -444,10 +546,10 @@ outputs, log, record and delivery.
 Runs placed together on a rental each fund only their share of it — split
 equally among the runs actually placed there, not the configured `--slots`. In
 the example above, three 1-hour seeds with `max_usd=Decimal("0.30")` each share
-one $0.72/hour machine (1.25 hours with the default 15-minute setup window,
+one $0.72/hour machine (1.25 hours with RunPod's 15-minute startup reserve,
 $0.90 total) and all three launch for their full hour. One seed alone on the
 same 3-slot on-demand would need all $0.90 and is refused by `launch` and
-`--quote` (`job dollars do not cover the hours`). When a full group fits and
+`--quote` for not covering the rental at `$0.72/hour`. When a full group fits and
 another underfunded run waits behind it, the funded group launches for its full
 window and the remaining run stays queued. Each quote line gives the placed
 run’s share. The first-wave total also includes any extra rental time funded by
@@ -463,13 +565,9 @@ up to its planned share — including a short run with a loose `max_hours` (such
 as an eval beside training). When the last active attempt finishes, all places
 end. A later batch starts paying from its own placement.
 
-Queued runs placed later by `wait` or a scheduling pass still size each
-attempt's time limit at the machine's full hourly rate (getting a shorter
-`over_budget` attempt when remaining dollars would not cover the machine
-alone), while actual spend is split among the places held on the machine. Use
-`etude launch` when each seed's `max_usd` covers only its shared slot. See
-[Several runs on one machine](dev/providers.md#several-runs-on-one-machine) for
-window sizing, provider rounding and retries.
+Use `etude launch` for seeds with `max_hours` whose `max_usd` covers only their
+share. See [Several runs on one machine](dev/providers.md#several-runs-on-one-machine)
+for window sizing, provider rounding and retries.
 
 ## Spending limits
 
@@ -590,7 +688,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `wait` | Advances work until the selected runs finish and the machines rented for them are deleted. |
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
 | `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
-| `server run [--experiments PATH]`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
+| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
 
@@ -676,7 +774,7 @@ controller, a bucket URI or a path on this computer). To rent on the controller,
 configure an on-demand and use `--rent NAME`.
 
 The controller holds the provider credentials and spending limits. Jobs receive
-only scoped grants. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` in the
+only scoped grants. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` in the
 controller's environment so launched workers push live curves, attempt status,
 console tails and evaluation blocks to the shared
 [Etude Server](tracking.md#etude-server). `run`, `launch`, `queue`, `continue`

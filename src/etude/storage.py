@@ -6,8 +6,7 @@ changed. Small manifests
 and records are replaced atomically. Covered blocks
 may be deleted only after their permanent replacement arrives. A bucket's
 reader keeps what it reads in Etude's one cache (`etude.cache`). Tracking,
-reports and jobs reuse the same bytes. Verifying a replacement locator
-checks the new location directly.
+reports and jobs reuse the same bytes.
 Keys are relative, slash-separated and never leave the configured root. A run's
 folder is named for the run (`run_directory`).
 """
@@ -352,12 +351,9 @@ class S3Storage:
     def get_range(self, key: str, start: int, length: int) -> bytes:
         return self.cache.read(*self._object(key), start=start, length=length)
 
-    def _object(
-        self, key: str, version: str | None = None, *, content: Content | None = None
-    ) -> tuple[Artifact, _Object]:
+    def _object(self, key: str, *, content: Content | None = None) -> tuple[Artifact, _Object]:
         location = self._where + quote(self.prefix + key, safe="-_.~/")
-        if version is None and self._listed_versions is not None:
-            version = self._listed_versions.get(key)
+        version = self._listed_versions.get(key) if self._listed_versions is not None else None
         artifact = Artifact(
             location=location,
             immutable=immutable(key),
@@ -732,59 +728,21 @@ def storage_from_uri(uri: str | Path, *, region: str | None = None) -> Storage:
 
 
 class _StoredFile:
-    """A file transport. A listing supplies a version; a declared artifact supplies a size."""
+    """Read a local checkpoint into the shared artifact cache."""
 
-    def __init__(
-        self, storage: Storage, key: str, size: int | None = None, *, version: str | None = None
-    ) -> None:
-        self.version = version
-        self.storage, self.key, self.size = storage, key, size
+    def __init__(self, path: Path) -> None:
+        self.path = path
 
     def read(self, start: int, end: int | None, etag: str | None) -> Fetched:
-        stop = end + 1 if end is not None else self.size
-        if stop is None:
-            body = self.storage.get(self.key)[start:]
-        else:
-            if self.size is not None:
-                stop = min(stop, self.size)
-            body = self.storage.get_range(self.key, start, stop - start)
-        return Fetched(body, self.version)
+        with self.path.open("rb") as stream:
+            stream.seek(start)
+            return Fetched(stream.read(-1 if end is None else end - start + 1), None)
 
     def changed(self, etag: str) -> Fetched:
         return self.read(0, None, None)
 
     def reused(self, size_bytes: int, start: int | None, end: int | None) -> None:
         pass
-
-
-def probe_artifact(storage: Storage, key: str) -> bool:
-    """Check that storage can serve a byte now, without consulting or filling the cache."""
-    if isinstance(storage, S3Storage):
-        return len(_Object(storage, key).read(0, 0, None).body) == 1
-    return len(storage.get_range(key, 0, 1)) == 1
-
-
-def read_artifact(
-    storage: Storage,
-    key: str,
-    content: Content,
-    *,
-    start: int = 0,
-    length: int | None = None,
-) -> bytes:
-    """Read a known object through the cache, verifying both digest and length."""
-    if isinstance(storage, S3Storage):
-        return storage.cache.read(
-            *storage._object(key, content=content),
-            start=start,
-            length=length,
-        )
-    return Cache().read(
-        Artifact(location=storage.uri(key), sha256=content.sha256, size_bytes=content.size_bytes),
-        _StoredFile(storage, key),
-        start=start,
-        length=length,
-    )
 
 
 def place_artifact(artifact: Artifact, destination: Path) -> Path:
@@ -803,8 +761,4 @@ def place_artifact(artifact: Artifact, destination: Path) -> Path:
     if parsed.scheme not in ("", "file") or parsed.netloc:
         raise ValueError(f"unsupported artifact location: {parsed.scheme}")
     path = Path(unquote(parsed.path))
-    return Cache().place(
-        artifact,
-        destination,
-        _StoredFile(DirectoryStorage(path.parent), path.name, content.size_bytes),
-    )
+    return Cache().place(artifact, destination, _StoredFile(path))

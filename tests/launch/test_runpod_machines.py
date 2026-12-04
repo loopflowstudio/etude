@@ -32,7 +32,7 @@ from etude.errors import LauncherError
 from etude.jobs import continue_from
 from etude.launch.aws import Keys
 from etude.launch.database import Database, launcher_file
-from etude.launch.executor import Execution, Executor, local
+from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.listing import show_machines, show_runs
 from etude.launch.logging import CLOSED, log_to, write_log
 from etude.launch.provisioner.providers.bootstrap import guard
@@ -55,7 +55,7 @@ from etude.launch.schemas import (
 )
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.files import write
-from etude.launch.storage.s3 import Bucket, Grant
+from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply, emit
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
@@ -100,6 +100,12 @@ run.finish()
 @pytest.fixture(autouse=True)
 def isolate_download_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
+
+
+def signed_url_expiry(url: str) -> datetime:
+    query = parse_qs(urlsplit(url).query)
+    stamp = datetime.fromisoformat(query["X-Amz-Date"][0])
+    return stamp + timedelta(seconds=int(query["X-Amz-Expires"][0]))
 
 
 class Storage:
@@ -374,8 +380,8 @@ def cloud(
         None,
         BucketJournal(place, bucket),
     )
-    services: dict[str, Callable[[Machine | OnDemand], Execution]] = {
-        "runpod": lambda held: service
+    services: dict[str, Callable[[Machine | OnDemand], Execution] | ProviderService] = {
+        "runpod": ProviderService(lambda held: service, startup_seconds=60)
     }
     if owned is not None:
         services["ssh"] = lambda held: owned
@@ -387,7 +393,6 @@ def cloud(
             name="l4",
             template=template,
             max_machines=1,
-            setup_seconds=60,
             delivery_seconds=delivery_seconds,
         )
     )
@@ -542,6 +547,12 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
         max_usd=Decimal(1),
     )
     (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
+    session = c.scheduler.attempts(first)[0].session
+    packet = Packet.model_validate_json(
+        c.storage.objects[f"etude/t/sessions/{session}/packet.json"]
+    )
+    deadline = datetime.fromisoformat(c.provider.envs[0]["ETUDE_DEADLINE"])
+    assert packet.deadline == deadline
     c.scheduler.wait(first, every=0.05, timeout=30)
     status = released(c.scheduler, first)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 3})
@@ -565,13 +576,12 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
     assert copy.read_text() == "trained to 3\ntrained to 7\n"
     assert c.provider.creates == 2 and c.provider.pods == {}
 
-    # Only an explicit delivery allowance reserves time before rental termination.
+    # The journal retains the rental deadline when a delivery allowance is set.
     session = c.scheduler.attempts(second)[-1].session
     sent = json.loads(c.storage.objects[f"etude/t/sessions/{session}/packet.json"])
     pod_deadline = datetime.fromisoformat(c.provider.envs[-1]["ETUDE_DEADLINE"])
-    assert (pod_deadline - datetime.fromisoformat(sent["deadline"])).total_seconds() == (
-        delivery_seconds or 0
-    )
+    assert datetime.fromisoformat(sent["deadline"]) == pod_deadline
+    assert "access_deadline" not in sent
     assert sent["delivery_seconds"] == delivery_seconds
 
     held = next(r for r in c.store.rentals() if r.machine == status.machine or "")
@@ -888,7 +898,8 @@ def test_shared_inputs_are_prepared_once(tmp_path: Path) -> None:
     assert counting.snapshot() == Counts()
 
 
-def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("seconds", [360, 30 * 3600])
+def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, seconds: int) -> None:
     class Federation(Storage):
         def __init__(self) -> None:
             super().__init__()
@@ -902,9 +913,22 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path) -> Non
             return super().__call__(method, url, body, headers)
 
     storage = Federation()
+    clock = TestClock()
+    repo = repository(tmp_path)
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    weights = b"fixture weights"
+    storage.objects["test/one/out/weights.pt"] = weights
     journal = BucketJournal(
         Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
-        Bucket("journal", "us-west-2", Keys(access_key="access", secret_key="secret"), storage),
+        Bucket(
+            "journal",
+            "us-west-2",
+            Keys(access_key="access", secret_key="secret"),
+            storage,
+            clock=clock,
+        ),
     )
     work = Work(
         attempt="a",
@@ -914,15 +938,34 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path) -> Non
         seed=None,
         until=None,
         config=None,
-        repo=None,
-        commit=None,
+        repo=str(repo),
+        commit=commit,
         run="one",
+        resumes=True,
+        inputs=(
+            Input(
+                name="weights.pt",
+                key="test/one/out/weights.pt",
+                sha256=hashlib.sha256(weights).hexdigest(),
+                size_bytes=len(weights),
+            ),
+        ),
     )
-    deadline = datetime.now(UTC) + timedelta(hours=30)
-    journal.prepare(Packet(session="long", deadline=deadline, work=(work,)))
-    # The session's own folder and its run's, each for the whole 30 hours.
-    assert len(storage.durations) == 2
-    assert all(30 * 3600 - 60 <= seconds <= 30 * 3600 for seconds in storage.durations)
+    deadline = clock() + timedelta(seconds=seconds)
+    links = journal.prepare(Packet(session="long", deadline=deadline, work=(work,)))
+    # The session's own folder and its run's, subject to the STS minimum.
+    assert storage.durations == [max(900, seconds)] * 2
+    bootstrap = Bootstrap.model_validate_json(storage.objects["test/sessions/long/bootstrap.json"])
+    for url in (
+        links.url,
+        links.log_url,
+        links.worker_log_url,
+        bootstrap.inbox_url,
+        bootstrap.fetch.sources[commit].url,
+        bootstrap.fetch.inputs[0].url,
+        bootstrap.restore["one/out/weights.pt"],
+    ):
+        assert signed_url_expiry(url) == deadline
 
 
 def test_lost_start_receipt_reply_cannot_leave_unreported_running_code(tmp_path: Path) -> None:
@@ -1000,16 +1043,15 @@ time.sleep(30)
 def machine(tmp_path: Path, storage: Storage, *, run: str = "run1") -> tuple[Courier, Path, Path]:
     """A courier on a rented machine with one running attempt, and that run's tracking folder."""
     held = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
-    access = held.grant(f"etude/{run}/", 3600, run)
+    until = datetime.now(UTC) + timedelta(hours=1)
+    access = held.grant(f"etude/{run}/", until, run)
     home = tmp_path / "pod/sessions/r"
     attempt = home / "attempts/a1"
     (attempt / "outputs").mkdir(parents=True)
     (attempt / "run").write_text(run)
     tracked = tmp_path / "pod/track" / run
     (tracked / "metrics").mkdir(parents=True)
-    session = Grant(
-        prefix="etude/sessions/r/out/", form=held.post_form("etude/sessions/r/out/", 3600)
-    )
+    session = held.grant("etude/sessions/r/out/", until, "r")
     courier = Courier(home, session, "unused", storage, {run: access}, home / "worker.log")
     return courier, attempt, tracked
 

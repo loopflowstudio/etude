@@ -135,6 +135,7 @@ def test_lost_launch_reply_recovers_by_name_and_waits_for_absence(
     allocation = machines.create(request)
     assert allocation.id == "one" and allocation.usd_per_hour == Decimal("1.29")
     assert workspace.user_data is not None
+    assert "curl --tlsv1.3 " in workspace.user_data
     assert "https://cloud.lambda.ai/api/v1/instance-operations/terminate" in workspace.user_data
     # The account key can still end an acquired rental when the guardian credential is removed.
     machines = LambdaMachines(machines.template, machines.api, None, bucket, "test")

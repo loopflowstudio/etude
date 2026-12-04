@@ -18,7 +18,7 @@ from etude.eval import block
 from etude.eval.block import Block, Staging, quote
 from etude.eval.convert import convert, delete_files
 from etude.eval.match import environment
-from etude.eval.query import read_blobs, statsdb
+from etude.eval.query import _kept_path, _open_statsdb, read_blobs, statsdb
 from etude.eval.records import Code, ColumnType, Match, MatchRecord, Rollup
 from etude.eval.result import Result
 from etude.eval.tournament import evaluating
@@ -367,6 +367,85 @@ def test_a_rollup_is_summed_once_per_block_and_a_new_block_adds_only_its_own_tot
     assert totals(db) == from_rows(db)
     assert db.sql("select sum(rows) from wins").fetchone() == (5 * 2 * 2,)
     db.close()
+
+
+def test_a_report_keeps_approved_partials_and_never_runs_a_blocks_other_rollup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(block, "SEAL_SECONDS", 0.0)
+    secret = tmp_path / "secret"
+    secret.write_text("held by the server")
+    # A worker seals partial totals of SQL nobody approved; a later block lacks them,
+    # so holding that rollup would run its SQL over the later block's tables.
+    leak = Rollup(
+        name="leak",
+        table="plays",
+        by=("seat",),
+        sums={"n": f"(select length(content) from read_text('{secret}'))"},
+    )
+    matches = deals(pair(tmp_path), 4)
+    play_matches(experiment="cards", environment=DUEL, play=play, matches=matches[:2], run="a",
+                 directory=tmp_path / "bucket", rollups=[WINS, leak])  # fmt: skip
+    play_matches(experiment="cards", environment=DUEL, play=play, matches=matches[2:], run="b",
+                 directory=tmp_path / "bucket", rollups=[WINS])  # fmt: skip
+    secret.unlink()
+
+    with _open_statsdb("cards", tmp_path / "bucket", approved=frozenset()) as undeclared:
+        assert undeclared.sql("select count(*) from matches").fetchone() == (4,)
+        assert undeclared.sql("select name from kept.rollups").fetchall() == []
+
+    db = _open_statsdb("cards", tmp_path / "bucket", approved=frozenset({WINS.digest}))
+    assert totals(db) == from_rows(db) and db.sql("select sum(rows) from wins").fetchone() == (16,)
+    assert db.sql("select name from kept.rollups").fetchall() == [("wins",)]
+    assert ("leak",) not in db.sql("show tables").fetchall()
+    db.close()
+    with _open_statsdb("cards", tmp_path / "bucket", approved=frozenset()) as undeclared:
+        assert undeclared.sql("select name from kept.rollups").fetchall() == []
+
+
+def test_a_catch_up_cannot_read_files_outside_the_store_and_cache(tmp_path: Path) -> None:
+    play_matches(experiment="cards", environment=DUEL, play=play, matches=deals(pair(tmp_path), 1),
+                 run="a", directory=tmp_path / "bucket")  # fmt: skip
+    hosts = Rollup(
+        name="hosts",
+        table="plays",
+        by=("seat",),
+        sums={"n": "(select length(content) from read_text('/etc/hosts'))"},
+    )
+    with pytest.raises(EtudeError) as refused:
+        statsdb("cards", tmp_path / "bucket", rollups=[hosts])
+    assert refused.value.code == "rollup_refused"
+
+
+def test_a_block_column_that_is_not_an_identifier_is_refused_before_any_table_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(block, "SEAL_SECONDS", 0.0)
+    matches = deals(pair(tmp_path), 2)
+    store = tmp_path / "bucket"
+    play_matches(experiment="cards", environment=DUEL, play=play, matches=matches[:1], run="a",
+                 directory=store)  # fmt: skip
+    db = statsdb("cards", store)
+    before = db.sql("describe plays").fetchall()
+    db.close()
+    sealed = set((store / "cards/a/blocks").glob("*/plays.parquet"))
+    play_matches(experiment="cards", environment=DUEL, play=play, matches=matches, run="a",
+                 directory=store)  # fmt: skip
+    (later,) = set((store / "cards/a/blocks").glob("*/plays.parquet")) - sealed
+    crafted = 'x" BIGINT; drop table matches; --'
+    with duckdb.connect() as writer:
+        writer.execute(
+            f'copy (select *, 1 as "{crafted.replace('"', '""')}" from read_parquet({quote(later)}))'
+            f" to {quote(later.with_suffix('.tmp'))} (format parquet)"
+        )
+    later.with_suffix(".tmp").replace(later)
+    with pytest.raises(EtudeError) as refused:
+        statsdb("cards", store)
+    assert refused.value.code == "eval_column_refused"
+    held = duckdb.connect(_kept_path("cards", DirectoryStorage(store)), read_only=True)
+    assert held.sql("describe plays").fetchall() == before
+    assert held.sql("select count(*) from matches").fetchone() == (1,)
+    held.close()
 
 
 def test_a_match_two_blocks_hold_counts_once_in_its_rollup(

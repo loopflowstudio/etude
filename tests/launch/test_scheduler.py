@@ -16,6 +16,7 @@ from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.database import launcher_file
 from etude.launch.errors import Refused
+from etude.launch.executor import ProviderService
 from etude.launch.listing import show_machines, show_ondemands, show_runs
 from etude.launch.records import (
     GPU,
@@ -323,7 +324,6 @@ def test_a_lost_machine_retries_the_same_run_with_remaining_hours(
             name="market",
             template=L4.model_copy(update={"spot": spot}),
             max_machines=1,
-            setup_seconds=0,
         )
     )
     (one,) = b.scheduler.queue(job(max_attempts=1 if spot else 2), rent="market")
@@ -449,9 +449,7 @@ def test_a_write_from_an_old_read_is_refused(tmp_path: Path) -> None:
 def test_supplies_are_stored_and_a_run_names_where_it_may_go(tmp_path: Path) -> None:
     b = bench(tmp_path)
     assert [o.name for o in b.scheduler.ondemands()] == ["l4"]
-    b.scheduler.add_ondemand(
-        OnDemand(name="l4", template=L4, max_machines=4, setup_seconds=0)
-    )  # same: no change
+    b.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=4))  # same: no change
     with pytest.raises(LauncherError, match="other settings"):
         b.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=9))
     with pytest.raises(LauncherError, match="no provider"):
@@ -709,7 +707,7 @@ def test_queue_returns_its_id_even_when_the_provider_cannot_quote_a_price(tmp_pa
 
 def test_an_ondemand_rents_nothing_above_its_price_ceiling(tmp_path: Path) -> None:
     b = bench(tmp_path)
-    capped = OnDemand(name="capped", template=L4, max_usd_per_hour=Decimal("0.50"), setup_seconds=0)
+    capped = OnDemand(name="capped", template=L4, max_usd_per_hour=Decimal("0.50"))
     b.scheduler.add_ondemand(capped)
     assert b.store.ondemand("capped") == capped.model_copy(update={"storage": "test"})
     (one,) = b.scheduler.queue(job(), rent="capped")  # the fake provider asks $0.59
@@ -949,6 +947,110 @@ def test_a_job_needs_dollars_only_where_money_can_be_spent(tmp_path: Path) -> No
     assert b.scheduler.record(run).launch.spec.max_usd is None
     with pytest.raises(LauncherError, match="more than zero"):
         b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(0)), "mine")
+
+
+def test_a_job_needs_hours_on_owned_pools_even_with_rental_fallback(tmp_path: Path) -> None:
+    b = bench(tmp_path)
+    b.scheduler.add_pool(Pool(name="mine"))
+    hourless = Job(command="train", max_usd=Decimal(1))
+    with pytest.raises(LauncherError, match="needs max_hours"):
+        b.scheduler.queue(hourless, pool="mine")
+    with pytest.raises(LauncherError, match="needs max_hours"):
+        b.scheduler.queue(hourless, pool="mine", rent="l4")
+    with pytest.raises(LauncherError, match="needs max_usd"):
+        b.scheduler.queue(Job(command="train"), rent="l4")
+    assert b.store.runs() == ()
+
+
+@pytest.mark.parametrize(
+    ("queued", "receipt"),
+    [(False, True), (True, True), (True, False)],
+    ids=["launch", "queue", "queue-without-final-receipt"],
+)
+def test_runpod_job_dollars_fund_boot_and_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, receipt: bool
+) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    b.scheduler.set_startup("l4", 900)
+    b.service.seconds = 3600
+    cap = Decimal("0.40")
+    request = job(max_hours=None, max_usd=cap)
+    quote = b.scheduler.quote(request.runs(), rent="l4")
+    assert quote.max_usd == cap and b.service.creates == 0
+
+    submit = b.scheduler.queue if queued else b.scheduler.launch
+    (run,) = submit(request, rent="l4")
+    b.scheduler.tick()
+    (attempt,) = b.scheduler.attempts(run)
+    (rental,) = b.store.rentals()
+    assert attempt.limit_seconds == 720
+    assert rental.deadline == b.clock() + timedelta(seconds=720)
+    assert rental.cap_usd == cap
+
+    b.run(1)
+    if not receipt:
+        monkeypatch.setattr(b.service, "_progress", lambda session, at=None: ())
+    b.run(719)
+    (ended,) = b.scheduler.attempts(run)
+    status = b.scheduler.read(run)
+    assert ended.outcome == status.outcome == "over_budget"
+    assert status.usd == cap and status.rental_ended
+    assert b.service.creates == 1
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=run)
+        if d.attempt == ended.id and d.operation == "execution"
+    )
+    assert "over_budget" in message
+    assert "rental deadline reached" not in message
+
+
+@pytest.mark.parametrize("receipt", [True, False], ids=["receipt", "no-receipt"])
+def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: bool
+) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    b.scheduler.set_startup("l4", 900)
+    b.service.seconds = 50 * 3600
+    (run,) = b.scheduler.queue(job(max_hours=None, max_usd=Decimal(80)), rent="l4")
+    b.scheduler.tick()
+    (first,) = b.scheduler.attempts(run)
+    assert first.limit_seconds == 36 * 3600
+
+    b.run(1)
+    with monkeypatch.context() as journal:
+        if not receipt:
+            journal.setattr(b.service, "_progress", lambda session, at=None: ())
+        b.run(36 * 3600 - 1)
+    first, retry = b.scheduler.attempts(run)
+    assert (first.outcome, first.cause) == ("lost", "machine_lost")
+    assert retry.session != first.session and retry.limit_seconds == 4 * 3600
+    rental = b.store.rental_for(b.store.session(retry.session))
+    assert rental is not None and rental.cap_usd == 8
+    assert rental.deadline == b.clock() + timedelta(hours=4)
+    (message,) = (
+        d.message
+        for d in b.scheduler.diagnostics(run=run)
+        if d.attempt == first.id and d.operation == "execution"
+    )
+    assert "rental deadline reached" in message
+
+    b.run(4 * 3600)
+    status = b.scheduler.read(run)
+    assert (status.outcome, status.usd, status.attempts) == ("over_budget", Decimal(80), 2)
+
+
+def test_dollar_only_queue_reuses_a_live_rental_for_its_remaining_window(tmp_path: Path) -> None:
+    b = bench(tmp_path, usd_per_hour="2")
+    machine = b.scheduler.rent("l4", hours=2)
+    b.run(3600)
+    (run,) = b.scheduler.queue(job(max_hours=None, max_usd=Decimal(10)), rent="l4")
+    b.scheduler.tick()
+    (attempt,) = b.scheduler.attempts(run)
+    assert attempt.machine == machine and attempt.limit_seconds == 3600
+    b.run(601)
+    assert b.scheduler.read(run).outcome == "succeeded"
+    assert b.service.creates == 1
 
 
 class Host(FakeService):
@@ -1237,7 +1339,10 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         owned = {"m1": first, "m2": second}
         scheduler = Scheduler(
             store,
-            {"ssh": lambda held: owned[held.name], "runpod": lambda held: rent},
+            {
+                "ssh": lambda held: owned[held.name],
+                "runpod": ProviderService(lambda held: rent, startup_seconds=0),
+            },
             clock=clock,
         )
         scheduler.add_storage(
@@ -1246,7 +1351,7 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         scheduler.set_provider(
             Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
         )
-        scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2, setup_seconds=0))
+        scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2))
         scheduler.add_pool(Pool(name="lab"))
         scheduler.add_machine("m1", "m1.local", pool="lab")
         scheduler.add_machine("m2", "m2.local", pool="lab")
@@ -1350,7 +1455,10 @@ def test_explicit_launch_and_quote_order_refused_owned_behind_ondemand(
     owned = {"m1": m1, "m2": m2}
     scheduler = Scheduler(
         store,
-        {"ssh": lambda held: owned[held.name], "runpod": lambda held: rent},
+        {
+            "ssh": lambda held: owned[held.name],
+            "runpod": ProviderService(lambda held: rent, startup_seconds=0),
+        },
         clock=clock,
     )
     scheduler.add_storage(
@@ -1359,7 +1467,7 @@ def test_explicit_launch_and_quote_order_refused_owned_behind_ondemand(
     scheduler.set_provider(
         Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
     )
-    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1, setup_seconds=0))
+    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
     scheduler.add_pool(Pool(name="lab"))
     scheduler.add_machine("m1", "m1.local", pool="lab")
 
@@ -1458,7 +1566,10 @@ def test_explicit_launch_on_owned_ssh_pool_confirms_pre_commit_and_replans_on_re
     owned = {"mini-1": mini1, "mini-2": mini2, "mini-3": mini3}
     scheduler = Scheduler(
         store,
-        {"ssh": lambda held: owned[held.name], "runpod": lambda held: rent},
+        {
+            "ssh": lambda held: owned[held.name],
+            "runpod": ProviderService(lambda held: rent, startup_seconds=0),
+        },
         clock=clock,
     )
     scheduler.add_storage(
@@ -1467,7 +1578,7 @@ def test_explicit_launch_on_owned_ssh_pool_confirms_pre_commit_and_replans_on_re
     scheduler.set_provider(
         Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
     )
-    scheduler.add_ondemand(OnDemand(name="gpu", template=L4, max_machines=2, setup_seconds=0))
+    scheduler.add_ondemand(OnDemand(name="gpu", template=L4, max_machines=2))
     scheduler.add_pool(Pool(name="lab"))
     scheduler.add_machine("mini-1", "mini-1.local", pool="lab")
 

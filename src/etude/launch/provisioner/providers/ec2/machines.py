@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -19,7 +18,7 @@ from etude.launch.provisioner.machines import (
 )
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer, Instance
 from etude.launch.provisioner.providers.host import container_boot, fetch_boot, user_data
-from etude.launch.provisioner.providers.program import Program
+from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -49,13 +48,14 @@ class Intent(Record):
 class EC2Machines(Machines):
     owned = False
     safeguards = Safeguards(machine_timer=True)
+    startup_seconds = 900
 
     def __init__(
         self, template: MachineTemplate, api: EC2API, zone: str | None, bucket: Bucket, prefix: str
     ) -> None:
         self.template, self.api, self.zone = template, api, zone
         self.bucket, self.prefix = bucket, prefix
-        self.program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
         self._quote: EC2Offer | None = None
 
     def offer(self) -> EC2Offer:
@@ -80,7 +80,7 @@ class EC2Machines(Machines):
         assert quote.usd_per_hour is not None
         now = datetime.now(UTC)
         seconds = (request.deadline - now).total_seconds()
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if (
             now >= cutoff
             or quote.usd_per_hour * Decimal(str(max(60, seconds))) / 3600 > request.cap_usd
@@ -88,18 +88,19 @@ class EC2Machines(Machines):
             raise Refused("EC2 deadline or reserved budget does not cover this rental")
 
         image = self.template.image or STOCK_IMAGE
-        env = self.program.prepare(request, image)
-        boot = container_boot(image.resolved, env).encode()
+        boot = container_boot(image.resolved, self._startup.prepare(request, image)).encode()
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
-        self.bucket.put(key, boot)
+        if datetime.now(UTC) >= cutoff:
+            raise Refused("EC2 create window expired")
         script = user_data(
             request.deadline,
             "systemctl --no-block poweroff",
-            fetch_boot(self.bucket.get_url(key, math.ceil(seconds)), sha),
+            fetch_boot(self.bucket.get_url(key, cutoff), sha),
         ).encode()
         if len(script) > 16 * 1024:
             raise Refused("EC2 user data exceeds 16 KiB")
+        self.bucket.put(key, boot)
         fields = {
             "MinCount": "1",
             "MaxCount": "1",

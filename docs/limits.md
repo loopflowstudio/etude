@@ -56,11 +56,11 @@ failure recovery requires.
   remote probes. Reads show freshness. Only explicit waits collect remote facts;
   expiry of a wait does not prove remote work was cancelled.
 - The Etude Server (`etude server run`) requires Postgres
-  (`ETUDE_SERVER_DATABASE_URL`) and `ETUDE_SERVER_SECRET` and has no login. Its
-  default bind address is `127.0.0.1`; put authentication or a private network
-  in front of it when exposing it further. `uv add etude-sdk` alone gives
+  (`ETUDE_SERVER_DATABASE_URL`) and an encryption key (`ETUDE_SERVER_ENCRYPTION_KEY`).
+  The UI has no login. Its default bind address is `127.0.0.1`. Put
+  authentication or a private network in front of it when exposing it further. `uv add etude-sdk` alone gives
   terminal progress and static `etude report` HTML, not live browser curves.
-  When `ETUDE_SERVER_URL` and `ETUDE_SERVER_SECRET` are set, both local CLI runs
+  When `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
   controller numbers launched attempts. Postgres numbers local CLI attempts
@@ -84,10 +84,11 @@ failure recovery requires.
   A run without a shared bucket pushing to an HTTPS server omits evaluation
   tables and says so on its pages while still publishing curves and state.
   Local CLI runs write their console to the terminal. Launched runs stream
-  retained console tails. Server outages never block training or bucket
-  delivery, but a lost machine or missed run can leave a gap on the server while
-  the directory or bucket remains the portable scientific record (read stored
-  runs with `etude report`). Because the server never reads `launcher.sqlite`,
+  retained console tails. The scheduler posts each settled attempt's exit once
+  with a one-second wait allowance. Server outages never block training or
+  bucket delivery. `etude push run` can recover missed pushes from a retained
+  run directory or bucket. Read that record offline with `etude report`.
+  Because the server never reads `launcher.sqlite`,
   machine inventory and dollar totals stay on the controller (`etude machines`,
   `etude limits`), and machine CPU, GPU and memory samples are unavailable.
   After the first tracking progress report or initial match tally, 10 minutes
@@ -106,9 +107,16 @@ failure recovery requires.
   fall outside the limit. A limit spanning separate launcher databases, or one
   an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
-  on S3). Queues and detached or interrupted `etude run` invocations require a
+  on S3).
+  Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude controller run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
+- The launcher, its workers and guardians require TLS 1.3 for storage, provider
+  APIs, log publication and Colab WebSockets. Tracking and report reads through
+  boto3 keep its defaults. The TLS handshake selects the key exchange group
+  from those supported by both peers. Signed storage links and grants given to
+  a rented machine end at its deadline. See
+  [rental startup](dev/providers.md#rental-startup) for expiry and bucket retention.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
   `etude controller run`), at most once an hour per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after

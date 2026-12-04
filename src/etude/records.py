@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
@@ -63,6 +64,12 @@ def lock_records(path: Path) -> Iterator[int]:
         yield descriptor
     finally:
         os.close(descriptor)
+
+
+# Author table and column names. A leading underscore is Etude's.
+TABLE_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
+TableIdentifier = Annotated[str, Field(pattern=TABLE_IDENTIFIER.pattern)]
+type TableValue = bool | int | float | str | None
 
 
 class Record(BaseModel):
@@ -162,7 +169,10 @@ class RunRecord(Record):
     Standalone writers have no execution specification. A launched run's config
     lives in its specification; its digest is derived from those exact bytes.
     Older declarations can lack the UID that distinguishes births of an address.
+    Readers ignore additive top-level fields within the declared schema version.
     """
+
+    model_config = ConfigDict(extra="ignore")
 
     schema_version: Literal[2] = 2
     id: str
@@ -299,7 +309,9 @@ class RunCounters(Record):
 
 
 class RunOutcome(Record):
-    """`outcome.json`: how a tracking attempt ended, including a planned stop."""
+    """How a tracking attempt ended. Readers ignore additive top-level fields."""
+
+    model_config = ConfigDict(extra="ignore")
 
     state: Literal["finished", "failed", "stopped"]
     counters: RunCounters
