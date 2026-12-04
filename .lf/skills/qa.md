@@ -102,6 +102,24 @@ declaration, so `check` probes its game imports even on a CPU-only host.
 Require one finished training run (the compact address `experiment`), eight played matches,
 no replay on the second eval, a report under `home/track/reports/`, and smoke
 success. Inspect the report in a browser; its charts render in JavaScript.
+Headless route: `uv run --with playwright python SCRIPT.py file://…/experiment.html` with
+`p.chromium.launch(channel="chrome", headless=True)` and `color_scheme="dark"` for the dark theme.
+When a report includes a scorecard, open a cell with `.score-grid button.score-value` (its `aria-label`
+names policy and category); the drawer is `#scorecard-items`, and Escape closes it.
+Its **Missed** segment appears when the cell contains both a score of zero or
+less and an item with another outcome.
+For a scenario lab, copy the `docs/evaluation.md#scenarios` declaration and write a
+`tactics_game.py` beside it. Let `load_positions()` hash its positions. Return a
+null score for one declared item and omit another. Check the drawer for both
+statuses and use the job button to open its history. Change the position set to
+check version isolation. Raise a multiline error for a named baseline and check
+its row, hover title and Failed matches. With two training seeds, `games=1`
+withholds the incomplete checkpoint line and leaves baseline anchors visible.
+`games=2` can draw the seed mean.
+Drive variants from environment toggles in one committed lab and give each a
+`cp -cR` copy of the trained home with its `tactics-*` eval runs removed. An
+unknown item, duplicate row, seat 1, wrong category and missing `"item"` each
+fail their match with a named error; without `Scenarios`, rows must name a seat.
 For the live view run `uv run etude view . --port PORT` in the lab (record its
 PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
 print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`

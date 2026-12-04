@@ -39,10 +39,11 @@ are computed by `compare` over those matches, once for each selection
 (`Matches`: each tournament, each of its tags, each seating or tag a panel names,
 over every tournament unless it names one, and panels' unions; and
 `OutsideTournaments`), each score and each combination of
-the columns panels name. So any panel, under any filter the page offers,
-shows a value `compare` computed, never one pooled in the browser. A value
-played in several environments shows the environment whose latest match is
-newest. Overlap notes count the values reachable eval panels can show.
+the columns panels name. Scorecards carry declared scenario items and their
+selected first-seat results so cells and drawers summarize the same items.
+A value played in several
+environments shows the environment whose latest match is newest.
+Overlap notes count the values reachable eval panels can show.
 
 A curve of seatings draws points (`Point`): each checkpoint a seating was
 held for, where it stood, with the first seat's score against the second
@@ -90,11 +91,20 @@ from pydantic import JsonValue, ValidationError
 
 from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
-from etude.eval.records import Benchmark, Gap, Scheduled, Tournament, find_line_experiments
+from etude.eval.records import (
+    Benchmark,
+    Environment,
+    Gap,
+    Scenario,
+    Scenarios,
+    Scheduled,
+    Tournament,
+    find_line_experiments,
+)
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
-from etude.records import BUILT_IN_NAMES, Record
+from etude.records import BUILT_IN_NAMES, Record, TableValue
 from etude.report import (
     Counters,
     Curve,
@@ -106,6 +116,7 @@ from etude.report import (
     Pace,
     Report,
     Score,
+    Scorecard,
     Series,
 )
 from etude.run import DeclarationCache, RunListing, as_storage, under
@@ -123,6 +134,7 @@ if TYPE_CHECKING:
     import duckdb
 
     from etude.eval.query import _SeatedMatch
+    from etude.eval.result import Row
     from etude.eval.tournament import Played
     from etude.jobs import ExperimentState
     from etude.launch.records import Standing
@@ -196,6 +208,17 @@ class PanelSelection(Record):
 
     selection: int | None = None
     control: bool = False
+
+    def choices(self, selections: Sequence[Selection]) -> Iterator[int]:
+        """The selected index, or all tournament, tag and outside choices on the control."""
+        if self.control:
+            for i, selection in enumerate(selections):
+                if isinstance(selection, OutsideTournaments) or (
+                    isinstance(selection, Matches) and selection.seating is None
+                ):
+                    yield i
+        elif self.selection is not None:
+            yield self.selection
 
 
 class Absent(Record):
@@ -308,8 +331,59 @@ class Failure(Record):
     """A match that failed and was not played since."""
 
     tournament: str | None
+    match: str
     players: tuple[int, ...]  # by seat, indexing `Page.players`
     error: str | None
+    environment: int
+    commit: str | None
+
+
+class ScorecardMatch(Record):
+    """One policy's outcome over a declared scenario set, one row per reported item."""
+
+    subject: int
+    environment: int
+    items: tuple[int, ...]
+    # Each projected author column is aligned with the reported item indexes.
+    columns: dict[str, tuple[TableValue, ...]]
+
+
+class ScorecardView(Record):
+    """The matches and failures for one panel, score and setting of its controls."""
+
+    panel: int  # Report.evals
+    score: int  # Page.scores
+    selection: int
+    commit: str | None
+    matches: tuple[int, ...]  # Scorecards.matches
+    failures: tuple[int, ...]  # Page.failures
+
+
+class Scorecards(Record):
+    """Panels share each delivery's columns and its environment's declared item order."""
+
+    views: tuple[ScorecardView, ...] = ()
+    matches: tuple[ScorecardMatch, ...] = ()
+    items: dict[int, tuple[Scenario, ...]] = {}  # Page.environments
+
+    def subjects(self, panel: int, score: int, selection: int | None) -> Iterator[int]:
+        """First-seat players in the panel's default commit view."""
+        for view in self.views:
+            if (view.panel, view.score, view.selection, view.commit) == (
+                panel,
+                score,
+                selection,
+                None,
+            ):
+                yield from (self.matches[i].subject for i in view.matches)
+
+
+class HeadlinePanel(Record):
+    """A primary Curve or Scorecard in its default view. Scorecards restrict the subjects."""
+
+    score: int
+    selection: int | None
+    subjects: frozenset[int] | None = None
 
 
 class Page(Record):
@@ -335,6 +409,7 @@ class Page(Record):
     commits: tuple[Commit, ...]
     cells: tuple[Cell, ...]
     points: tuple[Point, ...] = ()
+    scorecards: Scorecards = Scorecards()
     coverage: tuple[Coverage, ...]
     failures: tuple[Failure, ...]
     latest_result_ms: int | None
@@ -343,29 +418,41 @@ class Page(Record):
     # A selective report need only retain one summary from outside its named panels.
     ungrouped_metric: str | None = None
 
-    def _primary_curve(self) -> int | None:
-        curves = [(i, p) for i, p in enumerate(self.report.evals) if isinstance(p, Curve)]
-        return next((i for i, p in curves if p.score is None), curves[0][0] if curves else None)
-
-    def _curve_score(self, curve: int | None) -> int:
-        panel = self.report.evals[curve] if curve is not None else None
-        return self.scores.index(panel.score) if isinstance(panel, Curve) and panel.score else 0
-
     def _report_clock(self) -> str:
         clocks = [c.name for c in self.training.clocks]
         return self.report.clock if self.report.clock in clocks else clocks[0]
 
+    def _headline_panels(self) -> Iterator[HeadlinePanel]:
+        """Resolve the same headline choices for the served report and the folder index."""
+        if not self.scores:
+            return
+        for kind in (Curve, Scorecard):
+            panels = [(i, p) for i, p in enumerate(self.report.evals) if isinstance(p, kind)]
+            if not panels:
+                continue
+            # The first panel following the score control takes precedence over pinned scores.
+            number, panel = next(((i, p) for i, p in panels if p.score is None), panels[0])
+            score = self.scores.index(panel.score) if panel.score is not None else 0
+            resolved = self.panel_selections[number]
+            selection = next(resolved.choices(self.selections), None)
+            subjects = None
+            if isinstance(panel, Scorecard):
+                subjects = frozenset(
+                    subject
+                    for subject in self.scorecards.subjects(number, score, selection)
+                    if self.players[subject].placed
+                )
+            yield HeadlinePanel(score=score, selection=selection, subjects=subjects)
+
     def headline(self) -> str | None:
         """Latest evaluated value per job or external line, else a training metric per run."""
-        curve = self._primary_curve()
-        if self.scores and curve is not None:
-            score = self._curve_score(curve)
-            resolved = self.panel_selections[curve]
-            selection = resolved.selection
-            if resolved.control:
-                selection = next(_selection_choices(self.selections), None)
-            if selection is not None and (values := _latest_evaluated(self, score, selection)):
-                measure = self.scores[score]
+        for headline in self._headline_panels():
+            if headline.selection is None or headline.subjects == frozenset():
+                continue
+            if values := _latest_evaluated(
+                self, headline.score, headline.selection, subjects=headline.subjects
+            ):
+                measure = self.scores[headline.score]
                 return f"{measure.table}.{measure.value} {_value_range(values)}"
 
         if self.training.clocks:
@@ -405,7 +492,9 @@ class _Evaluated:
     config: str | None = None
 
 
-def _latest_evaluated(page: Page, score: int, selection: int) -> list[float]:
+def _latest_evaluated(
+    page: Page, score: int, selection: int, *, subjects: frozenset[int] | None
+) -> list[float]:
     """Apply the default curve selection, aligning seed checkpoints before taking the latest."""
     external = [p for p in page.players if p.placed and p.run is None]
     clocks = dict.fromkeys(k for p in external for k in p.at)
@@ -413,7 +502,7 @@ def _latest_evaluated(page: Page, score: int, selection: int) -> list[float]:
         (c.name for c in page.training.clocks if c.name not in BUILT_IN_NAMES),
         page.report.clock if page.report.clock in clocks else next(iter(clocks), None),
     )
-    values = _scored_marks(page, score, selection, clock)
+    values = _scored_marks(page, score, selection, clock, subjects)
     lines: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
     for player in external:
         if clock and clock in player.at:
@@ -447,7 +536,7 @@ def _latest_evaluated(page: Page, score: int, selection: int) -> list[float]:
 
 
 def _scored_marks(
-    page: Page, score: int, selection: int, clock: str | None
+    page: Page, score: int, selection: int, clock: str | None, subjects: frozenset[int] | None
 ) -> dict[_MarkKey, _Evaluated]:
     values: dict[_MarkKey, _Evaluated] = {}
     if page.drawn[selection].seated:
@@ -471,6 +560,7 @@ def _scored_marks(
         and not c.split
         and not c.fixed
         and page.players[c.subject].placed
+        and (subjects is None or c.subject in subjects)
     ]
     opponents = {
         c.opponent for c in cells if c.opponent is not None and not page.players[c.opponent].placed
@@ -494,15 +584,15 @@ def _scored_marks(
     candidates: dict[_MarkKey, list[int]] = defaultdict(list)
     for i in sorted(by_subject):
         candidates[_mark_key(page.players[i])].append(i)
-    for key, subjects in candidates.items():
-        first = subjects[0]
+    for key, matched in candidates.items():
+        first = matched[0]
         player = page.players[first]
-        if any(page.players[i].config != player.config for i in subjects):
+        if any(page.players[i].config != player.config for i in matched):
             continue
         same_position = (
             positions[player.line or "", player.config, player.at[clock]]
             if clock and clock in player.at
-            else len(subjects)
+            else len(matched)
         )
         if same_position == 1:
             values[key] = _Evaluated(by_subject[first].value, config=player.config)
@@ -517,6 +607,7 @@ class Entry(Record):
     href: str
     page: Page | None
     error: str | None
+    headlines: tuple[HeadlinePanel, ...] = ()
 
 
 class Index(Record):
@@ -672,21 +763,30 @@ def index(source: Storage | Path | str, pages: dict[Path, Page | str]) -> Index:
     entries = []
     for file, built in pages.items():
         page = None
+        headlines: tuple[HeadlinePanel, ...] = ()
         if isinstance(built, Page):
-            # The index draws each job's curve in the page's first view: one score, unsplit.
-            score = built._curve_score(built._primary_curve())
+            # The index only needs unsplit comparisons for its headline panels.
+            headlines = tuple(built._headline_panels())
+            scores = {panel.score for panel in headlines} or {0}
             kept = tuple(
                 c
                 for c in built.cells
-                if c.score == score and not c.split and not c.fixed and c.commit is None
+                if c.score in scores and not c.split and not c.fixed and c.commit is None
             )
             points = tuple(
                 p
                 for p in built.points
-                if p.value is None or (p.score == score and not p.split and p.commit is None)
+                if p.value is None or (p.score in scores and not p.split and p.commit is None)
             )
             lean = built.training.model_copy(update={"series": {}, "bands": {}, "timers": ()})
-            page = built.model_copy(update={"cells": kept, "points": points, "training": lean})
+            page = built.model_copy(
+                update={
+                    "cells": kept,
+                    "points": points,
+                    "scorecards": Scorecards(),
+                    "training": lean,
+                }
+            )
         entries.append(
             Entry(
                 file=str(file),
@@ -694,6 +794,7 @@ def index(source: Storage | Path | str, pages: dict[Path, Page | str]) -> Index:
                 href=f"{file.stem}.html",
                 page=page,
                 error=None if isinstance(built, Page) else built,
+                headlines=headlines,
             )
         )
     return Index(source=_source_name(storage), entries=tuple(entries))
@@ -733,7 +834,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 12
+_PAGE_CACHE_VERSION = 18
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -1313,6 +1414,7 @@ def _assemble(
         commits=evals.commits,
         cells=evals.cells,
         points=evals.points,
+        scorecards=evals.scorecards,
         coverage=evals.coverage,
         failures=evals.failures,
         latest_result_ms=evals.latest_result_ms,
@@ -1430,6 +1532,7 @@ class _Evals:
     commits: tuple[Commit, ...] = ()
     cells: tuple[Cell, ...] = ()
     points: tuple[Point, ...] = ()
+    scorecards: Scorecards = Scorecards()
     coverage: tuple[Coverage, ...] = ()
     failures: tuple[Failure, ...] = ()
     latest_result_ms: int | None = None
@@ -1467,27 +1570,43 @@ def _read_evals(
         players, placement, unplaced_checkpoints = _players(
             db, saved, {run.name: run.line for run in state.runs}, offsets=offsets
         )
-        outside = _load(db, held, players)
+        outside = _load(db, held)
         commits = _commits(db)
         selections, notes = _selections(held, report, outside=outside)
-        environments = _environments(db)
+        environments = _environments(db, held)
+        place = {identity: number for number, identity in enumerate(environments)}
+        player_ids = {player.key: i for i, player in enumerate(players)}
+        held_idx = _held_index(db, held, player_ids, [p.key for p in players if p.placed], place)
+        failures = _failures(db, held, player_ids, place)
         seated = _seated_checkpoints(held, selections, saved, offsets=offsets)
-        scores, comparisons, scored_points, absent, team_notes = _score_evals(
-            db, selections, players, environments, commits, report, seated
-        )
+        scored = _score_evals(
+            db, selections, player_ids, place, commits, report, seated, failures, held_idx,
+            {place[key]: e.scenarios for key, e in environments.items() if e.scenarios is not None},
+        )  # fmt: skip
         cells, hidden_cells = _newest_environment(
-            (_without_environment(cell), cell) for cell in comparisons
+            (_without_environment(cell), cell.environment, cell) for cell in scored.cells
         )
-        points, hidden_points = _newest_environment(scored_points)
+        points, hidden_points = _newest_environment(
+            (key, point.environment, point) for key, point in scored.points
+        )
         latest = db.sql("select max(wall_ms) from matches").fetchone()
         evals = _Evals(
-            scores=scores,
+            scores=scored.scores,
             selections=tuple(selections),
-            drawn=tuple(_drawn(selection, held) for selection in selections),
+            drawn=tuple(held_idx.drawn(selection, held) for selection in selections),
             players=tuple(players),
-            environments=tuple(environments.values()),
+            environments=tuple(
+                EnvironmentLabel(
+                    name=f"{e.name} · scenarios {e.scenarios.identity[:8]}"
+                    if e.scenarios is not None
+                    else e.name,
+                    config=e.config,
+                )
+                for e in environments.values()
+            ),
             commits=commits,
             cells=tuple(c for c in cells if players[c.subject].placed or c.is_anchor(players)),
+            scorecards=scored.scorecards,
             points=(
                 *points,
                 *(
@@ -1498,12 +1617,14 @@ def _read_evals(
                 ),
             ),
             coverage=_coverage(saved, held, _outside_played(db, players)),
-            failures=_failures(db, held, players),
+            failures=failures,
             latest_result_ms=None if latest is None else latest[0],
-            absent=absent,
+            absent=scored.absent,
         )
-        score_notes = _score_notes(evals, report, unplaced_checkpoints, hidden_cells, hidden_points)
-        return replace(evals, notes=(*refused, *placement, *notes, *score_notes, *team_notes))
+        score_notes = _score_notes(
+            evals, report, unplaced_checkpoints, hidden_cells, hidden_points, scored.overlaps
+        )
+        return replace(evals, notes=(*refused, *placement, *notes, *score_notes, *scored.notes))
     finally:
         db.close()
 
@@ -1553,6 +1674,7 @@ class _HeldTournament:
     its relative seats find nothing for, and how far it got."""
 
     name: str
+    experiment: str
     tournament: Tournament
     schedule: tuple[Scheduled, ...]
     gaps: tuple[Gap, ...]
@@ -1630,7 +1752,7 @@ def _held_tournaments(
             continue
         tournament, gaps = given.resolve(lines, experiment=state.experiment)
         held_tournaments.append(
-            _HeldTournament(name, tournament, tuple(tournament.schedule()), gaps, found)
+            _HeldTournament(name, experiment, tournament, tuple(tournament.schedule()), gaps, found)
         )
     source = listings.source
     for inc in includes:
@@ -1688,7 +1810,9 @@ def _held_tournaments(
                 continue
             tournament, gaps = given.resolve(inc_lines, experiment=inc.experiment)
             held_tournaments.append(
-                _HeldTournament(t_name, tournament, tuple(tournament.schedule()), gaps, found)
+                _HeldTournament(
+                    t_name, inc.experiment, tournament, tuple(tournament.schedule()), gaps, found
+                )
             )
     return held_tournaments, tuple(refused)
 
@@ -1955,31 +2079,6 @@ def _seated(selection: Selection) -> bool:
     return bool(parts) and all(part.seating is not None for part in parts)
 
 
-def _drawn(selection: Selection, held: Sequence[_HeldTournament]) -> Drawn:
-    """How a selection is drawn: as seated or not, and the tournaments its matches come from."""
-    parts = _parts(selection)
-    tournaments = [
-        each.name
-        for each in held
-        if any(
-            part.tournament in (None, each.name)
-            and (part.seating is None or any(c.seating == part.seating for c in each.schedule))
-            and (part.tag is None or any(part.tag in c.tags for c in each.schedule))
-            for part in parts
-        )
-    ]
-    return Drawn(seated=_seated(selection), tournaments=tuple(tournaments))
-
-
-def _selection_choices(selections: Sequence[Selection]) -> Iterator[int]:
-    """The tournament, tag and outside choices offered by the Matches control."""
-    return (
-        i
-        for i, s in enumerate(selections)
-        if isinstance(s, OutsideTournaments) or isinstance(s, Matches) and s.seating is None
-    )
-
-
 def _panel_selection(
     wanted: Matches | tuple[Matches, ...] | None, selections: Sequence[Selection]
 ) -> PanelSelection:
@@ -2004,17 +2103,13 @@ def _panel_selection(
     return PanelSelection(selection=fits)
 
 
-def _load(
-    db: duckdb.DuckDBPyConnection, held: Sequence[_HeldTournament], players: Sequence[Placement]
-) -> bool:
+def _load(db: duckdb.DuckDBPyConnection, held: Sequence[_HeldTournament]) -> bool:
     """Temp tables `compare` selects rows by; whether any match was held outside a tournament.
 
     `_page_held` (view, tournament, run, match): for view '', each delivered
     match and the eval run whose rows count, under tournament '' for those an
     eval run held outside any (`OutsideTournaments`); for a commit, each match
     as played at it (`_commits`).
-    `_page_scheduled` (tournament, match, seating, tag): what each match was
-    called for as. `_page_checkpoints` (player): the placed models.
     """
     # The optional `eval` extra, imported where it is used (`_read_evals`).
     from etude.eval.block import stage  # noqa: PLC0415
@@ -2024,23 +2119,6 @@ def _load(
         "_page_held",
         {"view": "VARCHAR", "tournament": "VARCHAR", "run": "VARCHAR", "match": "VARCHAR"},
         [["", each.name, d.run, d.match.key] for each in held for d in each.played.delivered],
-    )
-    stage(
-        db,
-        "_page_scheduled",
-        {"tournament": "VARCHAR", "match": "VARCHAR", "seating": "VARCHAR", "tag": "VARCHAR"},
-        [
-            [each.name, called.match.key, called.seating, tag]
-            for each in held
-            for called in each.schedule
-            for tag in (called.tags or (None,))
-        ],
-    )
-    stage(
-        db,
-        "_page_checkpoints",
-        {"player": "VARCHAR"},
-        [[each.key] for each in players if each.placed],
     )
     # Each match an eval run delivered outside a tournament, once per environment from its
     # latest record (`matches.newest`), as a tournament counts its own.
@@ -2092,31 +2170,44 @@ def _commits(db: duckdb.DuckDBPyConnection) -> tuple[Commit, ...]:
     return tuple(Commit(commit=commit, matches=matches) for commit, matches in found)
 
 
+type _RunMatch = tuple[str, str]
+type _ViewSelection = tuple[str | None, int]
+
+
+@dataclass(frozen=True)
+class _Delivery:
+    """One delivered match, ranked within its environment (1 is newest)."""
+
+    subject: int
+    environment: int
+    rank: int
+
+
 @dataclass(frozen=True)
 class _HeldIndex:
-    """In-memory index of `_page_held` and `_page_scheduled` for partitioning compare rows."""
+    """Match deliveries by view and tournament, with their scheduled seatings and tags."""
 
-    match_rank: dict[tuple[str, str], tuple[str, int]]
-    by_view_tournament: dict[tuple[str, str], set[tuple[str, str]]]
+    by_view_tournament: dict[tuple[str, str], set[_RunMatch]]
     by_tournament_seating: dict[tuple[str, str], set[str]]
     by_tournament_tag: dict[tuple[str, str], set[str]]
-    checkpoint_matches: set[str]
+    anchor_matches: set[_RunMatch]
+    deliveries: dict[_RunMatch, _Delivery]
 
-    def newest_once(self, pairs: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    def newest_once(self, pairs: set[_RunMatch]) -> set[_RunMatch]:
         """Each match in `pairs` once per environment, from its newest delivery (`matches.newest`)."""
-        best: dict[tuple[str, str], tuple[int, str]] = {}
+        best: dict[tuple[int, str], tuple[int, str]] = {}
         for run, match in pairs:
-            environment, newest = self.match_rank[(run, match)]
-            key = (environment, match)
+            delivery = self.deliveries[run, match]
+            key = (delivery.environment, match)
             prior = best.get(key)
-            if prior is None or newest < prior[0]:
-                best[key] = (newest, run)
+            if prior is None or delivery.rank < prior[0]:
+                best[key] = (delivery.rank, run)
         return {(run, match) for (_, match), (_, run) in best.items()}
 
-    def matches(self, selection: Selection, *, view: str) -> set[tuple[str, str]]:
+    def matches(self, selection: Selection, *, view: str) -> set[_RunMatch]:
         """The `(run, match)` pairs a selection counts in `view`."""
         if isinstance(selection, tuple):
-            unioned: set[tuple[str, str]] = set()
+            unioned: set[_RunMatch] = set()
             for part in selection:
                 unioned.update(self.matches(part, view=view))
             return self.newest_once(unioned)
@@ -2132,49 +2223,93 @@ class _HeldIndex:
             return self.newest_once(pairs)
         return self._selected(selection.tournament, selection, view)
 
-    def _selected(self, tournament: str, selection: Matches, view: str) -> set[tuple[str, str]]:
+    def _selected(self, tournament: str, selection: Matches, view: str) -> set[_RunMatch]:
         pairs = self.by_view_tournament.get((view, tournament), set())
+        allowed = self._scheduled(tournament, selection)
+        return pairs if allowed is None else {pair for pair in pairs if pair[1] in allowed}
+
+    def _scheduled(self, tournament: str, selection: Matches) -> Collection[str] | None:
         if selection.seating is not None:
-            allowed = self.by_tournament_seating.get((tournament, selection.seating), set())
-        elif selection.tag is not None:
-            allowed = self.by_tournament_tag.get((tournament, selection.tag), set())
-        else:
-            return pairs
-        return {pair for pair in pairs if pair[1] in allowed}
+            return self.by_tournament_seating.get((tournament, selection.seating), ())
+        if selection.tag is not None:
+            return self.by_tournament_tag.get((tournament, selection.tag), ())
+        return None
+
+    def _parts_in(self, tournament: str, selection: Selection) -> Iterator[Collection[str] | None]:
+        """Each matching part's scheduled keys. None selects the whole tournament."""
+        for part in _parts(selection):
+            if part.tournament in (None, tournament):
+                yield self._scheduled(tournament, part)
+
+    def drawn(self, selection: Selection, held: Sequence[_HeldTournament]) -> Drawn:
+        return Drawn(
+            seated=_seated(selection),
+            tournaments=tuple(
+                each.name
+                for each in held
+                if any(keys is None or keys for keys in self._parts_in(each.name, selection))
+            ),
+        )
+
+    def includes_failure(self, selection: Selection, failure: Failure) -> bool:
+        if failure.tournament is None:
+            return isinstance(selection, OutsideTournaments)
+        return any(
+            keys is None or failure.match in keys
+            for keys in self._parts_in(failure.tournament, selection)
+        )
 
 
-def _held_index(db: duckdb.DuckDBPyConnection) -> _HeldIndex:
-    match_rank: dict[tuple[str, str], tuple[str, int]] = {}
-    by_view_tournament: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    for view, tournament, run, match, environment, newest in db.sql(
-        "select h.view, h.tournament, h.run, h.match, r.environment, m.newest"
-        " from _page_held h join runs r using (run) join matches m using (run, match)"
+def _held_index(
+    db: duckdb.DuckDBPyConnection,
+    held: Sequence[_HeldTournament],
+    players: Mapping[str, int],
+    placed: Sequence[str],
+    environments: Mapping[str, int],
+) -> _HeldIndex:
+    by_view_tournament: dict[tuple[str, str], set[_RunMatch]] = {}
+    deliveries: dict[_RunMatch, _Delivery] = {}
+    anchors: set[_RunMatch] = set()
+    several_unplaced = len(players) - len(placed) > 1
+    # The match key fixes all seats, across runs and commit views.
+    for view, tournament, run, match, environment, newest, player, has_placed in db.execute(
+        """
+        with lineups as (
+            select match, min(player) filter (where seat = 0) as first_seat,
+                bool_or(player in (select unnest(?::JSON::VARCHAR[]))) as has_placed
+            from seats group by match
+        )
+        select h.view, h.tournament, h.run, h.match, r.environment, m.newest, l.first_seat, l.has_placed
+        from _page_held h join runs r using (run) join matches m using (run, match)
+        join lineups l using (match)
+        """,
+        # Bind one string to avoid per-key conversion in DuckDB.
+        [json.dumps(placed)],
     ).fetchall():
-        pair = (str(run), str(match))
-        match_rank[pair] = (str(environment), int(newest) if newest is not None else sys.maxsize)
-        by_view_tournament.setdefault((str(view), str(tournament)), set()).add(pair)
-    by_tournament_seating: dict[tuple[str, str], set[str]] = {}
-    by_tournament_tag: dict[tuple[str, str], set[str]] = {}
-    for tournament, match, seating, tag in db.sql(
-        "select tournament, match, seating, tag from _page_scheduled"
-    ).fetchall():
-        t_name, m_key = str(tournament), str(match)
-        if seating is not None:
-            by_tournament_seating.setdefault((t_name, str(seating)), set()).add(m_key)
-        if tag is not None:
-            by_tournament_tag.setdefault((t_name, str(tag)), set()).add(m_key)
-    checkpoint_matches = {
-        str(match)
-        for (match,) in db.sql(
-            "select distinct match from seats where player in (select player from _page_checkpoints)"
-        ).fetchall()
-    }
+        pair = (run, match)
+        by_view_tournament.setdefault((view, tournament), set()).add(pair)
+        deliveries[pair] = _Delivery(
+            players[player],
+            environments[environment],
+            newest if newest is not None else sys.maxsize,
+        )
+        if not has_placed and several_unplaced:
+            anchors.add(pair)
+    by_tournament_seating: dict[tuple[str, str], set[str]] = defaultdict(set)
+    by_tournament_tag: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for each in held:
+        for called in each.schedule:
+            match = called.match.key
+            if called.seating is not None:
+                by_tournament_seating[each.name, called.seating].add(match)
+            for tag in called.tags:
+                by_tournament_tag[each.name, tag].add(match)
     return _HeldIndex(
-        match_rank=match_rank,
         by_view_tournament=by_view_tournament,
         by_tournament_seating=by_tournament_seating,
         by_tournament_tag=by_tournament_tag,
-        checkpoint_matches=checkpoint_matches,
+        anchor_matches=anchors,
+        deliveries=deliveries,
     )
 
 
@@ -2262,37 +2397,68 @@ def _resolve_matches(
     )
 
 
-def _environments(db: duckdb.DuckDBPyConnection) -> dict[str, EnvironmentLabel]:
+def _environments(
+    db: duckdb.DuckDBPyConnection, held: Sequence[_HeldTournament]
+) -> dict[str, Environment]:
     """Each environment the eval runs played in, by identity, the newest latest match first."""
     found = db.sql(
-        "select r.environment, any_value(r.environment_name), any_value(r.environment_config),"
-        " max(m.wall_ms) as latest from runs r left join matches m using (run)"
-        " group by r.environment order by latest desc nulls last, r.environment"
+        """
+        with played as (
+            select r.environment, any_value(r.run) as run, max(m.wall_ms) as latest
+            from runs r left join matches m using (run)
+            group by r.environment
+        )
+        select played.environment, e.environment
+        from played join kept.environments e using (run)
+        order by played.latest desc nulls last, played.environment
+        """
     ).fetchall()
-    return {
-        identity: EnvironmentLabel(name=name, config=json.loads(config or "{}"))
-        for identity, name, config, _ in found
+    environments = {
+        identity: Environment.model_validate_json(encoded) for identity, encoded in found
     }
+    # A failure discovered in local runs need not have reached the source yet.
+    for each in held:
+        if each.played.failed:
+            environment = each.tournament.definition.environment
+            environments.setdefault(environment.identity, environment)
+    return environments
+
+
+@dataclass(frozen=True)
+class _Overlap:
+    selection: int
+    commit: str | None
+    score: int
+    subject: int
+    environment: int
+
+
+@dataclass(frozen=True)
+class _ScoredEvals:
+    scores: tuple[Score, ...]
+    cells: list[Cell]
+    points: list[tuple[tuple[object, ...], Point]]
+    scorecards: Scorecards
+    absent: tuple[Absent, ...]
+    notes: tuple[str, ...]
+    overlaps: set[_Overlap]
 
 
 def _score_evals(
     db: duckdb.DuckDBPyConnection,
     selections: Sequence[Selection],
-    players: Sequence[Placement],
-    environments: dict[str, EnvironmentLabel],
+    players: Mapping[str, int],
+    place: Mapping[str, int],
     commits: Sequence[Commit],
     report: Report,
     seated: Mapping[int, _SeatedCheckpoints],
-) -> tuple[
-    tuple[Score, ...],
-    list[Cell],
-    list[tuple[tuple[object, ...], Point]],
-    tuple[Absent, ...],
-    tuple[str, ...],
-]:
+    failures: Sequence[Failure],
+    held_idx: _HeldIndex,
+    scenarios: Mapping[int, Scenarios],
+) -> _ScoredEvals:
     """Compute comparisons for the page's cells and first-seat points.
 
-    `environments` are by identity, the newest latest match first.
+    `place` indexes environments by identity, newest latest match first.
     """
     # The optional `eval` extra, imported where it is used (`_read_evals`).
     from etude.eval.query import (  # noqa: PLC0415
@@ -2317,15 +2483,11 @@ def _score_evals(
             if kind in NUMERIC and name not in KEYS
         )
     )
-    index = {each.key: number for number, each in enumerate(players)}
-    unplaced_count = sum(not each.placed for each in players)
-    place = {identity: number for number, identity in enumerate(environments)}
-    held_idx = _held_index(db)
     has_groups = db.sql('select 1 from "groups" limit 1').fetchone() is not None
     views = (None, *(each.commit for each in commits))
     # Cache non-union selection match sets once across all scores and splits.
-    selection_sets: dict[tuple[str, int], set[tuple[str, str]]] = {
-        (commit or "", chosen): held_idx.matches(selection, view=commit or "")
+    selection_sets: dict[_ViewSelection, set[_RunMatch]] = {
+        (commit, chosen): held_idx.matches(selection, view=commit or "")
         for commit in views
         for chosen, selection in enumerate(selections)
         if not isinstance(selection, tuple)
@@ -2357,7 +2519,7 @@ def _score_evals(
                 has_groups=has_groups,
             )
             for by in splits
-            if held_idx.match_rank
+            if held_idx.deliveries
         }
         for commit in views:
             view = commit or ""
@@ -2372,7 +2534,7 @@ def _score_evals(
                     )
                     active_matches = held_idx.matches(resolved_selection, view=view)
                 else:
-                    active_matches = selection_sets[(view, chosen)]
+                    active_matches = selection_sets[(commit, chosen)]
                 if not active_matches:
                     continue
                 if checkpoint_selection := seated.get(chosen):
@@ -2398,22 +2560,15 @@ def _score_evals(
                                     "interval": pooled.estimate.interval,
                                     "rows": pooled.estimate.rows,
                                     "matches": pooled.estimate.matches,
-                                    "opponents": tuple(sorted(index[o] for o in pooled.opponents)),
+                                    "opponents": tuple(
+                                        sorted(players[o] for o in pooled.opponents)
+                                    ),
                                     "gap": None,
                                 }
                             )
                             points.append((key, scored))
-                # Only matches without a placed checkpoint contribute to anchor strength.
-                for fixed in (False, True) if unplaced_count > 1 else (False,):
-                    pairs = (
-                        {
-                            pair
-                            for pair in active_matches
-                            if pair[1] not in held_idx.checkpoint_matches
-                        }
-                        if fixed
-                        else active_matches
-                    )
+                anchors = active_matches & held_idx.anchor_matches
+                for fixed, pairs in ((False, active_matches), (True, anchors)):
                     for scores_by_match in split_rows.values():
                         for found in scores_by_match.comparisons(pairs, against_all=fixed):
                             if len(found.subject) != 1 or (
@@ -2428,10 +2583,10 @@ def _score_evals(
                                     commit=commit,
                                     environment=place[found.environment],
                                     score=number,
-                                    subject=index[found.subject[0]],
+                                    subject=players[found.subject[0]],
                                     opponent=None
                                     if found.opponent is None
-                                    else index[found.opponent[0]],
+                                    else players[found.opponent[0]],
                                     fixed=fixed,
                                     split=found.split,
                                     value=found.value,
@@ -2455,35 +2610,240 @@ def _score_evals(
         if teams
         else ()
     )
-    return scores, kept, points, tuple(dict.fromkeys(absent)), notes
+    cards, overlaps = _scorecards(
+        db, report, scores, selections, columns, selection_sets, held_idx, failures, kept, scenarios,
+    )  # fmt: skip
+    return _ScoredEvals(scores, kept, points, cards, tuple(dict.fromkeys(absent)), notes, overlaps)
 
 
-def _newest_environment[T: (Cell, Point)](
-    values: Iterable[tuple[tuple[object, ...], T]],
+def _scorecard_rows(
+    db: duckdb.DuckDBPyConnection,
+    table: str,
+    columns: Sequence[str],
+    pairs: set[_RunMatch],
+) -> dict[_RunMatch, list[Row]]:
+    """Fetch the first seat's author rows from the selected deliveries."""
+    # The projection comes from the table schema after validating score and panel names.
+    columns_sql = ", ".join(f'r."{name}"' for name in columns)
+    runs, matches = zip(*pairs, strict=True)
+    rows: dict[_RunMatch, list[Row]] = defaultdict(list)
+    for run, match, *values in db.execute(
+        f"""
+        with selected as (
+            select unnest(?::VARCHAR[]) as run, unnest(?::VARCHAR[]) as match
+        )
+        select r.run, r.match, {columns_sql}
+        from "{table}" r join selected using (run, match)
+        where r.seat = 0
+        order by all
+        """,
+        [runs, matches],
+    ).fetchall():
+        rows[run, match].append(dict(zip(columns, values, strict=True)))
+    return rows
+
+
+@dataclass(frozen=True)
+class _ProjectedMatch:
+    """A delivery's shared index and the columns requested by panels that select it."""
+
+    index: int
+    columns: set[str]
+
+
+def _scorecards(
+    db: duckdb.DuckDBPyConnection,
+    report: Report,
+    scores: Sequence[Score],
+    selections: Sequence[Selection],
+    columns: Mapping[str, Mapping[str, str]],
+    selection_sets: Mapping[_ViewSelection, set[_RunMatch]],
+    held: _HeldIndex,
+    failures: Sequence[Failure],
+    cells: Sequence[Cell],
+    scenarios: Mapping[int, Scenarios],
+) -> tuple[Scorecards, set[_Overlap]]:
+    """Select views first, then fetch each table's required rows and columns once."""
+    panels = [(i, panel) for i, panel in enumerate(report.evals) if isinstance(panel, Scorecard)]
+    if not scenarios or not panels:
+        return Scorecards(), set()
+
+    declared: dict[str, set[int]] = defaultdict(set)
+    for environment, definition in scenarios.items():
+        declared[definition.table].add(environment)
+    # Curves prefer the newest environment with a score over a newer unscored delivery.
+    compared: dict[tuple[int, str | None, int, int], int] = {}
+    for cell in cells:
+        if not cell.split and cell.environment in declared.get(scores[cell.score].table, ()):
+            key = _met(cell)
+            compared[key] = min(cell.environment, compared.get(key, cell.environment))
+
+    projected: dict[_RunMatch, _ProjectedMatch] = {}
+    overlaps: set[_Overlap] = set()
+
+    def select_view(
+        panel: int,
+        selected: int,
+        commit: str | None,
+        number: int,
+        pairs: set[_RunMatch],
+        environments: set[int],
+        names: set[str],
+    ) -> ScorecardView | None:
+        ranked = []
+        played = set()
+        for pair in pairs:
+            match = held.deliveries[pair]
+            if match.environment in environments:
+                played.add(match.subject)
+                preferred = compared.get((selected, commit, number, match.subject))
+                rank = -1 if match.environment == preferred else match.environment
+                ranked.append((match.subject, rank, pair))
+        kept, hidden = _newest_environment(ranked)
+        for pair in hidden:
+            match = held.deliveries[pair]
+            overlaps.add(_Overlap(selected, commit, number, match.subject, match.environment))
+        failed, _ = _newest_environment(
+            (f.players[0], f.environment, i)
+            for i, f in enumerate(failures)
+            if f.environment in environments
+            and f.players[0] not in played
+            and (commit is None or commit == f.commit)
+            and held.includes_failure(selections[selected], f)
+        )
+        if not kept and not failed:
+            return None
+        indexes = []
+        for pair in sorted(kept):
+            if pair not in projected:
+                projected[pair] = _ProjectedMatch(len(projected), set())
+            projection = projected[pair]
+            projection.columns.update(names)
+            indexes.append(projection.index)
+        return ScorecardView(
+            panel=panel,
+            score=number,
+            selection=selected,
+            commit=commit,
+            matches=tuple(indexes),
+            failures=tuple(failed),
+        )
+
+    views = []
+    for panel_number, panel in panels:
+        choices = set(_panel_selection(panel.matches, selections).choices(selections))
+        measure = panel.score or report.score
+        for number, score in enumerate(scores):
+            if score.table not in declared or (measure is not None and measure != score):
+                continue
+            names = {score.value, *panel.details}
+            if score.per is not None:
+                names.add(score.per)
+            for (commit, selected), pairs in selection_sets.items():
+                if selected not in choices:
+                    continue
+                view = select_view(
+                    panel_number, selected, commit, number, pairs, declared[score.table], names
+                )
+                if view is not None:
+                    views.append(view)
+
+    return _read_scorecards(
+        db, views, projected, columns, held.deliveries, failures, scenarios
+    ), overlaps
+
+
+def _read_scorecards(
+    db: duckdb.DuckDBPyConnection,
+    views: Sequence[ScorecardView],
+    projected: Mapping[_RunMatch, _ProjectedMatch],
+    columns: Mapping[str, Mapping[str, str]],
+    deliveries: Mapping[_RunMatch, _Delivery],
+    failures: Sequence[Failure],
+    scenarios: Mapping[int, Scenarios],
+) -> Scorecards:
+    """Encode selected matches in view-index order, including inventories for failed policies."""
+    used = {failures[i].environment for view in views for i in view.failures}
+    by_table: dict[str, set[_RunMatch]] = defaultdict(set)
+    for pair in projected:
+        environment = deliveries[pair].environment
+        used.add(environment)
+        by_table[scenarios[environment].table].add(pair)
+    items = {env: scenarios[env].items for env in sorted(used)}
+    item_indexes = {
+        env: {item.name: i for i, item in enumerate(group)} for env, group in items.items()
+    }
+    matches = {}
+    for table, selected_pairs in by_table.items():
+        schema = columns.get(table, {})
+        names = {
+            name for pair in selected_pairs for name in projected[pair].columns if name in schema
+        }
+        projection = ("item", *sorted(names - {"item"}))
+        rows = _scorecard_rows(db, table, projection, selected_pairs) if "item" in schema else {}
+        for pair in selected_pairs:
+            delivery = deliveries[pair]
+            matches[pair] = _scorecard_match(
+                delivery,
+                rows.get(pair, ()),
+                sorted(projected[pair].columns & names),
+                item_indexes[delivery.environment],
+                table,
+            )
+    return Scorecards(
+        views=tuple(views), matches=tuple(matches[pair] for pair in projected), items=items
+    )
+
+
+def _scorecard_match(
+    delivery: _Delivery,
+    rows: Sequence[Row],
+    columns: Sequence[str],
+    indexes: Mapping[str, int],
+    table: str,
+) -> ScorecardMatch:
+    items = []
+    for row in rows:
+        item = row["item"]
+        if not isinstance(item, str) or item not in indexes:
+            raise ValueError(f"Undeclared item {item!r} in scenario table {table!r}")
+        items.append(indexes[item])
+    return ScorecardMatch(
+        subject=delivery.subject,
+        environment=delivery.environment,
+        items=tuple(items),
+        columns={
+            name: tuple(row[name] for row in rows)
+            for name in columns
+            if any(row[name] is not None for row in rows)
+        },
+    )
+
+
+def _newest_environment[K, T](
+    values: Iterable[tuple[K, int | None, T]],
 ) -> tuple[list[T], list[T]]:
     """Separate each value's newest environment from the others, without pooling."""
     # A lower index is a newer environment.
     keyed = list(values)
-    newest: dict[tuple[object, ...], int] = {}
-    for key, value in keyed:
-        if value.environment is not None:
-            newest[key] = min(value.environment, newest.get(key, value.environment))
-    kept = [value for key, value in keyed if value.environment == newest.get(key)]
-    hidden = [value for key, value in keyed if value.environment != newest.get(key)]
+    newest: dict[K, int] = {}
+    for key, environment, _ in keyed:
+        if environment is not None:
+            newest[key] = min(environment, newest.get(key, environment))
+    kept = [value for key, environment, value in keyed if environment == newest.get(key)]
+    hidden = [value for key, environment, value in keyed if environment != newest.get(key)]
     return kept, hidden
 
 
 def _panel_kinds(evals: _Evals, report: Report) -> dict[tuple[int, int], set[str]]:
     """Which panels can display each (selection, score) through their pins or controls."""
     kinds: dict[tuple[int, int], set[str]] = defaultdict(set)
-    choices = tuple(_selection_choices(evals.selections))
     for panel in report.evals:
         resolved = _panel_selection(panel.matches, evals.selections)
-        selected = choices if resolved.control else (resolved.selection,)
-        measure = panel.score if isinstance(panel, Curve) and panel.score else report.score
-        for i in selected:
-            if i is None:
-                continue
+        measure = (
+            panel.score if isinstance(panel, Curve | Scorecard) and panel.score else report.score
+        )
+        for i in resolved.choices(evals.selections):
             for number, score in enumerate(evals.scores):
                 if measure is None or measure == score:
                     kinds[i, number].add(panel.kind)
@@ -2496,9 +2856,15 @@ def _score_notes(
     unplaced_checkpoints: Sequence[int],
     hidden_cells: Sequence[Cell],
     hidden_points: Sequence[Point],
+    scorecard_overlaps: set[_Overlap],
 ) -> tuple[str, ...]:
     """Explain missing anchor positions and environment choices for reachable panels."""
-    if not unplaced_checkpoints and not hidden_cells and not hidden_points:
+    if (
+        not unplaced_checkpoints
+        and not hidden_cells
+        and not hidden_points
+        and not scorecard_overlaps
+    ):
         return ()
     players = evals.players
     panels = _panel_kinds(evals, report)
@@ -2561,7 +2927,16 @@ def _score_notes(
         choices = opponents.get((c.selection, c.commit, c.score), ())
         return _met(c) not in has_aggregate and (not choices or None in choices)
 
-    counts = Counter(c.environment for c in hidden_cells if visible(c))
+    reported = [c for c in hidden_cells if visible(c)]
+    counts = Counter(c.environment for c in reported)
+    counts.update(
+        overlap.environment
+        for overlap in scorecard_overlaps.difference(
+            _Overlap(c.selection, c.commit, c.score, c.subject, c.environment)
+            for c in reported
+            if not c.split
+        )
+    )
     counts.update(
         p.environment
         for p in hidden_points
@@ -2666,28 +3041,45 @@ def _coverage(
 
 
 def _failures(
-    db: duckdb.DuckDBPyConnection, held: Sequence[_HeldTournament], players: Sequence[Placement]
+    db: duckdb.DuckDBPyConnection,
+    held: Sequence[_HeldTournament],
+    players: Mapping[str, int],
+    places: Mapping[str, int],
 ) -> tuple[Failure, ...]:
     """Each failed match `played` counts, and each outside a tournament that no eval run has
     played since in its environment, with the error its eval run recorded."""
-    index = {each.key: number for number, each in enumerate(players)}
-    errors = dict(
-        db.sql(
-            "select match, max(error) from matches where state = 'failed' group by match"
-        ).fetchall()
-    )
-    in_tournaments = tuple(
-        Failure(
-            tournament=each.name,
-            players=tuple(index[seat.key] for seat in match.players),
-            error=errors.get(match.key),
-        )
-        for each in held
-        for match in each.played.failed
-    )
+    errors = {
+        (experiment, environment, match): (error, commit)
+        for experiment, environment, match, error, commit in db.sql("""
+            select r.experiment, r.environment, m.match, m.error, s.commit
+            from matches m join runs r using (run)
+            join seats s on s.run = m.run and s.match = m.match and s.seat = 0
+            where m.state = 'failed'
+            qualify row_number() over (
+                partition by r.experiment, r.environment, m.match
+                order by m.wall_ms desc, m.run desc
+            ) = 1
+            """).fetchall()
+    }
+    failed = []
+    for each in held:
+        environment = each.tournament.definition.environment.identity
+        for match in each.played.failed:
+            error, commit = errors.get((each.experiment, environment, match.key), (None, None))
+            failed.append(
+                Failure(
+                    tournament=each.name,
+                    match=match.key,
+                    players=tuple(players[seat.key] for seat in match.players),
+                    error=error,
+                    environment=places[environment],
+                    commit=commit,
+                )
+            )
     outside = db.sql(
         """
-        select r.environment, m.match, list(s.player order by s.seat), max(m.error)
+        select r.environment, m.match, list(s.player order by s.seat), m.error,
+            max(s.commit) filter (where s.seat = 0)
         from matches m join runs r using (run)
         join seats s on s.run = m.run and s.match = m.match
         where m.state = 'failed' and r.tournament is null
@@ -2695,17 +3087,25 @@ def _failures(
                 select 1 from matches d join runs e using (run)
                 where d.state = 'done' and d.match = m.match and e.environment = r.environment
             )
-        group by r.environment, m.run, m.match order by m.match
+        group by r.environment, m.run, m.match, m.error, m.wall_ms
+        qualify row_number() over (
+            partition by r.environment, m.match order by m.wall_ms desc, m.run desc
+        ) = 1
+        order by m.match, r.environment
         """
     ).fetchall()
-    # A match is one failure per environment, however many eval runs failed it there.
-    unique = {
-        (environment, match): (seated, error) for environment, match, seated, error in outside
-    }
-    return in_tournaments + tuple(
-        Failure(tournament=None, players=tuple(index[key] for key in seated), error=error)
-        for seated, error in unique.values()
+    failed.extend(
+        Failure(
+            tournament=None,
+            match=match,
+            players=tuple(players[key] for key in seated),
+            error=error,
+            environment=places[environment],
+            commit=commit,
+        )
+        for environment, match, seated, error, commit in outside
     )
+    return tuple(failed)
 
 
 def render(page: Page, *, refresh: float | None = None, heading: str = "") -> str:

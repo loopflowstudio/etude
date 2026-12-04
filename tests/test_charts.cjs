@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
 const context = vm.createContext({});
-vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.curveScore = curveScore;", context);
+vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.panelScore = panelScore;", context);
 
 function player(name, line, updates, run = null, ordinal = null) {
   return {name, line, at: {updates}, config: "{}", run, ordinal, placed: true};
@@ -22,12 +22,15 @@ function page(players, cells, training = {jobs: [], runs: [], checkpoints: [], c
 }
 
 const points = (m, job, opponent = "") => m.jobPoints(job, "updates", m.evalValue(0, 0, {}, opponent));
+const descendants = el => [el, ...el.children.filter(c => typeof c !== "string").flatMap(descendants)];
+const buttons = el => descendants(el).filter(e => e.tagName === "button");
 
 // Run the shipped page and chart renderer; only the browser DOM and plotting
 // library are replaced. Assertions see displayed text and the plotted values.
 function chartBrowser(hash = "", overview = null) {
   class Element {
-    constructor() { this.children = []; this.style = {}; this.text = ""; }
+    constructor(tagName) { this.tagName = tagName; this.children = []; this.style = {}; this.text = ""; }
+    get childNodes() { return this.children; }
     set textContent(text) { this.text = String(text); this.children = []; }
     get textContent() { return this.text + this.children.map(c => typeof c === "string" ? c : c.textContent).join(" "); }
     append(...children) { this.children.push(...children); }
@@ -35,10 +38,12 @@ function chartBrowser(hash = "", overview = null) {
     replaceChildren(...children) { this.text = ""; this.children = children; }
     setAttribute(key, value) { (this.attributes ??= {})[key] = value; }
     addEventListener() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; }
   }
   const elements = new Map(), plots = [];
   const document = {
-    createElement: () => new Element(),
+    createElement: tag => new Element(tag),
     querySelectorAll: () => [],
     querySelector: selector => selector === ".run-overview" && overview
       ? {querySelector: () => ({dataset: {lastCheckpoint: JSON.stringify(overview)}})} : null,
@@ -74,7 +79,7 @@ function renderPage(data, hash = "", overview = null) {
     const find = el => el.onclick && el.textContent === text ? el : el.children.filter(c => typeof c !== "string").map(find).find(Boolean);
     find(document.getElementById(section + "-controls")).onclick();
   }
-  return {location, click, controls: id => document.getElementById(id + "-controls").textContent, text: document.getElementById("evals-body").textContent, plots, sectionText: id => document.getElementById(id + "-body").textContent, display: id => document.getElementById(id).style.display};
+  return {location, click, controls: id => document.getElementById(id + "-controls").textContent, text: document.getElementById("evals-body").textContent, plots, sectionText: id => document.getElementById(id + "-body").textContent, display: id => document.getElementById(id).style.display, element: id => document.getElementById(id)};
 }
 
 test("experiment card captions name the metric once and keep its clock, units and scale", () => {
@@ -144,20 +149,19 @@ test("Anchor lines is available only for a curve with a reference to toggle", ()
   assert.doesNotMatch(renderPage(data).controls("evals"), /Anchor lines/);
 });
 
-test("an empty curve split cannot toggle anchor lines", () => {
+test("a curve split can draw an anchor while its checkpoints have no score", () => {
   const players = [player("u100", "learner", 100), ...["alpha", "beta"].map(name =>
     ({name, placed: false, config: "{}", at: {}}))];
   const data = page(players, [[0, 1, 0.25], [2, 1, 0.5]]);
   data.report.evals = [{kind: "curve", title: "Score", split: "side"}];
   data.cells[1].split = {side: "first"};
-  const empty = renderPage(data);
-  assert.equal(empty.plots.length, 0);
-  assert.doesNotMatch(empty.controls("evals"), /Anchor lines/);
-
-  data.cells.push({...data.cells[0], split: {side: "first"}});
   const view = renderPage(data);
   assert.match(view.controls("evals"), /Anchor lines/);
-  assert.ok(view.plots.at(-1).options.series.some(s => s.label === "beta"));
+  const plot = view.plots[0], anchor = plot.options.series.findIndex(s => s.label === "beta");
+  assert.ok(plot.values[anchor].every(y => y === 0.5));
+  assert.ok(plot.values[1].every(y => y == null));
+  view.click("evals", "Off");
+  assert.match(view.text, /Nothing recorded/);
 });
 
 test("the Anchors panel lists unplaced players who have a strength or played each other", () => {
@@ -308,7 +312,7 @@ test("union curves keep jobs separate", () => {
   assert.equal(m.JOBS[0].label, "Large model");
   assert.equal(m.usesSelection, false);
   data.scores = [{unit: "games"}];
-  const [large] = context.headline(data, m);
+  const [large] = context.headline(data, m, [{score: 0, selection: 2}]);
   assert.equal(large.job.name, "large");
   assert.equal(large.latest.y, 0.625);
   assert.equal(large.against, "all opponents");
@@ -323,11 +327,257 @@ test("the index headline uses the primary curve and its first named anchor", () 
     [[0, 1, 0.25], [0, 2, 0.75], [0, null, 0.5]]);
   data.scores = [{table: "scores", value: "won"}];
   data.report.evals = [{kind: "curve"}];
-  const [head] = context.headline(data, context.model(data));
+  const [head] = context.headline(data, context.model(data), [{score: 0, selection: 0}]);
   assert.equal(head.against, "alpha");
   assert.equal(head.latest.y, 0.75);
   data.report.evals = [{kind: "anchors"}];
-  assert.equal(context.headline(data, context.model(data))[0].latest, null);
+  assert.equal(context.headline(data, context.model(data), [])[0].latest, null);
+});
+
+function scenarioPage() {
+  const unplaced = name => ({name, placed: false, config: "{}", at: {}});
+  const small1 = player("first", "small", 10, "small@0", 1);
+  const small2 = player("second", "small", 20, "small@0", 2);
+  small1.at.steps = 300; small2.at.steps = 100;
+  const large = player("other", "large", 50, "large@0", 1);
+  const data = page([
+    small2, unplaced("random"), large, small1, unplaced("heuristic"),
+    unplaced("broken"), player("saved", "outside", 30), unplaced("scripted"),
+  ], [[0, 7, 0.5], [1, 7, 0], [2, 7, 0.25], [3, 7, 1], [4, 7, 0.75], [6, 7, 0.2]], {
+    jobs: [
+      {name: "small", launch: "small", label: "small", runs: ["small@0"]},
+      {name: "large", launch: "large", label: "large", runs: ["large@0"]},
+    ],
+    runs: [{name: "small@0"}, {name: "large@0"}],
+    checkpoints: [small1, small2, large].map(p => ({run: p.run, ordinal: p.ordinal, at: p.at, align: p.at.updates})),
+    clocks: [{name: "updates"}, {name: "steps"}],
+  });
+  const score = {table: "tactics", value: "solved", per: "trials", range: [0, 1]};
+  const panel = {kind: "scorecard", title: "Tactics competency", details: ["band", "reason", "unused"]};
+  data.scores = [score];
+  data.selections = [{tournament: "tactics"}];
+  data.drawn = [{seated: false, tournaments: ["tactics"]}];
+  data.report = {clock: "updates", labels: {small: "Small net", outside: "External policy"}, evals: [{kind: "curve", title: "Tactics curve"}, panel]};
+  data.panel_selections = [{selection: 0}, {selection: 0}];
+  data.commits = [{commit: "earlier", matches: 1}];
+  data.failures = [{tournament: "tactics", players: [5, 7], environment: 0, error: "<bad & broken>\nFull failure details"}];
+  const outcome = (subject, solved, trials) => ({
+    subject, environment: 0, items: solved.map((_, i) => i), columns: {solved, trials},
+  });
+  data.scorecards = {
+    items: {0: [
+      {category: "<attack>", name: "<img src=x onerror=alert(1)>"},
+      {category: "defense", name: "Guard"},
+      {category: "defense", name: "Block"},
+      {category: "<attack>", name: "Pin"},
+      {category: "endgame", name: "King"},
+    ]},
+    matches: [
+      outcome(0, [2, 1, 0, null], [2, 3, 1, 50]),
+      outcome(1, [0], [2]), outcome(2, [1], [4]), outcome(3, [2], [2]), outcome(4, [3], [4]),
+      outcome(6, [1], [5]), outcome(0, [null], [null]),
+    ],
+    views: [
+      {panel: 1, score: 0, selection: 0, commit: null, matches: [0, 1, 2, 3, 4, 5], failures: [0]},
+      {panel: 1, score: 0, selection: 0, commit: "earlier", matches: [6], failures: []},
+    ],
+  };
+  const columns = data.scorecards.matches[0].columns;
+  columns.band = [0, null, null, null];
+  columns.reason = [null, null, null, "<offline>"];
+  return data;
+}
+
+test("Scorecard ranks jobs and baselines at the latest position and unfolds history", () => {
+  const d = scenarioPage(), view = renderPage(d);
+  const grid = descendants(view.element("evals-body")).find(e => e.className === "scroll score-grid").children[0];
+  const headers = grid.children[0].children[0].children.map(th => th.textContent);
+  assert.deepEqual(headers, ["Policy", "Overall", "<attack>2 items", "defense2 items", "endgame1 item"]);
+  const bodies = grid.children.slice(1);
+  const policies = () => bodies.flatMap(body => body.children.map(tr => tr.children[0].textContent));
+  assert.deepEqual(policies(), [
+    "heuristicbaseline", "▸  Small net · 1 seed updates 20", "largeupdates 50",
+    "External policyupdates 30", "randombaseline", "brokenbaseline Failed · <bad & broken>",
+  ]);
+  const error = descendants(grid).find(e => e.className === "score-failure");
+  assert.equal(error.title, "<bad & broken>\nFull failure details");
+  assert.match(view.element("failures").textContent, /Full failure details/);
+
+  const cell = buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 1 seed · updates 20 · Overall"));
+  assert.match(cell.textContent, /0\.50.*3 \/ 6.*1 unscored.*1 not reported/);
+  const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 seed")];
+  assert.deepEqual(Array.from(checkpoints).filter(v => v != null), [1, Number(cell.children[0].textContent)]);
+
+  const toggle = buttons(grid).find(b => b.className === "score-toggle");
+  assert.equal(toggle.attributes["aria-expanded"], "false");
+  toggle.onclick();
+  assert.equal(toggle.attributes["aria-expanded"], "true");
+  assert.match(policies()[2], /^updates 10/);
+  toggle.onclick();
+  assert.ok(policies().every(row => !row.includes("updates 10")));
+  const switched = renderPage(d, "#eclock=steps&hide=large");
+  assert.match(switched.text, /Small net.*steps 100/s);
+  assert.doesNotMatch(switched.text, /updates 50/);
+});
+
+test("Scorecard averages complete seed rates and marks checkpoints scored by fewer seeds", () => {
+  const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards;
+  job.runs.push("small@1");
+  d.training.runs.push({name: "small@1"});
+  const second = player("first", "small@1", 10, "small@1", 1);
+  const subject = d.players.push(second) - 1;
+  d.training.checkpoints.push({run: second.run, ordinal: 1, at: second.at, align: 10});
+  d.cells.push({...d.cells.find(c => c.subject === 3), subject, value: 0.2});
+  card.views[0].matches.push(card.matches.push({
+    ...card.matches[3], subject, columns: {solved: [2], trials: [10]},
+  }) - 1);
+  const view = renderPage(d), body = view.element("evals-body");
+  const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 seeds · updates 10 · Overall"));
+  assert.match(score.textContent, /0\.60.*4 \/ 12/);
+  const points = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 2 seeds")];
+  assert.deepEqual(Array.from(points).filter(v => v != null), [0.6]);
+
+  const toggle = buttons(body).find(b => b.className === "score-toggle");
+  toggle.onclick();
+  const history = descendants(body).filter(e => e.className === "score-history");
+  assert.deepEqual(history.map(row => row.children[0].textContent), [
+    "updates 201 of 2 seeds", "small@0updates 10 · first", "small@1updates 10 · first",
+  ]);
+  assert.match(history[0].children[1].textContent, /0\.50/);
+});
+
+test("Scorecard cells expose a modal item drawer with sparse details and a Missed filter", () => {
+  const view = renderPage(scenarioPage());
+  const grid = view.element("evals-body"), drawer = view.element("scorecard-items");
+  const cell = name => buttons(grid).find(b => b.attributes?.["aria-label"]?.includes(`updates 20 · ${name}`));
+  assert.equal(cell("Overall").type, "button");
+  cell("Overall").onclick();
+  assert.equal(drawer.open, true);
+  assert.match(drawer.textContent, /Overall.*All Missed.*band reason/s);
+  assert.doesNotMatch(drawer.textContent, /unused/);
+  assert.deepEqual(descendants(drawer).filter(el => el.className?.startsWith("pill ")).map(el => el.text), ["solved", "partial", "missed", "unscored", "not reported"]);
+  assert.match(drawer.textContent, /<img src=x onerror=alert\(1\)>.*0.*<offline>/s);
+  assert.equal(descendants(drawer).some(el => el.tagName === "img"), false);
+  const button = name => buttons(drawer).find(b => b.text === name);
+  button("Missed").onclick();
+  assert.match(drawer.textContent, /Block.*missed/);
+  assert.doesNotMatch(drawer.textContent, /Guard|Pin|band|reason/);
+  button("All").onclick();
+  assert.match(drawer.textContent, /Guard.*Pin.*King.*not reported/s);
+  button("Close").onclick();
+  assert.equal(drawer.open, false);
+  cell("<attack>").onclick();
+  assert.doesNotMatch(drawer.textContent, /Guard|Block|King|Missed/);
+  cell("endgame").onclick();
+  assert.match(drawer.textContent, /King.*not reported/);
+});
+
+test("Scorecard views read their own score and each match's versioned item order", () => {
+  const d = scenarioPage(), cards = d.scorecards;
+  // The baseline played a shorter revision with the same item names in a different order.
+  cards.items[1] = [cards.items[0][1], cards.items[0][0]];
+  const baseline = cards.matches[4];
+  baseline.environment = 1;
+  baseline.columns.checked = ["1_0"];
+  const score = {table: "tactics", value: "checked"};
+  d.scores.push(score);
+  d.report.evals.push({kind: "scorecard", score, details: ["checked", "trials"]});
+  d.panel_selections.push({selection: 0});
+  cards.views.push({panel: 2, score: 1, selection: 0, commit: null, matches: [4], failures: []});
+
+  const view = renderPage(d);
+  const [all, checked] = descendants(view.element("evals-body")).filter(e => e.className === "scroll score-grid");
+  assert.match(all.textContent, /defense2 items/);
+  assert.match(checked.textContent, /defense1 item/);
+  const cell = grid => buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("heuristic · defense"));
+  assert.match(cell(all).textContent, /3 \/ 4/);
+  assert.match(cell(checked).textContent, /10 \/ 1/);
+  cell(checked).onclick();
+  assert.match(view.element("scorecard-items").textContent, /checked trials.*Guard.*solved.*1_0.*4/s);
+});
+
+test("Scorecard switches commit views and labels absent score columns", () => {
+  const d = scenarioPage();
+  const earlier = renderPage(d, "#commit=earlier");
+  assert.match(earlier.text, /updates 20.*1 unscored/);
+  assert.doesNotMatch(earlier.text, /heuristic|<bad & broken>/);
+
+  d.absent = [{table: "tactics", column: "solved"}];
+  d.scorecards.views[0].matches = [];
+  const failed = renderPage(d);
+  assert.match(failed.text, /solved is not a column of tactics.*Failed · <bad & broken>/s);
+});
+
+test("Scorecard names a table without a declaration in the selected matches", () => {
+  const d = scenarioPage();
+  d.scorecards.views.shift();
+  const missing = renderPage(d), body = missing.element("evals-body");
+  assert.match(body.textContent, /No scenarios declared for tactics in these matches/);
+  assert.ok(!descendants(body).some(e => e.className === "scroll score-grid"));
+
+  d.scores[0].table = "tactic";
+  d.scorecards = {views: [], matches: [], items: {}};
+  assert.match(renderPage(d).text, /No scenarios declared for tactic in these matches/);
+});
+
+test("scenario Curves show the scripted opponent and code baselines", () => {
+  const d = scenarioPage(), view = renderPage(d);
+  assert.match(view.text, /vs scripted/);
+  const plot = view.plots[0];
+  for (const [name, rate] of [["heuristic", 0.75], ["random", 0]]) {
+    const at = plot.options.series.findIndex(s => s.label === name);
+    assert.deepEqual(Array.from(plot.options.series[at].dash), [6, 3]);
+    assert.ok(plot.values[at].every(y => y === rate));
+  }
+  assert.match(view.controls("evals"), /Anchor lines/);
+  view.click("evals", "Off");
+  assert.ok(view.plots.at(-1).options.series.every(s => s.label !== "heuristic"));
+
+  d.training.checkpoints = d.training.checkpoints.filter(m => m.run === "small@0" && m.ordinal === 2);
+  const [single] = renderPage(d, "#hide=large%7C~line%3Aoutside").plots;
+  const reference = single.options.series.findIndex(s => s.label === "heuristic");
+  assert.deepEqual(Array.from(single.values[reference]), [0.75, 0.75]);
+});
+
+test("scenario Curves can show anchors before any checkpoint score", () => {
+  const d = scenarioPage();
+  d.cells = d.cells.filter(c => !d.players[c.subject].placed);
+  const view = renderPage(d);
+  assert.match(view.text, /vs scripted/);
+  const [plot] = view.plots;
+  const heuristic = plot.options.series.findIndex(s => s.label === "heuristic");
+  assert.ok(plot.values[heuristic].length >= 2 && plot.values[heuristic].every(y => y === 0.75));
+  assert.ok(plot.values[1].every(y => y == null));
+  view.click("evals", "Off");
+  assert.match(view.controls("evals"), /Anchor lines/);
+  assert.match(view.text, /Nothing recorded/);
+});
+
+test("the index uses compact comparison cells for a Scorecard headline", () => {
+  const d = scenarioPage();
+  d.report.evals = [d.report.evals[1]];
+  d.panel_selections.pop();
+  d.scorecards = {views: [], matches: [], items: {}};
+  const headlines = [{selection: 0, score: 0, subjects: [0, 3]}];
+  const [small, large] = context.headline(d, context.model(d), headlines);
+  assert.equal(small.latest.y, 0.5);
+  assert.equal(small.against, null);
+  assert.equal(small.info.table, "tactics");
+  assert.equal(large.latest, null);
+  assert.ok(context.headline(d, context.model(d), [{...headlines[0], subjects: []}]).every(h => h.latest == null));
+
+  d.notes = []; d.environments = []; d.latest_result_ms = 1000;
+  d.training.runs.forEach(r => { r.started = 0; r.writers = []; r.state = "finished"; });
+  const {browser, document} = chartBrowser();
+  document.getElementById("data").textContent = JSON.stringify({
+    entries: [{experiment: "tactics", file: "tactics.py", page: d, headlines}],
+    generated_ms: 1000, source: "runs",
+  });
+  const script = fs.readFileSync("src/etude/index.html", "utf8").split("<script>\n")[1].split("</script>")[0];
+  vm.runInContext(script, browser);
+  const score = descendants(document.getElementById("rows")).find(e => e.className === "score");
+  assert.match(score.textContent, /^tactics\.solved\s+Small net.*0\.50/s);
+  assert.doesNotMatch(score.textContent, /vs/);
 });
 
 test("job labels retain seed counts and baseline identity", () => {
@@ -784,9 +1034,9 @@ test("a curve finds its score when the score carries a range", () => {
   const scores = [{table: "plays", value: "won", per: null, range: null},
                   {table: "plays", value: "won", per: "won", range: [0, 1]}];
   const D = {scores};
-  assert.equal(context.curveScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 1]}}, 0), 1);
-  assert.equal(context.curveScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 2]}}, 0), -1);
-  assert.equal(context.curveScore(D, {}, 0), 0);
+  assert.equal(context.panelScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 1]}}, 0), 1);
+  assert.equal(context.panelScore(D, {score: {table: "plays", value: "won", per: "won", range: [0, 2]}}, 0), -1);
+  assert.equal(context.panelScore(D, {}, 0), 0);
 });
 
 test("a visible run updates dates in place and reloads only when its content changes", async () => {

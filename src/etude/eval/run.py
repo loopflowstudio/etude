@@ -39,13 +39,13 @@ from etude.eval.pool import Terminated, play_pool
 from etude.eval.records import (
     ADDED,
     COLUMN_TYPES,
-    IDENTIFIER,
     NO_ROWS,
     ColumnType,
     Environment,
     Match,
     MatchRecord,
     Rollup,
+    Scenarios,
     as_config,
     outcomes,
 )
@@ -54,7 +54,7 @@ from etude.eval.result import Result as Result
 from etude.eval.result import Row
 from etude.eval.result import Tables as Tables
 from etude.eval.worker import Fault, Outcome, Play, PlayBatch, _match_type
-from etude.records import RunCounters, RunWriter, Tally
+from etude.records import TABLE_IDENTIFIER, RunCounters, RunWriter, Tally
 from etude.run import Declared, Run, StorageDestination, report_progress
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, Storage, run_prefix
@@ -224,7 +224,7 @@ class EvalRun(Run):
         try:
             execution = as_config(result.execution)
             checked = {
-                table: _checked(scheduled, table, rows, self.rollups)
+                table: _checked(scheduled, table, rows, self.rollups, self.environment.scenarios)
                 for table, rows in result.tables.items()
             }
             types = {
@@ -314,16 +314,23 @@ def _now_ms() -> int:
 
 
 def _checked(
-    scheduled: Match, table: str, rows: Sequence[Row], rollups: Sequence[Rollup]
+    scheduled: Match,
+    table: str,
+    rows: Sequence[Row],
+    rollups: Sequence[Rollup],
+    scenarios: Scenarios | None,
 ) -> list[Row]:
     """The rows, refused unless each names exactly one seat or group of this match."""
+    checked = (
+        _scenario_rows(scenarios, rows) if scenarios and table == scenarios.table else list(rows)
+    )
     if (
-        not IDENTIFIER.match(table)
+        not TABLE_IDENTIFIER.match(table)
         or table in ETUDE_TABLES
         or table in (rollup.name for rollup in rollups)
     ):
         raise EtudeError("table_name_refused", 422) from ValueError(table)
-    for row in rows:
+    for row in checked:
         seat, group = row.get("seat"), row.get("group")
         where = ValueError(f"table {table!r}: {dict(row)!r}")
         if (seat is None) == (group is None):
@@ -333,9 +340,35 @@ def _checked(
         if group is not None and group not in scheduled.groups:
             raise EtudeError("row_group_not_in_match", 422) from where
         for column in row:
-            if column in ADDED or column == OLD_SEAT or not IDENTIFIER.match(column):
+            if column in ADDED or column == OLD_SEAT or not TABLE_IDENTIFIER.match(column):
                 raise EtudeError("column_name_refused", 422) from where
-    return list(rows)
+    return checked
+
+
+def _scenario_rows(scenarios: Scenarios, rows: Sequence[Row]) -> list[Row]:
+    """Give each reported item its seat and declared category."""
+    categories = {item.name: item.category for item in scenarios.items}
+    seen: set[str] = set()
+    categorized: list[Row] = []
+    for row in rows:
+        item = row.get("item")
+        seat = row.get("seat", 0)
+        if type(seat) is not int or seat != 0:
+            raise EtudeError("scenario_row_needs_first_seat", 422, detail=scenarios.table)
+        if not isinstance(item, str):
+            raise EtudeError("scenario_row_needs_item", 422, detail=scenarios.table)
+        if item not in categories:
+            raise EtudeError("unknown_scenario_item", 422, detail=f"{scenarios.table}: {item!r}")
+        if item in seen:
+            raise EtudeError("duplicate_scenario_row", 422, detail=f"{scenarios.table}: {item!r}")
+        category = categories[item]
+        if row.get("category", category) != category:
+            raise EtudeError(
+                "scenario_category_mismatch", 422, detail=f"{item!r}: expected {category!r}"
+            )
+        seen.add(item)
+        categorized.append({**row, "seat": seat, "category": category})
+    return categorized
 
 
 def _types(
