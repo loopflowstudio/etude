@@ -207,8 +207,28 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
         _announce(url, name, announcement.model_copy(update={"ended": True}))
         assert ">offline</span>" in _machine_row(_get(page + "?observe=1"), name)
 
+        push("returning-run", name)
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE machines SET seen_at=now()-interval '15 days' WHERE name=%s", (name,)
+            )
+        through_runs = _machine_row(_get(page + "/status"), name)
+        assert ">busy</span></td><td>—</td><td>—</td><td>seen through its runs</td>" in through_runs
+        assert '<a href="/runs/returning-run">' in through_runs
 
-def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) -> None:
+        with psycopg.connect(postgres) as db:
+            db.execute(
+                "UPDATE runs SET last_push_at=now()-interval '10 minutes' WHERE uid='returning-run'"
+            )
+        assert f">{escape(name)}</th>" not in _get(page + "/status")
+
+        _announce(url, name, announcement)
+        returned = _machine_row(_get(page + "/status"), name)
+        assert ">online</span>" in returned and "Apple M4 Max (Metal)" in returned
+        assert "s ago</time>" in returned and "/runs/" not in returned
+
+
+def test_machines_upgrade_preserves_existing_evidence(postgres_database: str) -> None:
     engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
     try:
         with engine.begin() as connection:
@@ -228,9 +248,7 @@ def test_registry_upgrade_preserves_existing_evidence(postgres_database: str) ->
         )
     assert main(["server", "upgrade"]) == 0
     with psycopg.connect(postgres_database) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "machine_registry",
-        )
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("machines",)
         assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
         assert db.execute("SELECT key_id,owner,wrapped_key FROM issuer_keys").fetchall() == [
             (KEY.kid, "fixture", b"wrapped fixture key")
@@ -479,7 +497,7 @@ def test_machine_join_rejects_an_oversized_live_announcement(
     sample = MachineAnnouncement(labels=("x",), hardware=_HARDWARE, ended=True)
     label = "x" * (MAX_MACHINE_REQUEST_BYTES - len(sample.model_dump_json().encode()) + 1)
     assert main(["machine", "join", "mini", "--label", label]) == 1
-    assert "machine announcement exceeds 64 KiB" in capsys.readouterr().err
+    assert "machine heartbeat exceeds 64 KiB" in capsys.readouterr().err
 
 
 def test_machine_join_uses_local_server_configuration_with_a_remote_controller(

@@ -88,7 +88,7 @@ def _announce(signer: ServerSigner, grant: MachineGrant, body: bytes) -> None:
                 "and that this machine's clock is correct"
             )
         if response.status != 200:
-            raise LauncherError(f"HTTP {response.status} while announcing this machine")
+            raise LauncherError(f"HTTP {response.status} while sending a machine heartbeat")
 
 
 def join_machine(
@@ -105,7 +105,7 @@ def join_machine(
     online = announcement.model_dump_json().encode()
     ended = announcement.model_copy(update={"ended": True}).model_dump_json().encode()
     if max(len(online), len(ended)) > MAX_MACHINE_REQUEST_BYTES:
-        raise LauncherError("machine announcement exceeds 64 KiB")
+        raise LauncherError("machine heartbeat exceeds 64 KiB")
 
     def send(body: bytes, *, report_failure: bool) -> bool:
         now = int(time.time())

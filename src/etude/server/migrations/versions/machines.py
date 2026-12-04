@@ -1,8 +1,8 @@
-"""Keep the latest announcement from each machine that joins the server."""
+"""Keep the latest heartbeat from each machine that joins the server."""
 
 from alembic import op
 
-revision = "machine_registry"
+revision = "machines"
 down_revision = "initial_server_experiments"
 
 

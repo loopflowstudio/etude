@@ -471,14 +471,14 @@ etude machine add mini me@mini.local
 export ETUDE_MACHINE=mini
 export ETUDE_SERVER_URL=https://etude.example.com
 export ETUDE_SERVER_KEY=etudekey_...:...
-etude machine join --label apple-silicon
+etude machine join
 ```
 
 Run `etude machine join` on a host you own. It uses only outbound HTTPS
 or loopback HTTP and runs locally even with an SSH controller selected.
 Use `etude server key create --owner OWNER` on the server to give each machine
-its own issuer key so you can revoke it independently. A machine can announce
-any name with an active issuer key. Hosts using the same name share a row.
+its own issuer key so you can revoke it independently. A machine can join
+under any name with an active issuer key. Hosts using the same name share a row.
 
 Set `ETUDE_MACHINE` in the environment of both `join` and local Etude runs
 so they share a row. Both use the hostname when the variable is unset.
@@ -489,14 +489,14 @@ Open **Machines** to see detected CPU, memory and GPU hardware, labels,
 heartbeat age and active run links. A machine is **busy** while a run is
 active under its name. Otherwise it is **online** while heartbeats arrive,
 **stale** after 120 seconds without a heartbeat, or **offline** after a clean
-stop. Rented hosts appear as **seen through its runs** while they have active runs.
+stop. Hosts with active runs and no recent heartbeat appear as **seen through its runs**.
 
 `join` sends a heartbeat every 30 seconds by default. Use `--heartbeat-seconds`
 to change the interval and repeat `--label` to add more labels. It retries
-outages with exponential backoff up to 30 seconds and re-registers if its row
-is missing. On `SIGINT` or `SIGTERM` it has 5 seconds to record the end time.
-To remove a joined machine, stop its process and run
-`DELETE FROM machines WHERE name = 'mini'` in the server's Postgres database.
+outages with exponential backoff up to 30 seconds. On `SIGINT` or `SIGTERM`
+it has 5 seconds to record the end time.
+After 14 days without a heartbeat, a machine appears only while it has active
+runs, and its next heartbeat restores its hardware and heartbeat age.
 
 #### Start join at boot
 
@@ -539,7 +539,7 @@ On Linux with systemd, save this as `/etc/systemd/system/etude-machine-join.serv
 
 ```ini
 [Unit]
-Description=Etude machine registration
+Description=Etude machine heartbeat
 After=network.target
 
 [Service]

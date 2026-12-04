@@ -42,7 +42,7 @@ covers the full local setup and the live pages.
 - The **worker** runs training or evaluation with the base install. It delivers
   the portable record to your bucket and publishes live attempt evidence.
 - The **server** uses `etude-sdk[server]` and Postgres to serve run state, curves,
-  console tails, reports and machine inventory. Shared deployments put the UI behind an
+  console tails, reports and the Machines page. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 
 An issuer signs `AttemptGrant`, `ExperimentGrant` and `MachineGrant` with its 384-bit HMAC-SHA384 key in
@@ -189,13 +189,14 @@ table bodies by digest or opening DuckDB. A failed rebuild retains the last
 successful report. Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
-`machines.py` owns inventory writes and reads. `etude machine join` and the
+`machines.py` stores heartbeats and reads the rows for Machines. `etude machine join` and the
 evaluation pool share the standard-library probes in `etude.hardware`.
 Join and local publishers resolve the same machine name in `etude.identity`.
 Machine pages read the snapshot clock, open experiments, joined machines and
-active runs in four selects. The active-run query shares the ten-minute
-liveness window used for open experiments. An active run makes a host busy
-regardless of its last heartbeat.
+active runs in four selects. The machine query reads heartbeats from the last
+14 days and leaves older rows in Postgres. The active-run query shares the
+ten-minute liveness window used for open experiments. An active run makes a
+host busy regardless of its last heartbeat.
 
 Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
@@ -218,7 +219,7 @@ directly:
 | `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
 | `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
 | `/reports/status` | The reports index rows |
-| `/machines/status` or `/machines?observe=1` | The machine inventory and rail |
+| `/machines/status` or `/machines?observe=1` | The Machines table and experiment rail |
 
 ## Deferred
 

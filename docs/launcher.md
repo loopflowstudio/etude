@@ -689,7 +689,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
 | `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
 | `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
-| `machine join [NAME] [--label TAG]` | Announces a machine you own and sends heartbeats to the Etude Server. Defaults to `ETUDE_MACHINE` or the hostname. |
+| `machine join [NAME] [--label TAG]` | Joins the Etude Server from a machine you own and sends heartbeats. Defaults to `ETUDE_MACHINE` or the hostname. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
 

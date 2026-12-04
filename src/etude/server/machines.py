@@ -1,4 +1,4 @@
-"""Store machine inventory and join it with active runs for the server's Machines page."""
+"""Store machine heartbeats and combine them with active runs for the Machines page."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -17,6 +17,7 @@ from etude.server.projection import ACTIVE_RUN, SILENT, RunLink
 from etude.spec import Record, number
 
 _STALE_HEARTBEAT = timedelta(seconds=120)
+_HEARTBEAT_VISIBILITY = timedelta(days=14)
 
 
 class _Heartbeat(Record):
@@ -67,7 +68,10 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
     with db.cursor(row_factory=dict_row) as cursor:
         heartbeats = {
             row["name"]: _Heartbeat.model_validate(row)
-            for row in cursor.execute("SELECT name,labels,hardware,seen_at,ended_at FROM machines")
+            for row in cursor.execute(
+                "SELECT name,labels,hardware,seen_at,ended_at FROM machines WHERE seen_at >= %s",
+                (now - _HEARTBEAT_VISIBILITY,),
+            )
         }
         runs: defaultdict[str, list[_MachineRun]] = defaultdict(list)
         for row in cursor.execute(
