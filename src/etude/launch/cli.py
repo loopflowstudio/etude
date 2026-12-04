@@ -676,14 +676,11 @@ def machine_join(
         str | None, typer.Argument(help="Override ETUDE_MACHINE or the local hostname.")
     ] = None,
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
-    heartbeat_seconds: Annotated[
-        float, typer.Option(help="Seconds between heartbeats. Use under 120 to stay online.")
-    ] = 30,
 ) -> None:
     """Join the Etude Server from a machine you own and send heartbeats."""
     from etude.join import join_machine
 
-    join_machine(name=name, labels=tuple(label or ()), heartbeat_seconds=heartbeat_seconds)
+    join_machine(name=name, labels=tuple(label or ()))
 
 
 @controller_app.callback()

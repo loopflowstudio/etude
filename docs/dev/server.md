@@ -90,7 +90,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
-| `PUT /api/machines/{name}` | `MachineAnnouncement` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
 
 Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
 to 60 seconds. The grant must match the decoded route name. The accepting
@@ -189,8 +189,8 @@ table bodies by digest or opening DuckDB. A failed rebuild retains the last
 successful report. Experiment cards read the cached chart from Postgres. Polls read its build
 timestamp with the run summaries and load the chart when that version changes.
 
-`machines.py` stores heartbeats and reads the rows for Machines. `etude machine join` and the
-evaluation pool share the standard-library probes in `etude.hardware`.
+The Machines page joins recent heartbeats to active runs in `machines.py`.
+Join and the evaluation pool share the standard-library probes in `etude.hardware`.
 Join and local publishers resolve the same machine name in `etude.identity`.
 Machine pages read the snapshot clock, open experiments, joined machines and
 active runs in four selects. The machine query reads heartbeats from the last

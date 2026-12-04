@@ -28,8 +28,8 @@ from etude.push import (
     AttemptGrant,
     AttemptObservation,
     ExperimentGrant,
-    MachineAnnouncement,
     MachineGrant,
+    MachineHeartbeat,
     split_run_key,
 )
 from etude.server.pages import (
@@ -321,8 +321,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 if isinstance(grant, ExperimentGrant):
                     self.server.store.accept_experiment(grant, data)
                 elif isinstance(grant, MachineGrant):
-                    self.server.store.accept_machine(
-                        grant, MachineAnnouncement.model_validate_json(data)
+                    self.server.store.record_heartbeat(
+                        grant, MachineHeartbeat.model_validate_json(data)
                     )
                 elif evidence == "exit":
                     if not grant.repair or grant.attempt_number is None:

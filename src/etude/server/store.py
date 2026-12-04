@@ -48,8 +48,8 @@ from etude.push import (
     AttemptStatus,
     ExperimentGrant,
     IssuerKey,
-    MachineAnnouncement,
     MachineGrant,
+    MachineHeartbeat,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -58,7 +58,7 @@ from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.keys import configured_encryption_key, unwrap_key
-from etude.server.machines import MachineRow, announce_machine, read_machines
+from etude.server.machines import MachineRow, read_machines
 from etude.server.postgres import connection_string
 from etude.server.projection import (
     ACTIVE_RUN,
@@ -582,10 +582,24 @@ class ServerStore:
                 return issuer.owner
         raise EtudeError("server_key_revoked", 401)
 
-    def accept_machine(self, grant: MachineGrant, announcement: MachineAnnouncement) -> None:
+    def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
         with self.pool.connection() as db:
             self._authorize(db, grant.kid)
-            announce_machine(db, grant.name, announcement)
+            db.execute(
+                """INSERT INTO machines (name, labels, hardware, ended_at)
+                   VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
+                   ON CONFLICT (name) DO UPDATE SET
+                     labels=excluded.labels, hardware=excluded.hardware, seen_at=excluded.seen_at,
+                     ended_at=excluded.ended_at,
+                     joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
+                                    THEN excluded.joined_at ELSE machines.joined_at END""",
+                (
+                    grant.name,
+                    list(heartbeat.labels),
+                    Jsonb(heartbeat.hardware.model_dump(mode="json")),
+                    heartbeat.ended,
+                ),
+            )
 
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
