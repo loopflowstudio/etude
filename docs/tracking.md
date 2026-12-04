@@ -35,27 +35,41 @@ match table path in [evaluation](evaluation.md).
 
 ## Storage
 
-Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
-Add destinations with
-`storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
-Install `etude-sdk[controller]` for S3 or R2 bucket access—including
-`storage_from_uri`, `etude sync`, `etude report --source` and launching. S3
-uses normal AWS configuration; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`. Inject secrets from your secret store; never put them
-in a declaration or checkpoint.
-
-Storage writes files, not an Etude-hosted database. A launched run's courier
-carries those files to its bucket. Readers see only delivered results. Retain
-local files when delivery fails, then retry:
-
 ```sh
 uv run etude sync --directory /data/retained-runs --to s3://bucket/runs
 uv run etude checkpoints --source s3://bucket/runs
 ```
 
-Sync is repeatable and delivers retained files; it cannot recover a lost disk.
-`run.finish(timeout=10)` allows final delivery ten seconds; an active network
-request can outlive that wait. See [limits](limits.md) and the developer
+Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
+Add bucket destinations in Python with
+`storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`). S3
+and R2 bucket access—including `storage_from_uri`, `etude sync`,
+`etude report --source`, `etude checkpoints --source` and launching—work in the
+base `etude-sdk` install over TLS 1.3; TLS 1.2 servers and untrusted
+certificates are refused.
+
+Tracking, reports, EC2 and the launcher share one credential resolver. Inject
+secrets from your secret store; never put them in a declaration or checkpoint.
+
+| Provider | Sources (in order) | Region |
+| --- | --- | --- |
+| S3 (`s3://`) | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`); active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`) in `~/.aws/credentials` and `~/.aws/config` — static keys, `role_arn` + `source_profile` (STS `AssumeRole`), `web_identity_token_file` (STS `AssumeRoleWithWebIdentity`), cached `aws sso login` session, or `credential_process`; `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`; EC2 instance role via IMDSv2 (skipped when `AWS_EC2_METADATA_DISABLED` is set) | Explicit region, else `AWS_REGION`, `AWS_DEFAULT_REGION`, profile `region`, or `us-east-1` (follows bucket-region redirect) |
+| R2 (`r2://`) | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (plus `R2_API_TOKEN` for launcher rental grants) | `auto` |
+
+Partial `AWS_*` environment keys fail immediately. An expired SSO session
+fails with instructions to re-run `aws sso login`. ECS container credentials,
+IMDSv1, automatic SSO token refresh, `credential_source`, and custom S3
+endpoints (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`) are not supported;
+setting a custom endpoint for `s3://` fails naming the variable. To bridge
+another AWS profile source, configure
+`credential_process = aws configure export-credentials --profile NAME --format process`.
+
+Storage writes files, not an Etude-hosted database. A launched run's courier
+carries those files to its bucket. Readers see only delivered results. Sync is
+repeatable and delivers retained local files after an outage; it cannot recover
+a lost disk. `run.finish(timeout=10)` bounds final delivery to ten seconds (an
+upload already in progress can outlive that wait without holding process exit
+open). See [limits](limits.md) and the developer
 [storage reference](dev/tracking.md#storage-outages-and-recovery).
 
 ## Reading
@@ -112,8 +126,7 @@ commit to git, and is how you read stored runs that predate the Etude Server or
 were missed during an outage. Omit the file path and pass `--experiment NAME` to
 build the default report for an experiment driven by `etude.Experiment(NAME)`.
 For a folder, it writes one page per experiment file and an `index.html` with
-their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source`
-uses `etude-sdk[controller]` for S3 or R2 access.
+their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source` reads S3 or R2 over TLS 1.3 with the base install.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude

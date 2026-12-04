@@ -2,6 +2,70 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Unified TLS 1.3 S3/R2 storage without boto3
+
+```sh
+# S3 and R2 bucket access now work in the base install (no boto3 or controller extra)
+uv add etude-sdk
+uv run etude sync --directory ~/.etude/track --to s3://YOUR_BUCKET/runs
+uv run etude report experiment.py --source s3://YOUR_BUCKET/runs --open
+```
+
+<!-- implementation-reference -->
+```python
+from etude.aws import Credentials
+from etude.s3 import Bucket
+from etude.storage import S3Storage, storage_from_uri
+
+# Normal callers construct from a URI or bucket name as before:
+store = storage_from_uri("r2://YOUR_BUCKET/runs")
+same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
+
+# Custom wire/transport callers pass a Bucket instead of the removed client= keyword:
+bucket = Bucket("YOUR_BUCKET", "us-west-2", Credentials("s3"))
+custom = S3Storage(bucket, "runs")
+```
+
+- **TLS 1.3 required for all S3 and R2 traffic.** Tracking (`track`,
+  `etude sync`), checkpoints, offline reports (`etude report --source`),
+  recovery (`etude push run`), the launcher, workers, guardians, and AWS
+  STS/SSO calls all use one standard-library TLS 1.3 SigV4 client. TLS 1.2
+  servers and untrusted certificates are refused.
+- **`boto3` removed; bucket access is in base `etude-sdk`.** `boto3`,
+  `botocore` and `s3transfer` are no longer dependencies. S3/R2 storage and
+  launching on RunPod, Vast, Lium, EC2, Lambda and owned pools work with
+  `uv add etude-sdk`; `etude-sdk[controller]` remains for the controller role
+  (adding Google Colab support).
+- **One AWS and R2 credential resolver.** Tracking, reports, EC2 and the
+  launcher all read the same sources:
+  - **R2 (`r2://`)**: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+    `R2_SECRET_ACCESS_KEY` (plus `R2_API_TOKEN` for launcher grants).
+  - **S3 (`s3://`)**, in order: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
+    (and optional `AWS_SESSION_TOKEN`; partial env keys fail immediately); the
+    active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`) in
+    `~/.aws/credentials` and `~/.aws/config` (static keys,
+    `role_arn` + `source_profile` STS `AssumeRole`,
+    `web_identity_token_file` STS `AssumeRoleWithWebIdentity`, cached
+    `aws sso login` sessions, `credential_process`); env web identity
+    (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`); and EC2 IMDSv2 (skipped
+    when `AWS_EC2_METADATA_DISABLED` is set).
+  - **Unsupported sources and endpoints:** ECS container credentials, IMDSv1,
+    automatic SSO token refresh (re-run `aws sso login` when expired),
+    `credential_source`, and custom S3 endpoints (`AWS_ENDPOINT_URL` and
+    `AWS_ENDPOINT_URL_S3` fail for `s3://`). Bridge an unsupported AWS profile
+    source with
+    `credential_process = aws configure export-credentials --profile NAME --format process`.
+- **Unified deadlines and retries.** `S3Storage` shares
+  `ETUDE_STORAGE_TIMEOUT_SECONDS`, `ETUDE_STORAGE_BYTES_PER_SECOND`,
+  `limit_time` deadlines, and 3-attempt transient retries with workers and the
+  launcher. `AWS_MAX_ATTEMPTS` no longer applies, and the five-minute Python
+  exit wait from boto3 transfer threads is gone.
+- **`S3Storage(client=...)` removed.** Pass an `etude.s3.Bucket` as the first
+  argument to `S3Storage` when supplying a custom transport, as shown above.
+
+See [storage and credentials](../docs/tracking.md#storage) and
+[storage outages and recovery](../docs/dev/tracking.md#storage-outages-and-recovery).
+
 ## TLS 1.3 floor, Ubuntu 26.04 stock image and SSH hardening
 
 ```sh
@@ -21,9 +85,10 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   via `Runtime(python=...)` or shell commands must declare PyTorch in their
   project or pin the previous image as shown above. It still meets the TLS
   1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
-- **TLS 1.3 required for rental and storage traffic.** Provider APIs, S3/R2
-  storage, log publication, Colab WebSockets and EC2/Lambda host `curl` calls
-  require TLS 1.3. Tracking and report reads through boto3 keep its defaults. Vast now
+- **TLS 1.3 required for rental and storage traffic.** Provider APIs, all S3/R2
+  storage (tracking, reports, sync, launcher, workers and guardians), AWS
+  STS/SSO calls, log publication, Colab WebSockets and EC2/Lambda host `curl`
+  calls require TLS 1.3. Vast now
   connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
   selects depends on what both peers support and prefer.
@@ -756,11 +821,11 @@ and print `server:` links.
   checkpoint reused its ordinal. The checkpoint list shows the latest save
   by wall time for each ordinal. Coverage credits the same sealed play as the
   report.
-- **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
-  and local reports. Install `etude-sdk[controller]` for launching and any
-  S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
-  `etude report --source`). Install `etude-sdk[server]` on the server host
-  (Postgres and Alembic, with DuckDB from base). The old
+- **Role-based extras.** `etude-sdk` base now includes DuckDB and the S3/R2
+  storage client for evaluation, local reports, `storage_from_uri`, `etude sync`
+  and `etude report --source`. Install `etude-sdk[controller]` for the
+  controller role (adding Google Colab support). Install `etude-sdk[server]` on
+  the server host (Postgres and Alembic, with DuckDB and S3/R2 from base). The old
   `s3`, `eval`, `train` and `hanabi` extras are removed. Supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
@@ -814,7 +879,7 @@ and print `server:` links.
 | Before | Now |
 | --- | --- |
 | `etude-sdk[eval]` | `etude-sdk` (DuckDB is in base) |
-| `etude-sdk[s3]` | `etude-sdk[controller]` (launcher + S3/R2 bucket access) |
+| `etude-sdk[s3]` | `etude-sdk` (S3/R2 bucket access is in base) |
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |

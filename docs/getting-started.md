@@ -118,13 +118,12 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Install the `controller` extra for launching and S3/R2 bucket access (`uv add 'etude-sdk[controller]'`
-in a separate project). Set your bucket URI in `ETUDE_STORAGE` and inject the
-provider and bucket credentials through your secret store. Substitute your
-bucket and region.
+The base `etude-sdk` install includes S3/R2 bucket access and launching (add
+`etude-sdk[controller]` if you launch on Colab). Set your bucket URI in
+`ETUDE_STORAGE` and inject the provider and bucket credentials through your
+secret store. Substitute your bucket and region.
 
 ```sh
-uv sync --extra controller
 export AWS_REGION=us-west-2
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run examples/prototype.py --gpu L4 --quote

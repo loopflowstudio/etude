@@ -12,7 +12,6 @@ and job budgets as shown there, and supply provider and bucket credentials.
 uv add etude-sdk                                       # Python 3.12, in your project
 uv run etude check experiment.py                       # validate declarations offline
 uv run etude run experiment.py --open                  # train, eval and static report locally
-uv add 'etude-sdk[controller]'                         # launcher and S3/R2 bucket access
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo       # delivery bucket for --gpu
 uv run etude limit set experiment --max-usd 2          # set the experiment spending ceiling
 uv run etude run experiment.py --gpu L4                # same file on a rented GPU
@@ -46,9 +45,10 @@ supplies models and games. When you want to own `main()` for a curriculum,
 a self-play loop or a notebook, use `etude.Experiment` and `Arena` from Python.
 
 Etude has three roles. The **controller** launches jobs from your laptop or an
-SSH host with `etude-sdk[controller]`. **Workers** run those jobs on local or
-rented compute with the base install. The **server** uses `etude-sdk[server]`
-and Postgres to share live curves, consoles and reports, in the cloud or locally.
+SSH host (`etude-sdk[controller]` adds Colab support; S3 and R2 bucket access
+are in the base install). **Workers** run those jobs on local or rented compute
+with the base install. The **server** uses `etude-sdk[server]` and Postgres to
+share live curves, consoles and reports, in the cloud or locally.
 
 Run `etude server upgrade` and `etude server run` against Postgres, then set
 `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch. Each run
