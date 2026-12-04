@@ -287,9 +287,10 @@ then needs the bucket and these actions:
 | `ec2:DescribeInstances`, `ec2:DescribeVolumes`, `ec2:TerminateInstances` | finding and deleting what was rented |
 
 EC2 uses the service-linked role `AWSServiceRoleForEC2Spot`. If the role
-is absent, the first spot request needs permission to create it. The bootstrap links are signed with the launcher's keys, so
-keys from a temporary role must outlive the rental: an SSO session that expires
-mid-rental breaks the machine's access to storage, though not its deletion.
+is absent, the first spot request needs permission to create it. Links and
+forms signed with temporary keys stop working when those keys expire, even if
+the launcher has since refreshed them. The launcher can still delete the
+machine with current credentials.
 
 `--gpu` is AWS's GPU name (`L4`, `A10G`, `T4`, `L40S`). You do not name an
 instance type: Etude rents the cheapest x86_64 type with exactly `--gpu-count`

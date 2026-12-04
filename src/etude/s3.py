@@ -225,6 +225,7 @@ class ListPage(Record):
 
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_IAM_LITERALS = str.maketrans({"*": "${*}", "?": "${?}", "$": "${$}"})
 
 
 def open_bucket(
@@ -522,7 +523,8 @@ class Bucket:
                         "s3:DeleteObject",
                         "s3:AbortMultipartUpload",
                     ],
-                    "Resource": f"arn:aws:s3:::{self.name}/{prefix}*",
+                    # Only the final wildcard may expand beyond the literal prefix.
+                    "Resource": f"arn:aws:s3:::{self.name}/{prefix.translate(_IAM_LITERALS)}*",
                 },
                 # STS credentials last at least 15 minutes. This deny also
                 # applies if a bucket grants access directly to the session.

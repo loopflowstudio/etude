@@ -189,12 +189,16 @@ workers and the launcher. Socket timeouts default to 60 seconds
 (`ETUDE_STORAGE_TIMEOUT_SECONDS`), plus body bytes divided by
 `ETUDE_STORAGE_BYTES_PER_SECOND` (default 1 MiB/s) for uploads. Large files
 upload in 64 MiB multipart chunks, and every request obeys any enclosing
-`limit_time` deadline. Transient transport failures and HTTP
-429/500/502/503/504 retry up to three times with 0.1/0.2-second backoff within
-the remaining allowance, raising `etude.storage_timeout.StorageUnavailable` when
-exhausted; background delivery retries retained files on a later pass. Callers
-supplying a custom transport pass an `etude.s3.Bucket` as the first argument to
-`S3Storage` instead of a bucket name.
+`limit_time` deadline. Reads, listings and repeatable uploads make up to three
+attempts on transient transport failures and HTTP 429/500/502/503/504, with
+0.1/0.2-second backoff within that deadline. An exhausted request raises
+`etude.storage_timeout.StorageUnavailable`. A timed-out upload can have
+reached the bucket and is left to the next delivery pass.
+
+Etude's implementation and tests can pass an internal `etude.s3.Bucket` as
+the first argument to `S3Storage` to supply a transport. Application code
+opens storage with `storage_from_uri` or constructs `S3Storage` with a bucket
+name.
 
 `run.finish(timeout=10)` seals the run and retries final delivery under
 `limit_time` within its allowance. Increase `timeout` in seconds to allow longer

@@ -11,25 +11,18 @@ uv run etude sync --directory ~/.etude/track --to s3://YOUR_BUCKET/runs
 uv run etude report experiment.py --source s3://YOUR_BUCKET/runs --open
 ```
 
-<!-- implementation-reference -->
 ```python
-from etude.s3 import open_bucket
 from etude.storage import S3Storage, storage_from_uri
 
-# Normal callers construct from a URI or bucket name as before:
 store = storage_from_uri("r2://YOUR_BUCKET/runs")
 same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
-
-# Custom wire/transport callers pass a Bucket instead of the removed client= keyword:
-bucket = open_bucket("YOUR_BUCKET", "s3", region="us-west-2")
-custom = S3Storage(bucket, "runs")
 ```
 
 - **TLS 1.3 required for all S3 and R2 traffic.** Tracking (`track`,
   `etude sync`), checkpoints, offline reports (`etude report --source`),
-  recovery (`etude push run`), the launcher, workers, guardians, and AWS
-  STS/SSO calls all use one standard-library TLS 1.3 SigV4 client. TLS 1.2
-  servers and untrusted certificates are refused.
+  recovery (`etude push run`), the launcher, workers and guardians use one
+  SigV4 client. S3, R2 and AWS STS/SSO requests share a standard-library TLS
+  1.3 transport that refuses TLS 1.2 servers and untrusted certificates.
 - **`boto3` removed; bucket access is in base `etude-sdk`.** `boto3`,
   `botocore` and `s3transfer` are no longer dependencies. S3/R2 storage and
   launching on RunPod, Vast, Lium, EC2, Lambda and owned pools work with
@@ -64,8 +57,8 @@ custom = S3Storage(bucket, "runs")
   `limit_time` deadlines, and 3-attempt transient retries with workers and the
   launcher. `AWS_MAX_ATTEMPTS` no longer applies, and the five-minute Python
   exit wait from boto3 transfer threads is gone.
-- **`S3Storage(client=...)` removed.** Pass an `etude.s3.Bucket` as the first
-  argument to `S3Storage` when supplying a custom transport, as shown above.
+- **`S3Storage(client=...)` removed.** Use `storage_from_uri` or construct
+  `S3Storage` with a bucket name, as shown above.
 
 See [storage and credentials](../docs/tracking.md#storage) and
 [storage outages and recovery](../docs/dev/tracking.md#storage-outages-and-recovery).

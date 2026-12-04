@@ -201,13 +201,23 @@ GRANTED = (
 )
 
 
-def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
+@pytest.mark.parametrize(
+    ("prefix", "resource"),
+    [
+        ("etude/r1/out/", "arn:aws:s3:::examplebucket/etude/r1/out/*"),
+        (
+            "etude/literal%?#*/${name}/",
+            "arn:aws:s3:::examplebucket/etude/literal%${?}#${*}/${$}{name}/*",
+        ),
+    ],
+)
+def test_an_s3_grant_bounds_sts_access_even_for_a_short_window(prefix: str, resource: str) -> None:
     storage = Storage([HTTPReply(status=200, body=GRANTED)])
     until = WHEN + timedelta(minutes=10)
-    grant = bucket(storage).grant("etude/r1/out/", until, "r1/with spaces")
+    grant = bucket(storage).grant(prefix, until, "r1/with spaces")
     assert grant.bucket is not None and grant.form is not None
     assert grant.bucket.keys == Keys(access_key="ASIA", secret_key="secret", session_token="token")
-    assert (grant.prefix, grant.bucket.host) == ("etude/r1/out/", "examplebucket.s3.amazonaws.com")
+    assert (grant.prefix, grant.bucket.host) == (prefix, "examplebucket.s3.amazonaws.com")
     ((method, url, body, headers),) = storage.asked
     assert (method, url) == ("POST", "https://sts.us-east-1.amazonaws.com/")
     assert "/us-east-1/sts/aws4_request" in headers["authorization"]
@@ -215,7 +225,7 @@ def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
     assert form["Action"] == "GetFederationToken" and form["DurationSeconds"] == "900"
     assert form["Name"] == "etude-r1withspaces"
     statement, cutoff = json.loads(form["Policy"])["Statement"]
-    assert statement["Resource"] == "arn:aws:s3:::examplebucket/etude/r1/out/*"
+    assert statement["Resource"] == resource
     assert "s3:DeleteObject" in statement["Action"] and "s3:GetObject" not in statement["Action"]
     assert cutoff == {
         "Effect": "Deny",
@@ -227,6 +237,7 @@ def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
     }
     policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
     assert datetime.fromisoformat(policy["expiration"]) == until
+    assert ["starts-with", "$key", prefix] in policy["conditions"]
 
 
 def test_signed_link_expiry_is_relative_to_the_encoded_stamp() -> None:
