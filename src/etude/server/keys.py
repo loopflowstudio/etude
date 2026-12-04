@@ -1,15 +1,18 @@
-"""Store scoped issuer keys and manage their AES-GCM wrapping and rotation.
+"""Store scoped issuer keys and one-time machine join tokens.
 
-The operator creates issuer keys on the server host. Servers unwrap the keys
-for verification. A revoked key retains its owner.
+Servers unwrap issuer keys for verification. Token redemption creates a
+machine's key in the same database transaction that marks the token used.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from hashlib import sha384
 from typing import Literal
 
 import psycopg
@@ -17,10 +20,16 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg import Connection
 from psycopg.rows import TupleRow, class_row
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
-from etude.errors import LauncherError
-from etude.push import IssuerKey, MachineName, decode_base64url, encode_base64url
+from etude.errors import EtudeError, LauncherError
+from etude.push import (
+    IssuerKey,
+    MachineJoinRequest,
+    MachineName,
+    decode_base64url,
+    encode_base64url,
+)
 from etude.server.postgres import connection_string
 from etude.server.schema import check
 from etude.spec import Record
@@ -28,6 +37,8 @@ from etude.spec import Record
 _ENCRYPTION_KEY_PREFIX = "etudeenc_"
 _ENCRYPTION_KEY_BYTES = 32
 _NONCE_BYTES = 12
+_JOIN_TOKEN_PREFIX = "etudejoin_"
+_JOIN_TOKEN = re.compile(_JOIN_TOKEN_PREFIX + r"[A-Za-z0-9_-]{64}")
 
 
 type KeyRole = Literal["operator", "machine", "attempt"]
@@ -59,6 +70,22 @@ class _WrappedKey(IssuerKeyScope):
     model_config = ConfigDict(hide_input_in_errors=True)
 
     wrapped_key: bytes = Field(repr=False)
+
+
+class JoinTokenInfo(Record):
+    owner: str
+    machine_name: MachineName | None
+    pool: str | None
+    expires_at: datetime
+    used_at: datetime | None
+    expired: bool
+
+
+class _JoinToken(Record):
+    token_hash: str
+    owner: str
+    machine_name: MachineName | None
+    used_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -140,11 +167,106 @@ def create_key(
         raise LauncherError("use a valid machine name for --machine") from None
     with psycopg.connect(connection_string(url)) as db:
         check(db)
+        _insert_issuer(db, Issuer(key, scope), keyring)
+
+
+def _insert_issuer(db: Connection[TupleRow], issuer: Issuer, keyring: EncryptionKeyring) -> None:
+    key, scope = issuer.key, issuer.scope
+    db.execute(
+        """INSERT INTO issuer_keys(key_id,owner,role,machine_name,wrapped_key)
+           VALUES (%s,%s,%s,%s,%s)""",
+        (scope.kid, scope.owner, scope.role, scope.machine_name, keyring.wrap(key, scope)),
+    )
+
+
+def _join_token_hash(token: str) -> str:
+    if not _JOIN_TOKEN.fullmatch(token):
+        raise EtudeError("invalid_join_token", 401)
+    return "sha384:" + sha384(token.encode("ascii")).hexdigest()
+
+
+def create_join_token(
+    url: str, *, owner: str, machine_name: str | None, pool: str | None, hours: float
+) -> str:
+    """Store a token's digest and return its bearer value once."""
+    if not owner:
+        raise LauncherError("name the token's owner")
+    if pool == "":
+        raise LauncherError("use a nonempty --pool name")
+    try:
+        lifetime = timedelta(hours=hours)
+        expires_at = datetime.now(UTC) + lifetime
+    except (OverflowError, ValueError):
+        raise LauncherError("--hours must be a positive, finite token lifetime") from None
+    if lifetime <= timedelta():
+        raise LauncherError("--hours must be a positive, finite token lifetime")
+    if machine_name is not None:
+        try:
+            TypeAdapter(MachineName).validate_python(machine_name)
+        except ValidationError:
+            raise LauncherError("use a valid machine name for --machine") from None
+    token = _JOIN_TOKEN_PREFIX + encode_base64url(os.urandom(48))
+    with psycopg.connect(connection_string(url)) as db:
+        check(db)
         db.execute(
-            """INSERT INTO issuer_keys(key_id,owner,role,machine_name,wrapped_key)
+            """INSERT INTO join_tokens(token_hash,owner,machine_name,pool,expires_at)
                VALUES (%s,%s,%s,%s,%s)""",
-            (key.kid, owner, role, machine_name, keyring.wrap(key, scope)),
+            (_join_token_hash(token), owner, machine_name, pool, expires_at),
         )
+    return token
+
+
+def list_join_tokens(url: str) -> list[JoinTokenInfo]:
+    with psycopg.connect(connection_string(url)) as db:
+        check(db)
+        with db.cursor(row_factory=class_row(JoinTokenInfo)) as cursor:
+            return cursor.execute(
+                """SELECT owner,machine_name,pool,expires_at,used_at,
+                          expires_at <= statement_timestamp() AS expired
+                   FROM join_tokens ORDER BY created_at,token_hash"""
+            ).fetchall()
+
+
+def redeem_join_token(
+    db: Connection[TupleRow], keyring: EncryptionKeyring, token: str, request: MachineJoinRequest
+) -> Issuer:
+    """Burn a token and insert its issuer in the caller's transaction."""
+    digest = _join_token_hash(token)
+    with db.cursor(row_factory=class_row(_JoinToken)) as cursor:
+        row = cursor.execute(
+            """SELECT token_hash,owner,machine_name,used_at FROM join_tokens
+               WHERE token_hash=%s FOR UPDATE""",
+            (digest,),
+        ).fetchone()
+    # The database already selected the candidate by its digest.
+    if row is None or not hmac.compare_digest(digest, row.token_hash):
+        raise EtudeError("invalid_join_token", 401)
+    if row.used_at is not None:
+        raise EtudeError("join_token_used", 401)
+    # Test expiry against the database clock after acquiring the row lock.
+    if (
+        db.execute(
+            """UPDATE join_tokens SET used_at=clock_timestamp()
+           WHERE token_hash=%s AND expires_at>clock_timestamp() RETURNING used_at""",
+            (digest,),
+        ).fetchone()
+        is None
+    ):
+        raise EtudeError("join_token_expired", 401)
+    if row.machine_name is not None and request.explicit and request.name != row.machine_name:
+        raise EtudeError("join_token_machine_mismatch", 403)
+    key = IssuerKey.generate()
+    issuer = Issuer(
+        key,
+        IssuerKeyScope(
+            kid=key.kid,
+            owner=row.owner,
+            role="machine",
+            machine_name=row.machine_name or request.name,
+        ),
+    )
+    _insert_issuer(db, issuer, keyring)
+    return issuer
 
 
 def _active_keys(db: Connection[TupleRow], *, lock: bool = False) -> list[_WrappedKey]:

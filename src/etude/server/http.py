@@ -21,6 +21,7 @@ from psycopg import OperationalError
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain
 from etude.push import (
+    MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
     MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
@@ -30,6 +31,7 @@ from etude.push import (
     ExperimentGrant,
     MachineGrant,
     MachineHeartbeat,
+    MachineJoinRequest,
     split_run_key,
 )
 from etude.server.pages import (
@@ -275,6 +277,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
         self._reply(code, html or "Not found.", "text/html")
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == MACHINE_JOIN_ROUTE:
+            return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
             if not self._same_origin():
                 return self._reply(403, "server_report_origin_refused")
@@ -290,34 +294,63 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._reply(404)
         self._write("machine", MAX_MACHINE_REQUEST_BYTES, MachineGrant, machine=unquote(match[1]))
 
+    def _bearer(self, missing: str) -> str:
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise EtudeError(missing, 401)
+        return token
+
+    def _content_length(self, limit: int) -> int:
+        sizes = self.headers.get_all("Content-Length")
+        if (
+            not sizes
+            or len(sizes) != 1
+            or not sizes[0].isascii()
+            or not sizes[0].isdecimal()
+            or "Transfer-Encoding" in self.headers
+        ):
+            raise EtudeError("content_length_required", 411)
+        digits = sizes[0].lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or (size := int(digits)) > limit:
+            raise EtudeError("server_file_too_large", 413)
+        return size
+
+    def _read_json_body(self, size: int, evidence: str) -> bytes:
+        if self.headers.get_content_type() != "application/json":
+            raise EtudeError("expected_json", 415)
+        data = self._read_body(size)
+        if len(data) != size:
+            raise EtudeError(f"incomplete_server_{evidence}", 422)
+        return data
+
+    def _join(self) -> None:
+        try:
+            token = self._bearer("missing_join_token")
+            data = self._read_json_body(self._content_length(MAX_MACHINE_REQUEST_BYTES), "join")
+            request = MachineJoinRequest.model_validate_json(data)
+            membership = self.server.store.exchange_join_token(token, request)
+        except EtudeError as error:
+            return self._reply(error.status, error.code)
+        except ValueError:
+            return self._reply(422, "invalid_server_join")
+        except _DISCONNECTED:
+            raise
+        except Exception as error:
+            print(explain(error), file=sys.stderr, flush=True)
+            return self._reply(503, "Etude Server unavailable.")
+        self._reply(200, membership.model_dump_json(), "application/json")
+
     def _write(
         self, evidence: str, limit: int, kind: _GrantKind, *, machine: str | None = None
     ) -> None:
         try:
-            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
-            if scheme.lower() != "bearer":
-                raise EtudeError("missing_server_grant", 401)
+            token = self._bearer("missing_server_grant")
             grant = kind.verify(token, self.server.store.issuer_key, self.server.origin)
             if isinstance(grant, MachineGrant) and grant.name != machine:
                 raise EtudeError("server_grant_refused", 403)
-            sizes = self.headers.get_all("Content-Length")
-            if (
-                not sizes
-                or len(sizes) != 1
-                or not sizes[0].isascii()
-                or not sizes[0].isdecimal()
-                or "Transfer-Encoding" in self.headers
-            ):
-                raise EtudeError("content_length_required", 411)
-            digits = sizes[0].lstrip("0") or "0"
-            if len(digits) > len(str(limit)) or (size := int(digits)) > limit:
-                raise EtudeError("server_file_too_large", 413)
+            size = self._content_length(limit)
             if evidence != "file":
-                if self.headers.get_content_type() != "application/json":
-                    raise EtudeError("expected_json", 415)
-                data = self._read_body(size)
-                if len(data) != size:
-                    raise EtudeError(f"incomplete_server_{evidence}", 422)
+                data = self._read_json_body(size, evidence)
                 if isinstance(grant, ExperimentGrant):
                     self.server.store.accept_experiment(grant, data)
                 elif isinstance(grant, MachineGrant):

@@ -7,13 +7,18 @@ import re
 import shutil
 import signal
 import socket
+import ssl
+import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from hashlib import sha384
 from html import escape
 from http.client import HTTPConnection
+from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
@@ -31,6 +36,7 @@ from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
 from etude.push import (
+    MACHINE_JOIN_ROUTE,
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
     AttemptExit,
@@ -40,6 +46,8 @@ from etude.push import (
     MachineGrant,
     MachineHardware,
     MachineHeartbeat,
+    MachineJoinRequest,
+    MachineJoinResponse,
     ServerSigner,
     decode_base64url,
     put_heartbeat,
@@ -480,6 +488,215 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
         assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
         assert db.execute("SELECT uid FROM runs").fetchall() == []
         assert db.execute("SELECT experiment FROM experiments").fetchall() == []
+
+
+def _join_request(
+    url: str, authorization: str | None, request: MachineJoinRequest, *, length: int | None = None
+) -> tuple[int, str]:
+    address = urlsplit(url)
+    assert address.hostname is not None
+    client = HTTPConnection(address.hostname, address.port, timeout=5)
+    headers = {"Content-Type": "application/json"}
+    if authorization is not None:
+        headers["Authorization"] = authorization
+    if length is not None:
+        headers["Content-Length"] = str(length)
+    try:
+        client.request("POST", MACHINE_JOIN_ROUTE, request.model_dump_json(), headers)
+        with client.getresponse() as response:
+            assert response.getheader("Cache-Control") == "no-store"
+            assert response.getheader("X-Content-Type-Options") == "nosniff"
+            return response.status, response.read().decode()
+    finally:
+        client.close()
+
+
+def _create_join_token(capsys: pytest.CaptureFixture[str], *flags: str) -> str:
+    assert main(["server", "token", "create", "--owner", "alice", *flags]) == 0
+    token = capsys.readouterr().out.strip()
+    if not re.fullmatch(r"etudejoin_[A-Za-z0-9_-]{64}", token):
+        pytest.fail("expected only the join token on stdout")
+    return token
+
+
+def test_join_token_states_and_atomic_exchange(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lifetime_flags = ["server", "token", "create", "--owner", "alice", "--hours"]
+    for hours in ("0", "nan", "inf"):
+        assert main([*lifetime_flags, hours]) == 1
+        assert "positive, finite token lifetime" in capsys.readouterr().err
+    before = datetime.now(UTC)
+    expired = _create_join_token(capsys, "--hours", "2")
+    after = datetime.now(UTC)
+    token = _create_join_token(capsys, "--machine", "mini", "--pool", "owned")
+    digest = "sha384:" + sha384(token.encode()).hexdigest()
+    expired_digest = "sha384:" + sha384(expired.encode()).hexdigest()
+    with psycopg.connect(postgres) as db:
+        row = db.execute(
+            "SELECT expires_at FROM join_tokens WHERE token_hash=%s", (expired_digest,)
+        ).fetchone()
+        lifetime = timedelta(hours=2)
+        assert row is not None and before + lifetime <= row[0] <= after + lifetime
+        db.execute("UPDATE join_tokens SET expires_at=now() WHERE token_hash=%s", (expired_digest,))
+    name = MachineJoinRequest(name="hostname")
+    bearer = "Bearer " + token
+    # A newly exchanged key must work before an issuer cache refresh is possible.
+    monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
+    with _live_server(postgres, audience=_ORIGIN) as url:
+        for authorization, code in (
+            (None, "missing_join_token"),
+            ("Basic data", "missing_join_token"),
+            ("Bearer not-a-token", "invalid_join_token"),
+            ("Bearer etudejoin_" + "A" * 64, "invalid_join_token"),
+            ("Bearer " + expired, "join_token_expired"),
+        ):
+            assert _join_request(url, authorization, name) == (401, code)
+        assert _join_request(url, bearer, name, length=MAX_MACHINE_REQUEST_BYTES + 1) == (
+            413,
+            "server_file_too_large",
+        )
+        assert _join_request(url, bearer, MachineJoinRequest(name="other", explicit=True)) == (
+            403,
+            "join_token_machine_mismatch",
+        )
+        # An insert conflict happens after the token update. Its rollback must leave the token usable.
+        with monkeypatch.context() as failure:
+            failure.setattr(IssuerKey, "generate", classmethod(lambda cls: KEY))
+            assert _join_request(url, bearer, name)[0] == 503
+        sql_log = tmp_path / "sql.log"
+        mark = sql_log.stat().st_size
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(_join_request, url, bearer, name)
+            second = workers.submit(_join_request, url, bearer, name)
+            accepted, replayed = sorted(
+                (first.result(), second.result()), key=lambda reply: reply[0]
+            )
+        assert accepted[0] == 200 and replayed == (401, "join_token_used")
+        statements = sql_log.read_bytes()[mark:]
+        assert statements.count(b"FROM join_tokens") == 2
+        assert statements.count(b"UPDATE join_tokens") == 1
+        assert statements.count(b"INSERT INTO issuer_keys") == 1
+        membership = MachineJoinResponse.model_validate_json(accepted[1])
+        assert membership.name == "mini"
+        key = IssuerKey.parse(membership.key)
+        heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+        grant = _grant("mini").model_copy(update={"kid": key.kid}).sign(key)
+        assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, "")
+        grant = _grant("other").model_copy(update={"kid": key.kid}).sign(key)
+        assert _put(url, "other", grant, heartbeat, length=str(len(heartbeat))) == (
+            403,
+            "server_machine_scope_refused",
+        )
+        declaration = ExperimentDeclaration(experiment="lab", declared_at=datetime.now(UTC))
+        body = declaration.model_dump_json().encode()
+        signed = _experiment_token(_ORIGIN, "lab", body, key=key)
+        assert _post(url, signed, None, body, route="/api/experiments") == 403
+
+    with psycopg.connect(postgres) as db:
+        assert set(db.execute("SELECT token_hash, used_at IS NOT NULL FROM join_tokens")) == {
+            (expired_digest, False),
+            (digest, True),
+        }
+        assert db.execute(
+            "SELECT key_id,owner,machine_name FROM issuer_keys WHERE role='machine'"
+        ).fetchall() == [(key.kid, "alice", "mini")]
+    binaries = distribution("pgserver").locate_file("pgserver/pginstall/bin")
+    dumped = subprocess.run(
+        [str(binaries / "pg_dump"), "--data-only", postgres],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    ).stdout
+    assert "sha384:" in dumped
+    if token in dumped or expired in dumped or membership.key in dumped:
+        pytest.fail("Postgres retained raw credential material")
+    assert main(["server", "token", "list"]) == 0
+    listing = capsys.readouterr().out.splitlines()
+    assert len(listing) == 2
+    assert listing[0].endswith(" expired")
+    assert listing[1].startswith("alice  mini  owned  ") and listing[1].endswith(" used")
+    if any(
+        secret in line for line in listing for secret in (token, expired, digest, expired_digest)
+    ):
+        pytest.fail("token list exposed credential material")
+
+
+def test_machine_join_saves_restarts_and_replaces_membership(
+    postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token = _create_join_token(capsys, "--machine", "mini")
+    replacement = _create_join_token(capsys)
+    monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
+    monkeypatch.setenv("ETUDE_MACHINE", "different-hostname")
+    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    path = home() / "machine.json"
+
+    def stop_after_heartbeat(*args: object) -> None:
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(join, "select", stop_after_heartbeat)
+    with _live_server(postgres, audience=_ORIGIN) as url:
+        address = urlsplit(url)
+        assert address.hostname is not None
+        loopback = address.hostname
+
+        def proxy(
+            host: str, port: int | None, *, timeout: float | None, context: ssl.SSLContext | None
+        ) -> HTTPConnection:
+            # A local backend stands in for the HTTPS reverse proxy.
+            assert host == "etude.example"
+            if context is not None:
+                assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+                assert context.check_hostname
+            return HTTPConnection(loopback, address.port, timeout=timeout)
+
+        monkeypatch.setattr("etude.push.HTTPSConnection", proxy)
+        assert main(["machine", "join", "--token", token]) == 0
+        assert capsys.readouterr().out.strip() == f"server: {_ORIGIN}/machines"
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        saved = join.Membership.model_validate_json(path.read_bytes())
+        assert (saved.origin, saved.name) == (_ORIGIN, "mini")
+        with psycopg.connect(postgres, autocommit=True) as db:
+            assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
+            db.execute("DELETE FROM machines")
+            for variable in ("ETUDE_SERVER_URL", "ETUDE_SERVER_KEY", "ETUDE_MACHINE"):
+                monkeypatch.delenv(variable, raising=False)
+            assert main(["machine", "join"]) == 0
+            assert capsys.readouterr().out.strip() == f"server: {_ORIGIN}/machines"
+            assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
+
+            assert main(["machine", "join", "other"]) == 1
+            assert "already joined as mini" in capsys.readouterr().err
+            monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
+            assert main(["machine", "join", "--token", token]) == 1
+            replay = capsys.readouterr().err
+            assert "join_token_used" in replay and "already joined as mini" in replay
+            assert "run etude machine join without --token" in replay
+            assert join.Membership.read(path) == saved
+
+            # Even with an active operator key in the environment the revoked membership wins.
+            assert main(["server", "key", "revoke", IssuerKey.parse(saved.key).kid]) == 0
+            capsys.readouterr()
+            db.execute("DELETE FROM machines")
+            monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+            assert main(["machine", "join"]) == 0
+            rejected = capsys.readouterr()
+            assert not rejected.out and "HTTP 401" in rejected.err
+            assert db.execute("SELECT name FROM machines").fetchall() == []
+
+            monkeypatch.setenv("ETUDE_MACHINE", "mini")
+            assert main(["machine", "join", "--token", replacement]) == 0
+            assert capsys.readouterr().out.strip() == f"server: {_ORIGIN}/machines"
+            replaced = join.Membership.model_validate_json(path.read_bytes())
+            assert (replaced.origin, replaced.name) == (_ORIGIN, "mini")
+            assert replaced != saved and stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
+            assert not list(path.parent.glob(".machine-*"))
 
 
 def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(

@@ -12,12 +12,14 @@ import binascii
 import hmac
 import os
 import re
+import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, ClassVar, Literal, Self, TextIO
@@ -35,6 +37,7 @@ from etude.spec import Record, Until
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
+MACHINE_JOIN_ROUTE = "/api/machines/join"
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
@@ -156,6 +159,14 @@ class IssuerKey:
         return hmac.digest(self.secret, message, "sha384")
 
 
+def _issuer_key_text(value: str) -> str:
+    IssuerKey.parse(value)
+    return value
+
+
+IssuerKeyText = Annotated[str, AfterValidator(_issuer_key_text)]
+
+
 class _Grant(Record):
     model_config = ConfigDict(extra="forbid", strict=True)
     _max_seconds: ClassVar[int]
@@ -241,6 +252,24 @@ class MachineGrant(_Grant):
 
     _max_seconds = _PUSH_GRANT_SECONDS
     name: MachineName
+
+
+class MachineJoinRequest(Record):
+    """The host's name and whether it came from the positional argument."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    name: MachineName
+    explicit: bool = False
+
+
+class MachineJoinResponse(Record):
+    """The server's selected name and the key it issued for that name."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    name: MachineName
+    key: IssuerKeyText = Field(repr=False)
 
 
 class MachineGPU(Record):
@@ -515,6 +544,51 @@ def put_heartbeat(
     _send("PUT", signer.origin, grant.sign(signer.key), route, body, seconds=seconds)
 
 
+def post_machine_join(
+    origin: str, token: str, request: MachineJoinRequest, *, seconds: float | None
+) -> MachineJoinResponse:
+    """Exchange one bearer token without retrying or following redirects."""
+    origin = _origin(origin)
+    # Prevent malformed arguments from reaching header encoding or error diagnostics.
+    if not token.isascii() or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in token):
+        raise EtudeError("invalid_join_token", 401)
+    with limit_time(seconds):
+        return call(lambda: _join_exchange(origin, token, request))
+
+
+def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> MachineJoinResponse:
+    context = None
+    if urlsplit(origin).scheme == "https":
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.set_alpn_protocols(["http/1.1"])
+    with _response(
+        "POST",
+        origin,
+        token,
+        MACHINE_JOIN_ROUTE,
+        request.model_dump_json().encode(),
+        {"Content-Type": "application/json"},
+        context=context,
+    ) as response:
+        if response.status == 200:
+            try:
+                return MachineJoinResponse.model_validate_json(response.read(4096))
+            except ValueError:
+                raise LauncherError("Etude Server returned an invalid machine membership") from None
+        code = response.read(128).decode("ascii", errors="replace")
+        messages = {
+            (401, "missing_join_token"): "pass a join token with --token",
+            (401, "invalid_join_token"): "use a join token from etude server token create",
+            (401, "join_token_expired"): "create a fresh join token",
+            (401, "join_token_used"): "create a fresh join token",
+            (403, "join_token_machine_mismatch"): "omit NAME to join under the token's pinned name",
+        }
+        if fix := messages.get((response.status, code)):
+            raise EtudeError(code, response.status, fix=fix)
+        raise LauncherError(f"Etude Server refused machine join (HTTP {response.status})")
+
+
 def _send(
     method: Literal["POST", "PUT"],
     origin: str,
@@ -539,43 +613,64 @@ def _exchange(
     body: bytes,
     headers: dict[str, str],
 ) -> None:
+    with _response(method, origin, token, route, body, headers) as response:
+        if response.status == 200:
+            return
+        if response.status == 401:
+            raise OSError(
+                f"Etude Server rejected the grant for {route} (HTTP 401). "
+                "Check that ETUDE_SERVER_KEY names an active issuer key."
+            )
+        if method == "PUT":
+            if response.status == 403:
+                code = response.read(128).decode("ascii", errors="replace")
+                if code == "server_machine_scope_refused":
+                    raise OSError("HTTP 403. The issuer key is pinned to a different machine")
+                if code == "server_key_role_refused":
+                    raise OSError("HTTP 403. The issuer key cannot send machine heartbeats")
+                raise OSError(
+                    "HTTP 403. Check that ETUDE_SERVER_URL is the origin the server prints "
+                    "and that this machine's clock is correct"
+                )
+            raise OSError(f"HTTP {response.status} while sending a machine heartbeat")
+        code = response.read(128).decode("ascii", errors="replace")
+        if response.status == 409 and code == "server_block_prerequisites_pending":
+            raise EvidencePending(code)
+        if response.status == 409 and code == "superseded_attempt":
+            raise SupersededAttempt
+        if response.status in (403, 409, 413, 422):
+            suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
+            raise EvidenceRefused(f"Etude Server refused {route} (HTTP {response.status}{suffix})")
+        if response.status == 503 and code == "server_keys_unavailable":
+            raise OSError(
+                "Etude Server could not load issuer keys (HTTP 503). Check the server logs."
+            )
+        raise OSError(f"Etude Server returned HTTP {response.status}")
+
+
+@contextmanager
+def _response(
+    method: Literal["POST", "PUT"],
+    origin: str,
+    token: str,
+    route: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    context: ssl.SSLContext | None = None,
+) -> Iterator[HTTPResponse]:
     url = urlsplit(origin)
     assert url.hostname is not None
-    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
     # A single exchange never follows a redirect carrying the grant.
-    client = connection(url.hostname, url.port, timeout=remaining())
+    client = (
+        HTTPSConnection(url.hostname, url.port, timeout=remaining(), context=context)
+        if url.scheme == "https"
+        else HTTPConnection(url.hostname, url.port, timeout=remaining())
+    )
     try:
         client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
         with client.getresponse() as response:
-            if response.status == 200:
-                return
-            if response.status == 401:
-                raise OSError(
-                    f"Etude Server rejected the grant for {route} (HTTP 401). "
-                    "Check that ETUDE_SERVER_KEY names an active issuer key."
-                )
-            if method == "PUT":
-                if response.status == 403:
-                    raise OSError(
-                        "HTTP 403. Check that ETUDE_SERVER_URL is the origin the server prints "
-                        "and that this machine's clock is correct"
-                    )
-                raise OSError(f"HTTP {response.status} while sending a machine heartbeat")
-            code = response.read(128).decode("ascii", errors="replace")
-            if response.status == 409 and code == "server_block_prerequisites_pending":
-                raise EvidencePending(code)
-            if response.status == 409 and code == "superseded_attempt":
-                raise SupersededAttempt
-            if response.status in (403, 409, 413, 422):
-                suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
-                raise EvidenceRefused(
-                    f"Etude Server refused {route} (HTTP {response.status}{suffix})"
-                )
-            if response.status == 503 and code == "server_keys_unavailable":
-                raise OSError(
-                    "Etude Server could not load issuer keys (HTTP 503). Check the server logs."
-                )
-            raise OSError(f"Etude Server returned HTTP {response.status}")
+            yield response
     except HTTPException as error:
         # Protocol errors may quote arbitrary bytes from the peer.
         raise OSError(f"Invalid HTTP response from Etude Server: {type(error).__name__}") from None

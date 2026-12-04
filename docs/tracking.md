@@ -550,8 +550,8 @@ heartbeats for other names are refused (`403`).
    replaces `$ETUDE_HOME/machine.json`. Use a fresh token after revoking a
    host's key or moving it to another server.
 2. Otherwise, an existing `$ETUDE_HOME/machine.json` supplies the server origin,
-   machine name and narrow machine key—even if a full `ETUDE_SERVER_KEY` is set
-   in your shell.
+   machine name and narrow machine key, even if a full `ETUDE_SERVER_KEY` is set
+   in your shell. To change the name, join again with a fresh token.
 3. Otherwise, `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` from the environment
    work directly (with an `operator` key or a `--role machine --machine NAME` key).
 

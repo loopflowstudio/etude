@@ -673,14 +673,17 @@ def machine_add(
 @kind(Kind.wait)
 def machine_join(
     name: Annotated[
-        str | None, typer.Argument(help="Override ETUDE_MACHINE or the local hostname.")
+        str | None, typer.Argument(help="Name to claim, defaulting to ETUDE_MACHINE or hostname.")
     ] = None,
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
+    token: Annotated[
+        str | None, typer.Option(help="A one-time join token from the server.")
+    ] = None,
 ) -> None:
     """Join the Etude Server from a machine you own and send heartbeats."""
     from etude.join import join_machine
 
-    join_machine(name=name, labels=tuple(label or ()))
+    join_machine(name=name, labels=tuple(label or ()), token=token)
 
 
 @controller_app.callback()

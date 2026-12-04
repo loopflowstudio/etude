@@ -130,7 +130,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/machines/join` | `MachineJoinRequest` JSON, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token and returns `MachineJoinResponse` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
+| `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token and returns `MachineJoinResponse` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
 | `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);

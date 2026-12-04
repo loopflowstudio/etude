@@ -1,4 +1,6 @@
-"""Send machine heartbeats until the operator stops the join process."""
+"""Enroll an owned host, retain its membership and send machine heartbeats."""
+
+from __future__ import annotations
 
 import platform
 import signal
@@ -7,26 +9,121 @@ import sys
 import time
 from collections import Counter
 from contextlib import ExitStack, suppress
+from pathlib import Path
 from select import select
 from subprocess import SubprocessError
+from tempfile import NamedTemporaryFile
 from types import FrameType
+from typing import Self
+
+from pydantic import ConfigDict, Field, ValidationError
 
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError, sanitize
+from etude.errors import EtudeError, LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
+from etude.home import home
 from etude.identity import machine_name
 from etude.push import (
+    IssuerKey,
+    IssuerKeyText,
     MachineGPU,
     MachineHardware,
     MachineHeartbeat,
+    MachineJoinRequest,
+    MachineName,
+    ServerOrigin,
     ServerSigner,
+    configured_origin,
+    post_machine_join,
     put_heartbeat,
 )
+from etude.spec import Record
 
 _EXCHANGE_SECONDS = 5
 _SHUTDOWN_SECONDS = 5
 _PROBE_SECONDS = 5
 _HEARTBEAT_SECONDS = 30
+
+
+class Membership(Record):
+    """The identity and heartbeat credential assigned to this host."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    origin: ServerOrigin
+    name: MachineName
+    key: IssuerKeyText = Field(repr=False)
+
+    @classmethod
+    def read(cls, path: Path) -> Self | None:
+        try:
+            return cls.model_validate_json(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        except ValidationError:
+            raise LauncherError(
+                f"invalid machine membership at {path}", fix="join again with a fresh --token"
+            ) from None
+
+    def signer(self) -> ServerSigner:
+        return ServerSigner(self.origin, IssuerKey.parse(self.key))
+
+
+def _enroll(path: Path, token: str, name: str | None) -> Membership:
+    origin = configured_origin()
+    if origin is None:
+        raise LauncherError("set ETUDE_SERVER_URL to exchange a join token")
+    try:
+        request = MachineJoinRequest(name=machine_name(name), explicit=name is not None)
+    except ValidationError:
+        raise LauncherError(
+            "machine name must be 1-255 characters without '/' or controls"
+        ) from None
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Open a private file before spending the token. Replace the prior record only on success.
+    with NamedTemporaryFile(dir=path.parent, prefix=".machine-", delete=False) as staged:
+        temporary = Path(staged.name)
+        try:
+            response = post_machine_join(origin, token, request, seconds=_EXCHANGE_SECONDS)
+            membership = Membership(origin=origin, name=response.name, key=response.key)
+            staged.write(membership.model_dump_json().encode())
+            staged.close()
+            temporary.replace(path)
+        except EtudeError as error:
+            if error.code != "join_token_used":
+                raise
+            prior = None
+            with suppress(OSError, LauncherError):
+                prior = Membership.read(path)
+            if prior is None or prior.origin != origin:
+                raise
+            raise EtudeError(
+                error.code,
+                error.status,
+                detail=f"this host is already joined as {prior.name}",
+                fix="run etude machine join without --token",
+            ) from None
+        finally:
+            temporary.unlink(missing_ok=True)
+    return membership
+
+
+def _join_credentials(name: str | None, token: str | None) -> tuple[ServerSigner, str]:
+    path = home() / "machine.json"
+    membership = _enroll(path, token, name) if token is not None else Membership.read(path)
+    if membership is not None:
+        if token is None and name is not None and name != membership.name:
+            raise LauncherError(
+                f"this host is already joined as {membership.name}",
+                fix="omit NAME to heartbeat as that machine, or rejoin with a fresh --token",
+            )
+        return membership.signer(), membership.name
+    signer = ServerSigner.configured()
+    if signer is None:
+        raise LauncherError(
+            "use --token, a saved machine membership, or set ETUDE_SERVER_URL and ETUDE_SERVER_KEY"
+        )
+    return signer, machine_name(name)
 
 
 def _probe_hardware() -> MachineHardware:
@@ -64,12 +161,11 @@ def _probe_hardware() -> MachineHardware:
     )
 
 
-def join_machine(*, name: str | None = None, labels: tuple[str, ...] = ()) -> None:
+def join_machine(
+    *, name: str | None = None, labels: tuple[str, ...] = (), token: str | None = None
+) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
-    signer = ServerSigner.configured()
-    if signer is None:
-        raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to join a machine")
-    local_name = machine_name(name)
+    signer, local_name = _join_credentials(name, token)
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:

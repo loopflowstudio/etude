@@ -649,6 +649,51 @@ def key_list(
         print(f"{key.kid}  {key.owner}  {key.role}  {key.machine_name or '—'}  {state}")
 
 
+token_app = launch_cli._app(help="Issue and list one-time machine join tokens.")
+server_app.add_typer(token_app, name="token")
+
+
+@token_app.command("create")
+@kind(Kind.wait)
+def token_create(
+    owner: Annotated[str, typer.Option(help="who owns the issuer key created at join")],
+    machine: Annotated[str | None, typer.Option(help="pin the token to this machine name")] = None,
+    pool: Annotated[str | None, typer.Option(help="record a pool label on the token")] = None,
+    hours: Annotated[float, typer.Option(help="how many hours the token can be exchanged")] = 1,
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Create a one-time join token and print its value once."""
+    # Entry points load only the command being run.
+    from etude.server.keys import create_join_token
+
+    print(
+        create_join_token(
+            _server_database_url(database_url),
+            owner=owner,
+            machine_name=machine,
+            pool=pool,
+            hours=hours,
+        )
+    )
+
+
+@token_app.command("list")
+@kind(Kind.wait)
+def token_list(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Show join token metadata and state."""
+    # Entry points load only the command being run.
+    from etude.server.keys import list_join_tokens
+
+    for token in list_join_tokens(_server_database_url(database_url)):
+        state = "used" if token.used_at else "expired" if token.expired else "unused"
+        print(
+            f"{token.owner}  {token.machine_name or '—'}  {token.pool or '—'}  "
+            f"{token.expires_at.isoformat()}  {state}"
+        )
+
+
 @app.command()
 @kind(Kind.wait)
 def report(

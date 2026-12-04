@@ -50,6 +50,8 @@ from etude.push import (
     IssuerKey,
     MachineGrant,
     MachineHeartbeat,
+    MachineJoinRequest,
+    MachineJoinResponse,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -57,7 +59,7 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
-from etude.server.keys import configured_encryption_keyring, read_issuers
+from etude.server.keys import configured_encryption_keyring, read_issuers, redeem_join_token
 from etude.server.machines import MachineRow, read_machines
 from etude.server.postgres import connection_string
 from etude.server.projection import (
@@ -574,6 +576,16 @@ class ServerStore:
         if machine != scope.machine_name:
             raise EtudeError("server_machine_scope_refused", 403)
         return scope.owner
+
+    def exchange_join_token(self, token: str, request: MachineJoinRequest) -> MachineJoinResponse:
+        with self.pool.connection() as db:
+            issuer = redeem_join_token(db, self._keyring, token, request)
+        # Publish only after commit, and serialize with refreshes of the issuer cache.
+        with self._reading_keys:
+            self._keys[issuer.key.kid] = issuer
+        name = issuer.scope.machine_name
+        assert name is not None
+        return MachineJoinResponse(name=name, key=issuer.key.text())
 
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
         with self.pool.connection() as db:
