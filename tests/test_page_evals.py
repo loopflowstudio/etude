@@ -1434,7 +1434,7 @@ def report():
     assert view.commit is None
     policies = [cards.matches[i] for i in view.matches]
     placed = [page.players[m.subject] for m in policies if page.players[m.subject].placed]
-    assert {(p.run, int(p.at["updates"])) for p in placed} == {
+    assert {(run_name(page, p.run), int(p.at["updates"])) for p in placed} == {
         ("small", 100),
         ("small", 200),
         ("large", 100),
