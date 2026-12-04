@@ -49,10 +49,8 @@ aws sso login --profile work
 AWS_PROFILE=work uv run etude report --experiment prototype --source s3://bucket/runs
 ```
 
-The same bucket credentials serve tracking, reports and launching. For AWS
-credentials, what works for `aws s3 ls` works for Etude with the sources below.
-
-For S3 and EC2, Etude checks these sources in order.
+Tracking, reports and launching share bucket credentials. For S3 and EC2,
+Etude checks these sources in order.
 
 1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with optional
    `AWS_SESSION_TOKEN`. Partial environment keys fail immediately.
@@ -149,7 +147,7 @@ build the default report for an experiment written by
 `evaluating(..., experiment=NAME)` (or any stored experiment without a
 declaration file).
 For a folder, it writes one page per experiment file and an `index.html` with
-their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source` reads S3 or R2 over TLS 1.3 with the base install.
+their scores. `--watch SECONDS` rewrites on change. Pass a bucket URI with `--source` to read delivered results.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude

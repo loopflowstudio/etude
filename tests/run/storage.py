@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+from uuid import uuid4
 
 from etude.aws import Keys
 from etude.s3 import Bucket
@@ -96,8 +97,8 @@ class _Object:
 class MemoryBucket:
     """A counted S3 wire fixture with conditional reads and paged listings."""
 
-    def __init__(self, *, page_size: int = 1000) -> None:
-        self.name: str | None = None
+    def __init__(self, name: str, region: str = "us-east-1", *, page_size: int = 1000) -> None:
+        self.bucket = Bucket(name, region, Keys(access_key="fixture", secret_key="fixture"), self)
         self._objects: dict[str, _Object] = {}
         self._uploads: dict[str, dict[int, bytes]] = {}
         self._lock = Lock()
@@ -106,10 +107,6 @@ class MemoryBucket:
         self.bytes = 0
         self.requests = 0
         self.read: dict[str, int] = {}
-
-    def bucket(self, name: str, region: str = "us-east-1") -> Bucket:
-        self.name = name
-        return Bucket(name, region, Keys(access_key="fixture", secret_key="fixture"), self)
 
     def stored(self) -> int:
         with self._lock:
@@ -130,7 +127,7 @@ class MemoryBucket:
         key = unquote(address.path.removeprefix("/"))
         if re.fullmatch(r"s3\.[a-z0-9-]+\.amazonaws\.com", address.netloc):
             bucket, _, key = key.partition("/")
-            assert bucket == self.name
+            assert bucket == self.bucket.name
         query = {
             name: values[0]
             for name, values in parse_qs(address.query, keep_blank_values=True).items()
@@ -148,7 +145,7 @@ class MemoryBucket:
                     self.read[key] = self.read.get(key, 0) + len(reply.body)
                 return reply
             if "uploads" in query and method == "POST":
-                upload = str(len(self._uploads))
+                upload = uuid4().hex
                 self._uploads[upload] = {}
                 return HTTPReply(status=200, body=f"<UploadId>{upload}</UploadId>".encode())
             if "uploadId" in query:
@@ -204,7 +201,7 @@ class MemoryBucket:
             else:
                 entries[key] = stored
         keys = sorted(key for key in entries if key > after)
-        size = min(self._page_size, int(query.get("max-keys", "1000")))
+        size = self._page_size
         page = ET.Element("ListBucketResult", xmlns="http://s3.amazonaws.com/doc/2006-03-01/")
         encoded = query.get("encoding-type") == "url"
         if encoded:

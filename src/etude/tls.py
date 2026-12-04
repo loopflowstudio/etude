@@ -1,4 +1,4 @@
-"""TLS policy for launcher, worker and guardian connections.
+"""Verified TLS for bucket, provider and guardian connections.
 
 This module must also work before the client environment is installed.
 """

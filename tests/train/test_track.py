@@ -289,12 +289,12 @@ AT = {"progress/updates": 50, "progress/training_seconds": 12.5}
 def test_metrics_and_checkpoints_reach_an_s3_bucket_and_read_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    client = MemoryBucket()
+    client = MemoryBucket("runs")
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "fixture")
     monkeypatch.setattr("etude.storage.open_bucket", partial(open_bucket, send=client))
     monkeypatch.setattr("etude.s3.PART_BYTES", 32)
-    bucket = S3Storage(client.bucket("runs"), "team/a")
+    bucket = S3Storage(client.bucket, "team/a")
     run = open_run(
         experiment="pilot",
         run="s3",
@@ -321,7 +321,7 @@ def test_metrics_and_checkpoints_reach_an_s3_bucket_and_read_back(
     assert first.path.read_bytes() == weights
     assert first.artifact.sha256 == sha256(weights).hexdigest()
     assert first.artifact.size_bytes == len(weights)
-    stored = client.bucket("runs").get(prefix + "checkpoints/progress_updates-50.pt")
+    stored = client.bucket.get(prefix + "checkpoints/progress_updates-50.pt")
     assert stored == weights  # Not what the trainer wrote afterwards.
     assert second.artifact.sha256 != first.artifact.sha256
 

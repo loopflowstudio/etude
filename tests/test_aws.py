@@ -3,7 +3,6 @@
 import json
 import os
 import shlex
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -24,20 +23,13 @@ _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def _isolated_aws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolated_aws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in tuple(os.environ):
         if name.startswith(("AWS_", "R2_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
-
-    def unexpected(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        raise AssertionError(f"unexpected credential request to {urlsplit(url).hostname}")
-
-    monkeypatch.setattr(aws, "send", unexpected)
-    yield
 
 
 def test_environment_keys_win_and_partial_keys_fail_before_io(
@@ -47,8 +39,10 @@ def test_environment_keys_win_and_partial_keys_fail_before_io(
         "[default]\naws_access_key_id = file\naws_secret_access_key = file-secret\n"
     )
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "environment")
-    with pytest.raises(EtudeError, match="PartialCredentialsError"):
+    with pytest.raises(EtudeError, match="PartialCredentialsError") as incomplete:
         S3Storage("trial.data", region="us-west-2")
+    assert incomplete.value.code == "storage_credentials_refused"
+    assert incomplete.value.fix
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "environment-secret")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "environment-token")
     keys = Credentials().keys()
@@ -57,6 +51,14 @@ def test_environment_keys_win_and_partial_keys_fail_before_io(
     with pytest.raises(EtudeError, match="invalid access key ID or session token") as error:
         Credentials()
     assert "fixture-private" not in str(error.value)
+
+
+def test_absent_credentials_are_reported_on_first_bucket_read() -> None:
+    storage = S3Storage("etude-keys")
+    with pytest.raises(EtudeError, match="NoCredentialsError") as missing:
+        storage.versions("experiment/")
+    assert missing.value.code == "storage_credentials_refused"
+    assert missing.value.fix
 
 
 def test_profile_names_files_and_region_precedence(
@@ -293,7 +295,7 @@ def test_region_only_profile_uses_direct_imdsv2_with_one_shared_allowance(
             ).encode(),
         )
 
-    monkeypatch.setattr(aws, "send", metadata)
+    monkeypatch.setattr(aws, "send_http", metadata)
     with pytest.raises(EtudeError, match="NoCredentialsError"):
         Credentials().keys()
     assert calls == []

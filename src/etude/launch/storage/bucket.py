@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Concatenate
 
+from etude.cache import Fetched
 from etude.carriage import (
     CHECKPOINTS,
     checkpoint_file,
@@ -47,7 +48,7 @@ from etude.launch.storage.files import select_output
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.push import ServerGrantTarget
-from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant, Version
+from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import attribute
 
@@ -107,7 +108,7 @@ class BucketJournal:
         self._prefix, self._bucket = storage.prefix, bucket
         self._kept: dict[str, bytes] = {}
         # The version last read of each object, by session, most recent last.
-        self._versions: OrderedDict[str, dict[str, Version]] = OrderedDict()
+        self._versions: OrderedDict[str, dict[str, Fetched]] = OrderedDict()
         self._finished: dict[str, Progress] = {}
         # Staged archives by repository and commit: their key, digest and size.
         self._sources: dict[tuple[str, str], tuple[str, str, int]] = {}
@@ -339,7 +340,7 @@ class BucketJournal:
     def hold(self, run: str, files: dict[str, bytes]) -> None:
         """Nothing to keep: a machine of this journal restores the run from storage."""
 
-    def _session_versions(self, session_id: str) -> dict[str, Version]:
+    def _session_versions(self, session_id: str) -> dict[str, Fetched]:
         """What is kept of one session's objects, now its most recently asked about."""
         versions = self._versions.setdefault(session_id, {})
         self._versions.move_to_end(session_id)

@@ -69,9 +69,9 @@ from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture
-from etude.s3 import Bucket, open_bucket, send_s3
+from etude.s3 import Bucket, open_bucket
 from etude.spec import Job, RunRequest
-from etude.transport import HTTPReply, Send, observe
+from etude.transport import HTTPReply, Send, observe, send_http
 
 __all__ = (
     "queue",
@@ -193,9 +193,9 @@ def _open(home: Path) -> Scheduler:
         # The store's SQLite connection belongs to the opening thread. A request on
         # another thread, such as a download part, keeps the sink its caller set there.
         if threading.get_ident() != owner:
-            return send_s3(method, url, body, headers)
+            return send_http(method, url, body, headers)
         with observe(store.retain_transfer_json):
-            return send_s3(method, url, body, headers)
+            return send_http(method, url, body, headers)
 
     def provider(service: RentalProvider) -> ProviderService:
         def rented(held: Machine | OnDemand) -> Execution:

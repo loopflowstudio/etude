@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from itertools import islice, pairwise
 from pathlib import Path
 from stat import S_ISREG
-from typing import Literal, NamedTuple, Protocol, Self
+from typing import NamedTuple, Protocol, Self
 from urllib.parse import unquote, urlsplit
 
 from pydantic import ValidationError
@@ -38,7 +38,7 @@ from etude.errors import EtudeError
 from etude.home import home
 from etude.identity import SAFE_NAME, run_address
 from etude.records import Record, RunRecord
-from etude.s3 import CREDENTIAL_ERRORS, Bucket, Denied, ListPage, Version, open_bucket
+from etude.s3 import CREDENTIAL_ERRORS, Bucket, BucketProvider, Denied, ListPage, open_bucket
 
 __all__ = (
     "default_root",
@@ -242,9 +242,8 @@ def with_versions(storage: Storage, versions: Mapping[str, str]) -> Storage:
 class S3Storage:
     """An S3 or R2 bucket reached with the author's own credentials.
 
-    Reads go through the local cache, shared with the launcher. A bucket name
-    uses the provider's credentials. A Bucket supplies an existing connection
-    and signer. The bucket verifies the SHA256 of each write.
+    Reads share the launcher's cache. A bucket name selects provider credentials.
+    An open Bucket supplies its signer and transport. Writes include a verified SHA256.
     """
 
     def __init__(
@@ -253,7 +252,7 @@ class S3Storage:
         prefix: str = "",
         *,
         cache: Cache | None = None,
-        provider: Literal["s3", "r2"] = "s3",
+        provider: BucketProvider = "s3",
         region: str | None = None,
     ) -> None:
         if isinstance(bucket, str):
@@ -482,13 +481,12 @@ class _Object:
         self.storage, self.key = storage, key
 
     def read(self, start: int, end: int | None, etag: str | None) -> Fetched:
-        found = self._get(start=start, end=end, etag=etag)
-        return Fetched(body=found.body, etag=found.etag)
+        return self._get(start=start, end=end, etag=etag)
 
     def changed(self, etag: str) -> Fetched | None:
-        kept = Version(body=b"", etag=etag)
+        kept = Fetched(body=b"", etag=etag)
         found = self._get(kept=kept)
-        return None if found is kept else Fetched(body=found.body, etag=found.etag)
+        return None if found is kept else found
 
     def reused(self, size_bytes: int, start: int | None, end: int | None) -> None:
         pass
@@ -499,8 +497,8 @@ class _Object:
         start: int = 0,
         end: int | None = None,
         etag: str | None = None,
-        kept: Version | None = None,
-    ) -> Version:
+        kept: Fetched | None = None,
+    ) -> Fetched:
         with _translate_refusal():
             found = self.storage._bucket.get_object(
                 self.storage.prefix + self.key,
@@ -563,7 +561,7 @@ def storage_from_uri(uri: str | Path, *, region: str | None = None) -> Storage:
     A directory may be a path or the `file://` URI that `DirectoryStorage.uri` prints.
     """
     text = str(uri)
-    providers: tuple[Literal["s3", "r2"], ...] = ("s3", "r2")
+    providers: tuple[BucketProvider, ...] = ("s3", "r2")
     for provider in providers:
         if text.startswith(f"{provider}://"):
             bucket, _, prefix = text.removeprefix(f"{provider}://").partition("/")

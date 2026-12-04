@@ -26,7 +26,7 @@ from etude.errors import explain
 from etude.launch.environment import install, startup_timeout
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.logging import CLOSED, Console, log_to, publish, start_publication, write_log
-from etude.transport import attribute, send
+from etude.transport import attribute, send_http
 
 
 class Guardian(Protocol):
@@ -80,7 +80,7 @@ UV_SHA256 = "741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf"
 
 def _download(url: str) -> bytes:
     with limit_time(startup_timeout()), attribute(purpose="runtime"):
-        reply = send("GET", url, None, {})
+        reply = send_http("GET", url, None, {})
         if reply.status != 200:
             raise OSError(f"runtime download status {reply.status}")
         return reply.body

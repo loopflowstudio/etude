@@ -58,11 +58,11 @@ from etude.out import OutFile, OutFiles
 from etude.records import RESULT, RunRecord
 from etude.records import RunProgress as Result
 from etude.run import RunFiles, StorageDestination, ship
-from etude.s3 import Bucket, Grant, PostForm, read, send_s3
+from etude.s3 import Bucket, Grant, PostForm, read
 from etude.spec import Job
 from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable, socket_timeout
-from etude.transport import HTTPReply, attribute, observe
+from etude.transport import HTTPReply, attribute, observe, send_http
 from tests.launch.counting import Counting, Counts, query_plan
 from tests.launch.fake import bench, open_database
 from tests.run.storage import MemoryBucket
@@ -191,7 +191,7 @@ class HTTP:
         )
 
     def send(self, method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        return send_s3(method, self.url + urlsplit(url).path, body, headers)
+        return send_http(method, self.url + urlsplit(url).path, body, headers)
 
 
 @pytest.fixture
@@ -746,10 +746,10 @@ def test_completed_workload_before_and_after(
     baseline: list[Transfer] = []
     with observe(lambda raw: baseline.append(Transfer.model_validate_json(raw))):
         for path in ("/runtime", "/source", "/source", "/checkpoint", "/checkpoint"):
-            assert send_s3("GET", http.url + path, None, {}).body == http.objects[path]
+            assert send_http("GET", http.url + path, None, {}).body == http.objects[path]
         http.objects["/result"] = payload
         for _ in range(4):
-            assert send_s3("GET", http.url + "/result", None, {}).body == payload
+            assert send_http("GET", http.url + "/result", None, {}).body == payload
     unchanged = tuple(
         e for e in after.events if e.operation != "GET" or e.purpose == "control" or e.status == 403
     )
@@ -843,7 +843,7 @@ def test_the_launcher_fetches_a_multipart_output_and_retains_each_part(
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "a")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
-    monkeypatch.setattr(client, "send_s3", http.send)
+    monkeypatch.setattr(client, "send_http", http.send)
     before = {e.id for e in b.store.transfers()}
     fetched = client._open(tmp_path).fetch(run, "checkpoint.pt", tmp_path / "fetched")
     assert fetched.read_bytes() == payload
@@ -907,8 +907,8 @@ def test_a_job_fetch_and_a_report_read_download_once_in_either_order(
     bucket_name: str,
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    client = MemoryBucket()
-    writer = client.bucket(bucket_name, region)
+    client = MemoryBucket(bucket_name, region)
+    writer = client.bucket
     original = b"abcdefghijkl"
     updated = b"mnopqrstuvwx"
     writer.put(key, original)
@@ -923,7 +923,7 @@ def test_a_job_fetch_and_a_report_read_download_once_in_either_order(
         return download(link, tmp_path / "job" / "model.pt", send=client).read_bytes()
 
     def report() -> bytes:
-        return S3Storage(client.bucket(bucket_name, region)).get(key)
+        return S3Storage(client.bucket).get(key)
 
     if job_first:
         assert job(original) == report() == original
@@ -943,7 +943,7 @@ def test_a_failed_refresh_keeps_the_verified_copy_and_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    client = MemoryBucket()
+    client = MemoryBucket("lab")
     failures = 0
 
     def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
@@ -968,8 +968,8 @@ def test_a_failed_refresh_keeps_the_verified_copy_and_recovers(
 
 
 def test_changed_and_corrupt_bucket_objects_are_read_again(tmp_path: Path) -> None:
-    client = MemoryBucket()
-    storage = S3Storage(client.bucket("lab"))
+    client = MemoryBucket("lab")
+    storage = S3Storage(client.bucket)
     storage.put("run/manifest.json", b"first")
     assert [storage.get("run/manifest.json") for _ in range(2)] == [b"first"] * 2
     assert client.bytes == 5  # the second read asked only whether it changed
@@ -984,8 +984,8 @@ def test_changed_and_corrupt_bucket_objects_are_read_again(tmp_path: Path) -> No
 
 def test_ranges_of_a_held_block_are_read_locally_until_it_is_corrupted(tmp_path: Path) -> None:
     body = bytes(range(256)) * 64
-    client = MemoryBucket()
-    storage = S3Storage(client.bucket("lab"), cache=Cache(tmp_path / "cache"))
+    client = MemoryBucket("lab")
+    storage = S3Storage(client.bucket, cache=Cache(tmp_path / "cache"))
     key = "run/metrics/2-00000000-00000000-abcdef123456.blk"
     storage.put(key, body)
     assert storage.get(key) == body

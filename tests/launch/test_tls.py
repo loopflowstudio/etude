@@ -23,7 +23,7 @@ from etude.s3 import Bucket
 from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable
 from etude.tls import tls_context
-from etude.transport import send
+from etude.transport import send_http
 
 
 @pytest.fixture(params=[ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
@@ -137,7 +137,7 @@ def test_https_provider_storage_and_log_publication(
                 publish(log, url)
                 if tls_server.maximum_version == ssl.TLSVersion.TLSv1_3:
                     assert send_to_provider("GET", url, None, {}).body == b"ok"
-                    assert send("GET", url, None, {}).body == b"ok"
+                    assert send_http("GET", url, None, {}).body == b"ok"
                     bucket.put("run/model", b"weights")
                     assert bucket.get("run/model") == b"weights"
                     assert bucket.get_range("run/model", 4, 17) == b"hts"
@@ -154,7 +154,7 @@ def test_https_provider_storage_and_log_publication(
                 with pytest.raises(ProviderUnavailable) as provider:
                     send_to_provider("GET", url, None, {})
                 with pytest.raises(StorageUnavailable) as storage:
-                    send("GET", url, None, {})
+                    send_http("GET", url, None, {})
                 with pytest.raises(StorageUnavailable) as bucket_error:
                     bucket.keys("run/")
                 for failure in (provider.value, storage.value, bucket_error.value):

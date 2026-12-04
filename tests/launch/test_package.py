@@ -222,7 +222,7 @@ def test_stock_boot_requires_guardian_before_download_and_install(
     monkeypatch.setattr(bootstrap, "ensure_uv", lambda: None)
     monkeypatch.setattr(
         bootstrap,
-        "send",
+        "send_http",
         lambda method, url, body, headers: HTTPReply(200, download(url, timeout=60).read()),
     )
     monkeypatch.setattr(bootstrap, "install", install)
@@ -298,7 +298,9 @@ def test_ssh_without_account_keys_explains_setup_without_touching_disk(
 def test_pinned_uv_checksum_is_checked_before_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: None)
     monkeypatch.setattr(
-        bootstrap, "send", lambda method, url, body, headers: HTTPReply(200, b"changed artifact")
+        bootstrap,
+        "send_http",
+        lambda method, url, body, headers: HTTPReply(200, b"changed artifact"),
     )
     with pytest.raises(ValueError, match="checksum"):
         bootstrap.ensure_uv()

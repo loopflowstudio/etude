@@ -814,7 +814,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     monkeypatch.setattr(bootstrap, "ensure_uv", lambda: None)
     monkeypatch.setattr(
         bootstrap,
-        "send",
+        "send_http",
         lambda method, url, body, headers: HTTPReply(200, download(url, timeout=60).read()),
     )
     monkeypatch.setattr(bootstrap, "install", install)

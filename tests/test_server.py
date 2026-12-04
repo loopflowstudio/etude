@@ -667,8 +667,8 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
         assert "outcome.json" not in files
         assert all(key in files for key in indexes)
 
-        counted = MemoryBucket()
-        wire = counted.bucket("journals")
+        counted = MemoryBucket("journals")
+        wire = counted.bucket
         retained = {
             key: value for key, value in transport.objects.items() if key.startswith(prefix)
         }
@@ -3435,10 +3435,8 @@ def test_controller_can_publish_after_worker_and_courier_exit_offline(
     assert receipt.exited is not None and receipt.delivered
     uri = f"s3://journals/{prefix.rstrip('/')}"
     with _live_server(postgres) as origin, psycopg.connect(postgres) as db:
-        counted = MemoryBucket()
-        source = S3Storage(
-            counted.bucket("journals", "us-west-2"), prefix, cache=Cache(tmp_path / "cache")
-        )
+        counted = MemoryBucket("journals", "us-west-2")
+        source = S3Storage(counted.bucket, prefix, cache=Cache(tmp_path / "cache"))
 
         def stored_root(root: str, *, region: str | None = None) -> Storage:
             if root != uri or region != "us-west-2":

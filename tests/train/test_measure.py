@@ -102,8 +102,8 @@ def test_store_measurement(tmp_path: Path, rows: int, backend: str) -> None:
     """A reproducible 20-metric run; count bucket requests and bytes."""
     storage: Storage
     if backend == "s3":
-        client = MemoryBucket()
-        storage = S3Storage(client.bucket("etude-measure"))
+        client = MemoryBucket("etude-measure")
+        storage = S3Storage(client.bucket)
     else:
         storage = DirectoryStorage(tmp_path)
     prefix = run_prefix("read")

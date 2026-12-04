@@ -28,7 +28,7 @@ from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
-from etude.transport import HTTPReply, Send, send
+from etude.transport import HTTPReply, Send, send_http
 
 _REFRESH_BEFORE = timedelta(minutes=5)
 _IMDS = "http://169.254.169.254/latest"
@@ -251,7 +251,7 @@ def sts_request(
 
 def _imds_send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
     # Never send a metadata token through a configured HTTP proxy or redirect.
-    return send(method, url, body, headers, proxy=False)
+    return send_http(method, url, body, headers, proxy=False)
 
 
 def _instance_role() -> _Lease | None:
@@ -290,7 +290,7 @@ def _instance_role() -> _Lease | None:
             name = role.body.decode("ascii").strip()
             if role.status != 200 or not re.fullmatch(r"[A-Za-z0-9_+=,.@-]+", name):
                 raise credentials_refused(f"{source}: unusable instance role")
-            reply = _imds_send("GET", url + uri_encode(name), None, headers)
+            reply = _imds_send("GET", url + urllib.parse.quote(name, safe=""), None, headers)
             if reply.status != 200:
                 raise credentials_refused(f"{source}: HTTP {reply.status}")
             return _CredentialReply.model_validate_json(reply.body).lease(source)
@@ -306,8 +306,13 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def uri_encode(text: str, safe: str = "") -> str:
-    return urllib.parse.quote(text, safe="-_.~" + safe)
+def canonical_query(fields: dict[str, str]) -> str:
+    """SigV4 sorts the encoded fields and represents spaces as %20."""
+    encoded = sorted(
+        (urllib.parse.quote(name, safe=""), urllib.parse.quote(value, safe=""))
+        for name, value in fields.items()
+    )
+    return "&".join(f"{name}={value}" for name, value in encoded)
 
 
 class SignedRequest(Record):
@@ -350,10 +355,7 @@ class Signer:
             headers["x-amz-security-token"] = self.keys.session_token
         headers.update({name.lower(): value for name, value in (extra or {}).items()})
         names = sorted(headers)
-        text_query = "&".join(
-            f"{uri_encode(name)}={uri_encode(value)}"
-            for name, value in sorted((query or {}).items())
-        )
+        text_query = canonical_query(query or {})
         canonical = "\n".join(
             (
                 method,

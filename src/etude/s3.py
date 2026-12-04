@@ -23,50 +23,47 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from itertools import chain
 from threading import Lock
 from typing import IO, Literal
 
 from pydantic import model_validator
 
-from etude.aws import Credentials, Keys, Signer, aws_region, checked_keys, sts_request, uri_encode
+from etude.aws import (
+    Credentials,
+    Keys,
+    Signer,
+    aws_region,
+    canonical_query,
+    checked_keys,
+    sts_request,
+)
+from etude.cache import Fetched
 from etude.deadline import remaining
 from etude.errors import EtudeError
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
-from etude.transport import HTTPReply, Send, attribute, diagnose, request
+from etude.transport import HTTPReply, Send, attribute, diagnose, send_http
 
 type BucketProvider = Literal["s3", "r2"]
 
 
-class Version(Record):
-    """An object's bytes as this process last read them, and the ETag storage gave them.
-
-    Asking again with the ETag (`If-None-Match`) costs no body while the object is
-    unchanged: storage answers 304 and the reader keeps these bytes.
-    """
-
-    body: bytes
-    etag: str | None = None
-
-
 def _version(
-    reply: HTTPReply, kept: Version | None, what: str, *, expected: int = 200
-) -> Version | None:
+    reply: HTTPReply, kept: Fetched | None, what: str, *, expected: int = 200
+) -> Fetched | None:
     if reply.status == 304 and kept is not None:
         return kept
     if reply.status == expected:
-        return Version(body=reply.body, etag=reply.headers.get("etag"))
+        return Fetched(body=reply.body, etag=reply.headers.get("etag"))
     code = _xml_text(reply.body, "Code")
     if code == "NoSuchKey" or (reply.status == 404 and code in (None, "404")):
         return None
     raise _failed(what, reply)
 
 
-def _unless(kept: Version | None) -> dict[str, str]:
+def _unless(kept: Fetched | None) -> dict[str, str]:
     return {"If-None-Match": kept.etag} if kept is not None and kept.etag else {}
 
 
@@ -151,33 +148,6 @@ class Grant(Record):
         return self
 
 
-def send_s3(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-    chunks: list[bytes] = []
-    metadata: dict[str, str] = {}
-    requested = headers.get("Range", headers.get("range"))
-    match = headers.get("If-Match", headers.get("if-match"))
-
-    def accept(status: int, fields: Mapping[str, str]) -> None:
-        metadata.update(fields)
-        if requested is None or not 200 <= status < 300:
-            return
-        if status != 206:
-            raise StorageUnavailable(f"range request refused (status {status})")
-        start, _, end = requested.removeprefix("bytes=").partition("-")
-        given = re.fullmatch(r"bytes (\d+)-(\d+)/(?:\d+|\*)", fields.get("content-range", ""))
-        if given is None or int(given[1]) != int(start) or int(given[2]) < int(start):
-            raise StorageUnavailable("download returned an unexpected range")
-        if end and int(given[2]) > int(end):
-            raise StorageUnavailable("download range is longer than requested")
-        if fields.get("content-length") != str(int(given[2]) - int(start) + 1):
-            raise StorageUnavailable("download range has the wrong length")
-        if match is not None and fields.get("etag") != match:
-            raise StorageUnavailable("download source identity changed")
-
-    status = request(method, url, body, headers, chunks.append, accept)
-    return HTTPReply(status=status, body=b"".join(chunks), headers=metadata)
-
-
 def _retry(method: str, attempt_request: Callable[[], HTTPReply], *, once: bool) -> HTTPReply:
     """Transient attempts share one allowance, including backoff."""
     attempts = 1 if once else 3
@@ -216,13 +186,50 @@ class ListPage(Record):
     prefixes: tuple[str, ...]
     next_token: str | None
 
+    @classmethod
+    def parse(cls, body: bytes, prefix: str, previous: str | None) -> ListPage:
+        try:
+            page = ET.fromstring(body)  # noqa: S314
+            namespace = _NS if page.tag.startswith(_NS) else ""
+            if page.tag != namespace + "ListBucketResult":
+                raise ValueError("unexpected listing document")
+            encoded = page.findtext(namespace + "EncodingType") == "url"
+
+            def name(node: ET.Element, field: str) -> str:
+                value = node.findtext(namespace + field)
+                if value is None:
+                    raise ValueError(f"listing lacks {field}")
+                return urllib.parse.unquote(value) if encoded else value
+
+            objects = tuple(
+                ListedObject(
+                    key=name(node, "Key"),
+                    etag=node.findtext(namespace + "ETag"),
+                    size=int(size) if (size := node.findtext(namespace + "Size")) else None,
+                    modified=_modified(node.findtext(namespace + "LastModified")),
+                )
+                for node in page.iter(namespace + "Contents")
+            )
+            prefixes = tuple(
+                name(node, "Prefix") for node in page.iter(namespace + "CommonPrefixes")
+            )
+            next_token = page.findtext(namespace + "NextContinuationToken")
+            if page.findtext(namespace + "IsTruncated") == "true":
+                if not next_token or next_token == previous:
+                    raise ValueError("listing did not advance")
+            else:
+                next_token = None
+        except (ET.ParseError, ValueError):
+            raise StorageUnavailable(f"list {prefix}: unreadable or incomplete reply") from None
+        return cls(objects=objects, prefixes=prefixes, next_token=next_token)
+
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _IAM_LITERALS = str.maketrans({"*": "${*}", "?": "${?}", "$": "${$}"})
 
 
 def open_bucket(
-    name: str, provider: BucketProvider, *, region: str | None = None, send: Send = send_s3
+    name: str, provider: BucketProvider, *, region: str | None = None, send: Send = send_http
 ) -> Bucket:
     """Open tracking or launcher storage without contacting the provider."""
     if provider == "r2":
@@ -242,17 +249,16 @@ def open_bucket(
             keys,
             send,
             account=account,
-            token=_r2_token(),
+            token=os.environ.get("R2_API_TOKEN"),
             provider=provider,
         )
     for variable in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
         if os.environ.get(variable):
             raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=variable)
-    region = aws_region(region)
-    return Bucket(name, region, Credentials(), send, provider=provider)
+    return Bucket(name, aws_region(region), Credentials(), send)
 
 
-def open_granted(access: BucketAccess, send: Send = send_s3) -> Bucket:
+def open_granted(access: BucketAccess, send: Send = send_http) -> Bucket:
     """Open the bucket described by a serialized worker grant."""
     return Bucket(
         access.name,
@@ -271,14 +277,10 @@ def _require_r2_environment(name: str) -> str:
     return value
 
 
-def _r2_token() -> str | None:
-    return os.environ.get("R2_API_TOKEN") or None
-
-
 def require_grant_credentials(provider: BucketProvider) -> None:
     """Check the extra credential needed to grant temporary access to R2."""
     if provider == "r2":
-        _require_r2_token(_r2_token())
+        _require_r2_token(os.environ.get("R2_API_TOKEN"))
 
 
 class Bucket:
@@ -292,7 +294,7 @@ class Bucket:
         name: str,
         region: str,
         keys: Keys | Credentials,
-        send: Send = send_s3,
+        send: Send = send_http,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         host: str | None = None,
         *,
@@ -321,20 +323,15 @@ class Bucket:
         return self._region
 
     def _address(self, key: str, region: str) -> tuple[str, str]:
-        path = "/" + uri_encode(key, safe="/")
+        path = "/" + urllib.parse.quote(key)
         if self.provider == "r2":
             return self._host or f"{self.name}.{self.account}.r2.cloudflarestorage.com", path
         regional = f"s3.{region}.amazonaws.com"
         if _DNS_LABEL.fullmatch(self.name):
             return self._host or f"{self.name}.{regional}", path
         # AWS's wildcard certificate covers only one label before the endpoint.
-        bucket_path = "/" + uri_encode(self.name)
+        bucket_path = "/" + urllib.parse.quote(self.name, safe="")
         return self._host or regional, bucket_path + (path if key else "")
-
-    @property
-    def host(self) -> str:
-        host, _ = self._address("", self.region)
-        return host
 
     def url(self, key: str) -> str:
         """The unsigned HTTPS address used by both cache locators and signed requests."""
@@ -410,22 +407,11 @@ class Bucket:
             raise _failed(f"DELETE {key}", reply)
 
     def put_file(self, key: str, stream: IO[bytes]) -> None:
-        """Upload a file from its start, reading one part at a time after the first two."""
+        """Upload a seekable file from its start, one part per request above 64 MiB."""
+        size = stream.seek(0, os.SEEK_END)
         stream.seek(0)
-        self.put_parts(key, iter(lambda: stream.read(PART_BYTES), b""))
-
-    def put_parts(self, key: str, chunks: Iterable[bytes]) -> None:
-        """Write chunks without reading the whole file into memory.
-
-        One chunk is an ordinary put. More are sent as the parts of a multipart
-        upload, so every chunk but the last must be at least 5 MiB. A failed
-        upload is abandoned, which frees the parts already stored.
-        """
-        waiting: Iterator[bytes] = iter(chunks)
-        first = next(waiting, b"")
-        second = next(waiting, None)
-        if second is None:
-            self.put(key, first)
+        if size <= PART_BYTES:
+            self.put(key, stream.read(size))
             return
         reply = self._ask("POST", key, query={"uploads": ""})
         upload = _xml_text(reply.body, "UploadId") if reply.status == 200 else None
@@ -433,8 +419,7 @@ class Bucket:
             raise _failed(f"start upload of {key}", reply)
         try:
             parts: list[str] = []
-            chunks = chain((first, second), waiting)
-            del first, second
+            chunks = iter(lambda: stream.read(PART_BYTES), b"")
             for number, chunk in enumerate(chunks, start=1):
                 reply = self._ask(
                     "PUT", key, query={"partNumber": str(number), "uploadId": upload}, body=chunk
@@ -600,8 +585,8 @@ class Bucket:
         start: int = 0,
         end: int | None = None,
         if_match: str | None = None,
-        kept: Version | None = None,
-    ) -> Version | None:
+        kept: Fetched | None = None,
+    ) -> Fetched | None:
         """Read an object or range. Return None if absent or `kept` if unchanged."""
         extra = _unless(kept)
         ranged = start != 0 or end is not None
@@ -613,76 +598,23 @@ class Bucket:
             self._ask("GET", key, extra=extra), kept, f"GET {key}", expected=206 if ranged else 200
         )
 
-    def list_page(
-        self,
-        prefix: str,
-        *,
-        after: str | None = None,
-        token: str | None = None,
-        delimiter: str | None = None,
-        max_keys: int | None = None,
-    ) -> ListPage:
+    def list_pages(
+        self, prefix: str, *, after: str | None = None, delimiter: str | None = None
+    ) -> Iterator[ListPage]:
         query = {"list-type": "2", "prefix": prefix, "encoding-type": "url"}
         if after is not None:
             query["start-after"] = after
-        if token is not None:
-            query["continuation-token"] = token
         if delimiter is not None:
             query["delimiter"] = delimiter
-        if max_keys is not None:
-            query["max-keys"] = str(max_keys)
-        reply = self._ask("GET", "", query=query)
-        if reply.status != 200:
-            raise _failed(f"list {prefix}", reply)
-        try:
-            page = ET.fromstring(reply.body)  # noqa: S314
-            namespace = _NS if page.tag.startswith(_NS) else ""
-            if page.tag != namespace + "ListBucketResult":
-                raise ValueError("unexpected listing document")
-            encoded = page.findtext(namespace + "EncodingType") == "url"
-
-            def name(node: ET.Element, field: str) -> str:
-                value = node.findtext(namespace + field)
-                if value is None:
-                    raise ValueError(f"listing lacks {field}")
-                return urllib.parse.unquote(value) if encoded else value
-
-            objects = tuple(
-                ListedObject(
-                    key=name(node, "Key"),
-                    etag=node.findtext(namespace + "ETag"),
-                    size=int(size) if (size := node.findtext(namespace + "Size")) else None,
-                    modified=_modified(node.findtext(namespace + "LastModified")),
-                )
-                for node in page.iter(namespace + "Contents")
-            )
-            prefixes = tuple(
-                name(node, "Prefix") for node in page.iter(namespace + "CommonPrefixes")
-            )
-            next_token = page.findtext(namespace + "NextContinuationToken")
-            if page.findtext(namespace + "IsTruncated") == "true":
-                if not next_token or next_token == token:
-                    raise ValueError("listing did not advance")
-            else:
-                next_token = None
-        except (ET.ParseError, ValueError):
-            raise StorageUnavailable(f"list {prefix}: unreadable or incomplete reply") from None
-        return ListPage(objects=objects, prefixes=prefixes, next_token=next_token)
-
-    def list_pages(
-        self,
-        prefix: str,
-        *,
-        after: str | None = None,
-        delimiter: str | None = None,
-    ) -> Iterator[ListPage]:
-        token = None
         while True:
-            page = self.list_page(prefix, after=after, token=token, delimiter=delimiter)
+            reply = self._ask("GET", "", query=query)
+            if reply.status != 200:
+                raise _failed(f"list {prefix}", reply)
+            page = ListPage.parse(reply.body, prefix, query.get("continuation-token"))
             yield page
-            token = page.next_token
-            if token is None:
+            if page.next_token is None:
                 return
+            query["continuation-token"] = page.next_token
 
     def list(self, prefix: str) -> list[str]:
         """Every key under a prefix, in order, from one paginated listing."""
@@ -715,7 +647,7 @@ class Bucket:
         }
         if signer.keys.session_token:
             query["X-Amz-Security-Token"] = signer.keys.session_token
-        text_query = "&".join(f"{uri_encode(n)}={uri_encode(v)}" for n, v in sorted(query.items()))
+        text_query = canonical_query(query)
         canonical = "\n".join(
             (method, path, text_query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD")
         )
@@ -780,7 +712,7 @@ def _xml_text(body: bytes, name: str) -> str | None:
     return None
 
 
-def post(form: PostForm, key: str, body: bytes, send: Send = send_s3) -> None:
+def post(form: PostForm, key: str, body: bytes, send: Send = send_http) -> None:
     """Write one object with a form. Storage refuses a key outside the form's prefix."""
     boundary = "etude" + hashlib.sha256(key.encode()).hexdigest()[:24]
     parts: list[bytes] = []
@@ -807,13 +739,13 @@ def post(form: PostForm, key: str, body: bytes, send: Send = send_s3) -> None:
         raise StorageUnavailable(f"POST {key}: status {status}")
 
 
-def read(url: str, send: Send = send_s3) -> bytes | None:
+def read(url: str, send: Send = send_http) -> bytes | None:
     """Follow a reading link. None when storage says the object does not exist."""
     found = read_version(url, None, send)
     return None if found is None else found.body
 
 
-def read_version(url: str, kept: Version | None, send: Send = send_s3) -> Version | None:
+def read_version(url: str, kept: Fetched | None, send: Send = send_http) -> Fetched | None:
     """Follow a reading link for the object's current version; `kept` when unchanged."""
     try:
         reply = _retry("GET", lambda: send("GET", url, None, _unless(kept)), once=False)

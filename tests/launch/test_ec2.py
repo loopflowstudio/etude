@@ -156,7 +156,7 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     upgrade(tmp_path, development=True)
     region = Region()
-    monkeypatch.setattr("etude.launch.client.send_s3", region)
+    monkeypatch.setattr("etude.launch.client.send_http", region)
     assert (
         main(
             [

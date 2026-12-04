@@ -25,7 +25,7 @@ from pathlib import Path
 from types import FrameType
 from typing import IO
 
-from etude.cache import Cache
+from etude.cache import Cache, Fetched
 from etude.carriage import (
     OUT_PRESENT,
     Publication,
@@ -79,15 +79,13 @@ from etude.s3 import (
     PART_BYTES,
     Denied,
     Grant,
-    Version,
     open_granted,
     post,
     read,
     read_version,
-    send_s3,
 )
 from etude.storage_timeout import StorageUnavailable
-from etude.transport import Send, attribute, deliver, observe
+from etude.transport import Send, attribute, deliver, observe, send_http
 
 ROOT = Path("/run/etude/sessions")
 # A log piece waits about a twentieth of its log's age, between 15 seconds and
@@ -216,7 +214,7 @@ class Courier:
         home: Path,
         out: Grant,
         inbox_url: str,
-        send: Send = send_s3,
+        send: Send = send_http,
         runs: dict[str, Grant] | None = None,
         worker_log: Path | None = None,
     ) -> None:
@@ -233,7 +231,7 @@ class Courier:
         self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
-        self._inbox: Version | None = None  # the inbox as last read
+        self._inbox: Fetched | None = None  # the inbox as last read
         self._usage_sent = -1  # bytes of the usage journal last delivered
         self._cache = _cache()
         # Monotonic time of the last pass that left every file delivered, or the
@@ -1058,7 +1056,7 @@ def run(
     bootstrap_url: str,
     delete_self: Callable[[], None],
     root: Path = ROOT,
-    send: Send = send_s3,  # the bucket transport: the boundary fixtures replace
+    send: Send = send_http,  # the bucket transport: the boundary fixtures replace
     every: float = 3.0,
 ) -> None:
     session = os.environ.get("ETUDE_SESSION")

@@ -350,28 +350,28 @@ def test_a_watched_page_reads_each_bucket_file_once_per_computer(
     lab: tuple[Path, Path], page: Page
 ) -> None:
     runs, file = lab
-    client = MemoryBucket()
+    client = MemoryBucket("lab")
     local = DirectoryStorage(runs)
     for key in local.keys(""):
-        S3Storage(client.bucket("lab")).put(key, local.get(key))
+        S3Storage(client.bucket).put(key, local.get(key))
     # `etude report --watch` builds the page every few seconds, eval_jobs(state) included.
-    first = build(S3Storage(client.bucket("lab")), file)
+    first = build(S3Storage(client.bucket), file)
     assert first.cells == page.cells and first.coverage == page.coverage
     read_once = client.bytes
     for _ in range(3):
-        assert build(S3Storage(client.bucket("lab")), file) == first
+        assert build(S3Storage(client.bucket), file) == first
     assert client.bytes == read_once
 
 
 def test_a_report_reads_no_checkpoint_bytes(lab: tuple[Path, Path], page: Page) -> None:
     runs, file = lab
-    client = MemoryBucket()
+    client = MemoryBucket("lab")
     local = DirectoryStorage(runs)
     stored = [key for key in local.keys("") if checkpoint_file(key)]
     for key in local.keys(""):
-        S3Storage(client.bucket("lab")).put(key, local.get(key))
+        S3Storage(client.bucket).put(key, local.get(key))
     assert stored
-    assert build(S3Storage(client.bucket("lab")), file).cells == page.cells
+    assert build(S3Storage(client.bucket), file).cells == page.cells
     assert client.read and not [key for key in client.read if checkpoint_file(key)]
 
 
@@ -713,16 +713,16 @@ def test_an_evaluation_only_page_reads_each_bucket_object_once(
 ) -> None:
     runs, file = evaluation_only
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    client = MemoryBucket()
+    client = MemoryBucket("lab")
     local = DirectoryStorage(runs)
     for key in local.keys(""):
-        S3Storage(client.bucket("lab")).put(key, local.get(key))
-    first = build(S3Storage(client.bucket("lab")), file)
+        S3Storage(client.bucket).put(key, local.get(key))
+    first = build(S3Storage(client.bucket), file)
     assert first.training.runs == () and first.cells
     sizes = {key: len(local.get(key)) for key in local.keys("")}
     assert all(read <= sizes[key] for key, read in client.read.items())
     read_once = client.bytes
-    assert build(S3Storage(client.bucket("lab")), file) == first
+    assert build(S3Storage(client.bucket), file) == first
     assert client.bytes == read_once
 
 

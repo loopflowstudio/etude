@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -129,8 +128,7 @@ def test_bucket_resigns_for_aws_region_hint(name: str, endpoint: str) -> None:
 
 
 def test_dotted_bucket_address_survives_links_forms_and_courier_grants(tmp_path: Path) -> None:
-    memory = MemoryBucket()
-    memory.bucket("trial.data", "us-west-2")
+    memory = MemoryBucket("trial.data", "us-west-2")
     urls: list[str] = []
 
     def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
@@ -339,9 +337,12 @@ def test_an_r2_grant_that_cannot_be_issued_fails_rather_than_degrading() -> None
         )
 
 
-def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
+def test_one_chunk_is_one_put_and_several_are_a_multipart_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
     single = Storage([HTTPReply(status=200, body=b"")])
-    bucket(single).put_parts("a", [b"small"])
+    bucket(single).put_file("a", io.BytesIO(b"small"))
     assert [(method, body) for method, _, body, _ in single.asked] == [("PUT", b"small")]
 
     started = (
@@ -355,7 +356,7 @@ def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
             HTTPReply(status=200, body=b"<Done/>"),
         ]
     )
-    bucket(storage).put_parts("big", [b"first", b"second"])
+    bucket(storage).put_file("big", io.BytesIO(b"firstlast"))
     assert len(storage.asked) == 4  # Start, two acknowledged parts, complete; no listing.
     asked = [(method, url.partition("/big")[2]) for method, url, _, _ in storage.asked]
     assert asked == [
@@ -370,7 +371,10 @@ def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
     assert finish.index('<ETag>"t1"</ETag>') < finish.index('<ETag>"t2"</ETag>')
 
 
-def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart() -> None:
+def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
     started = b"<R><UploadId>u1</UploadId></R>"
     storage = Storage(
         [
@@ -381,7 +385,7 @@ def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart() -> 
         ]
     )
     with pytest.raises(StorageUnavailable):
-        bucket(storage).put_parts("big", [b"first", b"second"])
+        bucket(storage).put_file("big", io.BytesIO(b"firstlast"))
     assert (storage.asked[-1][0], storage.asked[-1][1].partition("/big")[2]) == (
         "DELETE",
         "?uploadId=u1",
@@ -392,15 +396,11 @@ def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart() -> 
         held.delete("kept")
 
 
-def test_multipart_failure_does_not_read_the_remaining_checkpoint() -> None:
-    read = 0
-
-    def chunks() -> Iterator[bytes]:
-        nonlocal read
-        for _ in range(100):
-            read += 1
-            yield b"chunk"
-
+def test_multipart_failure_does_not_read_the_remaining_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
+    stream = io.BytesIO(b"chunk" * 100)
     storage = Storage(
         [
             HTTPReply(status=200, body=b"<R><UploadId>u1</UploadId></R>"),
@@ -409,12 +409,13 @@ def test_multipart_failure_does_not_read_the_remaining_checkpoint() -> None:
         ]
     )
     with pytest.raises(StorageUnavailable):
-        bucket(storage).put_parts("checkpoint", chunks())
-    assert read == 2  # The one-chunk lookahead chooses PUT versus multipart.
+        bucket(storage).put_file("checkpoint", stream)
+    assert stream.tell() == 5  # Only the failed first part was read.
     assert len(storage.asked) == 3  # Start, failed first part, abandon.
 
 
-def test_missing_part_etag_abandons_upload() -> None:
+def test_missing_part_etag_abandons_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
     storage = Storage(
         [
             HTTPReply(status=200, body=b"<R><UploadId>u1</UploadId></R>"),
@@ -423,7 +424,7 @@ def test_missing_part_etag_abandons_upload() -> None:
         ]
     )
     with pytest.raises(StorageUnavailable, match="missing ETag"):
-        bucket(storage).put_parts("big", [b"first", b"second"])
+        bucket(storage).put_file("big", io.BytesIO(b"firstlast"))
     assert storage.asked[-1][0] == "DELETE"
 
 
@@ -453,8 +454,7 @@ def test_a_storage_opens_its_providers_bucket_with_keys_from_the_environment(
     monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
     r2 = open_bucket("manabot", "r2")
     s3 = open_bucket("runs", "s3", region="us-west-2")
-    assert (r2.host, r2.region) == ("manabot.fixture.r2.cloudflarestorage.com", "auto")
-    assert (s3.host, s3.region) == ("runs.s3.us-west-2.amazonaws.com", "us-west-2")
+    assert (r2.region, s3.region) == ("auto", "us-west-2")
     assert r2.url("key") == "https://manabot.fixture.r2.cloudflarestorage.com/key"
     assert s3.url("key") == "https://runs.s3.us-west-2.amazonaws.com/key"
     with pytest.raises(EtudeError, match="invalid_r2_bucket_name"):
