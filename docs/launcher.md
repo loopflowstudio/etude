@@ -690,8 +690,8 @@ explicitly lists that whole prefix so experiment-folder sources
 | `wait` | Advances work until the selected runs finish and the machines rented for them are deleted. |
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
 | `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
-| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
-| `machine join [NAME] [--label TAG]` | Joins the Etude Server from a machine you own and sends heartbeats. Defaults to `ETUDE_MACHINE` or the hostname. |
+| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its migrations (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
+| `machine join [NAME] [--token TOKEN] [--label TAG]` | Joins the Etude Server from a machine you own and sends heartbeats. `--token` exchanges a one-time join token and saves `$ETUDE_HOME/machine.json`. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
 

@@ -66,6 +66,7 @@ from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_executor
 from etude.launch.records import OnDemand, Pool
 from etude.launch.records import Storage as Place
+from etude.launch.remote_controller import selected
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import AttemptRecord, Bootstrap, Delivery, Finished, Inbox, Packet, Work
 from etude.launch.ssh import AddRequest, StartRequest
@@ -230,6 +231,13 @@ def postgres_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
             )
 
 
+def _dump_postgres(url: str) -> bytes:
+    binary = distribution("pgserver").locate_file("pgserver/pginstall/bin/pg_dump")
+    return subprocess.run(
+        [str(binary), "--data-only", url], check=True, capture_output=True, timeout=5
+    ).stdout
+
+
 @pytest.fixture
 def postgres(postgres_database: str) -> str:
     assert main(["server", "upgrade"]) == 0
@@ -238,7 +246,9 @@ def postgres(postgres_database: str) -> str:
 
 
 @contextmanager
-def _server(probe: Path, port: int = 0, *, host: str = "127.0.0.1") -> Iterator[str]:
+def _server(
+    probe: Path, port: int = 0, *, host: str = "127.0.0.1", local_database: Path | None = None
+) -> Iterator[str]:
     with subprocess.Popen(
         [
             Path(sys.executable).with_name("etude"),
@@ -258,9 +268,12 @@ def _server(probe: Path, port: int = 0, *, host: str = "127.0.0.1") -> Iterator[
     ) as process:
         try:
             assert process.stdout and select.select([process.stdout], [], [], 20)[0]
-            origin = process.stdout.readline().strip().rstrip("/")
+            origin, _, description = process.stdout.readline().strip().partition("  (")
             assert origin.startswith("http://127.0.0.1:")
-            yield origin
+            assert description == (
+                f"local Postgres: {local_database})" if local_database else "external Postgres)"
+            )
+            yield origin.rstrip("/")
         finally:
             process.terminate()
             try:
@@ -391,24 +404,23 @@ def _live_server(
     request_limit: int = 8,
 ) -> Iterator[str]:
     """A loopback server accepting grants from issuer keys, such as `KEY`."""
-    store = ServerStore(postgres)
-    try:
-        with EtudeServer(
+    with (
+        ServerStore.open(postgres) as store,
+        EtudeServer(
             ("127.0.0.1", port),
             store,
             audience,
             request_timeout=request_timeout,
             request_limit=request_limit,
-        ) as server:
-            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-            worker.start()
-            try:
-                yield f"http://127.0.0.1:{server.server_port}"
-            finally:
-                server.shutdown()
-                worker.join()
-    finally:
-        store.close()
+        ) as server,
+    ):
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def _work(address: str, attempt: str, command: str) -> Work:
@@ -1903,7 +1915,7 @@ def test_server_finishes_request_handoff_on_sigterm(
 
     monkeypatch.setattr(ThreadingHTTPServer, "process_request", stop_during_handoff)
     with (
-        closing(ServerStore(postgres)) as store,
+        ServerStore.open(postgres) as store,
         EtudeServer(("127.0.0.1", 0), store, None, request_timeout=5, request_limit=1) as server,
         ThreadPoolExecutor(1) as client,
     ):
@@ -2060,6 +2072,97 @@ def test_server_commands_refuse_a_preview_schema_revision(
             assert "create a fresh database" in capsys.readouterr().err
 
 
+def test_server_commands_require_upgrade_before_using_local_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    for variable in (
+        "ETUDE_SERVER_DATABASE_URL",
+        "ETUDE_SERVER_URL",
+        "ETUDE_SERVER_ENCRYPTION_KEY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    for command in (
+        ["run"],
+        ["key", "create", "--owner", "alice"],
+        ["key", "list"],
+        ["key", "revoke", KEY.kid],
+        ["token", "create", "--owner", "alice"],
+        ["token", "list"],
+        ["encryption-key", "rewrap"],
+    ):
+        assert main(["server", *command]) == 1
+        assert (
+            "set ETUDE_SERVER_DATABASE_URL, or run etude server upgrade to create a local database"
+            in capsys.readouterr().err
+        )
+    assert not home.exists()
+
+
+def test_server_upgrade_refuses_an_unquoted_local_postgres_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "with spaces"
+    monkeypatch.setenv("ETUDE_HOME", str(home))
+    monkeypatch.delenv("ETUDE_SERVER_DATABASE_URL", raising=False)
+    assert main(["server", "upgrade"]) == 1
+    error = capsys.readouterr().err
+    assert str(home / "postgres") in error and "ETUDE_SERVER_DATABASE_URL" in error
+    assert not home.exists()
+
+
+def test_local_postgres_serves_and_releases_the_database_after_the_last_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A real hosted listener and separate CLI client must share one postmaster.
+    data = tmp_path / "postgres"
+    postmaster = data / "postmaster.pid"
+    (tmp_path / "server").write_text("alice@controller.example")
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+    for variable in ("ETUDE_SERVER_DATABASE_URL", "ETUDE_CONTROLLER_LOCAL"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("ETUDE_SERVER_URL", "https://etude.example")
+    old = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", old)
+
+    assert main(["server", "upgrade"]) == 0
+    assert f"created local Postgres at {data}" in capsys.readouterr().out
+    assert selected() == "alice@controller.example"
+    assert not postmaster.exists()
+    assert main(["server", "key", "create", "--owner", "alice"]) == 0
+    first = IssuerKey.parse(capsys.readouterr().out.strip())
+    assert not postmaster.exists()
+
+    with _server(tmp_path, host="0.0.0.0", local_database=data) as origin:
+        pid, _, _, port, socket_dir, tcp_host, *_ = postmaster.read_text().splitlines()
+        assert not tcp_host
+        socket = Path(socket_dir) / f".s.PGSQL.{port}"
+        assert stat.S_IMODE(socket.stat().st_mode) == 0o700
+
+        assert main(["server", "key", "create", "--owner", "bob"]) == 0
+        second = IssuerKey.parse(capsys.readouterr().out.strip())
+        assert main(["server", "token", "create", "--owner", "alice"]) == 0
+        assert capsys.readouterr().out.startswith("etudejoin_")
+        assert main(["server", "token", "list"]) == 0
+        assert "unused" in capsys.readouterr().out
+        assert postmaster.read_text().splitlines()[0] == pid
+        assert _get(origin + "/healthz") == "ok"
+    assert not postmaster.exists()
+    assert not socket.exists()
+
+    new = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+    assert main(["server", "encryption-key", "rewrap"]) == 0
+    assert "Rewrapped 2 active issuer keys." in capsys.readouterr().out
+    assert main(["server", "key", "revoke", first.kid]) == 0
+    assert main(["server", "key", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert f"{first.kid}  alice  operator  —  revoked" in listed
+    assert f"{second.kid}  bob  operator  —  active" in listed
+    assert not postmaster.exists()
+
+
 @pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", "require", "verify-ca", None])
 def test_server_commands_refuse_unverified_remote_postgres(
     sslmode: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -2134,7 +2237,7 @@ def test_server_cli_accepts_only_grants_for_its_configured_origin(
 
 def _create_issuer_key(owner: str) -> IssuerKey:
     key = IssuerKey.generate()
-    create_key(os.environ["ETUDE_SERVER_DATABASE_URL"], key, owner=owner)
+    create_key(None, key, owner=owner)
     return key
 
 
@@ -2157,14 +2260,9 @@ def test_server_key_creation_prints_the_issuer_key_once(
     assert not created.err
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
-    assert f"{key.kid}  alice  active" in listed and key.text() not in listed
+    assert f"{key.kid}  alice  operator  —  active" in listed and key.text() not in listed
 
-    binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
-    dump = subprocess.run(
-        [binaries / "pg_dump", "--data-only", "--table=issuer_keys", postgres],
-        check=True,
-        capture_output=True,
-    ).stdout
+    dump = _dump_postgres(postgres)
     assert key.kid.encode() in dump
     assert all(
         value not in dump
@@ -2185,24 +2283,61 @@ def test_server_key_creation_prints_the_issuer_key_once(
 
 @pytest.mark.parametrize(
     "value",
-    [None, encode_base64url(bytes(32)), "etudeenc_" + encode_base64url(bytes(31)), "etudeenc_!"],
-    ids=["missing", "unprefixed", "wrong-length", "invalid-encoding"],
+    [
+        encode_base64url(bytes(32)),
+        "etudeenc_" + encode_base64url(bytes(31)),
+        "etudeenc_!",
+        generate_encryption_key() + ",",
+        generate_encryption_key() + ",etudeenc_!",
+    ],
+    ids=["unprefixed", "wrong-length", "invalid-encoding", "empty-tail", "invalid-tail"],
 )
-def test_server_requires_a_valid_encryption_key(
-    value: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_server_rejects_malformed_encryption_keys_before_connecting(
+    value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-    monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY", raising=False)
-    if value is not None:
-        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", value)
-    for command in (["run"], ["key", "create", "--owner", "alice"]):
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", value)
+    for command in (["run"], ["key", "create", "--owner", "alice"], ["encryption-key", "rewrap"]):
         assert main(["server", *command, "--database-url", "postgresql://127.0.0.1/db"]) == 1
         rejected = capsys.readouterr()
         assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err
         assert not rejected.out
 
 
-@pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id"])
+@pytest.mark.parametrize("has_issuer_keys", [False, True], ids=["new-server", "existing-server"])
+def test_missing_encryption_key_guidance(
+    has_issuer_keys: bool,
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    if has_issuer_keys:
+        create_key(postgres_database, KEY, owner="fixture")
+    monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY")
+
+    for command in (["run"], ["key", "create", "--owner", "alice"], ["encryption-key", "rewrap"]):
+        assert main(["server", *command]) == 1
+        rejected = capsys.readouterr()
+        assert "set ETUDE_SERVER_ENCRYPTION_KEY" in rejected.err and not rejected.out
+        if has_issuer_keys:
+            assert "this server's encryption key" in rejected.err
+            assert "A newly generated key cannot read existing issuer keys" in rejected.err
+            assert "encryption-key generate" not in rejected.err
+        else:
+            assert "etude server encryption-key generate" in rejected.err
+
+
+def test_server_sanitizes_keys_and_join_tokens_outside_the_environment() -> None:
+    key = IssuerKey.generate()
+    encryption_keys = ",".join(generate_encryption_key() for _ in range(2))
+    join_token = "etudejoin_" + encode_base64url(os.urandom(48))
+    assert sanitize(f"values {key.text()} {encryption_keys} {join_token}") == (
+        f"values {key.kid}:[redacted] [redacted],[redacted] [redacted]"
+    )
+
+
+@pytest.mark.parametrize("change", ["encryption_key", "owner", "key_id", "role", "machine_pin"])
 def test_server_refuses_to_start_with_an_active_key_it_cannot_unwrap(
     change: str,
     postgres: str,
@@ -2215,10 +2350,17 @@ def test_server_refuses_to_start_with_an_active_key_it_cannot_unwrap(
     monkeypatch.setattr(server_http, "serve", listen)
     if change == "encryption_key":
         monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    elif change == "machine_pin":
+        key = IssuerKey.generate()
+        create_key(postgres, key, owner="fixture", role="machine", machine_name="mini")
+        with psycopg.connect(postgres) as db:
+            db.execute("UPDATE issuer_keys SET machine_name='other' WHERE key_id=%s", (key.kid,))
     else:
         with psycopg.connect(postgres) as db:
             if change == "owner":
                 db.execute("UPDATE issuer_keys SET owner='other' WHERE key_id=%s", (KEY.kid,))
+            elif change == "role":
+                db.execute("UPDATE issuer_keys SET role='attempt' WHERE key_id=%s", (KEY.kid,))
             else:
                 db.execute(
                     "UPDATE issuer_keys SET key_id=%s WHERE key_id=%s",
@@ -2242,6 +2384,39 @@ def test_server_starts_without_unwrapping_revoked_keys(
         assert _post(origin, _claims(origin).sign(KEY), "run.json", _DECLARATION.encode()) == 401
         grant = _claims(origin, key=active).sign(active)
         assert _post(origin, grant, "run.json", _DECLARATION.encode()) == 200
+
+
+def test_server_rewrap_is_atomic_and_skips_revoked_keys(
+    postgres: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Sort the unreadable row after the readable row so a partial rotation would change evidence.
+    unreadable = IssuerKey("etudekey_" + "f" * 32, os.urandom(48))
+    old = os.environ["ETUDE_SERVER_ENCRYPTION_KEY"]
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    create_key(postgres, unreadable, owner="unknown wrapping key")
+    new = generate_encryption_key()
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+    with psycopg.connect(postgres) as db:
+        query = "SELECT key_id,wrapped_key FROM issuer_keys ORDER BY key_id"
+        before: dict[str, bytes] = dict(db.execute(query).fetchall())
+        assert main(["server", "encryption-key", "rewrap"]) == 1
+        rejected = capsys.readouterr()
+        assert unreadable.kid in rejected.err and not rejected.out
+        assert dict(db.execute(query).fetchall()) == before
+
+        late = _create_issuer_key("created during rotation")
+        assert main(["server", "key", "revoke", unreadable.kid]) == 0
+        assert main(["server", "encryption-key", "rewrap"]) == 0
+        assert "Rewrapped 2 active issuer keys." in capsys.readouterr().out
+        after: dict[str, bytes] = dict(db.execute(query).fetchall())
+        assert after[unreadable.kid] == before[unreadable.kid]
+        assert after[KEY.kid] != before[KEY.kid]
+
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
+    with _live_server(postgres) as origin:
+        for uid, key in (("original", KEY), ("created-during-rotation", late)):
+            token = _claims(origin, key=key, run_uid=uid).sign(key)
+            assert _post(origin, token, "run.json", _DECLARATION.encode()) == 200
 
 
 _DECLARATION = RunRecord(id="lab/coin@0", experiment="lab", kind="training").model_dump_json()
@@ -2325,7 +2500,7 @@ def test_server_checks_grant_audience_and_lifetime(postgres: str) -> None:
             == 401
         )
         assert _post(origin, valid, "run.json", declaration) == 200
-    with closing(ServerStore(postgres)) as store:
+    with ServerStore.open(postgres) as store:
         for audience in (None, "http://127.0.0.1:8765"):
             with pytest.raises(ValueError, match="ETUDE_SERVER_URL"):
                 EtudeServer(("0.0.0.0", 0), store, audience, request_timeout=10, request_limit=8)
@@ -2350,7 +2525,7 @@ def test_unknown_keys_refresh_issuer_keys_once_per_interval(
     monkeypatch.setattr(postgres_store, "time", SimpleNamespace(monotonic=lambda: tick))
     log = tmp_path / "sql.log"
     mark = log.stat().st_size
-    with closing(ServerStore(postgres)) as store:
+    with ServerStore.open(postgres) as store:
         assert store.issuer_key(KEY.kid) == KEY
         assert all(store.issuer_key(IssuerKey.generate().kid) is None for _ in range(20))
         late = _create_issuer_key("late")

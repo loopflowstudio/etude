@@ -285,17 +285,16 @@ The shared server serves curves, consoles, checkpoint metadata and reports
 from evidence pushed to Postgres.
 
 ```text
-# Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
-$ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
-
-# On the server host, install etude-sdk[server]
-$ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+# On the server host, install etude-sdk[server].
+# Omit ETUDE_SERVER_DATABASE_URL to use a local Postgres under ~/.etude/postgres,
+# or set it to your team's Postgres URL.
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
+created local Postgres at /Users/alice/.etude/postgres
 $ issuer_key="$(uv run --extra server etude server key create --owner alice)"
 # Save both keys in your secret store. Give the issuer only issuer_key.
 $ uv run --extra server etude server run
-http://127.0.0.1:8765/
+http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 
 # In another terminal, or in a remote `etude controller` environment
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
@@ -305,16 +304,26 @@ $ uv run etude run examples/prototype.py
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
-`etude server run` listens on `127.0.0.1:8765` by default and prints its origin.
-Use `--host` and `--port` to change the listener. It handles up to eight HTTP
-requests at once (`--request-limit`) and allows ten seconds of socket idle
-time or total evidence body read time (`--request-timeout`).
-Both `server run` and `server upgrade` require a Postgres URL via
-`ETUDE_SERVER_DATABASE_URL` or `--database-url`, failing if absent. Run
+`etude server run` listens on `127.0.0.1:8765` by default and prints its origin
+beside the database it opened. Use `--host` and `--port` to change the listener.
+It handles up to eight HTTP requests at once (`--request-limit`) and allows ten
+seconds of socket idle time or total evidence body read time (`--request-timeout`).
+With `ETUDE_SERVER_DATABASE_URL` and `--database-url` omitted,
+`etude server upgrade` creates and migrates a local Postgres database at
+`$ETUDE_HOME/postgres` over a private Unix socket and prints the path.
+`server run`, `server key *`, `server token *` and `server encryption-key rewrap`
+attach to that database after the first upgrade. Local Postgres comes with
+`etude-sdk[server]` on macOS and Linux x86_64 with Python 3.12. Run it under
+your regular user account and choose an `ETUDE_HOME` path without spaces.
+On other platforms or for an external database, set
+`ETUDE_SERVER_DATABASE_URL` or pass `--database-url`. Run
 `etude server upgrade` before starting a new release. Before listening, the
 server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
 unwrap all active issuer keys. It then serves health checks at `/healthz`
 and reconciles chart projections in the background.
+When restarting the server or creating another issuer key, set
+`ETUDE_SERVER_ENCRYPTION_KEY` to the server's saved key. A newly generated key
+cannot read existing issuer keys.
 
 Install `etude-sdk[server]` on the server host. It includes the Postgres
 client and Alembic, with DuckDB from the base package. Keep your project
@@ -323,17 +332,39 @@ write or replay the portable bucket record need bucket credentials.
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
 launch experiments. Each issuer, such as a person or controller, signs its
-grants with its own 384-bit HMAC-SHA384 key. Run `etude server key create` on
-the server host with `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY` set.
-It prints the issuer key once and stores it in Postgres encrypted with
-AES-256-GCM. Inject the same 256-bit encryption key into every server replica
-and keep it in your secret store alongside your database backup procedures.
+grants with its own 384-bit HMAC-SHA384 key. Run `etude server key create --owner OWNER`
+on the server host with `ETUDE_SERVER_ENCRYPTION_KEY` set (and
+`ETUDE_SERVER_DATABASE_URL` when using an external database). It prints the
+issuer key once and stores it in Postgres encrypted with AES-256-GCM. Keys
+default to the `operator` role, which can push runs, experiment declarations and
+machine heartbeats. Pass `--role machine --machine NAME` to create a key that
+may only heartbeat `NAME`. The server returns `403` for well-formed evidence
+writes outside the key's scope. Inject the same 256-bit encryption key into
+every server replica and keep it in your secret store alongside your database
+backup procedures.
 
-A run belongs to the owner whose key created it. To rotate a key, create a
-key with the same owner, switch the issuer to it, then revoke the old key.
-`etude server key list` shows each key's ID, owner and status.
-`etude server key revoke KID` refuses its grants from the next request on,
-across replicas. Allow up to five seconds for a new key to be recognized.
+A run belongs to the owner whose key created it. To rotate an issuer key, create
+a key with the same owner, switch the issuer to it, then revoke the old key.
+`etude server key list` shows each key's ID, owner, role, pinned machine (if
+any) and status. `etude server key revoke KID` refuses its grants from the next
+request on, across replicas. Allow up to five seconds for a new key to be
+recognized.
+
+To rotate the wrapping key, start with the server's current
+`ETUDE_SERVER_ENCRYPTION_KEY` in your environment.
+
+```bash
+export NEW_ENC="$(uv run --extra server etude server encryption-key generate)"
+export ETUDE_SERVER_ENCRYPTION_KEY="$NEW_ENC,$ETUDE_SERVER_ENCRYPTION_KEY"
+# Deploy this list to every replica and every command that creates issuer keys.
+uv run --extra server etude server encryption-key rewrap
+# After rewrap succeeds, deploy just the new key.
+export ETUDE_SERVER_ENCRYPTION_KEY="$NEW_ENC"
+```
+
+The first key wraps new issuers. Both keys can unwrap existing issuers during
+the rollout. Rewrap updates all active rows in one transaction and skips
+revoked rows. If it fails, keep both keys configured.
 
 Remote Postgres URLs require `sslmode=verify-full` and a trusted CA.
 Localhost and Unix sockets work with local defaults. See the
@@ -519,23 +550,45 @@ protocols and roadmap.
 # On the controller, use the name assigned to runs on this host.
 etude machine add mini me@mini.local
 
-# On mini, inject the issuer key from your secret store.
-export ETUDE_MACHINE=mini
-export ETUDE_SERVER_URL=https://etude.example.com
-export ETUDE_SERVER_KEY=etudekey_...:...
+# On the server host, create a one-time join token (default lifetime: 1 hour).
+join_token="$(uv run --extra server etude server token create --owner alice --machine mini)"
+
+# On mini, exchange the token once. It saves ~/.etude/machine.json (mode 0600),
+# prints "joined as mini" and starts heartbeating.
+ETUDE_SERVER_URL=https://etude.example.com \
+  etude machine join --token "$join_token"
+
+# On every later start, no token or ETUDE_SERVER_* environment is needed.
 etude machine join
 ```
 
-Run `etude machine join` on a host you own. It uses only outbound HTTPS
-or loopback HTTP and runs locally even with an SSH controller selected.
-Use `etude server key create --owner OWNER` on the server to give each machine
-its own issuer key so you can revoke it independently. A machine can join
-under any name with an active issuer key. Hosts using the same name share a row.
+`etude machine join` runs on the host, including when an SSH controller is
+selected. It connects over outbound HTTPS or loopback HTTP.
 
-Set `ETUDE_MACHINE` in the environment of both `join` and local Etude runs
-so they share a row. Both use the hostname when the variable is unset.
-Use `etude machine join NAME` to override the name for that process.
+A token's `--machine NAME` pin sets the joined name. With an unpinned token,
+the host uses positional `NAME`, then `ETUDE_MACHINE`, then its hostname.
+Set `--hours` to change the one-hour lifetime or `--pool` to record a pool
+label. Postgres stores the SHA-384 digest. `etude server token list` shows
+each token's owner, pin, pool, expiry and state.
+
+The command chooses credentials in this order.
+
+1. With `--token`, it contacts `ETUDE_SERVER_URL` and saves the returned
+   name, origin and heartbeat-only HMAC-SHA384 key in
+   `$ETUDE_HOME/machine.json` (mode `0600`). A successful exchange replaces
+   the prior membership. Use a fresh token to rename a host, move servers or
+   replace a revoked key. Reusing a token returns HTTP 401.
+2. With a saved membership, it heartbeats under the joined name even when
+   the shell has an operator key. After a token replay on a joined host,
+   restart with plain `etude machine join`.
+3. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
+   operator key or a machine key pinned to the heartbeat name.
+
 Controller-launched runs use the machine name assigned by the controller.
+Local `etude run` invocations still identify the host with `ETUDE_MACHINE` or
+the hostname; if a joined host's pinned name differs from its hostname and you
+also run local jobs there, set `ETUDE_MACHINE` for those runs so they share one
+row on `/machines`. Hosts using the same name share a row.
 
 Open **Machines** to see detected CPU, memory and GPU hardware, labels,
 heartbeat age and active run links. A machine is **busy** while a run is
@@ -551,14 +604,16 @@ runs, and its next heartbeat restores its hardware and heartbeat age.
 
 #### Start join at boot
 
-Put the three environment assignments from the example above in
-`/etc/etude/machine.env`, without `export`. Inject the issuer key from your
-secret store and restrict the file to its owner with mode `0600`. Substitute
-your service account for `me` and the absolute path of your installed Etude
-executable for `/opt/etude/bin/etude` in the examples below.
+Join the host once as the service account `me`
+(`ETUDE_SERVER_URL=https://etude.example.com etude machine join --token "$join_token"`)
+so `~me/.etude/machine.json` exists with mode `0600`. No secret-bearing
+environment file is needed at boot. Substitute your service account for `me`
+and the absolute path of your installed Etude executable for
+`/opt/etude/bin/etude` in the examples below (add `--label` arguments if you
+tag the host, or set `ETUDE_HOME` if the membership record lives elsewhere).
 
-On macOS, make the environment file readable by `me` and save the following
-as `/Library/LaunchDaemons/com.etude.machine-join.plist`, owned by `root:wheel`
+On macOS, save the following as
+`/Library/LaunchDaemons/com.etude.machine-join.plist`, owned by `root:wheel`
 with mode `0644`.
 
 ```xml
@@ -572,9 +627,9 @@ with mode `0644`.
   <string>me</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>set -ae; . /etc/etude/machine.env; exec /opt/etude/bin/etude machine join</string>
+    <string>/opt/etude/bin/etude</string>
+    <string>machine</string>
+    <string>join</string>
   </array>
   <key>KeepAlive</key>
   <true/>
@@ -595,7 +650,6 @@ After=network.target
 
 [Service]
 User=me
-EnvironmentFile=/etc/etude/machine.env
 ExecStart=/opt/etude/bin/etude machine join
 Restart=always
 RestartSec=5

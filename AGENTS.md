@@ -117,10 +117,12 @@ environment and tempfile cache.
 Commit messages say what changed and why in a sentence to a paragraph, not a
 list of edits. Never add Co-Authored-By or other AI attribution footers.
 
-Keep secrets out of code, output and artifacts. Prefer running a command with
-the secret injected to reading the value. A raw value must never reach a
-terminal, log or chat: consume it inline or redirect it. If one leaks, say so
-and flag it for rotation without quoting it again.
+Keep secrets out of code, output and artifacts. Inject them into commands or
+redirect them at the source. Report leaks for rotation without quoting the value.
+
+Preserve post-quantum security when extending Etude Server authentication.
+Sign grants with per-issuer 384-bit HMAC-SHA384 keys and wrap stored issuer
+keys with AES-256-GCM.
 
 Launcher records use frozen Pydantic models with named constructor fields and
 model-owned JSON serialization. For `Json[Model]` fields, pass serialized text

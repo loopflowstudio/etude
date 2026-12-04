@@ -463,15 +463,31 @@ writes add `BEGIN IMMEDIATE`, `PRAGMA user_version` and `COMMIT`.
 
 ## Etude: the Postgres server
 
-A lab whose dependency is `etude-sdk[server]` serves pushed runs from a
-disposable Postgres taken from the dev group's pgserver wheel (no Docker):
+A lab whose dependency is `etude-sdk[server]` serves pushed runs. The simplest
+database is the bundled one: with `ETUDE_SERVER_DATABASE_URL` unset, `etude server
+upgrade` creates `$ETUDE_HOME/postgres` (prints `created local Postgres at …`) and
+every other server command attaches to it; `server run` prints the path beside its
+origin, and SIGTERM to `server run` leaves no postmaster. Generate the key first:
+`(umask 077; etude server encryption-key generate > enc)`, export it as
+`ETUDE_SERVER_ENCRYPTION_KEY`, then `etude server upgrade` and
+`(umask 077; etude server key create --owner qa > issuer)`. For a database `psql` can
+reach, take Postgres from the pgserver wheel instead:
 `BIN=REPO/.venv/lib/python3.12/site-packages/pgserver/pginstall/bin`, then
 `$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
 `$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
-(a short socket folder fits Darwin's path limit). Set
-`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, then
-`(umask 077; etude server encryption-key generate > enc)`, export it as `ETUDE_SERVER_ENCRYPTION_KEY`,
-`etude server upgrade` (silent) and `(umask 077; etude server key create --owner qa > issuer)`.
+(a short socket folder fits Darwin's path limit), and set
+`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`.
+
+Owned hosts join with a one-time token: `etude server token create --owner qa
+--machine mini` on the server, then on the host (its own `ETUDE_HOME`)
+`ETUDE_SERVER_URL=… etude machine join --token TOKEN` prints `joined as mini` and
+writes `$ETUDE_HOME/machine.json` (0600); a later plain `etude machine join` with no
+server variables heartbeats as `mini`. To check scope, run `etude run experiment.py`
+with the saved machine key as `ETUDE_SERVER_KEY`: every push must answer 403
+`server_key_role_refused` (direct POSTs with invalid bodies answer 422/415 first,
+since the role check follows body validation). Rotation: restart `server run` with
+`ETUDE_SERVER_ENCRYPTION_KEY=NEW,OLD`, `etude server encryption-key rewrap`, then
+restart with `NEW` alone; a server on `NEW` before rewrap refuses to start.
 Start `etude server run --port PORT` in the background from a folder outside the
 lab with no AWS variables: the server takes no checkout, flags or bucket credentials, and
 `sys.modules` in a server driver (`from etude.cli import main` on a thread) should
