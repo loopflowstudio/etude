@@ -242,11 +242,11 @@ Each attempt receives a private grant scoped to its run, attempt and server
 origin, for at most 30 days. A server bound beyond loopback needs
 `ETUDE_SERVER_URL` set to its public HTTPS origin, including behind a reverse
 proxy, and then accepts only grants for that origin; an unpinned loopback server
-accepts only loopback origins. Job child processes never receive `ETUDE_SERVER_*`, and publishers refuse
+accepts only loopback origins. Job child processes never receive `ETUDE_SERVER_*`, and pushes refuse
 HTTP redirects. Protect the UI with an authentication proxy or private network
 when sharing it beyond loopback.
 
-With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run publishes
+With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run pushes
 and prints a `server:` link:
 
 - Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
@@ -267,27 +267,21 @@ that predate the server or were missed during an outage.
 The link names your run by its UID, which it keeps across retries and
 resumes, even after moving to another bucket. Runs with the same address from
 different checkouts or records directories are separate runs on the server:
-the experiment lists each under its address with its first publication time
+the experiment lists each under its address with its first push time
 and machine, and each link opens its own run. A run whose link has received no
 evidence yet says so. The controller's attempt number orders launched retries
 even when pushes arrive out of order. For local CLI runs, the server numbers
 attempts in the order it first sees them. Once a replacement pushes, earlier
-attempts stop publishing.
+attempts stop pushing.
 
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
-| `/?observe=1` | Current card status and the version of the charts shown on `/` |
-| `/status` | The experiment list with its charts |
 | `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
-| `/experiments/NAME/status` | The table and URL-selected detail used to refresh Status |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
-| `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
 | `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
-| `/runs/UID?observe=1` | Current push/progress ages and the version of the run shown in the tab |
 | `/reports` | Experiment states and the reports built on this server |
-| `/reports/status` | The rows used to refresh the reports index |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
@@ -298,7 +292,7 @@ Machine inventory and spending live on the controller (`etude machines` and
 hardware without reading `launcher.sqlite`.
 
 **Experiments.** Each card at `/` updates its primary evaluation curve as
-results arrive. Until the curve is available it shows the first drawable ML
+each evaluation block seals, about every 5 minutes per writer. Until the curve is available it shows the first drawable ML
 series in report order, or each run's first drawable ungrouped metric when no
 authored series has data.
 Cards include hover readouts and run-state dots showing push and progress ages.
@@ -315,13 +309,13 @@ displayed clock between the first and latest sealed training rows of the
 current process by their elapsed seconds, so a resumed run's pace excludes the
 time between its attempts. A continued run (`etude continue`) shows
 **Continued from PARENT at CLOCK VALUE**, linked to the exact parent run once
-that run has published (another run sharing its name never takes the link); both runs
+that run has pushed (another run sharing its name never takes the link); both runs
 belong to one learner line while the child adds its own sealed points toward
 its target. Reports count learner lines as runs, so two independent
 repetitions of seed 0 count as two runs. **Charts** shows all recorded series,
 counters and diagnostics in `ml` then `perf` order, followed by ungrouped metrics.
 **Console** shows up to 500 lines of retained output for launched runs. Live
-publication retains up to 1 MiB of text. Stored-run replay reads the last
+pushes retain up to 1 MiB of text. Stored-run replay reads the last
 1 MiB of log bytes. Plain `etude train` writes its console to your terminal.
 **Files** lists committed run records, metric blocks, checkpoint descriptors,
 JSON row tables and evaluation Parquet tables, refreshing as evidence commits. Changing
@@ -367,7 +361,7 @@ report through build errors and restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
 timestamps in place. Charts update in the background after the server accepts
-evidence. A run page reloads when its published details or charts change, and
+evidence. A run page reloads when its pushed details or charts change, and
 the experiment cards redraw in place.
 The run page waits for the first push. The latest accepted attempt owns the
 live stream, and the server rejects pushes from superseded attempts. A
@@ -382,8 +376,8 @@ same attempt can refine the process exit.
   clear `stalled`. After 10 minutes without any push, an unfinished attempt
   reads **no end recorded** and stops holding its experiment Open.
 - **Inline evaluation results.** Each pushed file can be up to 32 MiB.
-  Publishers send Parquet tables before their block index. If a file is
-  oversized, the publisher logs the skipped file and leaves that block out
+  Runs send Parquet tables before their block index. If a file is
+  oversized, the run logs the skipped file and leaves that block out
   of the hosted report. The complete portable record, including replay packs
   (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory.
 - **Outage resilience.** During a server outage, training and bucket delivery

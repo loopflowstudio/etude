@@ -35,8 +35,8 @@ from etude.push import (
     evaluation_file,
     evaluation_table,
     member_folder,
-    post_evidence,
     post_file,
+    post_observation,
     run_file,
     split_run_key,
 )
@@ -318,12 +318,7 @@ class AttemptPublisher:
                 else now - self._progress_at,
             }
         )
-        post_evidence(
-            target,
-            "/api/attempts",
-            wire.model_dump_json().encode(),
-            {"Content-Type": "application/json"},
-        )
+        post_observation(target, wire)
         self.last = observation
         self.heartbeat = time.monotonic() + 60
 

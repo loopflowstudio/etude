@@ -642,7 +642,6 @@ class _ReportRuns:
     source: RunListing
     local_storage: DirectoryStorage | None = None
     local_declarations: DeclarationCache | None = None
-    cache_pages: bool = False
     include_standing: bool = False
 
     @cached_property
@@ -719,7 +718,6 @@ class Pages:
             RunListing.read(self.storage, known=self._source_declarations),
             self._local,
             self._local_declarations,
-            cache_pages=True,
             include_standing=True,
         )
 
@@ -950,13 +948,6 @@ def _start_offsets(source: RunListing, trained: Sequence[RunData]) -> dict[str, 
     return offsets
 
 
-def _eval_run_matches_tournaments(run_name: str, tournaments: Sequence[str]) -> bool:
-    return any(
-        run_name == t or (run_name.startswith(f"{t}-") and len(run_name) == len(t) + 13)
-        for t in tournaments
-    )
-
-
 def _load_cached_page(path: Path, expected_key: str) -> Page | None:
     try:
         with path.open("rb") as stream:
@@ -996,7 +987,7 @@ def _build_page(
     local = loaded if isinstance(loaded, _ReportFile) else None
     file = local.path if local else None
     notes = local.notes if local else ()
-    cache_path = _page_cache_path(experiment, storage) if runs.cache_pages else None
+    cache_path = _page_cache_path(experiment, storage) if local else None
     metrics_filter = None if report.other_metrics else frozenset(report.keys())
     flames = _flames(report)
     data = read_all(
@@ -1038,10 +1029,14 @@ def _build_page(
             wanted = local.tournaments(state)
     sources = local.sources if local else ()
     local_versions = runs.local_versions(experiment) if state is not None else None
-    lines = find_line_experiments(wanted)
-    referenced = {experiment, *(inc.experiment for inc in report.include)} | lines
-    versions = source.versions_for(referenced)
+    referenced: set[str] = set()
+    versions: dict[str, str] = {}
     if cache_path is not None:
+        # Postgres tracks hosted report freshness by run revision. Only watched
+        # files need a version for each storage object.
+        referenced = {experiment, *(inc.experiment for inc in report.include)}
+        referenced.update(find_line_experiments(wanted))
+        versions = source.versions_for(referenced)
         cache_key = _page_cache_key(
             experiment=experiment,
             file=file,
@@ -1587,37 +1582,51 @@ def _included_statsdb_listing(
     includes: Sequence[Include],
 ) -> tuple[RunListing, tuple[str, ...], str]:
     """Select only `experiment`'s keys plus the included runs/tournaments for a scoped statsdb."""
-    selected: dict[str, str | None] = {}
-    for d in source.declarations:
-        if d.file.experiment == experiment:
-            for folder in d.folders:
-                for key in under(source.keys, folder):
-                    selected[key] = source.objects.get(key)
-    extra_exps: list[str] = []
+    selected = {
+        key: source.objects[key]
+        for run in source.declarations
+        if run.file.experiment == experiment
+        for folder in run.folders
+        for key in under(source.keys, folder)
+    }
     for inc in includes:
-        if inc.experiment != experiment and inc.experiment not in extra_exps:
-            extra_exps.append(inc.experiment)
-        for d in source.declarations:
-            if d.file.experiment != inc.experiment:
-                continue
-            if d.file.kind != "evaluation":
-                if not inc.jobs or d.file.job_name in inc.jobs:
-                    for folder in d.folders:
-                        for key in under(source.keys, folder):
-                            rel = key[len(folder) :]
-                            if rel == "run.json" or (
-                                rel.startswith("checkpoints/") and rel.endswith(".json")
-                            ):
-                                selected[key] = source.objects.get(key)
-            elif inc.tournaments and _eval_run_matches_tournaments(d.file.name, inc.tournaments):
-                for folder in d.folders:
-                    for key in under(source.keys, folder):
-                        selected[key] = source.objects.get(key)
+        selected.update(_included_files(source, inc, training=True))
     digest = hashlib.sha256(
         json.dumps([inc.model_dump(mode="json") for inc in includes], sort_keys=True).encode()
     ).hexdigest()[:12]
     scoped = source.subset(selected)
-    return scoped, tuple(extra_exps), f"inc-{digest}"
+    extra = tuple(dict.fromkeys(inc.experiment for inc in includes if inc.experiment != experiment))
+    return scoped, extra, f"inc-{digest}"
+
+
+def _included_files(
+    source: RunListing, include: Include, *, training: bool
+) -> dict[str, str | None]:
+    """Files for selected tournaments, plus learner identity and checkpoints for statsdb."""
+    selected: dict[str, str | None] = {}
+    for run in source.declarations:
+        if run.file.experiment != include.experiment:
+            continue
+        evaluation = run.file.kind == "evaluation"
+        if evaluation:
+            name = run.file.name
+            if not any(
+                name == t or (name.startswith(f"{t}-") and len(name) == len(t) + 13)
+                for t in include.tournaments
+            ):
+                continue
+        elif not training or (include.jobs and run.file.job_name not in include.jobs):
+            continue
+        for folder in run.folders:
+            for key in under(source.keys, folder):
+                rel = key[len(folder) :]
+                if (
+                    evaluation
+                    or rel == "run.json"
+                    or (rel.startswith("checkpoints/") and rel.endswith(".json"))
+                ):
+                    selected[key] = source.objects[key]
+    return selected
 
 
 @dataclass(frozen=True)
@@ -1681,44 +1690,43 @@ def _held_tournaments(
                     f" eval_jobs(state) now defines it otherwise ({error.code})."
                 )
         wanted[name] = recorded
-    lines = read_tournament_lines(
-        listings.source,
-        state,
-        wanted.values(),
-        include_standing=listings.include_standing,
-    )
-    held_tournaments = []
-    for name, given in sorted(wanted.items()):
-        try:
-            found = played(
-                given.definition,
-                experiment=experiment,
-                checkpoints=given.checkpoints,
-                enter=given.entrants,
-                lines=lines,
-                runs=runs,
-            )
-        except EtudeError as error:
-            refused.append(f"Tournament {name} is not shown: it is refused ({error.code}).")
-            continue
-        tournament, gaps = given.resolve(lines, experiment=state.experiment)
-        held_tournaments.append(
-            _HeldTournament(name, tournament, tuple(tournament.schedule()), gaps, found)
+    held_tournaments: dict[str, _HeldTournament] = {}
+
+    def add_tournaments(definitions: dict[str, Tournament], stored: StoredRuns) -> None:
+        lines = read_tournament_lines(
+            listings.source, state, definitions.values(), include_standing=listings.include_standing
         )
+        for name, given in sorted(definitions.items()):
+            if name in held_tournaments:
+                continue
+            try:
+                found = played(
+                    given.definition,
+                    experiment=stored.experiment,
+                    checkpoints=given.checkpoints,
+                    enter=given.entrants,
+                    lines=lines,
+                    runs=stored,
+                )
+            except EtudeError as error:
+                label = (
+                    f"Tournament {name}"
+                    if stored is runs
+                    else f"Included tournament {name} ({stored.experiment})"
+                )
+                refused.append(f"{label} is not shown: it is refused ({error.code}).")
+                continue
+            tournament, gaps = given.resolve(lines, experiment=stored.experiment)
+            held_tournaments[name] = _HeldTournament(
+                name, tournament, tuple(tournament.schedule()), gaps, found
+            )
+
+    add_tournaments(wanted, runs)
     source = listings.source
     for inc in includes:
         if not inc.tournaments:
             continue
-        inc_objects: dict[str, str | None] = {}
-        for d in source.declarations:
-            if (
-                d.file.experiment == inc.experiment
-                and d.file.kind == "evaluation"
-                and _eval_run_matches_tournaments(d.file.name, inc.tournaments)
-            ):
-                for folder in d.folders:
-                    for key in under(source.keys, folder):
-                        inc_objects[key] = source.objects.get(key)
+        inc_objects = _included_files(source, inc, training=False)
         if not inc_objects:
             continue
         inc_listing = source.subset(inc_objects)
@@ -1735,35 +1743,8 @@ def _held_tournaments(
                     f"Included tournament {t_name} ({inc.experiment}) is not shown:"
                     f" its eval runs disagree ({error.code})."
                 )
-        inc_lines = read_tournament_lines(
-            source,
-            state,
-            inc_wanted.values(),
-            include_standing=listings.include_standing,
-        )
-        for t_name, given in sorted(inc_wanted.items()):
-            if any(h.name == t_name for h in held_tournaments):
-                continue
-            try:
-                found = played(
-                    given.definition,
-                    experiment=inc.experiment,
-                    checkpoints=given.checkpoints,
-                    enter=given.entrants,
-                    lines=inc_lines,
-                    runs=inc_runs,
-                )
-            except EtudeError as error:
-                refused.append(
-                    f"Included tournament {t_name} ({inc.experiment}) is not shown:"
-                    f" it is refused ({error.code})."
-                )
-                continue
-            tournament, gaps = given.resolve(inc_lines, experiment=inc.experiment)
-            held_tournaments.append(
-                _HeldTournament(t_name, tournament, tuple(tournament.schedule()), gaps, found)
-            )
-    return held_tournaments, tuple(refused)
+        add_tournaments(inc_wanted, inc_runs)
+    return list(held_tournaments.values()), tuple(refused)
 
 
 def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournament]:

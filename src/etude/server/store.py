@@ -264,15 +264,21 @@ def _report_evidence(
     return _ReportEvidence(_report_listing(db, experiment, files), experiments, revisions)
 
 
-def _lock_run(db: Connection, grant: AttemptGrant, owner: str) -> tuple[int, str | None, bool]:
-    """Lock an existing run and resolve the grant's number, kind and registration."""
+def _register_attempt(
+    db: Connection, grant: AttemptGrant, owner: str
+) -> tuple[int, str | None, bool]:
+    """Lock the run and register its attempt. Report whether its chart needs redrawing."""
     uid, signed = grant.run_uid, grant.attempt_number
+    db.execute(
+        """INSERT INTO runs(uid,address,experiment,owner)
+           VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (uid, grant.run, grant.experiment, owner),
+    )
     row: tuple[int, str | None, str, str] | None = db.execute(
         "SELECT latest_attempt_number,kind,address,owner FROM runs WHERE uid=%s FOR UPDATE",
         (uid,),
     ).fetchone()
-    if row is None:
-        return signed or 1, None, False
+    assert row is not None
     latest, kind, address, bound = row
     if address != grant.run:
         raise EtudeError("run_address_mismatch", 422)
@@ -291,26 +297,10 @@ def _lock_run(db: Connection, grant: AttemptGrant, owner: str) -> tuple[int, str
             raise EtudeError("server_attempt_conflict", 409)
         if number < latest:
             raise EtudeError("superseded_attempt", 409)
-        return number, kind, True
+        return number, kind, False
     if grant.repair and signed is None and latest:
         raise EtudeError("superseded_attempt", 409)
-    return latest + 1 if signed is None else signed, kind, False
-
-
-def _register_attempt(
-    db: Connection, grant: AttemptGrant, owner: str
-) -> tuple[int, str | None, bool]:
-    """Register the attempt in the transaction accepting its first push."""
-    uid = grant.run_uid
-    db.execute(
-        """INSERT INTO runs(uid,address,experiment,owner)
-           VALUES (%s,%s,%s,%s)
-           ON CONFLICT DO NOTHING""",
-        (uid, grant.run, grant.experiment, owner),
-    )
-    number, kind, registered = _lock_run(db, grant, owner)
-    if registered:
-        return number, kind, False
+    number = signed if signed is not None else latest + 1
     db.execute(
         "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
         (uid, number, grant.attempt),
@@ -372,9 +362,6 @@ class _RunFile:
     """Facts established by the portable parser before taking the run's write lock."""
 
     key: str
-    digest: str
-    modified: datetime
-    body: bytes
     member: str
     record: RunRecord | None
     block: BlockFile | None
@@ -395,9 +382,7 @@ class _RunFile:
             raise EtudeError("server_member_experiment_mismatch", 422)
 
     @classmethod
-    def read(
-        cls, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes
-    ) -> _RunFile:
+    def read(cls, grant: AttemptGrant, key: str, digest: str, body: bytes) -> _RunFile:
         member, name = split_run_key(key)
         block = parse(name)
         tables: set[str] = set()
@@ -453,9 +438,6 @@ class _RunFile:
                 raise EtudeError("writer_record_name_mismatch", 422)
         return cls(
             key=key,
-            digest=digest,
-            modified=modified,
-            body=body,
             member=member,
             record=record,
             block=block,
@@ -693,14 +675,14 @@ class ServerStore:
     def accept_file(
         self, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes
     ) -> None:
-        file = _RunFile.read(grant, key, digest, modified, body)
+        file = _RunFile.read(grant, key, digest, body)
         block = file.block
         uid = grant.run_uid
         with self._attempt(grant) as (db, _, kind):
             record = file.record
             old = file.receipt(db, uid, kind)
             if old is not None:
-                if old.digest == file.digest:
+                if old.digest == digest:
                     return
                 if record is not None:
                     assert old.body is not None
@@ -741,9 +723,9 @@ class ServerStore:
                 (
                     uid,
                     key,
-                    file.digest,
-                    file.body,
-                    file.modified,
+                    digest,
+                    body,
+                    modified,
                     block.writer if block else None,
                     block.first if block else None,
                     block.last if block else None,

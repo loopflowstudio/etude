@@ -189,6 +189,18 @@ POSTs also require the configured public origin or, on an unpinned local
 server, the printed listener origin. The server uses `Referer` when `Origin`
 is absent.
 
+Pages refresh themselves from these addresses, which are not for reading
+directly:
+
+| Path | Refreshes |
+| --- | --- |
+| `/?observe=1` | Card status and the version of the charts shown on `/` |
+| `/status` | The experiment list with its charts |
+| `/experiments/NAME/status` | The run table and URL-selected detail on Status |
+| `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
+| `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
+| `/reports/status` | The reports index rows |
+
 ## Deferred
 
 Controller queue or spend updates, standalone SDK push, evaluation rollup

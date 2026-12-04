@@ -391,11 +391,12 @@ def post_file(
     *,
     seconds: float | None = 5,
 ) -> None:
-    post_evidence(
-        target,
+    _post(
+        target.origin,
+        target.token,
         "/api/files",
         body,
-        {
+        headers={
             "Content-Type": "application/octet-stream",
             "X-Etude-Key": key,
             "X-Etude-Sha256": sha256(body).hexdigest(),
@@ -405,13 +406,25 @@ def post_file(
     )
 
 
+def post_observation(
+    target: ServerGrantTarget, observation: AttemptObservation, *, seconds: float | None = 5
+) -> None:
+    _post(
+        target.origin,
+        target.token,
+        "/api/attempts",
+        observation.model_dump_json().encode(),
+        seconds=seconds,
+    )
+
+
 def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
     """Send one controller exit on the attempt's repair grant."""
-    post_evidence(
-        target,
+    _post(
+        target.origin,
+        target.token,
         "/api/attempts/exit",
         exited.model_dump_json().encode(),
-        {"Content-Type": "application/json"},
         seconds=seconds,
     )
 
@@ -433,25 +446,7 @@ def post_experiment(
         experiment=capture.experiment,
         sha256=sha256(data).hexdigest(),
     )
-    _post(
-        grant.origin,
-        grant.sign(signer.key),
-        "/api/experiments",
-        data,
-        {"Content-Type": "application/json"},
-        seconds=seconds,
-    )
-
-
-def post_evidence(
-    target: ServerGrantTarget,
-    route: str,
-    body: bytes,
-    headers: dict[str, str],
-    *,
-    seconds: float | None = 5,
-) -> None:
-    _post(target.origin, target.token, route, body, headers, seconds=seconds)
+    _post(grant.origin, grant.sign(signer.key), "/api/experiments", data, seconds=seconds)
 
 
 def _post(
@@ -459,13 +454,14 @@ def _post(
     token: str,
     route: str,
     body: bytes,
-    headers: dict[str, str],
     *,
     seconds: float | None,
+    headers: dict[str, str] | None = None,
 ) -> None:
+    content_headers = headers or {"Content-Type": "application/json"}
     # Even a peer that slowly drips bytes cannot hold up final delivery.
     with limit_time(seconds):
-        call(lambda: _exchange(origin, token, route, body, headers))
+        call(lambda: _exchange(origin, token, route, body, content_headers))
 
 
 def _exchange(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
