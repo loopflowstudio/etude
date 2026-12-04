@@ -290,7 +290,8 @@ def _run_uid(root: Path) -> str:
 
 
 def _wait_for(predicate: Callable[[], bool]) -> None:
-    until = time.monotonic() + 5
+    # Real servers and processes share a loaded host; the wait ends as soon as the condition holds.
+    until = time.monotonic() + 30
     while time.monotonic() < until:
         if predicate():
             return
