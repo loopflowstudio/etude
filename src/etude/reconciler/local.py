@@ -278,8 +278,8 @@ def _known_status(
 
 def _prepare(
     base: Path,
-    file: Path | None,
-    recipe: Callable[..., object] | None,
+    file: Path,
+    recipe: Callable[..., object],
     *,
     label: str,
     identity: str,
@@ -290,7 +290,6 @@ def _prepare(
     resume: bool,
     until: Until | None,
     seconds: float | None,
-    script: bool = False,
     start_if_missing: bool = False,
     uid: str | None = None,
     environment: tuple[Variable, ...] = (),
@@ -300,44 +299,26 @@ def _prepare(
 
     A known run that stored nothing here (a launch cancelled or lost before its
     first save) has no attempt to resume, so `resume` starts its first one.
-    Scripts also start absent runs, resume saved stops and reuse finished runs.
     """
     _, root = run_directory(base, label, identity)
     address = run_address(identity, label)
     prior = RunRecord.read(root)
-    if resume and prior is None:
-        if not (start_if_missing or script):
-            raise EtudeError("run_not_found", 404, detail=address)
-    settings: BaseModel | None = None
-    text: str | None
-    if recipe is not None:
-        kind = config_type(recipe)
-        # Given fields change the declared config; an omitted config resumes the stored one.
-        stored = prior.config_json if prior is not None and resume and config is None else initial
-        settings = changed_config(kind, "{}" if config is None else config, stored=stored)
-        # Validate the actual JSON that another machine would receive.
-        text = settings.model_dump_json(round_trip=True)
-        settings = kind.model_validate_json(text)
-    else:
-        text = config
+    if resume and prior is None and not start_if_missing:
+        raise EtudeError("run_not_found", 404, detail=address)
+    kind = config_type(recipe)
+    # Given fields change the declared config; an omitted config resumes the stored one.
+    stored = prior.config_json if prior is not None and resume and config is None else initial
+    settings = changed_config(kind, "{}" if config is None else config, stored=stored)
+    # Validate the actual JSON that another machine would receive.
+    text = settings.model_dump_json(round_trip=True)
+    settings = kind.model_validate_json(text)
     if prior is not None:
         if prior.experiment != label:
             raise EtudeError("run_name_belongs_to_another_experiment")
         if resume and seed is None:
             seed = prior.seed
-        try:
-            validate_resume(prior, config=text, seed=seed)
-        except EtudeError:
-            if script:
-                raise EtudeError(
-                    "run_name_taken", detail=address, fix="choose a new job= or seed="
-                ) from None
-            raise
-        if script:
-            _check_parents(
-                address, prior.parent_roles, prior.start, _requested_parents(environment)
-            )
-        if not (resume or script):
+        validate_resume(prior, config=text, seed=seed)
+        if not resume:
             raise run_name_taken(address)
         storage = DirectoryStorage(base)
         prefix = root.relative_to(base).as_posix() + "/"
@@ -350,15 +331,6 @@ def _prepare(
         if isinstance(target, _Finished):
             return target
         until = target
-        state = data.stored_state
-        if not resume and state != "stopped":
-            action = {
-                "failed": "give resume=True to retry it",
-                "finished": "give resume=True to extend it to the later target",
-                "running": "give resume=True once the previous process has exited",
-            }[state]
-            raise EtudeError("run_name_taken", detail=f"{address} is recorded as {state}. {action}")
-        resume = True
     values = {
         **{v.name: v.value for v in environment},
         "ETUDE_EXPERIMENT": label,
@@ -375,11 +347,7 @@ def _prepare(
         values["ETUDE_INPUTS_DIR"] = str(inputs_directory)
     if seed is not None:  # a historical run may have declared none
         values["ETUDE_SEED"] = str(seed)
-    if (
-        file is not None
-        and git_checkout(file.parent) is not None
-        and shutil.which("git") is not None
-    ):
+    if git_checkout(file.parent) is not None and shutil.which("git") is not None:
         commit = subprocess.run(
             ["git", "-C", str(file.parent), "rev-parse", "HEAD"],
             capture_output=True,
@@ -415,8 +383,8 @@ class _Finished:
 
 @dataclass(frozen=True)
 class _Training:
-    recipe: Callable[..., object] | None
-    settings: BaseModel | None
+    recipe: Callable[..., object]
+    settings: BaseModel
     values: dict[str, str]
     address: str
     uid: str | None
@@ -426,43 +394,6 @@ class _Training:
 
     def show_resume(self, reattach: str) -> None:
         show_resume(reattach, job=self.values["ETUDE_JOB_NAME"], seed=self.values.get("ETUDE_SEED"))
-
-
-def _requested_parents(environment: tuple[Variable, ...]) -> dict[str, str]:
-    roles: dict[str, str] = {}
-    for variable in environment:
-        if variable.name == "ETUDE_START":
-            roles["start"] = variable.value
-        elif variable.name == "ETUDE_PARENTS":
-            roles.update(json.loads(variable.value))
-    return roles
-
-
-def _check_parents(
-    address: str,
-    prior: dict[str, str],
-    prior_start: str | None,
-    requested: dict[str, str],
-) -> None:
-    if prior == requested:
-        return
-    missing = {role: key for role, key in prior.items() if role not in requested}
-    if (
-        missing
-        and set(requested) <= set(prior)
-        and all(prior[role] == key for role, key in requested.items())
-    ):
-        if set(missing) == {"start"} and prior_start is not None:
-            raise EtudeError(
-                "training_start_required",
-                detail=f"{address}; give start= with the original checkpoint {prior_start}",
-            )
-        detail = ", ".join(f"{role}={key}" for role, key in sorted(missing.items()))
-        raise EtudeError(
-            "training_parents_required",
-            detail=f"{address}; give parents= with the original checkpoints ({detail})",
-        )
-    raise EtudeError("run_name_taken", detail=address, fix="choose a new job= or seed=")
 
 
 def _train_each(
@@ -524,7 +455,6 @@ def _train(
 ) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
     recipe, settings = attempt.recipe, attempt.settings
-    assert recipe is not None and settings is not None
     root = Path(attempt.values["ETUDE_OUT"]).parent
     base = Path(attempt.values["ETUDE_TRACK_DIR"])
     publishing: AbstractContextManager[Path | None] = nullcontext()

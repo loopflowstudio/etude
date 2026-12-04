@@ -275,9 +275,9 @@ Use `environment=` on the job to set process variables.
   from `etude.eval.tournament` — `run.play` and `run.play_batch` return
   `played` and `skipped` counts in place of `MatchScore`. Query results with
   `etude.statsdb(NAME)` and `etude.compare`, and render a default report
-  without an experiment file via `etude report --experiment NAME`. Stored
-  standalone runs from earlier versions remain readable via
-  `OutsideTournaments`. See [Owning the loop](../docs/evaluation.md#owning-the-loop).
+  without an experiment file via `etude report --experiment NAME`. Reports
+  still include stored matches outside tournaments.
+  See [Owning the loop](../docs/evaluation.md#owning-the-loop).
 - **Author exports.** `etude.TrainingRunSummary`, `etude.Environment`,
   `etude.Composition` and `etude.Seat` remain available from `import etude`.
 

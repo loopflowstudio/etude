@@ -67,7 +67,6 @@ def test_only_evaluation_composers_import_evaluation() -> None:
         SOURCE / "etude/reconciler/advance.py",
         SOURCE / "etude/reconciler/check.py",
         SOURCE / "etude/reconciler/declarations.py",
-        SOURCE / "etude/reconciler/inline.py",
         SOURCE / "etude/jobs.py",
         SOURCE / "etude/recovery.py",
         SOURCE / "etude/experiment.py",

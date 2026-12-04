@@ -279,7 +279,7 @@ def _open_evaluation(
 
 @contextmanager
 def _open_play(
-    definition: Environment | TournamentRun,
+    definition: TournamentRun,
     *,
     experiment: str,
     run: str,
@@ -292,7 +292,7 @@ def _open_play(
     progress: _Report | None = None,
     server: ServerSigner | None = None,
 ) -> Iterator[Playing]:
-    """Open an explicitly addressed game queue, with or without a tournament."""
+    """Open a tournament's explicitly addressed game queue."""
     with _open_evaluation(
         definition,
         experiment=experiment,
@@ -309,11 +309,7 @@ def _open_play(
             run=active,
             play=play,
             batch=batch,
-            tournament=(
-                definition.tournament.name
-                if isinstance(definition, TournamentRun)
-                else definition.name
-            ),
+            tournament=definition.tournament.name,
         )
 
 
@@ -602,15 +598,6 @@ class StoredRuns:
         if changes:
             self.tournaments.setdefault(name, []).append(added)
         return True
-
-    def add_standalone(self, listing: RunListing) -> None:
-        """Include a newly written standalone run without revisiting any stored outcomes."""
-        added = StoredRuns.read(self.experiment, listing).folders
-        for folder in added:
-            cached = self._by_environment.get(folder.environment)
-            if cached is not None:
-                cached.include(folder.run, self._sealed(folder))
-        self.folders += added
 
 
 def stored_runs(

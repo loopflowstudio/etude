@@ -558,10 +558,14 @@ before an abrupt exit. If delivery fails, `etude sync` can upload the local bloc
 
 [Limits](limits.md) covers process isolation and API side effects.
 
+<a name="owning-the-loop-with-experiment-and-arena"></a>
+
 ## Owning the loop
 
-When your script owns its evaluation loop—for a custom driver, a sweep or a
-notebook—open `evaluating(...)` from `etude.eval.tournament`:
+Run `uv run etude train examples/prototype.py` to save a checkpoint. In a
+script beside `prototype.py`, import `Rules` and `play` from `prototype`
+and define the `PANEL` benchmark shown above. Open `evaluating(...)` to
+play and store the matches from your script.
 
 ```python
 import etude
@@ -592,11 +596,11 @@ if __name__ == "__main__":
 ```text
 # first run
 played=100 skipped=0
-[(0, 0.56), (1, 0.44)]
+[(0, 0.55), (1, 0.43)]
 
 # second run: delivered matches in this run are skipped
 played=0 skipped=100
-[(0, 0.56), (1, 0.44)]
+[(0, 0.55), (1, 0.43)]
 ```
 
 Render the default report without an experiment file:

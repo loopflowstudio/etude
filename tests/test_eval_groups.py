@@ -3,8 +3,11 @@
 import json
 import os
 import signal
+import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import suppress
 from decimal import Decimal
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -15,6 +18,7 @@ from pydantic import BaseModel
 
 from etude.call import Function
 from etude.carriage import put_back, restore_set
+from etude.cli import main
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import block, pool
 from etude.eval.match import environment
@@ -65,6 +69,146 @@ def fail_shared_match(match: Match) -> Tables:
 
 class SharedRules(BaseModel):
     stake: Decimal = Decimal("1.25")
+
+
+def test_a_short_eval_graduates_to_explicit_seating_and_reuses_matches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "runs"
+    file = tmp_path / "graduation.py"
+    declarations = """\
+from pydantic import BaseModel
+
+import etude
+from tests.test_eval_groups import SharedRules
+
+OPPONENT = etude.Code(name="one")
+
+class TrainingConfig(BaseModel):
+    value: int = 2
+
+def train(config: TrainingConfig) -> None:
+    with etude.track(config=config) as run:
+        model = run.out / "value.txt"
+        model.write_text(str(config.value))
+        run.checkpoint(model)
+
+def play(match: etude.Match[SharedRules]) -> etude.Tables:
+    player = match.players[0]
+    assert isinstance(player, etude.CheckpointPlayer)
+    value = int(player.checkpoint.path.read_text())
+    return {"scores": [{"seat": 0, "won": value == 2}]}
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+"""
+    file.write_text(
+        declarations
+        + """\
+    return etude.EvalJob(play=play, checkpoints=state.checkpoints, vs=OPPONENT,
+                         games=2, workers=1, repo=None)
+"""
+    )
+    args = [str(file), "--source", str(root)]
+    assert main(["train", *args]) == 0
+    assert main(["eval", *args]) == 0
+    assert "2 played" in capsys.readouterr().out
+
+    explicit = """\
+    seating = etude.Seating(name="one", players=(etude.CheckpointSlot(), OPPONENT),
+                            games={games}{config})
+    benchmark = etude.Benchmark(name="graduation", environment=etude.environment(play),
+                                seatings=(seating,))
+    return etude.EvalJob(play=play, checkpoints=state.checkpoints, tournament=benchmark,
+                         workers=1, repo=None)
+"""
+    file.write_text(declarations + explicit.format(games=2, config=""))
+    assert main(["eval", *args]) == 1
+    assert "seating_conflict: seating 'one' differs in config" in capsys.readouterr().err
+
+    file.write_text(declarations + explicit.format(games=2, config=", config=SharedRules()"))
+    assert main(["eval", *args]) == 0
+    assert "eval graduation: nothing to play" in capsys.readouterr().out
+
+    file.write_text(declarations + explicit.format(games=3, config=", config=SharedRules()"))
+    assert main(["eval", *args]) == 0
+    assert "1 new, 0 running, 0 failed, 1 played" in capsys.readouterr().out
+    with statsdb("graduation", root) as db:
+        assert db.sql("select count(*) from scores where won").fetchone() == (3,)
+
+
+class InterruptRules(BaseModel, frozen=True):
+    marker: Path
+
+
+def play_with_interrupt(match: Match[InterruptRules]) -> Tables:
+    if not match.config.marker.exists():
+        match.config.marker.touch()
+        parent = os.getppid()
+        assert os.getpgrp() == parent, "run this fixture in an isolated process group"
+        os.killpg(parent, signal.SIGINT)
+    return plain(match)
+
+
+def _run_isolated(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(script), *args]
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=20)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+@pytest.mark.parametrize("games", [1, 2])
+def test_ctrl_c_during_cli_eval_seals_a_stop_and_reuses_matches(tmp_path: Path, games: int) -> None:
+    root = tmp_path / "runs"
+    root.mkdir()
+    recipe = tmp_path / "interrupt.py"
+    recipe.write_text(f"""\
+from multiprocessing import active_children
+from pathlib import Path
+import sys
+
+import etude
+from etude.cli import main
+from tests.test_eval_groups import InterruptRules, play_with_interrupt
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    seating = etude.Seating(
+        name="fixed", players=(etude.Code(name="one"), etude.Code(name="zero")), games={games},
+        config=InterruptRules(marker=Path({str(tmp_path / "interrupted")!r})),
+    )
+    benchmark = etude.Benchmark(name="interrupt", environment=etude.environment(play_with_interrupt),
+                                seatings=(seating,))
+    return etude.EvalJob(play=play_with_interrupt, tournament=benchmark, workers=1, repo=None)
+
+if __name__ == "__main__":
+    status = main(["eval", __file__, "--source", sys.argv[1]])
+    assert not active_children()
+    raise SystemExit(status)
+""")
+    interrupted = _run_isolated(recipe, str(root))
+    assert interrupted.returncode == 75, (interrupted.stdout, interrupted.stderr)
+    (stopped,) = observe(root, "interrupt", retained=()).eval_runs
+    assert stopped.state == "stopped"
+    with statsdb("interrupt", root) as db:
+        assert db.sql("select count(*) from matches where state = 'done'").fetchone() == (1,)
+
+    resumed = _run_isolated(recipe, str(root))
+    assert resumed.returncode == 0, resumed.stderr
+    assert ("1 played" if games == 2 else "nothing to play") in resumed.stdout
+    with statsdb("interrupt", root) as db:
+        assert db.sql("select count(*) from matches where state = 'done'").fetchone() == (games,)
 
 
 def test_a_shared_hold_keeps_its_stored_address_without_a_launch_job(tmp_path: Path) -> None:
