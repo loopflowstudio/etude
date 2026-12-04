@@ -49,20 +49,33 @@ base `etude-sdk` install over TLS 1.3; TLS 1.2 servers and untrusted
 certificates are refused.
 
 Tracking, reports, EC2 and the launcher share one credential resolver. Inject
-secrets from your secret store; never put them in a declaration or checkpoint.
+secrets from your secret store. For R2, set `R2_ACCOUNT_ID`,
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Launcher rental grants also
+need `R2_API_TOKEN`. The R2 signing region is `auto`.
 
-| Provider | Sources (in order) | Region |
-| --- | --- | --- |
-| S3 (`s3://`) | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`); active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`) in `~/.aws/credentials` and `~/.aws/config` — static keys, `role_arn` + `source_profile` (STS `AssumeRole`), `web_identity_token_file` (STS `AssumeRoleWithWebIdentity`), cached `aws sso login` session, or `credential_process`; `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`; EC2 instance role via IMDSv2 (skipped when `AWS_EC2_METADATA_DISABLED` is set) | Explicit region, else `AWS_REGION`, `AWS_DEFAULT_REGION`, profile `region`, or `us-east-1` (follows bucket-region redirect) |
-| R2 (`r2://`) | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (plus `R2_API_TOKEN` for launcher rental grants) | `auto` |
+For S3 and EC2, Etude checks these sources in order.
 
-Partial `AWS_*` environment keys fail immediately. An expired SSO session
-fails with instructions to re-run `aws sso login`. ECS container credentials,
-IMDSv1, automatic SSO token refresh, `credential_source`, and custom S3
-endpoints (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`) are not supported;
-setting a custom endpoint for `s3://` fails naming the variable. To bridge
-another AWS profile source, configure
-`credential_process = aws configure export-credentials --profile NAME --format process`.
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with optional
+   `AWS_SESSION_TOKEN`. Partial environment keys fail immediately.
+2. The active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`)
+   in `~/.aws/credentials` and `~/.aws/config`. Override the file paths
+   with `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`. A profile can
+   use static keys, `role_arn` with `source_profile`, `role_arn` with
+   `web_identity_token_file`, an `aws sso login` session, or `credential_process`.
+3. `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
+4. An EC2 instance role via IMDSv2. Set `AWS_EC2_METADATA_DISABLED=true`
+   to skip it. The probe shares one second by default, configurable with
+   `AWS_METADATA_SERVICE_TIMEOUT`.
+
+S3 uses an explicit region, then `AWS_REGION`, `AWS_DEFAULT_REGION`, the
+profile's `region`, or `us-east-1`. It follows bucket-region hints. Dotted
+bucket names use the regional AWS host and put the bucket name in the path.
+
+Re-run `aws sso login` when the cached login expires. A profile that needs
+ECS credentials, interactive MFA, `aws login`, or `credential_source` can use
+`credential_process = aws configure export-credentials --profile NAME --format process`,
+where `NAME` is a separate AWS CLI profile. S3 rejects
+`AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` with a diagnostic naming the variable.
 
 Storage writes files, not an Etude-hosted database. A launched run's courier
 carries those files to its bucket. Readers see only delivered results. Sync is

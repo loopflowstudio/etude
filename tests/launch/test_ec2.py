@@ -147,11 +147,16 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
-        monkeypatch.setenv(key, "fixture")
+    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    profile = tmp_path / "credentials"
+    profile.write_text("[lab]\naws_access_key_id = fixture\naws_secret_access_key = fixture\n")
+    monkeypatch.setenv("AWS_PROFILE", "lab")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(profile))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     upgrade(tmp_path, development=True)
     region = Region()
-    monkeypatch.setattr("etude.launch.client._send", region)
+    monkeypatch.setattr("etude.launch.client.send_s3", region)
     assert (
         main(
             [

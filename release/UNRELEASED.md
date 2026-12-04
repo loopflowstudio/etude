@@ -13,8 +13,7 @@ uv run etude report experiment.py --source s3://YOUR_BUCKET/runs --open
 
 <!-- implementation-reference -->
 ```python
-from etude.aws import Credentials
-from etude.s3 import Bucket
+from etude.s3 import open_bucket
 from etude.storage import S3Storage, storage_from_uri
 
 # Normal callers construct from a URI or bucket name as before:
@@ -22,7 +21,7 @@ store = storage_from_uri("r2://YOUR_BUCKET/runs")
 same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
 
 # Custom wire/transport callers pass a Bucket instead of the removed client= keyword:
-bucket = Bucket("YOUR_BUCKET", "us-west-2", Credentials("s3"))
+bucket = open_bucket("YOUR_BUCKET", "s3", region="us-west-2")
 custom = S3Storage(bucket, "runs")
 ```
 
@@ -48,13 +47,18 @@ custom = S3Storage(bucket, "runs")
     `web_identity_token_file` STS `AssumeRoleWithWebIdentity`, cached
     `aws sso login` sessions, `credential_process`); env web identity
     (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`); and EC2 IMDSv2 (skipped
-    when `AWS_EC2_METADATA_DISABLED` is set).
+    when `AWS_EC2_METADATA_DISABLED=true`). `AWS_SHARED_CREDENTIALS_FILE`
+    and `AWS_CONFIG_FILE` override the profile paths.
+  - **Dotted S3 bucket names:** requests and links put the bucket name in
+    the path at the regional AWS host. The first read after upgrade uses
+    the new cache locator.
   - **Unsupported sources and endpoints:** ECS container credentials, IMDSv1,
     automatic SSO token refresh (re-run `aws sso login` when expired),
     `credential_source`, and custom S3 endpoints (`AWS_ENDPOINT_URL` and
     `AWS_ENDPOINT_URL_S3` fail for `s3://`). Bridge an unsupported AWS profile
     source with
-    `credential_process = aws configure export-credentials --profile NAME --format process`.
+    `credential_process = aws configure export-credentials --profile NAME --format process`,
+    using a separate AWS CLI profile for `NAME`.
 - **Unified deadlines and retries.** `S3Storage` shares
   `ETUDE_STORAGE_TIMEOUT_SECONDS`, `ETUDE_STORAGE_BYTES_PER_SECOND`,
   `limit_time` deadlines, and 3-attempt transient retries with workers and the

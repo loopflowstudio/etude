@@ -149,7 +149,14 @@ class _Folder:
         self.bucket = (
             None
             if granted is None
-            else Bucket(granted.name, granted.region, granted.keys, send, host=granted.host)
+            else Bucket(
+                granted.name,
+                granted.region,
+                granted.keys,
+                send,
+                host=granted.host,
+                provider="r2" if granted.region == "auto" else "s3",
+            )
         )
 
     def write(self, key: str, stream: IO[bytes]) -> None:

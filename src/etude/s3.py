@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -31,8 +32,18 @@ from typing import IO
 
 from pydantic import model_validator
 
-from etude.aws import Credentials, Keys, Signer, uri_encode
+from etude.aws import (
+    BucketProvider,
+    Credentials,
+    Keys,
+    Signer,
+    aws_region,
+    require_r2_environment,
+    sts_request,
+    uri_encode,
+)
 from etude.deadline import remaining
+from etude.errors import EtudeError
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import HTTPReply, Send, attribute, diagnose, request
@@ -213,6 +224,37 @@ class ListPage(Record):
     next_token: str | None
 
 
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def open_bucket(
+    name: str, provider: BucketProvider, *, region: str | None = None, send: Send = send_s3
+) -> Bucket:
+    """Open tracking or launcher storage without contacting the provider."""
+    if provider == "r2":
+        account = require_r2_environment("R2_ACCOUNT_ID")
+        if not _DNS_LABEL.fullmatch(account):
+            raise EtudeError("invalid_r2_account_id", 422)
+        if len(name) < 3 or not _DNS_LABEL.fullmatch(name):
+            raise EtudeError("invalid_r2_bucket_name", 422)
+        return Bucket(name, "auto", Credentials(provider), send, account=account, token=_r2_token())
+    for variable in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
+        if os.environ.get(variable):
+            raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=variable)
+    region = aws_region(region)
+    return Bucket(name, region, Credentials(provider, region=region), send)
+
+
+def _r2_token() -> str | None:
+    return os.environ.get("R2_API_TOKEN") or None
+
+
+def require_grant_credentials(provider: BucketProvider) -> None:
+    """Check the extra credential needed to grant temporary access to R2."""
+    if provider == "r2":
+        _require_r2_token(_r2_token())
+
+
 class Bucket:
     """One bucket on S3, or on R2 when `account` names the Cloudflare account that holds it.
 
@@ -230,6 +272,7 @@ class Bucket:
         *,
         account: str | None = None,
         token: str | None = None,
+        provider: BucketProvider = "s3",
     ) -> None:
         self.name, self._credentials = name, keys
         self._region = region
@@ -237,6 +280,7 @@ class Bucket:
         self._region_lock = Lock()
         self.send, self._clock = send, clock
         self.account, self._token = account, token
+        self.provider: BucketProvider = "r2" if account is not None else provider
 
     @property
     def _keys(self) -> Keys:
@@ -250,20 +294,26 @@ class Bucket:
     def region(self) -> str:
         return self._region
 
-    def _bucket_host(self, region: str) -> str:
-        if self._host is not None:
-            return self._host
-        if self.account is not None:
-            return f"{self.name}.{self.account}.r2.cloudflarestorage.com"
-        return f"{self.name}.s3.{region}.amazonaws.com"
+    def _address(self, key: str, region: str) -> tuple[str, str]:
+        path = "/" + uri_encode(key, safe="/")
+        if self.provider == "r2":
+            return self._host or f"{self.name}.{self.account}.r2.cloudflarestorage.com", path
+        regional = f"s3.{region}.amazonaws.com"
+        if _DNS_LABEL.fullmatch(self.name):
+            return self._host or f"{self.name}.{regional}", path
+        # AWS's wildcard certificate covers only one label before the endpoint.
+        bucket_path = "/" + uri_encode(self.name)
+        return self._host or regional, bucket_path + (path if key else "")
 
     @property
     def host(self) -> str:
-        return self._bucket_host(self.region)
+        host, _ = self._address("", self.region)
+        return host
 
-    @property
-    def base_url(self) -> str:
-        return f"https://{self.host}/"
+    def url(self, key: str) -> str:
+        """The unsigned HTTPS address used by both cache locators and signed requests."""
+        host, path = self._address(key, self.region)
+        return f"https://{host}{path}"
 
     def _ask(
         self,
@@ -273,20 +323,15 @@ class Bucket:
         query: dict[str, str] | None = None,
         body: bytes = b"",
         extra: dict[str, str] | None = None,
-        service: str = "s3",
         once: bool = False,
     ) -> HTTPReply:
         """Sign for one region, then follow an AWS region hint once when necessary."""
 
         def ask(region: str) -> HTTPReply:
-            host = (
-                self._bucket_host(region)
-                if service == "s3"
-                else f"{service}.{region}.amazonaws.com"
-            )
+            host, path = self._address(key, region)
             stamp = _stamp(self._clock().astimezone(UTC))
             signed = Signer(self._keys, region).request(
-                method, host, key, stamp, service, body, query, extra
+                method, host, path, stamp, "s3", body, query, extra
             )
             outgoing = body if method in ("PUT", "POST") else None
             return _retry(
@@ -300,8 +345,7 @@ class Bucket:
             reply = ask(region)
             hint = reply.headers.get("x-amz-bucket-region", "")
             if (
-                service == "s3"
-                and self.account is None
+                self.provider == "s3"
                 and self._host is None
                 and reply.status in (301, 400)
                 and hint != region
@@ -406,7 +450,7 @@ class Bucket:
         now = self._clock().astimezone(UTC)
         expires = _expiration(now, until)
         seconds = int((expires - now).total_seconds())
-        if self.account is not None:
+        if self.provider == "r2":
             return Grant(prefix=prefix, bucket=self._bucket_access(self._r2_keys(prefix, seconds)))
         keys = self._federation_keys(prefix, expires, seconds, name)
         return Grant(
@@ -416,7 +460,9 @@ class Bucket:
         )
 
     def _bucket_access(self, keys: Keys) -> BucketAccess:
-        return BucketAccess(name=self.name, region=self.region, host=self.host, keys=keys)
+        region = self.region
+        host, _ = self._address("", region)
+        return BucketAccess(name=self.name, region=region, host=host, keys=keys)
 
     def _r2_keys(self, prefix: str, seconds: int) -> Keys:
         """Temporary R2 keys that read and write objects under `prefix` only.
@@ -424,7 +470,7 @@ class Bucket:
         Cloudflare's `temp-access-credentials` call; the keys inherit no more
         than the parent access key the bucket was opened with.
         """
-        token = require_r2_token(self._token)
+        token = _require_r2_token(self._token)
         body = {
             "bucket": self.name,
             "parentAccessKeyId": self._keys.access_key,
@@ -463,7 +509,8 @@ class Bucket:
         that are themselves temporary cannot ask), or lacks
         `sts:GetFederationToken`.
         """
-        if self._keys.session_token:
+        keys = self._keys
+        if keys.session_token:
             return None
         policy = {
             "Version": "2012-10-17",
@@ -493,20 +540,16 @@ class Bucket:
         }
         form = {
             "Action": "GetFederationToken",
-            "Version": "2011-06-15",
             "Name": ("etude-" + "".join(c for c in name if c.isalnum() or c in "=,.@-"))[:32],
             "DurationSeconds": str(max(900, min(seconds, GRANT_LIMIT))),
             "Policy": json.dumps(policy, separators=(",", ":")),
         }
         try:
-            reply = self._ask(
-                "POST",
-                "",
-                body=urllib.parse.urlencode(form).encode(),
-                extra={"content-type": "application/x-www-form-urlencoded"},
-                service="sts",
+            remaining()
+            reply = sts_request(
+                self.region, form, keys, _stamp(self._clock().astimezone(UTC)), self.send
             )
-        except StorageUnavailable:
+        except (OSError, StorageUnavailable):
             return None  # the form does not depend on STS answering
         if reply.status != 200:
             return None
@@ -520,12 +563,8 @@ class Bucket:
 
     def get(self, key: str) -> bytes | None:
         """An object's bytes, or None when storage says it does not exist."""
-        found = self.get_version(key)
+        found = self.get_object(key)
         return None if found is None else found.body
-
-    def get_version(self, key: str, kept: Version | None = None) -> Version | None:
-        """An object's current version; `kept` itself when it is unchanged, sent without a body."""
-        return self.get_object(key, kept=kept)
 
     def get_object(
         self,
@@ -536,7 +575,7 @@ class Bucket:
         if_match: str | None = None,
         kept: Version | None = None,
     ) -> Version | None:
-        """Read an object or range. A missing object returns None."""
+        """Read an object or range. Return None if absent or `kept` if unchanged."""
         extra = _unless(kept)
         ranged = start != 0 or end is not None
         if ranged:
@@ -638,7 +677,7 @@ class Bucket:
         stamp = _stamp(signed_at)
         seconds = int((expires - signed_at).total_seconds())
         region = self.region
-        host = self._bucket_host(region)
+        host, path = self._address(key, region)
         signer = Signer(self._keys, region)
         query = {
             "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
@@ -650,7 +689,6 @@ class Bucket:
         if signer.keys.session_token:
             query["X-Amz-Security-Token"] = signer.keys.session_token
         text_query = "&".join(f"{uri_encode(n)}={uri_encode(v)}" for n, v in sorted(query.items()))
-        path = "/" + uri_encode(key, safe="/")
         canonical = "\n".join(
             (method, path, text_query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD")
         )
@@ -659,7 +697,7 @@ class Bucket:
 
     def _post_form(self, prefix: str, expires: datetime, stamp: str) -> PostForm:
         region = self.region
-        host = self._bucket_host(region)
+        host, path = self._address("", region)
         signer = Signer(self._keys, region)
         fields = {
             "x-amz-algorithm": "AWS4-HMAC-SHA256",
@@ -682,12 +720,12 @@ class Bucket:
             signer.signing_key(stamp[:8]), encoded.encode(), hashlib.sha256
         ).hexdigest()
         return PostForm(
-            url=f"https://{host}/",
+            url=f"https://{host}{path}",
             fields={**fields, "policy": encoded, "x-amz-signature": signature},
         )
 
 
-def require_r2_token(token: str | None) -> str:
+def _require_r2_token(token: str | None) -> str:
     if not token:
         raise StorageUnavailable("R2_API_TOKEN is not set; R2 grants need a Cloudflare token")
     return token

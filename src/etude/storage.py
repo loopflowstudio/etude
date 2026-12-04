@@ -31,14 +31,14 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import ValidationError
 
-from etude.aws import Credentials, credentials_refused, uri_encode
+from etude.aws import credentials_refused
 from etude.cache import Artifact, Cache, Content, Fetched
 from etude.carriage import immutable
 from etude.errors import EtudeError
 from etude.home import home
 from etude.identity import SAFE_NAME, run_address
 from etude.records import Record, RunRecord
-from etude.s3 import CREDENTIAL_ERRORS, Bucket, Denied, ListPage, Version
+from etude.s3 import CREDENTIAL_ERRORS, Bucket, Denied, ListPage, Version, open_bucket
 
 __all__ = (
     "default_root",
@@ -226,7 +226,7 @@ class _ListingHint(Record):
 def store_identity(storage: Storage) -> str:
     """Canonical location of `storage` for local caches, distinct across endpoints and paths."""
     if isinstance(storage, S3Storage):
-        return storage._where + storage.prefix
+        return storage._bucket.url(storage.prefix)
     return storage.uri("_")
 
 
@@ -257,20 +257,15 @@ class S3Storage:
         region: str | None = None,
     ) -> None:
         if isinstance(bucket, str):
-            credentials = Credentials(provider)
-            bucket = Bucket(
-                bucket, credentials.region(region), credentials, account=credentials.account
-            )
+            bucket = open_bucket(bucket, provider, region=region)
         self._bucket = bucket
         self.bucket = bucket.name
-        self.provider = "r2" if bucket.account is not None or bucket.region == "auto" else "s3"
+        self.provider = bucket.provider
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
         self.name = (
             f"{self.provider}-{self.bucket}-{self.prefix.strip('/').replace('/', '-')}".rstrip("-")
         )
         self.cache = cache or Cache()
-        # Presigned reads identify the same object by its unsigned HTTPS URL.
-        self._where = bucket.base_url
         self._listed_versions: dict[str, str] | None = None
 
     def put(self, key: str, data: bytes) -> None:
@@ -295,7 +290,7 @@ class S3Storage:
         return self.cache.read(*self._object(key), start=start, length=length)
 
     def _object(self, key: str, *, content: Content | None = None) -> tuple[Artifact, _Object]:
-        location = self._where + uri_encode(self.prefix + key, safe="/")
+        location = self._bucket.url(self.prefix + key)
         version = self._listed_versions.get(key) if self._listed_versions is not None else None
         artifact = Artifact(
             location=location,
@@ -329,7 +324,8 @@ class S3Storage:
         return tuple(sorted_keys[i * count // ranges - 1] for i in range(1, ranges))
 
     def _listing_hint_path(self, prefix: str) -> Path:
-        digest = hashlib.sha256(f"{self._where}{self.prefix}{prefix}".encode()).hexdigest()[:24]
+        location = self._bucket.url(self.prefix + prefix)
+        digest = hashlib.sha256(location.encode()).hexdigest()[:24]
         return self.cache.root / "listings" / f"{digest}.json"
 
     def _read_listing_hint(self, prefix: str) -> _ListingHint | None:

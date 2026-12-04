@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from etude.aws import AWS_KEYS, Credentials
+from etude.aws import Credentials
 from etude.errors import LauncherError
 from etude.home import home
 from etude.launch.commands import ProviderKind
@@ -123,7 +123,11 @@ def _ec2(
 ) -> Machines:
     region, zone = location(template, storage.region)
     return EC2Machines(
-        template, EC2API(Credentials("s3").keys(), region, send), zone, bucket, storage.prefix
+        template,
+        EC2API(Credentials("s3", region=region), region, send),
+        zone,
+        bucket,
+        storage.prefix,
     )
 
 
@@ -166,9 +170,7 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
         LambdaMachines.startup_seconds,
         (_LAMBDA_KEY, _LAMBDA_TERMINATE),
     ),
-    "ec2": RentalProvider(
-        _ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, AWS_KEYS, spot=True
-    ),
+    "ec2": RentalProvider(_ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, spot=True),
     "colab": RentalProvider(
         lambda _, template, bucket, storage, send: ColabMachines(
             template, ColabAPI(load_credentials()), bucket, storage.prefix

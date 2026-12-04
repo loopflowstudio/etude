@@ -128,8 +128,8 @@ class Storage(Record):
     """A named place in a bucket where sessions keep their packets, logs and outputs.
 
     It never changes once added, because live sessions are read from it.
-    Its keys come from the environment of whoever runs the launcher
-    (`etude.s3.open_bucket`): an R2 bucket's account is
+    The launcher resolves its keys when it opens the bucket
+    (`etude.s3.open_bucket`). An R2 bucket's account is
     `R2_ACCOUNT_ID`, so no account is recorded here.
     """
 

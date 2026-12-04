@@ -897,12 +897,18 @@ def test_active_cache_capacity_streams_another_digest_without_overfilling(
 @pytest.mark.parametrize("key", ["run/checkpoints/model%?#.pt", "run/attempts/a1/model%?#.pt"])
 @pytest.mark.parametrize("job_first", [True, False])
 @pytest.mark.parametrize("region", ["us-west-2", "us-east-1"])
+@pytest.mark.parametrize("bucket_name", ["lab", "trial.data"])
 def test_a_job_fetch_and_a_report_read_download_once_in_either_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, job_first: bool, region: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    job_first: bool,
+    region: str,
+    bucket_name: str,
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     client = MemoryBucket()
-    writer = client.bucket("lab", region)
+    writer = client.bucket(bucket_name, region)
     original = b"abcdefghijkl"
     updated = b"mnopqrstuvwx"
     writer.put(key, original)
@@ -917,7 +923,7 @@ def test_a_job_fetch_and_a_report_read_download_once_in_either_order(
         return download(link, tmp_path / "job" / "model.pt", send=client).read_bytes()
 
     def report() -> bytes:
-        return S3Storage(client.bucket("lab", region)).get(key)
+        return S3Storage(client.bucket(bucket_name, region)).get(key)
 
     if job_first:
         assert job(original) == report() == original
@@ -1441,7 +1447,7 @@ def test_bucket_closes_a_response_that_arrives_after_caller_expiry(
 
     body = Body(b"late response")
 
-    def open_late(outgoing: Request, *, timeout: float | None, redirect: bool) -> Body:
+    def open_late(outgoing: Request, *, timeout: float | None, redirect: bool, proxy: bool) -> Body:
         began.set()
         release.wait()
         return body

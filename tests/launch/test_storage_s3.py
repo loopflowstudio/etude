@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from etude.aws import Keys
+from etude.cache import Cache
 from etude.errors import EtudeError
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
 from etude.launch.storage.bucket import BucketJournal, open_bucket
-from etude.s3 import AlreadyThere, Bucket, Denied, post
+from etude.launch.worker.courier import _Folder
+from etude.s3 import AlreadyThere, Bucket, Denied, Grant, post
 from etude.spec import Input
+from etude.storage import S3Storage, store_identity
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import HTTPReply
+from tests.run.storage import MemoryBucket
 
 # From "Signature Calculations for the Authorization Header" in the S3 API reference.
 KEYS = Keys(
@@ -98,7 +104,14 @@ def test_a_reading_link_is_signed_as_amazon_documents() -> None:
     )
 
 
-def test_bucket_resigns_for_aws_region_hint() -> None:
+@pytest.mark.parametrize(
+    ("name", "endpoint"),
+    [
+        ("examplebucket", "https://examplebucket.s3.{region}.amazonaws.com"),
+        ("trial.data", "https://s3.{region}.amazonaws.com/trial.data"),
+    ],
+)
+def test_bucket_resigns_for_aws_region_hint(name: str, endpoint: str) -> None:
     storage = Storage(
         [
             HTTPReply(status=301, body=b"", headers={"x-amz-bucket-region": "us-west-2"}),
@@ -106,13 +119,49 @@ def test_bucket_resigns_for_aws_region_hint() -> None:
             HTTPReply(status=200, body=b"weights"),
         ]
     )
-    held = Bucket("examplebucket", "us-east-1", KEYS, storage, clock=lambda: WHEN)
+    held = Bucket(name, "us-east-1", KEYS, storage, clock=lambda: WHEN)
     assert held.get("model%?#") == held.get("model%?#") == b"weights"
     assert [url for _, url, _, _ in storage.asked] == [
-        f"https://examplebucket.s3.{region}.amazonaws.com/model%25%3F%23"
+        endpoint.format(region=region) + "/model%25%3F%23"
         for region in ("us-east-1", "us-west-2", "us-west-2")
     ]
     assert "/us-west-2/s3/aws4_request" in storage.asked[1][3]["authorization"]
+
+
+def test_dotted_bucket_address_survives_links_forms_and_courier_grants(tmp_path: Path) -> None:
+    memory = MemoryBucket()
+    memory.bucket("trial.data", "us-west-2")
+    urls: list[str] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        urls.append(url)
+        if url == "https://sts.us-west-2.amazonaws.com/":
+            return HTTPReply(200, GRANTED)
+        return memory(method, url, body, headers)
+
+    held = Bucket("trial.data", "us-west-2", KEYS, send, clock=lambda: WHEN)
+    endpoint = "https://s3.us-west-2.amazonaws.com/trial.data"
+    until = WHEN + timedelta(hours=1)
+    grant = Grant.model_validate_json(held.grant("runs/", until, "trial").model_dump_json())
+    assert grant.form is not None and grant.form.url == endpoint
+    assert grant.bucket is not None and grant.bucket.host == "s3.us-west-2.amazonaws.com"
+    key = "model%?#.pt"
+    target = endpoint + "/runs/model%25%3F%23.pt"
+    _Folder(grant, send).write(key, io.BytesIO(b"weights"))
+    assert held.url("runs/" + key) == target
+    assert held.get_url("runs/" + key, until).partition("?")[0] == target
+    assert held.put_url("runs/" + key, until).partition("?")[0] == target
+    storage = S3Storage(held, "runs", cache=Cache(tmp_path / "cache"))
+    assert store_identity(storage) == endpoint + "/runs/"
+    assert storage.get(key) == b"weights"
+    assert storage.keys("") == [key]
+    assert urls[:-1] == ["https://sts.us-west-2.amazonaws.com/", target, target]
+    assert urls[-1].partition("?")[0] == endpoint
+
+
+def test_bucket_name_outside_one_dns_label_is_encoded_as_a_path_segment() -> None:
+    held = Bucket("name/with space", "us-west-2", KEYS)
+    assert held.url("model") == "https://s3.us-west-2.amazonaws.com/name%2Fwith%20space/model"
 
 
 def test_put_once_get_and_absence_mean_what_they_say() -> None:
@@ -391,6 +440,10 @@ def test_a_storage_opens_its_providers_bucket_with_keys_from_the_environment(
     )
     assert (r2.host, r2.region) == ("manabot.fixture.r2.cloudflarestorage.com", "auto")
     assert (s3.host, s3.region) == ("runs.s3.us-west-2.amazonaws.com", "us-west-2")
+    assert r2.url("key") == "https://manabot.fixture.r2.cloudflarestorage.com/key"
+    assert s3.url("key") == "https://runs.s3.us-west-2.amazonaws.com/key"
+    with pytest.raises(EtudeError, match="invalid_r2_bucket_name"):
+        open_bucket(Place(name="r", bucket="trial.data", prefix="launch", provider="r2"))
     monkeypatch.delenv("R2_ACCOUNT_ID")
     with pytest.raises(EtudeError, match="R2_ACCOUNT_ID"):
         open_bucket(Place(name="r", bucket="manabot", prefix="launch", provider="r2"))

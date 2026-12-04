@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -96,6 +97,7 @@ class MemoryBucket:
     """A counted S3 wire fixture with conditional reads and paged listings."""
 
     def __init__(self, *, page_size: int = 1000) -> None:
+        self.name: str | None = None
         self._objects: dict[str, _Object] = {}
         self._uploads: dict[str, dict[int, bytes]] = {}
         self._lock = Lock()
@@ -106,6 +108,7 @@ class MemoryBucket:
         self.read: dict[str, int] = {}
 
     def bucket(self, name: str, region: str = "us-east-1", *, account: str | None = None) -> Bucket:
+        self.name = name
         return Bucket(
             name, region, Keys(access_key="fixture", secret_key="fixture"), self, account=account
         )
@@ -127,6 +130,9 @@ class MemoryBucket:
     ) -> HTTPReply:
         address = urlsplit(url)
         key = unquote(address.path.removeprefix("/"))
+        if re.fullmatch(r"s3\.[a-z0-9-]+\.amazonaws\.com", address.netloc):
+            bucket, _, key = key.partition("/")
+            assert bucket == self.name
         query = {
             name: values[0]
             for name, values in parse_qs(address.query, keep_blank_values=True).items()

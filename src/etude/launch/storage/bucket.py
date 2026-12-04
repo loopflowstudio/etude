@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -12,7 +11,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Concatenate
 
-from etude.aws import Credentials
 from etude.carriage import (
     CHECKPOINTS,
     checkpoint_file,
@@ -49,7 +47,8 @@ from etude.launch.storage.files import select_output
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.push import ServerGrantTarget
-from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant, Version, require_r2_token, send_s3
+from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant, Version, send_s3
+from etude.s3 import open_bucket as open_storage_bucket
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import Send, attribute
 
@@ -66,23 +65,9 @@ def longest_grant(storage: Storage) -> int:
     return WEEK if storage.provider == "r2" else GRANT_LIMIT
 
 
-def require_grant_credentials(storage: Storage) -> None:
-    """Check for the separate credential needed to grant temporary access."""
-    if storage.provider == "r2":
-        require_r2_token(os.environ.get("R2_API_TOKEN"))
-
-
 def open_bucket(storage: Storage, send: Send = send_s3) -> Bucket:
     """Open the bucket named by a launcher storage."""
-    credentials = Credentials(storage.provider)
-    return Bucket(
-        storage.bucket,
-        credentials.region(storage.region),
-        credentials,
-        send,
-        account=credentials.account,
-        token=os.environ.get("R2_API_TOKEN") or None,
-    )
+    return open_storage_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
 
 
 def _grant_expiry(deadline: datetime | None = None) -> datetime:
@@ -371,7 +356,7 @@ class BucketJournal:
     def _current(self, session_id: str, key: str) -> bytes | None:
         """A changing object's bytes; storage sends none while they are those last read."""
         versions = self._session_versions(session_id)
-        found = self._bucket.get_version(key, versions.get(key))
+        found = self._bucket.get_object(key, kept=versions.get(key))
         if found is None:
             versions.pop(key, None)
             return None
@@ -392,7 +377,7 @@ class BucketJournal:
         versions = self._session_versions(session_id)
         for key in keys:
             if key not in versions:
-                found = self._bucket.get_version(key)
+                found = self._bucket.get_object(key)
                 if found is None:
                     raise LauncherError(f"log piece {key} is named by its record but missing")
                 versions[key] = found

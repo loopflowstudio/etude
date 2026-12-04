@@ -40,18 +40,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def open_http(
-    request: urllib.request.Request, *, timeout: float | None, redirect: bool = True
+    request: urllib.request.Request,
+    *,
+    timeout: float | None,
+    redirect: bool = True,
+    proxy: bool = True,
 ) -> HTTPResponse:
     try:
         # urllib's return type varies by scheme. This opener serves HTTP and HTTPS.
         context = tls_context()
-        if redirect:
+        if redirect and proxy:
             return cast(
                 HTTPResponse, urllib.request.urlopen(request, timeout=timeout, context=context)
             )
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=context), _NoRedirect()
-        )
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPSHandler(context=context)]
+        if not redirect:
+            handlers.append(_NoRedirect())
+        if not proxy:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         return cast(HTTPResponse, opener.open(request, timeout=timeout))
     except urllib.error.URLError as error:
         # urllib wraps handshake failures. WSS exposes the same SSL error directly.

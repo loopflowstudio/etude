@@ -169,6 +169,8 @@ def request(
     headers: dict[str, str],
     consume: Callable[[bytes], object],
     accept: Callable[[int, Mapping[str, str]], None] | None = None,
+    *,
+    proxy: bool = True,
 ) -> int:
     """Read incrementally, retaining partial counts even when a read fails.
 
@@ -189,7 +191,10 @@ def request(
         reply: HTTPResponse | urllib.error.HTTPError
         try:
             reply = open_http(
-                outgoing, timeout=remaining(socket_timeout(len(body or b""))), redirect=False
+                outgoing,
+                timeout=remaining(socket_timeout(len(body or b""))),
+                redirect=False,
+                proxy=proxy,
             )
         except urllib.error.HTTPError as error:
             reply = error
@@ -259,7 +264,9 @@ def _range_start(headers: Mapping[str, str]) -> int | None:
     return int(start) if start.isdigit() else None
 
 
-def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+def send(
+    method: str, url: str, body: bytes | None, headers: dict[str, str], *, proxy: bool = True
+) -> HTTPReply:
     output = io.BytesIO()
-    status = request(method, url, body, headers, output.write)
+    status = request(method, url, body, headers, output.write, proxy=proxy)
     return HTTPReply(status=status, body=output.getvalue())
